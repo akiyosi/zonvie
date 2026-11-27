@@ -2845,6 +2845,7 @@ func ensureSurfaceRowBuffer(
                 var newBuf: MTLBuffer?
                 if let reservation = budget.reserve(bytes: nextCap, bufferCount: 1) {
                     newBuf = device.makeBuffer(length: nextCap, options: .storageModeShared)
+                    if FrameTracer.enabled { SubmitPerf.makeBufferCount &+= 1 }
                     if let newBuf {
                         _ = budget.complete(reservation, createdBuffers: [newBuf])
                     } else {
@@ -3204,7 +3205,9 @@ func submitSurfaceRowVertices(
         return false
     }
 
+    let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
     memcpy(dstBuffer.contents(), validPtr, count * MemoryLayout<Vertex>.stride)
+    if FrameTracer.enabled { SubmitPerf.memcpyNs &+= FrameTracer.nowNs() &- perfT0 }
     target.rowState.counts[slot] = count
     if slot < target.rowSlotSourceRows.count {
         target.rowSlotSourceRows[slot] = row

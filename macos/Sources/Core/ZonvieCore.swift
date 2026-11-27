@@ -768,6 +768,14 @@ final class ZonvieCore {
                 guard let ctx else { return }
 
                 let core = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+                defer {
+                    if FrameTracer.enabled {
+                        SubmitPerf.rowCbNs &+= FrameTracer.nowNs() &- perfT0
+                        SubmitPerf.rowCbCalls &+= 1
+                        SubmitPerf.rowCbVerts &+= UInt64(vertCount)
+                    }
+                }
 
                 // Notify that Neovim is ready (first vertices received)
                 ZonvieCore.renderTrace("flush=\(core.renderTraceFlushId) event=row_receive grid=\(gridId) row=\(rowStart) row_count=\(rowCount) vertices=\(vertCount) flags=\(flags)")
@@ -1150,6 +1158,7 @@ final class ZonvieCore {
             on_flush_begin: { ctx in
                 guard let ctx else { return }
                 FrameTracer.trace(.coreFlushBegin)
+                if FrameTracer.enabled { SubmitPerf.reset() }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 if ZonvieCore.appLogEnabled, !me.loggedFirstFlushBegin {
                     me.loggedFirstFlushBegin = true
@@ -1219,7 +1228,15 @@ final class ZonvieCore {
             on_flush_end: { ctx in
                 guard let ctx else { return }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                let perfEndT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
                 defer {
+                    if FrameTracer.enabled {
+                        FrameTracer.trace(.rowSubmit, a: SubmitPerf.rowCbNs,
+                                          b: SubmitPerf.rowCbCalls | (SubmitPerf.rowCbVerts << 20))
+                        FrameTracer.trace(.rowSubmitParts, a: SubmitPerf.memcpyNs, b: SubmitPerf.prepareNs,
+                                          seq: SubmitPerf.makeBufferCount)
+                        FrameTracer.trace(.flushEndCb, a: FrameTracer.nowNs() &- perfEndT0, b: SubmitPerf.rowScrollNs)
+                    }
                     // Every exit, not just the committed one: an aborted flush
                     // that returns early used to leave this set, and a session
                     // reset arriving before the next successful flush then
@@ -1512,6 +1529,8 @@ final class ZonvieCore {
                 guard let ctx else { return }
                 let core = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 let gid = Int64(gridId)
+                let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+                defer { if FrameTracer.enabled { SubmitPerf.rowScrollNs &+= FrameTracer.nowNs() &- perfT0 } }
                 let viewMoved = core.gridViewMovedInFlush(gid)
                 ZonvieCore.renderTrace("flush=\(core.renderTraceFlushId) event=row_shift_receive grid=\(gid) start=\(rowStart) end=\(rowEnd) delta=\(rowsDelta)")
                 // Call applyRowScroll directly from core thread — it operates

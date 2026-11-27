@@ -2901,6 +2901,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         lock.unlock()
 
         let started = ZonvieCore.appLogEnabled ? CFAbsoluteTimeGetCurrent() : 0
+        let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         let src = bufferSets[flushSourceSetIndex]
         let dst = bufferSets[picked]
         let sync = mainRowSync.sync(from: src, to: dst, index: picked, maxRowBuffers: maxRowBuffers)
@@ -2910,6 +2911,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // layer's rows forward: a flush that rewrites only the root must not
         // publish a set whose layers are stale or empty.
         prepareLayerGridsForWrite()
+        if FrameTracer.enabled { SubmitPerf.prepareNs &+= FrameTracer.nowNs() &- perfT0 }
 
         if ZonvieCore.appLogEnabled {
             let elapsedUs = (CFAbsoluteTimeGetCurrent() - started) * 1_000_000

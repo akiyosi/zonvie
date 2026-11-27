@@ -80,6 +80,30 @@ enum FrameTraceTag: UInt32 {
     /// coreFlushEnd.a is 1 when the transaction was aborted, 0 when committed.
     case coreFlushBegin = 24
     case coreFlushEnd = 25
+    /// Perf investigation (macos-1). Per-flush Swift-side submission cost.
+    /// a = ns spent inside on_vertices_row, b = calls | vertices << 20.
+    case rowSubmit = 26
+    /// a = ns in the row memcpy, b = ns in prepareMainWriteState.
+    /// seq = MTLBuffer allocations made by row callbacks this flush.
+    case rowSubmitParts = 27
+    /// a = ns spent inside on_flush_end, b = ns inside on_grid_row_scroll.
+    case flushEndCb = 28
+}
+
+/// Perf investigation accumulators. Core thread only; reset at on_flush_begin.
+enum SubmitPerf {
+    static var rowCbNs: UInt64 = 0
+    static var rowCbCalls: UInt64 = 0
+    static var rowCbVerts: UInt64 = 0
+    static var memcpyNs: UInt64 = 0
+    static var prepareNs: UInt64 = 0
+    static var rowScrollNs: UInt64 = 0
+    static var makeBufferCount: UInt32 = 0
+
+    static func reset() {
+        rowCbNs = 0; rowCbCalls = 0; rowCbVerts = 0
+        memcpyNs = 0; prepareNs = 0; rowScrollNs = 0; makeBufferCount = 0
+    }
 }
 
 struct FrameTraceEvent {
