@@ -1774,7 +1774,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// This grid's draw state, created on first use — grid creation time, not a
     /// per-frame path. Must not be called while holding `lock`.
     private func layerDrawState(gridId: Int64) -> SurfaceLayerDrawState {
-        lock.lock()
+        SubmitPerf.lockTimed(lock)
         defer { lock.unlock() }
         if let existing = layerDrawStates[gridId] { return existing }
         let created = SurfaceLayerDrawState()
@@ -1814,6 +1814,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // Also selects this bracket's write set, which every grid shares, and
         // carries every layer's rows into it.
         guard prepareMainWriteState() else { return }
+        if SubmitPerf.expFastLayerRow {
+            submitLayerRowFast(gridId: gridId, rowStart: rowStart, ptr: ptr, count: count,
+                               totalRows: totalRows, totalCols: totalCols)
+            return
+        }
         let sets = gridBuffers.sets(for: gridId)
         // Match root rows: reuse buffers, then grow synchronously if needed.
         // Deferring ordinary growth aborts the whole flush into retry backoff.
@@ -1843,6 +1848,69 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             flushFailed = true
         }
         markLayerRowsDirty(gridId: gridId, rowStart: rowStart, rowCount: 1)
+    }
+
+    // Experiment E1 state. Core thread only, valid inside one flush bracket.
+    private var expCacheGridId: Int64 = .min
+    private var expCacheSets: [SurfaceBufferSet] = []
+    private var expCacheState: SurfaceLayerDrawState?
+    /// Sets a GPU frame was reading when this bracket picked its write set.
+    /// Only the committed set can newly go in flight during a bracket, and
+    /// the source-buffer test already excludes it, so this is a superset of
+    /// what the alias guard must reject for the rest of the bracket.
+    private var expInflight: (Bool, Bool, Bool) = (false, false, false)
+
+    /// E1: submitLayerRow without the per-row registry lock, surface lock and
+    /// dictionary lookups. Same writes, same order.
+    private func submitLayerRowFast(
+        gridId: Int64,
+        rowStart: Int,
+        ptr: UnsafePointer<zonvie_vertex>?,
+        count: Int,
+        totalRows: Int,
+        totalCols: Int
+    ) {
+        if expCacheGridId != gridId {
+            expCacheSets = gridBuffers.sets(for: gridId)
+            expCacheState = layerDrawState(gridId: gridId)
+            expCacheGridId = gridId
+        }
+        let sets = expCacheSets
+        let inflight = expInflight
+        let submitted = submitSurfaceRowVertices(
+            target: sets[writeSetIndex],
+            sourceSet: sets[flushSourceSetIndex],
+            device: shared.device,
+            rowStart: rowStart,
+            ptr: ptr,
+            count: count,
+            maxRowBuffers: maxRowBuffers,
+            totalRows: totalRows,
+            totalCols: totalCols,
+            inflightRowBuffers: { slot in
+                var first: MTLBuffer?
+                var second: MTLBuffer?
+                func take(_ index: Int) {
+                    let buffers = sets[index].rowState.buffers
+                    guard slot >= 0, slot < buffers.count, let buffer = buffers[slot] else { return }
+                    if first == nil { first = buffer } else { second = buffer }
+                }
+                if inflight.0 { take(0) }
+                if inflight.1 { take(1) }
+                if inflight.2 { take(2) }
+                return (first, second)
+            },
+            onBudgetRefused: {
+                self.lock.lock()
+                self.rowCapacity.hardFailure = true
+                self.lock.unlock()
+            }
+        )
+        if !submitted { flushFailed = true }
+        if rowStart >= 0 {
+            expCacheState?.flushDirtyRows.insert(rowStart)
+            flushHadLayerWork = true
+        }
     }
 
     /// Committed layer list for the main surface, back-to-front. Replaced
@@ -2085,7 +2153,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// Core thread during flush: the in-flight set is never the write set,
     /// so its rowState is stable while it is read.
     private func inflightRowBuffers(gridId: Int64, atSlot slot: Int) -> (MTLBuffer?, MTLBuffer?) {
-        lock.lock()
+        SubmitPerf.lockTimed(lock)
         defer { lock.unlock() }
         guard let sets = gridBuffers.existingSets(for: gridId) else { return (nil, nil) }
         return surfaceInflightRowBuffers(sets: sets, gpuInFlightCount: gpuInFlightCount, slot: slot)
@@ -2792,6 +2860,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         isInFlush = true
         mainWritePrepared = false
         cursorWritePrepared = false
+        expCacheGridId = .min
+        expCacheState = nil
         // Discard any retention staged by a bracket that aborted instead of
         // committing; publication only ever happens from this bracket's own
         // commitFlush.
@@ -2884,7 +2954,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if mainWritePrepared { return true }
         guard isInFlush else { return false }
 
-        lock.lock()
+        SubmitPerf.lockTimed(lock)
         let picked = pickFreeBufferSetIndex(
             count: 3,
             committedIndex: flushSourceSetIndex,
@@ -2898,6 +2968,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             return false
         }
         writeSetIndex = picked
+        expInflight = (gpuInFlightCount[0] > 0, gpuInFlightCount[1] > 0, gpuInFlightCount[2] > 0)
         lock.unlock()
 
         let started = ZonvieCore.appLogEnabled ? CFAbsoluteTimeGetCurrent() : 0
@@ -3015,7 +3086,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // registry has its own lock and the established order is
         // lock -> registryLock, so read the list outside that nesting.
         gridBuffers.copyGridIds(into: &commitGridIdScratch)
-        lock.lock()
+        SubmitPerf.lockTimed(lock)
         // The text the published rows show, under the lock a draw snapshots
         // rows and syncs the text texture with, so no frame pairs this
         // flush's rows with the previous flush's text or the reverse.

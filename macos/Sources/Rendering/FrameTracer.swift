@@ -88,6 +88,9 @@ enum FrameTraceTag: UInt32 {
     case rowSubmitParts = 27
     /// a = ns spent inside on_flush_end, b = ns inside on_grid_row_scroll.
     case flushEndCb = 28
+    /// a = ns the core thread waited on the main renderer's lock this flush,
+    /// b = contended acquisitions | total acquisitions << 20.
+    case coreLockWait = 29
 }
 
 /// Perf investigation accumulators. Core thread only; reset at on_flush_begin.
@@ -100,9 +103,32 @@ enum SubmitPerf {
     static var rowScrollNs: UInt64 = 0
     static var makeBufferCount: UInt32 = 0
 
+    /// Experiment E1 (`ZONVIE_EXP_LAYERROW=1`): per-flush caches that take the
+    /// locks, dictionary lookups and weak loads out of each layer row.
+    static let expFastLayerRow: Bool =
+        ProcessInfo.processInfo.environment["ZONVIE_EXP_LAYERROW"] == "1"
+
+    static var lockWaitNs: UInt64 = 0
+    static var lockContended: UInt64 = 0
+    static var lockTaken: UInt64 = 0
+
     static func reset() {
         rowCbNs = 0; rowCbCalls = 0; rowCbVerts = 0
         memcpyNs = 0; prepareNs = 0; rowScrollNs = 0; makeBufferCount = 0
+        lockWaitNs = 0; lockContended = 0; lockTaken = 0
+    }
+
+    /// Core-thread acquisition of a surface lock, counting the ones that
+    /// found it held and how long they waited.
+    @inline(__always)
+    static func lockTimed(_ lock: NSLock) {
+        guard FrameTracer.enabled else { lock.lock(); return }
+        lockTaken &+= 1
+        if lock.try() { return }
+        let t0 = FrameTracer.nowNs()
+        lock.lock()
+        lockWaitNs &+= FrameTracer.nowNs() &- t0
+        lockContended &+= 1
     }
 }
 

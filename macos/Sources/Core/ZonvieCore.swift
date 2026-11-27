@@ -179,6 +179,10 @@ final class ZonvieCore {
     static var appLogVerbose = false
     // Core callback thread only; shared with every surface in this bracket.
     private var renderTraceFlushId: UInt64 = 0
+    // Experiment E1: the last grid this flush routed to the main surface as a
+    // layer. Core thread only; cleared at flush begin/end and on any layout.
+    private var expRouteGridId: Int64 = .min
+    private var expRouteRenderer: GridSurfaceRenderer?
     /// The cell-text opt-in as of this flush's on_flush_begin. Core thread only.
     private var flushWantsCellText = false
     /// Whether a core flush bracket is open. A destroy that arrives outside one
@@ -798,6 +802,13 @@ final class ZonvieCore {
                 let update = VertexRowUpdate(flags: fl)
                 let isCursorUpdate = update == .cursorOnly
 
+                if SubmitPerf.expFastLayerRow, update == .main, gridId == core.expRouteGridId,
+                   let renderer = core.expRouteRenderer, renderer.isFlushOpen {
+                    renderer.submitLayerRow(gridId: gridId, rowStart: rs, ptr: verts,
+                        count: Int(vertCount), totalRows: tr, totalCols: tc)
+                    return
+                }
+
                 // Set by whichever route accepted the work. guicursor carries a
                 // blink cadence per mode, so a cursor update has to refresh it,
                 // and only the two main-surface routes did — the cadence stayed
@@ -844,6 +855,10 @@ final class ZonvieCore {
                     case .main:
                         renderer.submitLayerRow(gridId: gridId, rowStart: rs, ptr: verts,
                             count: Int(vertCount), totalRows: tr, totalCols: tc)
+                        if SubmitPerf.expFastLayerRow {
+                            core.expRouteGridId = gridId
+                            core.expRouteRenderer = renderer
+                        }
                     case .cursorOnly:
                         // The surface draws one cursor; remember which layer it
                         // belongs to so it is placed with that layer's transform.
@@ -1160,6 +1175,8 @@ final class ZonvieCore {
                 FrameTracer.trace(.coreFlushBegin)
                 if FrameTracer.enabled { SubmitPerf.reset() }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                me.expRouteGridId = .min
+                me.expRouteRenderer = nil
                 if ZonvieCore.appLogEnabled, !me.loggedFirstFlushBegin {
                     me.loggedFirstFlushBegin = true
                     ZonvieCore.appLog("[startup] first on_flush_begin")
@@ -1230,12 +1247,16 @@ final class ZonvieCore {
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 let perfEndT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
                 defer {
+                    me.expRouteGridId = .min
+                    me.expRouteRenderer = nil
                     if FrameTracer.enabled {
                         FrameTracer.trace(.rowSubmit, a: SubmitPerf.rowCbNs,
                                           b: SubmitPerf.rowCbCalls | (SubmitPerf.rowCbVerts << 20))
                         FrameTracer.trace(.rowSubmitParts, a: SubmitPerf.memcpyNs, b: SubmitPerf.prepareNs,
                                           seq: SubmitPerf.makeBufferCount)
                         FrameTracer.trace(.flushEndCb, a: FrameTracer.nowNs() &- perfEndT0, b: SubmitPerf.rowScrollNs)
+                        FrameTracer.trace(.coreLockWait, a: SubmitPerf.lockWaitNs,
+                                          b: SubmitPerf.lockContended | (SubmitPerf.lockTaken << 20))
                     }
                     // Every exit, not just the committed one: an aborted flush
                     // that returns early used to leave this set, and a session
@@ -7518,6 +7539,8 @@ final class ZonvieCore {
         surfaceCols: UInt32
     ) {
         ZonvieCore.renderTrace("flush=\(renderTraceFlushId) event=layout_stage surface=\(surfaceId) layers=\(layers.count) rows=\(surfaceRows) cols=\(surfaceCols)")
+        expRouteGridId = .min
+        expRouteRenderer = nil
         externalGridViewsLock.lock()
         if pendingGridSurfaceOwners == nil { pendingGridSurfaceOwners = gridSurfaceOwners }
         surfaceOwnerRemovalScratch.removeAll(keepingCapacity: true)
