@@ -44,6 +44,7 @@ test {
     _ = @import("redraw_fuzz_test.zig");
     _ = @import("font_slots.zig");
     _ = @import("grid_font.zig");
+    _ = @import("perf_bench.zig");
     _ = damage_bands;
     _ = scroll_ease;
     _ = cell_age_store;

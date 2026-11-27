@@ -542,6 +542,13 @@ pub fn build(b: *std.Build) !void {
     });
     test_step.dependOn(&b.addRunArtifact(core_tests).step);
 
+    // Core inline tests alone, installed as bin/corebench, for the
+    // perf_bench.zig micro-benchmarks (A/B binaries are kept side by side):
+    //   zig build corebench -Doptimize=ReleaseFast -Dtest-filter=bench: --prefix tmp/inv/bench/fast
+    //   ZONVIE_BENCH=1 tmp/inv/bench/fast/bin/corebench
+    const corebench_step = b.step("corebench", "Build the core inline tests only (perf_bench.zig)");
+    corebench_step.dependOn(&b.addInstallArtifact(core_tests, .{ .dest_sub_path = "corebench" }).step);
+
     // Key input tests
     const key_test_mod = b.createModule(.{
         .target = target,
