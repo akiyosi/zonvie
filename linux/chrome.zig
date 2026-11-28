@@ -13,6 +13,7 @@ const rules = core.frontend_rules;
 const Config = core.config.Config;
 const App = @import("app.zig").App;
 const glib = @import("glib.zig");
+const applog = @import("app_log.zig");
 const ui_state = @import("ui_state.zig");
 const ui_layer = @import("ui_layer.zig");
 const lifecycle = @import("lifecycle.zig");
@@ -781,7 +782,11 @@ fn applyReveal(app: *App, step: rules.DragBar.Step) void {
         st.reveal_timer = 0;
     }
     if (step.timer == .set) st.reveal_timer = glib.g_timeout_add(rules.DragBar.reveal_ms, &onReveal, app);
-    if (was != st.drag_bar.revealed) seam.window.rebuildChrome();
+    if (was != st.drag_bar.revealed) {
+        // What the GUI harness reads the reveal from.
+        applog.appLog("[drag_bar] revealed={}\n", .{st.drag_bar.revealed});
+        seam.window.rebuildChrome();
+    }
 }
 
 fn onReveal(data: ?*anyopaque) callconv(.c) c_int {
