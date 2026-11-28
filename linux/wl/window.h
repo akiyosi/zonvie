@@ -135,6 +135,10 @@ void zwl_ext_close(int64_t id);
 // follows with its size; ext_close when the compositor dismisses it.
 int zwl_popup_open(int64_t id, int64_t parent_id, int32_t x, int32_t y, int32_t w_logical, int32_t h_logical,
                    int32_t anchor_x, int32_t anchor_y, int32_t scale);
+// Moves and resizes open popup `id` in place, the arguments as zwl_popup_open's;
+// ext_configure follows. -1 when the compositor cannot (xdg_wm_base < 3).
+int zwl_popup_move(int64_t id, int32_t x, int32_t y, int32_t w_logical, int32_t h_logical, int32_t anchor_x,
+                   int32_t anchor_y, int32_t scale);
 void zwl_ext_resize(int64_t id, int32_t w_px, int32_t h_px);
 // As zwl_set_buffer_scale, for window `id`.
 void zwl_ext_set_buffer_scale(int64_t id, int32_t scale);
