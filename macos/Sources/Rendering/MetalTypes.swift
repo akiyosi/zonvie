@@ -2844,8 +2844,23 @@ func ensureSurfaceRowBuffer(
                 let budget = SurfaceRowProvisionBudget.shared
                 var newBuf: MTLBuffer?
                 if let reservation = budget.reserve(bytes: nextCap, bufferCount: 1) {
+                    let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
                     newBuf = device.makeBuffer(length: nextCap, options: .storageModeShared)
-                    if FrameTracer.enabled { SubmitPerf.makeBufferCount &+= 1 }
+                    if FrameTracer.enabled {
+                        SubmitPerf.makeBufferNs &+= FrameTracer.nowNs() &- perfT0
+                        SubmitPerf.makeBufferCount &+= 1
+                        SubmitPerf.makeBufferBytes &+= UInt64(nextCap)
+                        let fits0 = bufferSet.privateRowBuffers0[row] != nil && bufferSet.privateRowCapacities0[row] >= nextCap
+                        let fits1 = bufferSet.privateRowBuffers1[row] != nil && bufferSet.privateRowCapacities1[row] >= nextCap
+                        // Neither private slot is large enough (as opposed to
+                        // large enough but aliased by the source or a GPU read).
+                        if !fits0 && !fits1 { SubmitPerf.makeBufferCapMiss &+= 1 }
+                        let poolFits = row < bufferSet.detachPoolRowBuffers.count
+                            && bufferSet.detachPoolRowBuffers[row] != nil
+                            && row < bufferSet.detachPoolRowCapacities.count
+                            && bufferSet.detachPoolRowCapacities[row] >= nextCap
+                        if poolFits { SubmitPerf.makeBufferPoolAliased &+= 1 }
+                    }
                     if let newBuf {
                         _ = budget.complete(reservation, createdBuffers: [newBuf])
                     } else {
@@ -3206,7 +3221,11 @@ func submitSurfaceRowVertices(
     }
 
     let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
-    memcpy(dstBuffer.contents(), validPtr, count * MemoryLayout<Vertex>.stride)
+    if let sysMemcpy = SubmitPerf.sysMemcpy {
+        _ = sysMemcpy(dstBuffer.contents(), validPtr, count * MemoryLayout<Vertex>.stride)
+    } else {
+        memcpy(dstBuffer.contents(), validPtr, count * MemoryLayout<Vertex>.stride)
+    }
     if FrameTracer.enabled { SubmitPerf.memcpyNs &+= FrameTracer.nowNs() &- perfT0 }
     target.rowState.counts[slot] = count
     if slot < target.rowSlotSourceRows.count {

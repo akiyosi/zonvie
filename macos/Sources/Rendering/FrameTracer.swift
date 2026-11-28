@@ -91,6 +91,16 @@ enum FrameTraceTag: UInt32 {
     /// a = ns the core thread waited on the main renderer's lock this flush,
     /// b = contended acquisitions | total acquisitions << 20.
     case coreLockWait = 29
+    /// a = beginFlush ns | atlas transaction close ns << 32,
+    /// b = commitFlush ns | main-queue dispatch ns << 32.
+    case flushParts = 30
+    /// on_grid_row_scroll: a = retention capture ns | dirty-mark shift ns << 32,
+    /// b = slot remap ns | stage + mark ns << 32. seq = layer row carry ns.
+    case scrollParts = 31
+    /// Row-callback MTLBuffer allocations: a = bytes allocated,
+    /// b = allocations where neither private slot had the capacity
+    /// | allocations where the detach pool had the capacity but was aliased << 32.
+    case makeBufferWhy = 32
 }
 
 /// Perf investigation accumulators. Core thread only; reset at on_flush_begin.
@@ -108,11 +118,40 @@ enum SubmitPerf {
     static let expFastLayerRow: Bool =
         ProcessInfo.processInfo.environment["ZONVIE_EXP_LAYERROW"] == "1"
 
+    /// Experiment E2 (`ZONVIE_EXP_SYSMEMCPY=1`): copy rows with libSystem's
+    /// memcpy, looked up at runtime, instead of the one the binary links
+    /// statically. nil when the flag is off or the lookup fails.
+    typealias MemcpyFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeRawPointer?, Int) -> UnsafeMutableRawPointer?
+    static let sysMemcpy: MemcpyFn? = {
+        guard ProcessInfo.processInfo.environment["ZONVIE_EXP_SYSMEMCPY"] == "1",
+              let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "memcpy") else { return nil }
+        return unsafeBitCast(sym, to: MemcpyFn.self)
+    }()
+
     static var lockWaitNs: UInt64 = 0
     static var lockContended: UInt64 = 0
     static var lockTaken: UInt64 = 0
 
+    static var beginNs: UInt64 = 0
+    static var endAtlasNs: UInt64 = 0
+    static var endCommitNs: UInt64 = 0
+    static var endDispatchNs: UInt64 = 0
+    static var scrollCaptureNs: UInt64 = 0
+    static var scrollShiftNs: UInt64 = 0
+    static var scrollRemapNs: UInt64 = 0
+    static var scrollStageNs: UInt64 = 0
+    static var layerCarryNs: UInt64 = 0
+    static var makeBufferBytes: UInt64 = 0
+    static var makeBufferCapMiss: UInt64 = 0
+    static var makeBufferPoolAliased: UInt64 = 0
+    static var makeBufferNs: UInt64 = 0
+
     static func reset() {
+        makeBufferNs = 0
+        makeBufferBytes = 0; makeBufferCapMiss = 0; makeBufferPoolAliased = 0
+        beginNs = 0; endAtlasNs = 0; endCommitNs = 0; endDispatchNs = 0
+        scrollCaptureNs = 0; scrollShiftNs = 0; scrollRemapNs = 0; scrollStageNs = 0
+        layerCarryNs = 0
         rowCbNs = 0; rowCbCalls = 0; rowCbVerts = 0
         memcpyNs = 0; prepareNs = 0; rowScrollNs = 0; makeBufferCount = 0
         lockWaitNs = 0; lockContended = 0; lockTaken = 0

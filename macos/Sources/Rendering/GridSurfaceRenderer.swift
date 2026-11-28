@@ -1703,6 +1703,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             flushFailed = true
             return
         }
+        let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         // Must run before the remap: it reuses the outgoing row's slot for the
         // incoming row within this same flush.
         captureLayerScrollStep(
@@ -1720,12 +1721,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // Only this bracket's marks here: pendingDirtyRows carries marks a
         // cancelled bracket must keep as they are, so commitFlush shifts those
         // instead, against the shift it actually publishes.
+        let perfT1 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         shiftSurfaceRowIndices(
             &layerDrawState(gridId: gridId).flushDirtyRows,
             rowStart: rowStart,
             rowEnd: rowEnd,
             rowsDelta: rowsDelta
         )
+        let perfT2 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         remapSurfaceRowSlots(
             bufferSet: sets[writeSetIndex],
             rowStart: rowStart,
@@ -1735,6 +1738,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             totalCols: totalCols,
             maxRowBuffers: maxRowBuffers
         )
+        let perfT3 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+        defer {
+            if FrameTracer.enabled {
+                SubmitPerf.scrollCaptureNs &+= perfT1 &- perfT0
+                SubmitPerf.scrollShiftNs &+= perfT2 &- perfT1
+                SubmitPerf.scrollRemapNs &+= perfT3 &- perfT2
+                SubmitPerf.scrollStageNs &+= FrameTracer.nowNs() &- perfT3
+            }
+        }
         let regionRows = rowEnd - rowStart
         // Stage on the WRITE set, never straight onto the per-grid accumulator:
         // commitFlush merges it under `lock` after committedSetIndex is
@@ -2981,8 +2993,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // The write set is two rotations old for every grid, so carry each
         // layer's rows forward: a flush that rewrites only the root must not
         // publish a set whose layers are stale or empty.
+        let perfCarryT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         prepareLayerGridsForWrite()
-        if FrameTracer.enabled { SubmitPerf.prepareNs &+= FrameTracer.nowNs() &- perfT0 }
+        if FrameTracer.enabled {
+            let now = FrameTracer.nowNs()
+            SubmitPerf.layerCarryNs &+= now &- perfCarryT0
+            SubmitPerf.prepareNs &+= now &- perfT0
+        }
 
         if ZonvieCore.appLogEnabled {
             let elapsedUs = (CFAbsoluteTimeGetCurrent() - started) * 1_000_000

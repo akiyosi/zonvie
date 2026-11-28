@@ -1257,6 +1257,16 @@ final class ZonvieCore {
                         FrameTracer.trace(.flushEndCb, a: FrameTracer.nowNs() &- perfEndT0, b: SubmitPerf.rowScrollNs)
                         FrameTracer.trace(.coreLockWait, a: SubmitPerf.lockWaitNs,
                                           b: SubmitPerf.lockContended | (SubmitPerf.lockTaken << 20))
+                        FrameTracer.trace(.flushParts,
+                                          a: SubmitPerf.beginNs | (SubmitPerf.endAtlasNs << 32),
+                                          b: SubmitPerf.endCommitNs | (SubmitPerf.endDispatchNs << 32))
+                        FrameTracer.trace(.scrollParts,
+                                          a: SubmitPerf.scrollCaptureNs | (SubmitPerf.scrollShiftNs << 32),
+                                          b: SubmitPerf.scrollRemapNs | (SubmitPerf.scrollStageNs << 32),
+                                          seq: UInt32(truncatingIfNeeded: SubmitPerf.layerCarryNs))
+                        FrameTracer.trace(.makeBufferWhy, a: SubmitPerf.makeBufferBytes,
+                                          b: SubmitPerf.makeBufferCapMiss | (SubmitPerf.makeBufferPoolAliased << 32),
+                                          seq: UInt32(truncatingIfNeeded: SubmitPerf.makeBufferNs))
                     }
                     // Every exit, not just the committed one: an aborted flush
                     // that returns early used to leave this set, and a session
@@ -1353,7 +1363,10 @@ final class ZonvieCore {
                 // returning false, which read as "the main window is special"
                 // and made `terminalView == nil` abort every flush forever.
                 let publishedAtlasTexture: MTLTexture?
-                switch me.sharedResources?.endFlushTransaction() ?? .deferred("no shared resources") {
+                let perfAtlasT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+                let perfAtlasResult = me.sharedResources?.endFlushTransaction() ?? .deferred("no shared resources")
+                if FrameTracer.enabled { SubmitPerf.endAtlasNs = FrameTracer.nowNs() &- perfAtlasT0 }
+                switch perfAtlasResult {
                 case .deferred(let reason):
                     // The back-sync is still in flight (or failed). Retry after
                     // grid_mu is released rather than waiting for the GPU here.
@@ -1381,6 +1394,7 @@ final class ZonvieCore {
                 // external one; the one that did not still draws from the
                 // texture this flush published.
                 let mainJoined = me.terminalView?.renderer.isFlushOpen ?? false
+                let perfCommitT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
                 if mainJoined {
                     me.terminalView?.renderer.commitFlush(
                         drawableW: dw, drawableH: dh,
@@ -1390,6 +1404,8 @@ final class ZonvieCore {
                 } else {
                     me.terminalView?.renderer.adoptPublishedAtlas(publishedAtlasTexture)
                 }
+                let perfDispatchT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+                if FrameTracer.enabled { SubmitPerf.endCommitNs = perfDispatchT0 &- perfCommitT0 }
                 if ZonvieCore.appLogEnabled {
                     let snap = me.currentInputTraceSnapshot()
                     if snap.seq != 0, snap.sentNs != 0, snap.lastFlushEndLoggedSeq != snap.seq {
@@ -1428,6 +1444,7 @@ final class ZonvieCore {
                 DispatchQueue.main.async {
                     me.scheduleMsgTimer()
                 }
+                if FrameTracer.enabled { SubmitPerf.endDispatchNs = FrameTracer.nowNs() &- perfDispatchT0 }
                 // Commit external grids directly from core thread — commitFlush()
                 // is thread-safe (uses tripleBufferLock). This eliminates async
                 // dispatch latency that caused smoothness gap vs main window.
@@ -4561,7 +4578,10 @@ final class ZonvieCore {
             return false
         }
         if renderer.isFlushOpen { return true }
-        if renderer.beginFlush() { return true }
+        let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+        let begun = renderer.beginFlush()
+        if FrameTracer.enabled { SubmitPerf.beginNs &+= FrameTracer.nowNs() &- perfT0 }
+        if begun { return true }
         abortFlushAfterBeginFailure(surface: 1)
         return false
     }
