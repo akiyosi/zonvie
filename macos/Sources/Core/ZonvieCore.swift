@@ -1382,6 +1382,17 @@ final class ZonvieCore {
                     // first frame when still in paused mode.  No-op in active mode
                     // (enableSetNeedsDisplay=false).
                     me.terminalView?.requestRedraw()
+                    // EXPERIMENT (perf-inv macos-4): time the hop, and let the
+                    // late-draw path take a commit that missed its tick.
+                    if FrameTracer.enabled || GridSurfaceRenderer.lateDrawDeadlineNs > 0 {
+                        let committedNs = FrameTracer.nowNs()
+                        DispatchQueue.main.async(qos: .userInteractive) {
+                            FrameTracer.trace(.mainHop, a: FrameTracer.nowNs() - committedNs)
+                            if let view = me.terminalView {
+                                view.renderer.lateDrawOnCommit(view)
+                            }
+                        }
+                    }
                 }
                 // Re-evaluate the msg throttle/auto-hide deadline after this
                 // flush armed/cleared it.  Dispatched async so grid_mu (held

@@ -158,7 +158,14 @@ struct DrawLoopIdleCounter {
     /// How many of those are allowed before the loop stops.
     let threshold: Int
 
-    static let surfaceThreshold = 15
+    // EXPERIMENT (perf-inv macos-4, H3): `ZONVIE_IDLE_FRAMES` overrides how
+    // many idle frames park the loop, to compare typing latency with the loop
+    // parked against the loop running.
+    static let surfaceThreshold: Int = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_IDLE_FRAMES"],
+              let n = Int(s) else { return 15 }
+        return max(0, n)
+    }()
 
     init(threshold: Int = DrawLoopIdleCounter.surfaceThreshold) {
         self.threshold = threshold

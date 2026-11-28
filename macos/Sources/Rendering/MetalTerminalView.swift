@@ -300,6 +300,7 @@ final class MetalTerminalView: GridInputView {
                     self?.setNeedsDisplay(self?.bounds ?? .zero)
                 }
             }
+            core?.keyInput.beginSyntheticHoldIfRequested(owner: self)
         }
     }
 

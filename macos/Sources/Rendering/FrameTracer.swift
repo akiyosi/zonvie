@@ -80,6 +80,18 @@ enum FrameTraceTag: UInt32 {
     /// coreFlushEnd.a is 1 when the transaction was aborted, 0 when committed.
     case coreFlushBegin = 24
     case coreFlushEnd = 25
+    /// EXPERIMENT (perf-inv macos-4). A vsync tick found a streaming producer
+    /// with nothing new and handed its frame to the late-draw path.
+    case lateDrawDefer = 26
+    /// EXPERIMENT. A frame drawn off the display-link tick. a = reason:
+    /// 0 deferral deadline, 1 commit landed after an idle/deferred tick,
+    /// 2 commit landed with no tick in the last 25ms (loop parked or waking).
+    /// b = ns since the tick it stands in for (0 for reason 2).
+    case lateDraw = 27
+    /// EXPERIMENT. A commit's main-queue hop ran. a = ns from the commit on
+    /// the core thread to the block running on main: how long the main thread
+    /// took to get to it.
+    case mainHop = 28
 }
 
 struct FrameTraceEvent {

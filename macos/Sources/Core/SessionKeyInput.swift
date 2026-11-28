@@ -144,7 +144,10 @@ final class SessionKeyInput {
         heldKeyOwner = owner
         // NSEvent.keyRepeatInterval mirrors the user's key-repeat setting.
         // Clamp defensively; 0 would spin and >1s is nonsense for repeats.
-        let interval = max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
+        var interval = max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
+        if syntheticHold, let ms = Double(ProcessInfo.processInfo.environment["ZONVIE_SYNTH_HOLD_MS"] ?? "") {
+            interval = max(1.0 / 120.0, ms / 1000.0)
+        }
         os_unfair_lock_lock(&keyRepeatLock)
         synthInterval = interval
         synthRepeatActive = true
@@ -158,6 +161,25 @@ final class SessionKeyInput {
         // The owner's draw loop runs the safety tick; keep it running.
         (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop()
         startRepeatDisplayLink()
+    }
+
+    // EXPERIMENT (perf-inv macos-4): arm the repeat synthesizer without any
+    // key event, so the production send path (display-link thread, vsync
+    // phase) can be traced without injecting system-wide key events.
+    // `ZONVIE_SYNTH_HOLD=<text>` holds that input from `ZONVIE_SYNTH_HOLD_AT_S`
+    // (default 6) seconds after the view enters a window.
+    private var syntheticHold = false
+    func beginSyntheticHoldIfRequested(owner: KeyRepeatOwner) {
+        let env = ProcessInfo.processInfo.environment
+        guard let text = env["ZONVIE_SYNTH_HOLD"], !text.isEmpty, !syntheticHold else { return }
+        let at = Double(env["ZONVIE_SYNTH_HOLD_AT_S"] ?? "") ?? 6.0
+        syntheticHold = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + at) { [weak self, weak owner] in
+            guard let self, let owner else { return }
+            self.armHeldKey(owner: owner, code: 0x26, action: .text(text))
+            self.takeOverKeyRepeat(owner: owner)
+            NSLog("[synth_hold] armed interval_ms=\(self.synthInterval * 1000.0)")
+        }
     }
 
     /// Whether `view` holds the running synthesized repeat. Its draw loop is
@@ -310,6 +332,7 @@ final class SessionKeyInput {
         let active = synthRepeatActive
         os_unfair_lock_unlock(&keyRepeatLock)
         guard active else { return }
+        if syntheticHold { return }
         // Safety net: lost keyUps (Cmd-Tab etc.) and IME activation must
         // never leave a key repeating forever. Asked of the view holding the
         // key, which is an external window's whenever one started the repeat.

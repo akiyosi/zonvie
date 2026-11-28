@@ -2035,6 +2035,51 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    // EXPERIMENT (perf-inv macos-4, H4/H5): draw off the display-link tick
+    // when the content for this vsync lands after the tick already ran.
+    // `ZONVIE_LATE_DRAW_US` > 0 enables it and is the deferral deadline: how
+    // long after a tick a streaming surface waits for the commit before it
+    // draws what it has. 0 (default) leaves every path as shipped.
+    static let lateDrawDeadlineNs: UInt64 = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_LATE_DRAW_US"],
+              let us = UInt64(s) else { return 0 }
+        return min(us, 12_000) * 1_000
+    }()
+    /// A commit later than this after an idle tick is left to the next tick:
+    /// its GPU work would not make the vsync anyway.
+    static let lateDrawCommitCutoffNs: UInt64 = 10_000_000
+    /// The tick that skipped or deferred and is still owed a frame; 0 when
+    /// none. Main thread only.
+    private var lateDrawPendingTickNs: UInt64 = 0
+    private var lateDrawToken: UInt64 = 0
+    private var lateDrawInProgress = false
+    private var lastDrawBeginNs: UInt64 = 0
+
+    private func runLateDraw(_ view: MTKView, reason: UInt64) {
+        let tick = lateDrawPendingTickNs
+        lateDrawPendingTickNs = 0
+        lateDrawInProgress = true
+        let now = FrameTracer.nowNs()
+        FrameTracer.trace(.lateDraw, a: reason, b: tick != 0 ? now - tick : 0, tNs: now)
+        view.draw()
+        lateDrawInProgress = false
+    }
+
+    /// A commit's main-queue hop. Main thread only.
+    func lateDrawOnCommit(_ view: MTKView) {
+        guard Self.lateDrawDeadlineNs > 0, !view.isPaused, !lateDrawInProgress else { return }
+        let now = FrameTracer.nowNs()
+        if lateDrawPendingTickNs != 0 {
+            if now - lateDrawPendingTickNs < Self.lateDrawCommitCutoffNs {
+                runLateDraw(view, reason: 1)
+            } else {
+                lateDrawPendingTickNs = 0
+            }
+        } else if now - lastDrawBeginNs > 25_000_000 {
+            runLateDraw(view, reason: 2)
+        }
+    }
+
     private var commitRevision: UInt64 = 0   // Protected by lock
     private var lastCommitTime: UInt64 = 0   // Protected by lock — mach_absolute_time() of last commit
     private var lastDrawnRevision: UInt64 = 0 // Render thread only
@@ -3455,6 +3500,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
         }
         let host = view as? MetalTerminalView
+        lastDrawBeginNs = FrameTracer.nowNs()
         // Key-repeat synthesis' safety check, once per draw (main thread): a
         // lost keyUp or an IME taking over must not leave a key repeating.
         // The repeats themselves are sent from the display link's own thread.
@@ -3558,6 +3604,31 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // offset yet, and its near misses drop frames the same way.
             let guardBandStreaming = guardBandSmoothScrolling
                 || hadRecentCommit(withinNs: Self.commitGuardBandStreamWindowNs)
+            // EXPERIMENT: a streaming tick with nothing new yields its frame
+            // to the commit (or to the deadline) instead of drawing stale
+            // content now or blocking in the guard band.
+            if Self.lateDrawDeadlineNs > 0, guardBandStreaming, !lateDrawInProgress, !view.isPaused {
+                lock.lock()
+                let rev = commitRevision
+                lock.unlock()
+                if rev == lastDrawnRevision {
+                    let tick = FrameTracer.nowNs()
+                    lateDrawPendingTickNs = tick
+                    lateDrawToken &+= 1
+                    let token = lateDrawToken
+                    FrameTracer.trace(.lateDrawDefer, tNs: tick)
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + .nanoseconds(Int(Self.lateDrawDeadlineNs)),
+                        qos: .userInteractive
+                    ) { [weak self, weak view] in
+                        guard let self, let view,
+                              self.lateDrawPendingTickNs != 0, self.lateDrawToken == token else { return }
+                        self.runLateDraw(view, reason: 0)
+                    }
+                    host?.didDrawFrame()
+                    return
+                }
+            }
             Self.waitCommitGuardBand(
                 shared: shared,
                 lock: lock,
@@ -3737,6 +3808,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             if idleGateSkips {
                 // Still reset redrawPending so future redraws are not blocked.
                 FrameTracer.trace(.drawSkipNoChange, a: 2)
+                if Self.lateDrawDeadlineNs > 0, !lateDrawInProgress {
+                    lateDrawPendingTickNs = lastDrawBeginNs
+                }
                 host?.notifyDrawIdle()
                 host?.didDrawFrame()
                 return
@@ -3766,6 +3840,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
 
             // Rendering will proceed — reset active draw loop idle counter.
             host?.notifyDrawActive()
+            lateDrawPendingTickNs = 0
 
             // Snapshot pre-frame skip-gate state so an acquisition failure
             // below (bailWithoutSubmit) can un-consume it for retry.
