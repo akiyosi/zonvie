@@ -1,7 +1,7 @@
 //! Core callbacks. They run with grid_mu held, on the core thread or, for a
 //! flush a core_timers tick runs, on the main thread; so they never call a
 //! core API that takes grid_mu, never paint, and reach the window only
-//! through g_idle_add.
+//! through glib.idleAdd.
 
 const std = @import("std");
 const core = @import("zonvie_core");
@@ -312,7 +312,7 @@ fn onCmdlineShow(
 
 /// Any thread; at most one idle is outstanding.
 fn queuePanelColors(app: *App) void {
-    if (!app.panel_colors_queued.swap(true, .acq_rel)) _ = glib.g_idle_add(&idlePanelColors, app);
+    if (!app.panel_colors_queued.swap(true, .acq_rel)) _ = glib.idleAdd(&idlePanelColors, app);
 }
 
 /// main thread: the highlight lookups take grid_mu, which the core holds
@@ -544,7 +544,7 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
 /// Callable from any thread; at most one idle is outstanding.
 pub fn queueRender(app: *App) void {
     if (app.render_idle_queued.swap(true, .acq_rel)) return;
-    _ = glib.g_idle_add(&idleQueueRender, app);
+    _ = glib.idleAdd(&idleQueueRender, app);
 }
 
 fn idleQueueRender(data: ?*anyopaque) callconv(.c) c_int {
@@ -1069,7 +1069,7 @@ fn onSetTitle(ctx: ?*anyopaque, title: [*]const u8, title_len: usize) callconv(.
     lock(app);
     app.title_len = rules.copyUtf8Truncated(app.title[0 .. app.title.len - 1], title[0..title_len]);
     unlock(app);
-    _ = glib.g_idle_add(&idleSetTitle, app);
+    _ = glib.idleAdd(&idleSetTitle, app);
 }
 
 fn idleSetTitle(data: ?*anyopaque) callconv(.c) c_int {
@@ -1088,7 +1088,7 @@ fn onExit(ctx: ?*anyopaque, exit_code: i32) callconv(.c) void {
     lock(app);
     app.exit_code = exit_code;
     unlock(app);
-    _ = glib.g_idle_add(&idleQuit, app);
+    _ = glib.idleAdd(&idleQuit, app);
 }
 
 fn idleQuit(data: ?*anyopaque) callconv(.c) c_int {
@@ -1105,7 +1105,7 @@ fn idleQuit(data: ?*anyopaque) callconv(.c) c_int {
 fn onQuitRequested(ctx: ?*anyopaque, has_unsaved: c_int) callconv(.c) void {
     const app = appFrom(ctx);
     app.quit_has_unsaved.store(has_unsaved != 0, .release);
-    _ = glib.g_idle_add(&idleQuitRequested, app);
+    _ = glib.idleAdd(&idleQuitRequested, app);
 }
 
 /// Closing the window sends Neovim its own `:confirm qa` (main.zig onClose)
@@ -1142,7 +1142,7 @@ fn onConnect(ctx: ?*anyopaque, addr: [*]const u8, addr_len: usize) callconv(.c) 
 /// session's windows still have to reach them), the panel popups (redrawn
 /// from the next flush's state).
 fn onSessionSwap(app: *App) void {
-    _ = glib.g_idle_add(&idleSessionSwap, app);
+    _ = glib.idleAdd(&idleSessionSwap, app);
 }
 
 fn idleSessionSwap(data: ?*anyopaque) callconv(.c) c_int {
@@ -1157,7 +1157,7 @@ fn idleSessionSwap(data: ?*anyopaque) callconv(.c) c_int {
 }
 
 fn onImeOff(ctx: ?*anyopaque) callconv(.c) void {
-    _ = glib.g_idle_add(&idleImeOff, appFrom(ctx));
+    _ = glib.idleAdd(&idleImeOff, appFrom(ctx));
 }
 
 fn idleImeOff(data: ?*anyopaque) callconv(.c) c_int {
@@ -1172,7 +1172,7 @@ fn onMainGridSize(ctx: ?*anyopaque, rows: u32, cols: u32) callconv(.c) void {
     app.requested_rows = rows;
     app.requested_cols = cols;
     unlock(app);
-    _ = glib.g_idle_add(&idleResizeToGrid, app);
+    _ = glib.idleAdd(&idleResizeToGrid, app);
 }
 
 fn idleResizeToGrid(data: ?*anyopaque) callconv(.c) c_int {
@@ -1301,7 +1301,7 @@ fn onClipboardGet(ctx: ?*anyopaque, register: [*]const u8, out_buf: [*]u8, out_l
     const seq = beginClipboardOp(app);
     const task = app.alloc.create(ClipboardTask) catch return 0;
     task.* = .{ .app = app, .seq = seq, .selection = selectionFor(@ptrCast(register)), .buf = &.{} };
-    _ = glib.g_idle_add(&idleClipboardGet, task);
+    _ = glib.idleAdd(&idleClipboardGet, task);
 
     app.clipboard_mu.lockUncancelable(clock.io());
     defer app.clipboard_mu.unlock(clock.io());
@@ -1346,7 +1346,7 @@ fn onClipboardSet(ctx: ?*anyopaque, register: [*]const u8, data: [*]const u8, le
         return 0;
     };
     task.* = .{ .app = app, .seq = beginClipboardOp(app), .selection = selectionFor(@ptrCast(register)), .buf = buf };
-    _ = glib.g_idle_add(&idleClipboardSet, task);
+    _ = glib.idleAdd(&idleClipboardSet, task);
 
     app.clipboard_mu.lockUncancelable(clock.io());
     defer app.clipboard_mu.unlock(clock.io());

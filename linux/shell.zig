@@ -44,7 +44,7 @@ const copy_tries = 10;
 /// Callable from any thread; at most one refresh is outstanding.
 pub fn queueRefresh(app: *App) void {
     if (app.ui_idle_queued.swap(true, .acq_rel)) return;
-    _ = glib.g_idle_add(&idleRefresh, app);
+    _ = glib.idleAdd(&idleRefresh, app);
 }
 
 fn idleRefresh(data: ?*anyopaque) callconv(.c) c_int {

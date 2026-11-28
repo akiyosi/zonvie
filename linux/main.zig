@@ -5,7 +5,7 @@
 //! backend.
 //!
 //! One thread runs a GLib main loop (GLib alone): the modules that face the
-//! core queue their main-thread work with g_idle_add and g_timeout_add, and
+//! core queue their main-thread work with glib.idleAdd and g_timeout_add, and
 //! the Wayland socket is one more source of that loop.
 
 const std = @import("std");
@@ -14,6 +14,7 @@ const clock = core.clock;
 const App = @import("app.zig").App;
 const applog = @import("app_log.zig");
 const callbacks = @import("callbacks.zig");
+const glib = @import("glib.zig");
 const cli = @import("cli.zig");
 const config_mod = @import("config.zig");
 const gl_renderer = @import("renderer/gl_renderer.zig");
@@ -110,7 +111,6 @@ extern "c" fn g_main_loop_quit(loop: *anyopaque) void;
 extern "c" fn g_unix_fd_add(fd: c_int, condition: c_uint, func: *const fn (c_int, c_uint, ?*anyopaque) callconv(.c) c_int, data: ?*anyopaque) c_uint;
 extern "c" fn g_timeout_add(interval: c_uint, func: GSourceFunc, data: ?*anyopaque) c_uint;
 extern "c" fn g_source_remove(tag: c_uint) c_int;
-extern "c" fn g_idle_add(func: GSourceFunc, data: ?*anyopaque) c_uint;
 extern "c" fn g_unix_signal_add(signum: c_int, handler: GSourceFunc, data: ?*anyopaque) c_uint;
 const G_IO_IN: c_uint = 1;
 
@@ -431,7 +431,7 @@ fn scheduleSnap() void {
 pub fn queueSnap(app: *App) void {
     _ = app;
     if (snap_queued.swap(true, .acq_rel)) return;
-    _ = g_idle_add(&onSnap, null);
+    _ = glib.idleAdd(&onSnap, null);
 }
 
 /// Sizes the window so the view holds whole cells of the size last chosen

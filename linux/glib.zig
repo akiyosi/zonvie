@@ -50,7 +50,18 @@ pub extern "c" fn g_get_user_config_dir() [*:0]const u8;
 
 pub extern "c" fn g_getenv(variable: [*:0]const u8) ?[*:0]const u8;
 
-pub extern "c" fn g_idle_add(function: GSourceFunc, data: ?*anyopaque) c_uint;
+extern "c" fn g_idle_add_full(priority: c_int, function: GSourceFunc, data: ?*anyopaque, notify: ?*anyopaque) c_uint;
+
+/// Queues main-thread work at the priority of the Wayland socket and the
+/// timers. g_idle_add's lower one never runs while a source of the default
+/// priority is ready on every iteration, as the socket is while frames take
+/// longer than the compositor's frame interval (an animation under software
+/// rendering): an external window would never open, Neovim's exit never end
+/// the loop.
+pub fn idleAdd(function: GSourceFunc, data: ?*anyopaque) c_uint {
+    const G_PRIORITY_DEFAULT = 0;
+    return g_idle_add_full(G_PRIORITY_DEFAULT, function, data, null);
+}
 
 pub extern "c" fn g_object_unref(object: *anyopaque) void;
 
