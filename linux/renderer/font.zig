@@ -48,6 +48,13 @@ const FallbackIndex = struct {
     /// scalars are covered by much the same fonts, and the one that won among
     /// them once wins among any of them again.
     memo: fallback_memo.Memo,
+    /// The fonts whose charset has any scalar of 256-scalar page `p`, as
+    /// ascending indices into `fonts`: `page_fonts[page_start[p]..page_start[p + 1]]`.
+    /// No other font covers a scalar of the page, so a lookup tests these alone.
+    page_start: []u32,
+    page_fonts: []u32,
+
+    const page_count = 0x110000 >> 8;
 
     const Candidate = struct { pattern: *fc.FcPattern, charset: *const fc.FcCharSet };
 
@@ -72,6 +79,7 @@ const FallbackIndex = struct {
         var memo = try fallback_memo.Memo.init(alloc, n);
         errdefer memo.deinit(alloc);
         const cover = try alloc.alloc(u64, memo.words);
+        errdefer alloc.free(cover);
         var len: usize = 0;
         for ([_]fc.FcSetName{ .system, .application }) |name| {
             const s = fc.FcConfigGetFonts(config, name) orelse continue;
@@ -83,10 +91,38 @@ const FallbackIndex = struct {
                 len += 1;
             }
         }
-        return .{ .config = config, .pattern = pattern, .fonts = fonts, .fonts_len = len, .covering = covering, .cover = cover, .memo = memo };
+        // Count each page's fonts into the slot after it, sum to offsets,
+        // then fill: the fill advances each offset to the next page's, so
+        // the offsets are shifted back afterwards.
+        const page_start = try alloc.alloc(u32, page_count + 1);
+        errdefer alloc.free(page_start);
+        @memset(page_start, 0);
+        var map: [fc.FC_CHARSET_MAP_SIZE]u32 = undefined;
+        var next: u32 = 0;
+        for (fonts[0..len]) |f| {
+            var base = fc.FcCharSetFirstPage(f.charset, &map, &next);
+            while (base != fc.FC_CHARSET_DONE) : (base = fc.FcCharSetNextPage(f.charset, &map, &next)) {
+                if (base >> 8 < page_count) page_start[(base >> 8) + 1] += 1;
+            }
+        }
+        for (1..page_start.len) |p| page_start[p] += page_start[p - 1];
+        const page_fonts = try alloc.alloc(u32, page_start[page_count]);
+        for (fonts[0..len], 0..) |f, i| {
+            var base = fc.FcCharSetFirstPage(f.charset, &map, &next);
+            while (base != fc.FC_CHARSET_DONE) : (base = fc.FcCharSetNextPage(f.charset, &map, &next)) {
+                if (base >> 8 >= page_count) continue;
+                page_fonts[page_start[base >> 8]] = @intCast(i);
+                page_start[base >> 8] += 1;
+            }
+        }
+        std.mem.copyBackwards(u32, page_start[1..], page_start[0..page_count]);
+        page_start[0] = 0;
+        return .{ .config = config, .pattern = pattern, .fonts = fonts, .fonts_len = len, .covering = covering, .cover = cover, .memo = memo, .page_start = page_start, .page_fonts = page_fonts };
     }
 
     fn deinit(self: *FallbackIndex, alloc: std.mem.Allocator) void {
+        alloc.free(self.page_start);
+        alloc.free(self.page_fonts);
         alloc.free(self.fonts);
         alloc.free(self.covering);
         alloc.free(self.cover);
@@ -96,12 +132,15 @@ const FallbackIndex = struct {
     }
 
     fn match(self: *FallbackIndex, alloc: std.mem.Allocator, scalar: u32) ?Match {
+        const page = scalar >> 8;
+        if (page >= page_count) return null;
         @memset(self.cover, 0);
         var n: usize = 0;
-        for (self.fonts[0..self.fonts_len], 0..) |f, i| {
+        for (self.page_fonts[self.page_start[page]..self.page_start[page + 1]]) |i| {
+            const f = self.fonts[i];
             if (fc.FcCharSetHasChar(f.charset, scalar) == 0) continue;
             self.covering[n] = f.pattern;
-            fallback_memo.add(self.cover, @intCast(i));
+            fallback_memo.add(self.cover, i);
             n += 1;
         }
         if (n == 0) return null;

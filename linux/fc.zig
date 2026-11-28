@@ -115,3 +115,9 @@ pub extern "c" fn FcConfigReference(config: ?*FcConfig) ?*FcConfig;
 pub extern "c" fn FcConfigDestroy(config: *FcConfig) void;
 pub extern "c" fn FcConfigGetFonts(config: ?*FcConfig, set: FcSetName) ?*FcFontSet;
 pub extern "c" fn FcFontSetMatch(config: ?*FcConfig, sets: [*]const *FcFontSet, nsets: c_int, p: *FcPattern, result: *FcResult) ?*FcPattern;
+/// One call yields one 256-scalar page of the charset: its first scalar, or
+/// FC_CHARSET_DONE after the last page.
+pub const FC_CHARSET_MAP_SIZE = 8;
+pub const FC_CHARSET_DONE: u32 = 0xFFFFFFFF;
+pub extern "c" fn FcCharSetFirstPage(a: *const FcCharSet, map: *[FC_CHARSET_MAP_SIZE]u32, next: *u32) u32;
+pub extern "c" fn FcCharSetNextPage(a: *const FcCharSet, map: *[FC_CHARSET_MAP_SIZE]u32, next: *u32) u32;
