@@ -2251,7 +2251,10 @@ fn emitGridRows(
         // rows would be discarded work.
         if (core.flush_aborted) break;
         res.regen_count += 1;
-        out.clearRetainingCapacity();
+        // Not clearRetainingCapacity: in safety-checked builds it fills the
+        // previous row's vertices with the undefined pattern before dropping
+        // them, a row-sized memset per regenerated row.
+        out.items.len = 0;
 
         const t_compose_start: i128 = if (timed) clock.nowNs() else 0;
         composeGridRow(core, src, r, tables, &res.hl_cache_hits, &res.hl_cache_misses);
@@ -2463,9 +2466,10 @@ fn ensureLegacyGlyph(
 /// cell's overflow extras follow its base scalar with width 0.
 fn collectRunScalars(core: *Core, rc: *const RenderCells, r: u32, run_start: u32, end: u32, cols: u32, run_grid_id: i64, may_have_overflow: bool) !void {
     const run_len = end - run_start;
-    core.shaping_scalars.clearRetainingCapacity();
-    core.shaping_col_widths.clearRetainingCapacity();
-    core.shaping_src_cols.clearRetainingCapacity();
+    // Length reset only; see emitGridRows on clearRetainingCapacity.
+    core.shaping_scalars.items.len = 0;
+    core.shaping_col_widths.items.len = 0;
+    core.shaping_src_cols.items.len = 0;
     var shaping_scalar_capacity: usize = run_len;
     if (may_have_overflow) {
         const possible_clusters = @min(run_len, core.grid.overflowCountForGrid(run_grid_id));
@@ -2882,6 +2886,30 @@ pub fn generateRowVertices(
                             }
                         }
 
+                        // Runs too long for a fixed-size entry: a small
+                        // direct-mapped table of growable entries.
+                        const sc_long = &core.shape_cache_long[@intCast(sc_hash2 & (nvim_core.SHAPE_CACHE_LONG_ENTRIES - 1))];
+                        if (!sc_cache_hit and
+                            sc_long.key_hash == sc_hash1 and
+                            sc_long.key_hash2 == sc_hash2 and
+                            sc_long.font_gen == sc_font_gen and
+                            sc_long.scalar_count == @as(u32, @intCast(scalar_count)) and
+                            sc_long.glyph_count > 0 and
+                            sc_long.data.items.len == @as(usize, sc_long.glyph_count) * 5)
+                        {
+                            const n: usize = sc_long.glyph_count;
+                            const d = sc_long.data.items;
+                            final_glyph_count = n;
+                            try bufs.setLen(core.alloc, n);
+                            @memcpy(bufs.glyph_ids.items[0..n], d[0..n]);
+                            @memcpy(bufs.clusters.items[0..n], d[n .. 2 * n]);
+                            @memcpy(bufs.x_adv.items[0..n], @as([]const i32, @ptrCast(d[2 * n .. 3 * n])));
+                            @memcpy(bufs.x_off.items[0..n], @as([]const i32, @ptrCast(d[3 * n .. 4 * n])));
+                            @memcpy(bufs.y_off.items[0..n], @as([]const i32, @ptrCast(d[4 * n .. 5 * n])));
+                            sc_cache_hit = true;
+                            stats.shape_cache_hits += 1;
+                        }
+
                         if (!sc_cache_hit) {
                             stats.shape_cache_misses += 1;
                             try bufs.setLen(core.alloc, scalar_count);
@@ -2983,6 +3011,25 @@ pub fn generateRowVertices(
                                     @memcpy(sc_store.x_adv[0..final_glyph_count], bufs.x_adv.items[0..final_glyph_count]);
                                     @memcpy(sc_store.x_off[0..final_glyph_count], bufs.x_off.items[0..final_glyph_count]);
                                     @memcpy(sc_store.y_off[0..final_glyph_count], bufs.y_off.items[0..final_glyph_count]);
+                                }
+                            } else if (!shape_callback_fallback) {
+                                const n = final_glyph_count;
+                                // Growth is a one-off per entry; a failed
+                                // growth only leaves the run uncached.
+                                if (sc_long.data.resize(core.alloc, n * 5)) |_| {
+                                    const d = sc_long.data.items;
+                                    sc_long.key_hash = sc_hash1;
+                                    sc_long.key_hash2 = sc_hash2;
+                                    sc_long.font_gen = sc_font_gen;
+                                    sc_long.scalar_count = @intCast(scalar_count);
+                                    sc_long.glyph_count = @intCast(n);
+                                    @memcpy(d[0..n], bufs.glyph_ids.items[0..n]);
+                                    @memcpy(d[n .. 2 * n], bufs.clusters.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[2 * n .. 3 * n])), bufs.x_adv.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[3 * n .. 4 * n])), bufs.x_off.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[4 * n .. 5 * n])), bufs.y_off.items[0..n]);
+                                } else |_| {
+                                    sc_long.glyph_count = 0;
                                 }
                             }
                         }
@@ -4645,7 +4692,10 @@ fn collectSurfaceLayerEntries(self: *Core, surface_id: i64) []const GridEntry {
     }
 
     // Back-to-front: smaller first. Same z order the composited overlay used.
-    std.sort.block(GridEntry, self.grid_entries.items, {}, gridEntryLessThan);
+    // Insertion sort: a surface has a handful of layers, and std.sort.block
+    // sets up a 512-entry stack cache (undefined-filled in safe builds) on
+    // every call.
+    std.sort.insertion(GridEntry, self.grid_entries.items, {}, gridEntryLessThan);
 
     return self.grid_entries.items;
 }
@@ -5545,7 +5595,7 @@ fn emitGrids(
         // Rows this pass regenerated, for the [ext_grid_row] report.
         var regen_count: u32 = 0;
 
-        ext_verts.clearRetainingCapacity();
+        ext_verts.items.len = 0;
 
         self.log.write("[ext_grid_debug] grid_id={d} sg.rows={d} sg.cols={d} sg.cells.len={d}\n", .{
             grid_id, sg.rows, sg.cols, sg.cells.len,

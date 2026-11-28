@@ -530,6 +530,18 @@ pub const ShapeCacheEntry = struct {
     y_off: [SHAPE_CACHE_MAX_GLYPHS]i32 = undefined,
 };
 
+/// Runs whose result exceeds SHAPE_CACHE_MAX_GLYPHS. `data` holds glyph_ids,
+/// clusters, x_adv, x_off, y_off back to back, glyph_count each.
+pub const SHAPE_CACHE_LONG_ENTRIES: usize = 64;
+pub const ShapeCacheLongEntry = struct {
+    key_hash: u64 = 0,
+    key_hash2: u64 = 0,
+    font_gen: u64 = 0,
+    scalar_count: u32 = 0,
+    glyph_count: u32 = 0,
+    data: std.ArrayListUnmanaged(u32) = .empty,
+};
+
 /// Primary hash (FNV-1a, offset basis 0xcbf29ce484222325)
 pub fn shapeCacheHash(scalars: []const u32, style_flags: u32) u64 {
     var h: u64 = 0xcbf29ce484222325;
@@ -1198,6 +1210,7 @@ pub const Core = struct {
     shape_cache_size: u32 = 4096, // total entries (configurable via [performance] in config.toml)
     shape_cache_sets: u32 = 2048, // number of sets (power of 2, computed from shape_cache_size)
     shape_cache: ?[]ShapeCacheEntry = null,
+    shape_cache_long: [SHAPE_CACHE_LONG_ENTRIES]ShapeCacheLongEntry = @splat(.{}),
     font_generation: u64 = 0,
 
     // ASCII fast path tables (4 style variants × 128 codepoints, no heap alloc)
@@ -2226,7 +2239,8 @@ pub const Core = struct {
         if (row >= m.rows.items.len) return;
         var dst = &m.rows.items[row];
         self.keepReplacedRowUvs(m, row, dst);
-        dst.clearRetainingCapacity();
+        // Length reset only: clearRetainingCapacity poison-fills in safe builds.
+        dst.items.len = 0;
         // Glyph quads only: a solid quad carries the (-1,-1) sentinel and
         // references no shelf. The dedup drops a quad's repeat of each v.
         var last: f32 = std.math.nan(f32);
@@ -2358,6 +2372,10 @@ pub const Core = struct {
         if (self.shape_cache) |buf| {
             self.alloc.free(buf);
             self.shape_cache = null;
+        }
+        for (&self.shape_cache_long) |*e| {
+            e.data.deinit(self.alloc);
+            e.* = .{};
         }
         self.glyph_cache_initialized = false;
     }
