@@ -212,6 +212,11 @@ fn decodeDepth(alloc: std.mem.Allocator, r: anytype, depth: u32, budget: *Decode
     if ((b0 & 0xE0) == 0xA0 or b0 == 0xd9 or b0 == 0xda or b0 == 0xdb) {
         const n = try decodeStrLen(r, b0);
         if (n > budget.limits.max_blob_bytes) return error.MessageTooLarge;
+        // A reader over a stable byte view hands out the string in place;
+        // the view must outlive the decoded tree (see FrameSliceReader).
+        if (comptime @hasDecl(@TypeOf(r.*), "takeSlice")) {
+            return .{ .str = try r.takeSlice(n) };
+        }
         try budget.chargeAlloc(n, u8);
         const s = try alloc.alloc(u8, n);
         try readNoEof(r, s);

@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mp = @import("msgpack.zig");
 const redraw = @import("redraw_handler.zig");
+const rpc_session = @import("rpc_session.zig");
 const grid_mod = @import("grid.zig");
 const highlight = @import("highlight.zig");
 const nvim_core = @import("nvim_core.zig");
@@ -238,6 +239,8 @@ fn benchDecodeApply(kind: Kind) !void {
     defer alloc.free(dec);
     const app = try alloc.alloc(u64, n);
     defer alloc.free(app);
+    const dec_frame = try alloc.alloc(u64, n);
+    defer alloc.free(dec_frame);
     var arena_peak: usize = 0;
     for (0..n + 20) |i| {
         const p = i % 2;
@@ -250,9 +253,17 @@ fn benchDecodeApply(kind: Kind) !void {
         try applyRedraw(&grid, &hl, arena, root.arr[2].arr, &log);
         const t2 = clock.nowNs();
         arena_peak = @max(arena_peak, arena_state.queryCapacity());
+        // The run loop's reader (in-place strings when it offers takeSlice).
+        _ = arena_state.reset(.retain_capacity);
+        var fsr = rpc_session.FrameSliceReader{ .data = wire[p] };
+        const t3 = clock.nowNs();
+        const root2 = try mp.decode(arena_state.allocator(), &fsr);
+        const t4 = clock.nowNs();
+        if (root2.arr.len != 3) return error.BenchDecodeMismatch;
         if (i >= 20) {
             dec[i - 20] = @intCast(t1 - t0);
             app[i - 20] = @intCast(t2 - t1);
+            dec_frame[i - 20] = @intCast(t4 - t3);
         }
         // Vacuity gate: the page reached grid 2.
         if (i < 2) {
@@ -268,6 +279,7 @@ fn benchDecodeApply(kind: Kind) !void {
     var name_buf: [64]u8 = undefined;
     report(try std.fmt.bufPrint(&name_buf, "decode_{s}", .{@tagName(kind)}), dec, wire_cells[0], "wirecell");
     report(try std.fmt.bufPrint(&name_buf, "apply_{s}", .{@tagName(kind)}), app, grid_cells, "gridcell");
+    report(try std.fmt.bufPrint(&name_buf, "decode_framereader_{s}", .{@tagName(kind)}), dec_frame, wire_cells[0], "wirecell");
 }
 
 /// The RPC loop's read pattern: decode from the start of the pending bytes,

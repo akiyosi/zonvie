@@ -120,6 +120,17 @@ pub const FrameSliceReader = struct {
         @memcpy(dest, self.data[self.i .. self.i + dest.len]);
         self.i += dest.len;
     }
+
+    /// The next `n` bytes in place, for mp.decode's strings. They alias the
+    /// FrameReader's buffer, which the run loop leaves untouched until the
+    /// decoded message has been handled: consume() only moves offsets, and
+    /// the next fill() happens after the arena holding the tree is reset.
+    pub fn takeSlice(self: *FrameSliceReader, n: usize) ![]const u8 {
+        if (self.i + n > self.data.len) return error.EndOfStream;
+        const s = self.data[self.i .. self.i + n];
+        self.i += n;
+        return s;
+    }
 };
 
 pub const CwdOwner = struct {
