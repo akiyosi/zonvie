@@ -808,6 +808,10 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     const y = v[1];
     p.x = x;
     p.y = y;
+    // Before the chrome takes the motion: a panel's copy button is UI layer
+    // over the panel, and the pointer on it rests on the panel.
+    p.hover_at = .{ x, y };
+    pointer_rules.panelHover(p, .{ x, y });
     if (ext == null) {
         lock(app);
         const s = app.scale;
@@ -819,8 +823,6 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
         if (hit != null) return setCursor(1);
         if (!p.url_hand) setCursor(9);
     }
-    p.hover_at = .{ x, y };
-    pointer_rules.panelHover(p, .{ x, y });
     if (p.panel_press) |*pp| {
         if (!pp.badge) pointer_rules.dragPanel(p, pp, x, y);
         return;
