@@ -228,6 +228,16 @@ static zonvie_ft_hb_font* zonvie_ft_hb_font_create_impl(const uint8_t* font_byte
   const uint32_t scale_px = f->strike_px ? f->strike_px : pixel_size;
   hb_font_set_scale(f->hb_font, (int)(scale_px * 64), (int)(scale_px * 64));
   hb_ft_font_set_load_flags(f->hb_font, FT_LOAD_DEFAULT);
+  // EXPERIMENT (H6): how hb_shape obtains advances. ZONVIE_EXP_HB_ADV=nohint
+  // loads unhinted outlines; =ot reads hmtx through hb-ot instead of FreeType.
+  {
+    const char* v = getenv("ZONVIE_EXP_HB_ADV");
+    if (v && strcmp(v, "nohint") == 0) {
+      hb_ft_font_set_load_flags(f->hb_font, FT_LOAD_DEFAULT | FT_LOAD_NO_HINTING);
+    } else if (v && strcmp(v, "ot") == 0 && f->strike_px == 0) {
+      hb_ot_font_set_funcs(f->hb_font);
+    }
+  }
 
   f->hb_buf = hb_buffer_create();
   if (!f->hb_buf) goto fail;
@@ -322,6 +332,16 @@ static void apply_variations(zonvie_ft_hb_font* f, const zonvie_font_feature* in
     hb_font_set_scale(f->hb_font,
                       (int)(f->pixel_size * 64),
                       (int)(f->pixel_size * 64));
+    {
+      // EXPERIMENT (H6): hb_ft_font_changed does not reach a font whose
+      // funcs were replaced, so hand hb-ot the instance directly.
+      const char* v = getenv("ZONVIE_EXP_HB_ADV");
+      if (v && strcmp(v, "ot") == 0 && f->strike_px == 0) {
+        float design[32];
+        for (FT_UInt a = 0; a < num_axes; a++) design[a] = (float)coords[a] / 65536.0f;
+        hb_font_set_var_coords_design(f->hb_font, design, num_axes);
+      }
+    }
 
     // Advances (e.g. under wdth) belong to the new instance.
     refresh_ascii_tables(f);

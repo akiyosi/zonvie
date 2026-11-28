@@ -141,6 +141,15 @@ final class GlyphAtlas {
     }
     private var fallbackFontCache: [FallbackCacheKey: CTFont] = [:]
 
+    // EXPERIMENT (H4): ZONVIE_EXP_FB_REUSE=1 reuses the last fallback face
+    // before asking CoreText; =2 keeps the CoreText query and only replaces
+    // the descriptor/URL face lookup with one keyed by PostScript name.
+    // Both are dropped whenever a fallback face is destroyed.
+    static let expFallbackMode = Int(ProcessInfo.processInfo.environment["ZONVIE_EXP_FB_REUSE"] ?? "") ?? 0
+    static var expFallbackReuse: Bool { expFallbackMode == 1 }
+    private var expLastFallback: (base: UnsafeMutableRawPointer, ctFont: CTFont, hbft: OpaquePointer)?
+    private var expFaceByPSName: [String: HbFtFace] = [:]
+
     // Cache for scalars that failed glyph lookup (to avoid repeated expensive failures).
     // Key: (scalar, styleFlags). Cleared when font settings change.
     private var failedScalarCache: Set<UInt64> = []
@@ -895,6 +904,8 @@ final class GlyphAtlas {
                 lruKey = urlKey
             }
         }
+        expLastFallback = nil
+        expFaceByPSName.removeAll()
         if let evictKey = lruKey, let evicted = fallbackFacesByURL.removeValue(forKey: evictKey) {
             zonvie_ft_hb_font_destroy(evicted.hbft)
             ZonvieCore.appLog("[Atlas] LRU evict fallback font: \(evicted.url.lastPathComponent) (count=\(fallbackFacesByURL.count))")
@@ -904,6 +915,8 @@ final class GlyphAtlas {
     /// Clear all glyph/fallback caches. Must be called before rasterization with new font.
     /// Idempotent: safe to call repeatedly on retry (caches already empty after first call).
     private func clearCaches_locked() {
+        expLastFallback = nil
+        expFaceByPSName.removeAll()
         for (_, f) in fallbackFacesByURL {
             zonvie_ft_hb_font_destroy(f.hbft)
         }
@@ -1449,6 +1462,15 @@ final class GlyphAtlas {
             }
         }
 
+        // EXPERIMENT (H4): reuse the fallback face that served the previous
+        // miss when its cmap covers this scalar, skipping the CoreText query
+        // and the descriptor/URL face lookup.
+        if Self.expFallbackReuse, slot == nil, !hasFeatures, let last = expLastFallback,
+           last.base == Unmanaged.passUnretained(fontToUse as AnyObject).toOpaque(),
+           let gid = glyphID(in: last.ctFont, scalar: scalar), gid != 0 {
+            return (hbft: last.hbft, glyphID: gid, ctFont: last.ctFont)
+        }
+
         // Fallback font lookup (always uses CTFont to find the right font)
         guard let fbCT = ctFontForScalarFallback(base: fontToUse, scalar: scalar) else {
             insertFailedScalar_locked(failKey)
@@ -1457,7 +1479,18 @@ final class GlyphAtlas {
 
         // Try to create HarfBuzz/FreeType handle for the fallback font.
         // This may fail for bitmap-only fonts (e.g., Apple Color Emoji sbix).
-        let face = ensureHbFtFace_locked(for: fbCT, slotPx: slot?.px)
+        let face: HbFtFace?
+        if Self.expFallbackMode == 2, slot == nil {
+            let psName = CTFontCopyPostScriptName(fbCT) as String
+            if let known = expFaceByPSName[psName] {
+                face = known
+            } else {
+                face = ensureHbFtFace_locked(for: fbCT, slotPx: nil)
+                if let face { expFaceByPSName[psName] = face }
+            }
+        } else {
+            face = ensureHbFtFace_locked(for: fbCT, slotPx: slot?.px)
+        }
         let fbHbft: OpaquePointer? = face?.hbft
 
         if let fbHbft {
@@ -1467,6 +1500,9 @@ final class GlyphAtlas {
                 }
             } else {
                 if let gid = glyphID(in: fbCT, scalar: scalar) {
+                    if Self.expFallbackReuse, slot == nil {
+                        expLastFallback = (base: Unmanaged.passUnretained(fontToUse as AnyObject).toOpaque(), ctFont: fbCT, hbft: fbHbft)
+                    }
                     return (hbft: fbHbft, glyphID: gid, ctFont: fbCT)
                 }
             }
@@ -2228,6 +2264,14 @@ final class GlyphAtlas {
         // texture. Keep them outside the external-reader gate; the short
         // texture replace in endFlushUploadTransaction() is the only upload
         // operation that needs writer admission.
+        if expBackPendingAtBegin {
+            // EXPERIMENT (H1b): the back-sync blit was in flight at begin.
+            guard pollPendingBackBlitBounded() == .ready else {
+                FrameTracer.trace(.atlasDefer, a: 6)
+                return .retryAfterReaderDrain
+            }
+            expBackPendingAtBegin = false
+        }
         let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
         defer {
@@ -2391,6 +2435,15 @@ final class GlyphAtlas {
     /// Phase 2: Recreate atlas texture with the given dimensions.
     @discardableResult
     func recreateTexture(width: Int, height: Int) -> Bool {
+        if expBackPendingAtBegin {
+            // EXPERIMENT (H1b): replacing the slot under an in-flight blit
+            // would let its completion mark the new texture synced.
+            guard pollPendingBackBlitBounded() == .ready else {
+                FrameTracer.trace(.atlasDefer, a: 6)
+                return false
+            }
+            expBackPendingAtBegin = false
+        }
         let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         let newTex = makeTexture(device: device, w: width, h: height)
         let traceT1 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
@@ -2490,6 +2543,10 @@ final class GlyphAtlas {
     }()
     private let blitDoneSemaphore = DispatchSemaphore(value: 0)
 
+    // EXPERIMENT (H1b): ZONVIE_EXP_LAZY_BACK=1. Core thread only.
+    static let expLazyBack = ProcessInfo.processInfo.environment["ZONVIE_EXP_LAZY_BACK"] == "1"
+    private var expBackPendingAtBegin = false
+
     /// Drop completion signals of earlier blits. Call before committing a new one.
     func resetBlitDoneSignal() {
         guard Self.blitWaitNs > 0 else { return }
@@ -2548,7 +2605,21 @@ final class GlyphAtlas {
     func prepareBackTexture() -> PrepareResult {
         // Resolve a still-pending blit from the PREVIOUS flush first: the
         // decisions below (backDirty, CPU-sync replace) require its result.
+        expBackPendingAtBegin = false
         guard pollPendingBackBlitBounded() == .ready else {
+            // EXPERIMENT (H1b): a flush that adds no glyph never touches the
+            // back texture, so let it run and require the blit only at the
+            // first upload or recreate.
+            if Self.expLazyBack {
+                os_unfair_lock_lock(&mu)
+                let structural = needsAtlasRebuild || pendingTextureRecreate != nil
+                os_unfair_lock_unlock(&mu)
+                if !structural {
+                    expBackPendingAtBegin = true
+                    FrameTracer.trace(.atlasDefer, a: 7)
+                    return PrepareResult(needsGpuBlit: false, didCpuSync: false, needsCoreInvalidation: false, shouldAbort: false, syncedWasRecreate: false)
+                }
+            }
             FrameTracer.trace(.atlasDefer, a: 1)
             return PrepareResult(needsGpuBlit: false, didCpuSync: false, needsCoreInvalidation: false, shouldAbort: true, syncedWasRecreate: false)
         }
