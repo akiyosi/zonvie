@@ -369,6 +369,9 @@ fn applyWindowSize(first: bool) void {
     app.drawable_w_px = w_px;
     app.drawable_h_px = h_px;
     unlock(app);
+    // The view's place in the window, device px: the GUI driver parses it
+    // (test/gui/app_log.zig viewInsets) and divides by the scale.
+    applog.appLog("[grid_insets] left={d} top={d} right={d} bottom={d} scale={d}\n", .{ in.left, in.top, in.right, in.bottom, window.scale });
     if (win_changed) zwl_egl_resize(@intCast(win_w), @intCast(win_h));
     if (changed) {
         pushLayout(app);
