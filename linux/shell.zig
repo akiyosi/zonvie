@@ -217,6 +217,9 @@ fn labelSize(b: *Builder, in: *const Inputs, lines: []const []const u8) [2]i32 {
     return .{ w + 2 * pad_x_pt * in.scale, @as(i32, @intCast(lines.len)) * in.cell_h + 2 * pad_y_pt * in.scale };
 }
 
+/// The minis' corner as last logged.
+var mini_place: [2]i32 = .{ -1, -1 };
+
 /// The toast hangs from the top-right of msg_pos.ext_float's target, the
 /// minis from the bottom-right of msg_pos.mini's, as macOS and Windows
 /// place them; the confirm prompt is centred across the view. Returns the
@@ -229,6 +232,13 @@ fn buildMessages(b: *Builder, in: *const Inputs) ?overlay_layout.Rect {
     // Minis: one label each, stacked upwards from the corner.
     {
         const r = overlay_layout.msgTargetOn(1, in.pos.mini, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h);
+        // The corner's margins from the view's right and bottom, logical
+        // px: what the GUI harness reads the minis' place from, on a change.
+        const place: [2]i32 = .{ @divTrunc(in.view.w - r.right, in.scale) + margin_pt, @divTrunc(in.view.h - r.bottom, in.scale) + margin_pt };
+        if (!std.mem.eql(i32, &place, &mini_place)) {
+            mini_place = place;
+            applog.appLog("[mini_pos] end={d} bottom={d}\n", .{ place[0], place[1] });
+        }
         var bottom = in.view.y + r.bottom - m;
         var i: usize = in.ui.minis.len;
         while (i > 0) {
