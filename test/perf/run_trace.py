@@ -144,7 +144,10 @@ def main():
         # force the string-formatting logger on and pollute the timings.
         "XDG_CONFIG_HOME": str(CFGHOME),
     })
-    app_proc = subprocess.Popen([app, f"--connect-nvim={SOCK}"], env=env)
+    # ZONVIE_TRACE_LOG=<path> turns the string logger on: for reading what a
+    # frame drew, never for timing.
+    log_args = ["--log", os.environ["ZONVIE_TRACE_LOG"]] if "ZONVIE_TRACE_LOG" in os.environ else []
+    app_proc = subprocess.Popen([app, f"--connect-nvim={SOCK}", *log_args], env=env)
 
     # Let the UI attach, size itself and settle.
     time.sleep(5)

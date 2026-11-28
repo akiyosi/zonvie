@@ -3999,13 +3999,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 if plan.loadsPreviousContents { refused |= 2 }
                 if f.glowEnabled { refused |= 4 }
                 if f.useGpuScrollCopy { refused |= 8 }
-                if shared.customShaderPostProcess == .afterBloom { refused |= 16 }
+                if !shared.customShaderChain(decorated: false).isEmpty { refused |= 16 }
                 if gridDrawableSize(view) != view.drawableSize { refused |= 32 }
                 FrameTracer.trace(.drawPhase, a: refused, seq: 9)
             }
             if PerfExp.direct, f.smoothScrolling, plan.encodesSurfacePass, !plan.loadsPreviousContents,
                !f.glowEnabled, !f.useGpuScrollCopy,
-               shared.customShaderPostProcess != .afterBloom,
+               shared.customShaderChain(decorated: false).isEmpty,
                gridDrawableSize(view) == view.drawableSize {
                 FrameTracer.trace(.drawableAcquireBegin)
                 let acquiredDirect = view.currentDrawable
