@@ -1267,6 +1267,9 @@ final class ZonvieCore {
                         FrameTracer.trace(.makeBufferWhy, a: SubmitPerf.makeBufferBytes,
                                           b: SubmitPerf.makeBufferCapMiss | (SubmitPerf.makeBufferPoolAliased << 32),
                                           seq: UInt32(truncatingIfNeeded: SubmitPerf.makeBufferNs))
+                        FrameTracer.trace(.scrollCapture,
+                                          a: SubmitPerf.scBeginStepNs | (SubmitPerf.scRowCopyNs << 32),
+                                          b: SubmitPerf.scSeedNs | (SubmitPerf.scRingMakeBuffer << 32))
                     }
                     // Every exit, not just the committed one: an aborted flush
                     // that returns early used to leave this set, and a session

@@ -636,6 +636,7 @@ final class ScrollRetention {
             var alloc = 4096
             while alloc < needed { alloc <<= 1 }
             let buf = device.makeBuffer(length: alloc, options: .storageModeShared)
+            if FrameTracer.enabled { SubmitPerf.scRingMakeBuffer &+= 1 }
             ring[idx] = buf
             ringCaps[idx] = buf == nil ? 0 : alloc
         }

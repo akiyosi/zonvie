@@ -101,6 +101,9 @@ enum FrameTraceTag: UInt32 {
     /// b = allocations where neither private slot had the capacity
     /// | allocations where the detach pool had the capacity but was aliased << 32.
     case makeBufferWhy = 32
+    /// Retention capture: a = beginStep ns | retained row copy ns << 32,
+    /// b = ease seed ns | retention ring MTLBuffer allocations << 32.
+    case scrollCapture = 33
 }
 
 /// Perf investigation accumulators. Core thread only; reset at on_flush_begin.
@@ -145,9 +148,14 @@ enum SubmitPerf {
     static var makeBufferCapMiss: UInt64 = 0
     static var makeBufferPoolAliased: UInt64 = 0
     static var makeBufferNs: UInt64 = 0
+    static var scBeginStepNs: UInt64 = 0
+    static var scRowCopyNs: UInt64 = 0
+    static var scSeedNs: UInt64 = 0
+    static var scRingMakeBuffer: UInt64 = 0
 
     static func reset() {
         makeBufferNs = 0
+        scBeginStepNs = 0; scRowCopyNs = 0; scSeedNs = 0; scRingMakeBuffer = 0
         makeBufferBytes = 0; makeBufferCapMiss = 0; makeBufferPoolAliased = 0
         beginNs = 0; endAtlasNs = 0; endCommitNs = 0; endDispatchNs = 0
         scrollCaptureNs = 0; scrollShiftNs = 0; scrollRemapNs = 0; scrollStageNs = 0

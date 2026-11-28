@@ -810,11 +810,13 @@ func captureSurfaceLayerScrollStep(
            depth: retention.depthRows
        )
     {
+        let perfT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         retention.beginStep(gridId: gridId, rowsDelta: rowsDelta, pivotTargetRow: plan.pivotTargetRow)
         // Claim the step so the row-shift capture stands down for this grid.
         lock.lock()
         bracketStagedGrids.insert(gridId)
         lock.unlock()
+        let perfT1 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         for i in 0..<plan.count {
             let row = ScrollRetention.planRow(plan, i, rowsDelta: rowsDelta)
             captureSurfaceRetainedRow(
@@ -822,13 +824,19 @@ func captureSurfaceLayerScrollStep(
                 cellHeightPx: cellHeightPx, retention: retention,
                 scrollableMask: ZONVIE_DECO_SCROLLABLE)
         }
+        if FrameTracer.enabled {
+            SubmitPerf.scBeginStepNs &+= perfT1 &- perfT0
+            SubmitPerf.scRowCopyNs &+= FrameTracer.nowNs() &- perfT1
+        }
         stepped = true
     }
 
     if stepped {
+        let perfT2 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         stageSurfaceEaseSeed(gridId: gridId, rowsDelta: rowsDelta, viewMoved: viewMoved,
                              mousescrollVer: retention.mousescrollVer, lock: lock,
                              stagedSmoothScrollSeeds: &stagedSmoothScrollSeeds)
+        if FrameTracer.enabled { SubmitPerf.scSeedNs &+= FrameTracer.nowNs() &- perfT2 }
     }
     return stepped
 }
