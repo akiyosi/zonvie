@@ -20,6 +20,11 @@ TAG = {
     20: "gestureScrollInput", 21: "gestureScrollOffset",
     22: "gestureScrollClear", 23: "mainRowScrollPath",
     24: "coreFlushBegin", 25: "coreFlushEnd",
+    26: "atlasRaster", 27: "atlasShape", 28: "atlasUpload", 29: "atlasDefer",
+    30: "atlasBlit", 31: "atlasStage", 32: "atlasRasterSplit",
+    33: "atlasAsciiTable", 34: "atlasShapeDetail", 35: "atlasBlitWait",
+    36: "atlasBlitDone", 37: "atlasRecreate", 38: "atlasFallbackFace",
+    39: "atlasBaseFaces",
 }
 VSYNC_NS = 16_666_667
 

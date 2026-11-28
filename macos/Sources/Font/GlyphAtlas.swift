@@ -209,6 +209,18 @@ final class GlyphAtlas {
     /// Persistent y-advance buffer for shapeTextRun (avoids per-call heap allocation).
     private var shapeYAdvBuf: [Int32] = []
 
+    // FrameTracer accumulators (mu protected), reported once per flush.
+    private var traceRasterNs: UInt64 = 0
+    private var traceRasterCalls: UInt64 = 0
+    private var traceShapeNs: UInt64 = 0
+    private var traceShapeCalls: UInt64 = 0
+    private var traceStageNs: UInt64 = 0
+    private var traceStageCalls: UInt64 = 0
+    private var traceResolveNs: UInt64 = 0
+    private var traceFtNs: UInt64 = 0
+    private var traceShapeScalars: UInt64 = 0
+    private var traceShapeLongCalls: UInt64 = 0
+
 
     /// Cell metrics (in drawable pixel coordinates) referenced by the renderer.
     private(set) var cellWidthPx: Float = 9
@@ -934,6 +946,10 @@ final class GlyphAtlas {
         // holding the atlas mutex; old handles remain valid for readers until
         // the generation-checked publication below.
         os_unfair_lock_unlock(&mu)
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+        defer {
+            if FrameTracer.enabled { FrameTracer.trace(.atlasBaseFaces, a: FrameTracer.nowNs() &- traceT0) }
+        }
         var newBase: LoadedHbFtFont?
         var baseSource = baseFont
         if let hint {
@@ -1152,6 +1168,7 @@ final class GlyphAtlas {
 
         let loadMs = (loadEnd - loadStart) * 1000
         let createMs = (createEnd - loadEnd) * 1000
+        FrameTracer.trace(.atlasFallbackFace, a: UInt64(max(0, createEnd - loadEnd) * 1e9), b: UInt64(max(0, loadEnd - loadStart) * 1e9))
         ZonvieCore.appLog("[Atlas] NEW fallback font: \(url.lastPathComponent) load=\(String(format: "%.1f", loadMs))ms create=\(String(format: "%.1f", createMs))ms")
 
         // LRU eviction: if at capacity, destroy the least recently used face
@@ -1702,8 +1719,15 @@ final class GlyphAtlas {
     /// rasterizeOnly in per-grid font `fontId`. An emoji cluster is drawn by
     /// the global emoji path at the global size.
     func rasterizeOnly(fontId: UInt32, scalar: UInt32, styleFlags: UInt32, corePtr: OpaquePointer?, outBitmap: UnsafeMutablePointer<zonvie_glyph_bitmap>) -> Bool {
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
-        defer { os_unfair_lock_unlock(&mu) }
+        defer {
+            if FrameTracer.enabled {
+                traceRasterNs &+= FrameTracer.nowNs() &- traceT0
+                traceRasterCalls &+= 1
+            }
+            os_unfair_lock_unlock(&mu)
+        }
         let metrics = faceMetrics_locked(fontId: fontId)
         let ascentPx = metrics.ascentPx
         let descentPx = metrics.descentPx
@@ -1729,7 +1753,10 @@ final class GlyphAtlas {
             // Fall through to normal path if cluster rendering failed
         }
 
-        guard var resolved = resolveHbftAndGlyph_locked(fontId: fontId, scalar: scalar, styleFlags: styleFlags) else {
+        let traceResolveT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+        let resolvedOpt = resolveHbftAndGlyph_locked(fontId: fontId, scalar: scalar, styleFlags: styleFlags)
+        if FrameTracer.enabled { traceResolveNs &+= FrameTracer.nowNs() &- traceResolveT0 }
+        guard var resolved = resolvedOpt else {
             return false
         }
 
@@ -1776,10 +1803,12 @@ final class GlyphAtlas {
         var left: Int32 = 0, top: Int32 = 0, adv26_6: Int32 = 0
         var bpp: Int32 = 1
 
+        let traceFtT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         let r = zonvie_ft_render_glyph_color(
             resolved.hbft, resolved.glyphID,
             &bufPtr, &w, &h, &pitch, &left, &top, &adv26_6, &bpp
         )
+        if FrameTracer.enabled { traceFtNs &+= FrameTracer.nowNs() &- traceFtT0 }
 
         outBitmap.pointee.bearing_x = left
         outBitmap.pointee.bearing_y = top
@@ -2060,8 +2089,17 @@ final class GlyphAtlas {
         outYOffset: UnsafeMutablePointer<Int32>,
         outCap: Int
     ) -> Int {
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
-        defer { os_unfair_lock_unlock(&mu) }
+        defer {
+            if FrameTracer.enabled {
+                traceShapeNs &+= FrameTracer.nowNs() &- traceT0
+                traceShapeCalls &+= 1
+                traceShapeScalars &+= UInt64(scalarCount)
+                if scalarCount > 64 { traceShapeLongCalls &+= 1 }
+            }
+            os_unfair_lock_unlock(&mu)
+        }
 
         guard let hbft = selectFace_locked(fontId: fontId, styleFlags: styleFlags).hbft else { return 0 }
 
@@ -2100,14 +2138,29 @@ final class GlyphAtlas {
         let ok1 = zonvie_ft_hb_get_ascii_glyph_ids(hbft, outGlyphIDs)
         let ok2 = zonvie_ft_hb_get_ascii_x_advances(hbft, outXAdvances)
         let ok3 = zonvie_ft_hb_get_ascii_lig_triggers(hbft, outLigTriggers)
+        if FrameTracer.enabled, ok3 != 0 {
+            // a = trigger bitmap for 0x20..0x5F, b = for 0x60..0x7F; seq = style.
+            var lo: UInt64 = 0
+            var hi: UInt64 = 0
+            for cp in 0x20..<0x60 where outLigTriggers[cp] != 0 { lo |= 1 << UInt64(cp - 0x20) }
+            for cp in 0x60..<0x80 where outLigTriggers[cp] != 0 { hi |= 1 << UInt64(cp - 0x60) }
+            FrameTracer.trace(.atlasAsciiTable, a: lo, b: hi, seq: styleFlags)
+        }
 
         return (ok1 != 0 && ok2 != 0 && ok3 != 0) ? 1 : 0
     }
 
     /// Phase B: Rasterize a glyph by its glyph ID (post-shaping, skips scalar→glyph_id lookup).
     func rasterizeByGlyphID(fontId: UInt32 = 0, glyphID: UInt32, styleFlags: UInt32, outBitmap: UnsafeMutablePointer<zonvie_glyph_bitmap>) -> Bool {
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
-        defer { os_unfair_lock_unlock(&mu) }
+        defer {
+            if FrameTracer.enabled {
+                traceRasterNs &+= FrameTracer.nowNs() &- traceT0
+                traceRasterCalls &+= 1
+            }
+            os_unfair_lock_unlock(&mu)
+        }
 
         let face = selectFace_locked(fontId: fontId, styleFlags: styleFlags)
         guard let hbft = face.hbft else { return false }
@@ -2175,8 +2228,15 @@ final class GlyphAtlas {
         // texture. Keep them outside the external-reader gate; the short
         // texture replace in endFlushUploadTransaction() is the only upload
         // operation that needs writer admission.
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
-        defer { os_unfair_lock_unlock(&mu) }
+        defer {
+            if FrameTracer.enabled {
+                traceStageNs &+= FrameTracer.nowNs() &- traceT0
+                traceStageCalls &+= 1
+            }
+            os_unfair_lock_unlock(&mu)
+        }
 
         let tex = textures[1 - frontIndex]  // always write to back
         guard let tex, let pixels = bitmap.pointee.pixels else { return .requiresRebuild }
@@ -2256,11 +2316,27 @@ final class GlyphAtlas {
     /// later retry commits the same staging, preserving core glyph-cache UVs.
     @discardableResult
     func endFlushUploadTransaction() -> Bool {
+        if FrameTracer.enabled {
+            os_unfair_lock_lock(&mu)
+            let (rn, rc, sn, sc, gn, gc) = (traceRasterNs, traceRasterCalls, traceShapeNs, traceShapeCalls, traceStageNs, traceStageCalls)
+            traceRasterNs = 0; traceRasterCalls = 0; traceShapeNs = 0; traceShapeCalls = 0; traceStageNs = 0; traceStageCalls = 0
+            let (resolveNs, ftNs) = (traceResolveNs, traceFtNs)
+            traceResolveNs = 0; traceFtNs = 0
+            let (shapeScalars, shapeLong) = (traceShapeScalars, traceShapeLongCalls)
+            traceShapeScalars = 0; traceShapeLongCalls = 0
+            os_unfair_lock_unlock(&mu)
+            if sc != 0 { FrameTracer.trace(.atlasShapeDetail, a: shapeScalars, b: shapeLong) }
+            if rc != 0 { FrameTracer.trace(.atlasRaster, a: rn, b: rc) }
+            if rc != 0 { FrameTracer.trace(.atlasRasterSplit, a: resolveNs, b: ftNs) }
+            if sc != 0 { FrameTracer.trace(.atlasShape, a: sn, b: sc) }
+            if gc != 0 { FrameTracer.trace(.atlasStage, a: gn, b: gc) }
+        }
         guard flushUploadTransactionOpen else { return true }
-        switch pollPendingBackBlit() {
+        switch pollPendingBackBlitBounded() {
         case .ready:
             break
         case .pending:
+            FrameTracer.trace(.atlasDefer, a: 2)
             return false
         case .failed:
             os_unfair_lock_lock(&mu)
@@ -2272,6 +2348,7 @@ final class GlyphAtlas {
 
         guard beginAtlasWrite() else {
             endAtlasWrite()
+            FrameTracer.trace(.atlasDefer, a: 3)
             return false
         }
         defer { endAtlasWrite() }
@@ -2280,9 +2357,17 @@ final class GlyphAtlas {
         var committed = true
         if !stagedUploadRects.isEmpty,
            let tex = textures[1 - frontIndex] {
+            let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
+            var traceBytes = 0
+            defer {
+                if FrameTracer.enabled {
+                    FrameTracer.trace(.atlasUpload, a: FrameTracer.nowNs() &- traceT0, b: UInt64(traceBytes))
+                }
+            }
             atlasShadow.withUnsafeBytes { raw in
                 guard let base = raw.baseAddress else { return }
                 for rect in stagedUploadRects.rects {
+                    traceBytes += rect.width * rect.height * 4
                     let byteOffset = (rect.y * atlasW + rect.x) * 4
                     tex.replace(
                         region: MTLRegionMake2D(rect.x, rect.y, rect.width, rect.height),
@@ -2306,9 +2391,16 @@ final class GlyphAtlas {
     /// Phase 2: Recreate atlas texture with the given dimensions.
     @discardableResult
     func recreateTexture(width: Int, height: Int) -> Bool {
+        let traceT0 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         let newTex = makeTexture(device: device, w: width, h: height)
+        let traceT1 = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         os_unfair_lock_lock(&mu)
-        defer { os_unfair_lock_unlock(&mu) }
+        defer {
+            os_unfair_lock_unlock(&mu)
+            if FrameTracer.enabled {
+                FrameTracer.trace(.atlasRecreate, a: FrameTracer.nowNs() &- traceT0, b: traceT1 &- traceT0, seq: UInt32(width))
+            }
+        }
 
         let bi = 1 - frontIndex
         guard let newTex else {
@@ -2390,6 +2482,35 @@ final class GlyphAtlas {
         case failed
     }
 
+    // EXPERIMENT (H1): bounded wait for an in-flight back-sync blit instead of
+    // deferring the whole flush. 0 keeps the poll-only behavior.
+    static let blitWaitNs: Int = {
+        let us = Int(ProcessInfo.processInfo.environment["ZONVIE_ATLAS_BLIT_WAIT_US"] ?? "") ?? 0
+        return max(0, us) * 1000
+    }()
+    private let blitDoneSemaphore = DispatchSemaphore(value: 0)
+
+    /// Drop completion signals of earlier blits. Call before committing a new one.
+    func resetBlitDoneSignal() {
+        guard Self.blitWaitNs > 0 else { return }
+        while blitDoneSemaphore.wait(timeout: .now()) == .success {}
+    }
+
+    /// Called from the blit command buffer's completion handler.
+    func signalBlitDone() {
+        guard Self.blitWaitNs > 0 else { return }
+        blitDoneSemaphore.signal()
+    }
+
+    private func pollPendingBackBlitBounded() -> PendingBlitResolution {
+        let first = pollPendingBackBlit()
+        guard first == .pending, Self.blitWaitNs > 0 else { return first }
+        let t0 = FrameTracer.nowNs()
+        let waited = blitDoneSemaphore.wait(timeout: .now() + .nanoseconds(Self.blitWaitNs))
+        FrameTracer.trace(.atlasBlitWait, a: FrameTracer.nowNs() &- t0, b: waited == .success ? 1 : 0)
+        return pollPendingBackBlit()
+    }
+
     /// Poll a deferred front->back blit and mark the back texture synced once
     /// complete. This never waits: every caller runs while core grid_mu is held,
     /// so in-flight work must abort/retry instead of blocking the redraw thread.
@@ -2427,7 +2548,8 @@ final class GlyphAtlas {
     func prepareBackTexture() -> PrepareResult {
         // Resolve a still-pending blit from the PREVIOUS flush first: the
         // decisions below (backDirty, CPU-sync replace) require its result.
-        guard pollPendingBackBlit() == .ready else {
+        guard pollPendingBackBlitBounded() == .ready else {
+            FrameTracer.trace(.atlasDefer, a: 1)
             return PrepareResult(needsGpuBlit: false, didCpuSync: false, needsCoreInvalidation: false, shouldAbort: true, syncedWasRecreate: false)
         }
 
@@ -2562,6 +2684,8 @@ final class GlyphAtlas {
                   to: back, destinationSlice: 0, destinationLevel: 0,
                   destinationOrigin: destinationOrigin)
         blit.endEncoding()
+        FrameTracer.trace(.atlasBlit, a: UInt64(sourceSize.width * sourceSize.height),
+                          b: (pendingBlitWasRecreate || pendingBlitRect == nil) ? 1 : 0)
 
         cancelPendingBackTextureBlit()
         return true
@@ -2615,8 +2739,9 @@ final class GlyphAtlas {
         os_unfair_lock_lock(&mu)
         let wasModified = atlasModified
         os_unfair_lock_unlock(&mu)
-        let blitResolution = wasModified ? pollPendingBackBlit() : .ready
+        let blitResolution = wasModified ? pollPendingBackBlitBounded() : .ready
         let blitOk = blitResolution == .ready
+        if !blitOk { FrameTracer.trace(.atlasDefer, a: 4) }
         var publishedFreshTexture = false
         os_unfair_lock_lock(&mu)
         if atlasModified {

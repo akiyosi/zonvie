@@ -434,6 +434,7 @@ final class SharedRenderResources {
             // has not finished with. atlas_reset/back-sync state is untouched,
             // so the next flush attempt retries it.
             atlas.endAtlasWrite()
+            FrameTracer.trace(.atlasDefer, a: 5)
             return .drop("atlas write blocked by in-flight external reads, dropping flush")
         }
         guard let cmd = queue.makeCommandBuffer() else {
@@ -464,11 +465,17 @@ final class SharedRenderResources {
         // blitGen and any reader already waiting on it would hang forever —
         // see recoverFailedBlit's doc comment.
         let atlasForBlitCompletion = atlas
+        let blitCommitNs = FrameTracer.enabled ? FrameTracer.nowNs() : 0
         cmd.addCompletedHandler { completedCmd in
             if completedCmd.status != .completed {
                 atlasForBlitCompletion.recoverFailedBlit(generation: blitGen)
             }
+            if FrameTracer.enabled {
+                FrameTracer.trace(.atlasBlitDone, a: FrameTracer.nowNs() &- blitCommitNs)
+            }
+            atlasForBlitCompletion.signalBlitDone()
         }
+        atlas.resetBlitDoneSignal()
         let tCommit = perfEnabled ? CFAbsoluteTimeGetCurrent() : 0
         cmd.commit()
         atlas.endAtlasWrite()

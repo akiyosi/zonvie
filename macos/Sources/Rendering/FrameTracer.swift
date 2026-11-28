@@ -80,6 +80,41 @@ enum FrameTraceTag: UInt32 {
     /// coreFlushEnd.a is 1 when the transaction was aborted, 0 when committed.
     case coreFlushBegin = 24
     case coreFlushEnd = 25
+    /// Glyph rasterize callbacks since the last report. a = ns, b = calls.
+    case atlasRaster = 26
+    /// shapeTextRun callbacks since the last report. a = ns, b = calls.
+    case atlasShape = 27
+    /// Staged-band texture replace at the flush boundary. a = ns, b = bytes.
+    case atlasUpload = 28
+    /// An atlas transaction step deferred the flush. a = reason: 1 prepare saw
+    /// a pending blit, 2 upload saw a pending blit, 3 upload writer gate,
+    /// 4 commit saw a pending blit, 5 blit writer gate.
+    case atlasDefer = 29
+    /// Front->back sync blit encoded. a = pixels copied, b = 1 when full.
+    case atlasBlit = 30
+    /// uploadRegion CPU-shadow staging since the last report. a = ns, b = calls.
+    case atlasStage = 31
+    /// Split of atlasRaster for scalar rasterization. a = ns resolving the
+    /// face and glyph id, b = ns in the FreeType load+render call.
+    case atlasRasterSplit = 32
+    /// ASCII ligature-trigger table as fetched by the core. a = bitmap for
+    /// 0x20..0x5F, b = bitmap for 0x60..0x7F, seq = style flags.
+    case atlasAsciiTable = 33
+    /// Detail of atlasShape. a = scalars shaped, b = calls with > 64 scalars
+    /// (too long for the core's shape cache).
+    case atlasShapeDetail = 34
+    /// Bounded wait for an in-flight back-sync blit (experiment). a = ns
+    /// waited, b = 1 when the blit completed within the bound.
+    case atlasBlitWait = 35
+    /// Lifetime of a back-sync blit. a = ns from commit to completion.
+    case atlasBlitDone = 36
+    /// recreateTexture. a = total ns, b = ns in makeTexture, seq = width.
+    case atlasRecreate = 37
+    /// A fallback FreeType/HarfBuzz face was built. a = ns creating the
+    /// handle, b = ns mapping the font file.
+    case atlasFallbackFace = 38
+    /// The four base faces were rebuilt. a = ns (includes lock re-acquire).
+    case atlasBaseFaces = 39
 }
 
 struct FrameTraceEvent {

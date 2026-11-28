@@ -530,6 +530,23 @@ pub const ShapeCacheEntry = struct {
     y_off: [SHAPE_CACHE_MAX_GLYPHS]i32 = undefined,
 };
 
+// EXPERIMENT (H5a): direct-mapped cache for shaped runs too long for
+// ShapeCacheEntry. Enabled by ZONVIE_EXP_LONG_SHAPE=1.
+pub const LONG_SHAPE_SLOTS: usize = 256;
+pub const LONG_SHAPE_MAX_GLYPHS: usize = 512;
+pub const LongShapeEntry = struct {
+    key_hash: u64 = 0,
+    key_hash2: u64 = 0,
+    font_gen: u64 = 0,
+    scalar_count: u32 = 0,
+    glyph_count: u32 = 0,
+    glyph_ids: [LONG_SHAPE_MAX_GLYPHS]u32 = undefined,
+    clusters: [LONG_SHAPE_MAX_GLYPHS]u32 = undefined,
+    x_adv: [LONG_SHAPE_MAX_GLYPHS]i32 = undefined,
+    x_off: [LONG_SHAPE_MAX_GLYPHS]i32 = undefined,
+    y_off: [LONG_SHAPE_MAX_GLYPHS]i32 = undefined,
+};
+
 /// Primary hash (FNV-1a, offset basis 0xcbf29ce484222325)
 pub fn shapeCacheHash(scalars: []const u32, style_flags: u32) u64 {
     var h: u64 = 0xcbf29ce484222325;
@@ -1198,6 +1215,7 @@ pub const Core = struct {
     shape_cache_size: u32 = 4096, // total entries (configurable via [performance] in config.toml)
     shape_cache_sets: u32 = 2048, // number of sets (power of 2, computed from shape_cache_size)
     shape_cache: ?[]ShapeCacheEntry = null,
+    exp_long_shape_cache: ?[]LongShapeEntry = null,
     font_generation: u64 = 0,
 
     // ASCII fast path tables (4 style variants × 128 codepoints, no heap alloc)
@@ -2359,6 +2377,10 @@ pub const Core = struct {
             self.alloc.free(buf);
             self.shape_cache = null;
         }
+        if (self.exp_long_shape_cache) |buf| {
+            self.alloc.free(buf);
+            self.exp_long_shape_cache = null;
+        }
         self.glyph_cache_initialized = false;
     }
 
@@ -2400,6 +2422,18 @@ pub const Core = struct {
         const shape_total: usize = @as(usize, self.shape_cache_sets) * SHAPE_CACHE_WAYS;
         self.shape_cache = try self.alloc.alloc(ShapeCacheEntry, shape_total);
         @memset(self.shape_cache.?, .{});
+        if (self.exp_long_shape_cache == null) {
+            if (std.c.getenv("ZONVIE_EXP_LONG_SHAPE")) |v| {
+                if (v[0] == '1') {
+                    const long = try self.alloc.alloc(LongShapeEntry, LONG_SHAPE_SLOTS);
+                    for (long) |*e| {
+                        e.key_hash = 0;
+                        e.glyph_count = 0;
+                    }
+                    self.exp_long_shape_cache = long;
+                }
+            }
+        }
 
         self.glyph_cache_initialized = true;
     }

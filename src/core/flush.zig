@@ -2882,6 +2882,31 @@ pub fn generateRowVertices(
                             }
                         }
 
+                        // EXPERIMENT (H5a): long-run cache lookup.
+                        const long_slot: ?*nvim_core.LongShapeEntry = if (core.exp_long_shape_cache) |lc|
+                            &lc[@intCast(sc_hash1 % nvim_core.LONG_SHAPE_SLOTS)]
+                        else
+                            null;
+                        if (!sc_cache_hit and scalar_count > nvim_core.SHAPE_CACHE_MAX_GLYPHS) {
+                            if (long_slot) |le| {
+                                if (le.key_hash == sc_hash1 and le.key_hash2 == sc_hash2 and
+                                    le.font_gen == sc_font_gen and
+                                    le.scalar_count == @as(u32, @intCast(scalar_count)) and
+                                    le.glyph_count > 0 and le.glyph_count <= nvim_core.LONG_SHAPE_MAX_GLYPHS)
+                                {
+                                    final_glyph_count = le.glyph_count;
+                                    try bufs.setLen(core.alloc, final_glyph_count);
+                                    @memcpy(bufs.glyph_ids.items[0..final_glyph_count], le.glyph_ids[0..final_glyph_count]);
+                                    @memcpy(bufs.clusters.items[0..final_glyph_count], le.clusters[0..final_glyph_count]);
+                                    @memcpy(bufs.x_adv.items[0..final_glyph_count], le.x_adv[0..final_glyph_count]);
+                                    @memcpy(bufs.x_off.items[0..final_glyph_count], le.x_off[0..final_glyph_count]);
+                                    @memcpy(bufs.y_off.items[0..final_glyph_count], le.y_off[0..final_glyph_count]);
+                                    sc_cache_hit = true;
+                                    stats.shape_cache_hits += 1;
+                                }
+                            }
+                        }
+
                         if (!sc_cache_hit) {
                             stats.shape_cache_misses += 1;
                             try bufs.setLen(core.alloc, scalar_count);
@@ -2983,6 +3008,19 @@ pub fn generateRowVertices(
                                     @memcpy(sc_store.x_adv[0..final_glyph_count], bufs.x_adv.items[0..final_glyph_count]);
                                     @memcpy(sc_store.x_off[0..final_glyph_count], bufs.x_off.items[0..final_glyph_count]);
                                     @memcpy(sc_store.y_off[0..final_glyph_count], bufs.y_off.items[0..final_glyph_count]);
+                                }
+                            } else if (!shape_callback_fallback and final_glyph_count <= nvim_core.LONG_SHAPE_MAX_GLYPHS) {
+                                if (long_slot) |le| {
+                                    le.key_hash = sc_hash1;
+                                    le.key_hash2 = sc_hash2;
+                                    le.font_gen = sc_font_gen;
+                                    le.scalar_count = @intCast(scalar_count);
+                                    le.glyph_count = @intCast(final_glyph_count);
+                                    @memcpy(le.glyph_ids[0..final_glyph_count], bufs.glyph_ids.items[0..final_glyph_count]);
+                                    @memcpy(le.clusters[0..final_glyph_count], bufs.clusters.items[0..final_glyph_count]);
+                                    @memcpy(le.x_adv[0..final_glyph_count], bufs.x_adv.items[0..final_glyph_count]);
+                                    @memcpy(le.x_off[0..final_glyph_count], bufs.x_off.items[0..final_glyph_count]);
+                                    @memcpy(le.y_off[0..final_glyph_count], bufs.y_off.items[0..final_glyph_count]);
                                 }
                             }
                         }

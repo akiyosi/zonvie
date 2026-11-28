@@ -150,6 +150,29 @@ static void build_ascii_tables(zonvie_ft_hb_font* f) {
   f->ascii_tables_valid = 1;
 }
 
+// EXPERIMENT (H9): build the ASCII tables on first use instead of at every
+// create / set_features / set_variations. ZONVIE_EXP_LAZY_ASCII=1 enables it.
+static int exp_lazy_ascii(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char* v = getenv("ZONVIE_EXP_LAZY_ASCII");
+    cached = (v && v[0] == '1') ? 1 : 0;
+  }
+  return cached;
+}
+
+static void refresh_ascii_tables(zonvie_ft_hb_font* f) {
+  if (exp_lazy_ascii()) {
+    f->ascii_tables_valid = 0;
+  } else {
+    build_ascii_tables(f);
+  }
+}
+
+static void ensure_ascii_tables(zonvie_ft_hb_font* f) {
+  if (f && !f->ascii_tables_valid && exp_lazy_ascii()) build_ascii_tables(f);
+}
+
 static zonvie_ft_hb_font* zonvie_ft_hb_font_create_impl(const uint8_t* font_bytes, size_t font_len, uint32_t pixel_size, uint32_t face_index, int copy_bytes) {
   if (!font_bytes || font_len == 0 || pixel_size == 0) return NULL;
 
@@ -209,7 +232,7 @@ static zonvie_ft_hb_font* zonvie_ft_hb_font_create_impl(const uint8_t* font_byte
   f->hb_buf = hb_buffer_create();
   if (!f->hb_buf) goto fail;
 
-  build_ascii_tables(f);
+  refresh_ascii_tables(f);
 
   return f;
 
@@ -241,7 +264,7 @@ void zonvie_ft_hb_font_set_features(zonvie_ft_hb_font* f, const zonvie_font_feat
     f->features[i].start = 0;
     f->features[i].end = (unsigned int)-1;
   }
-  build_ascii_tables(f);
+  refresh_ascii_tables(f);
 }
 
 // Shared by set_variations (integer values) and set_variation_axes (fractional
@@ -301,7 +324,7 @@ static void apply_variations(zonvie_ft_hb_font* f, const zonvie_font_feature* in
                       (int)(f->pixel_size * 64));
 
     // Advances (e.g. under wdth) belong to the new instance.
-    build_ascii_tables(f);
+    refresh_ascii_tables(f);
   }
 
   FT_Done_MM_Var(f->ft_lib, mm_var);
@@ -518,18 +541,21 @@ int zonvie_ft_render_glyph_color(
 }
 
 int zonvie_ft_hb_get_ascii_glyph_ids(zonvie_ft_hb_font* f, uint32_t* out_glyph_ids) {
+  ensure_ascii_tables(f);
   if (!f || !f->ascii_tables_valid || !out_glyph_ids) return 0;
   memcpy(out_glyph_ids, f->ascii_glyph_ids, sizeof(f->ascii_glyph_ids));
   return 1;
 }
 
 int zonvie_ft_hb_get_ascii_x_advances(zonvie_ft_hb_font* f, int32_t* out_x_advances) {
+  ensure_ascii_tables(f);
   if (!f || !f->ascii_tables_valid || !out_x_advances) return 0;
   memcpy(out_x_advances, f->ascii_x_advances, sizeof(f->ascii_x_advances));
   return 1;
 }
 
 int zonvie_ft_hb_get_ascii_lig_triggers(zonvie_ft_hb_font* f, uint8_t* out_lig_triggers) {
+  ensure_ascii_tables(f);
   if (!f || !f->ascii_tables_valid || !out_lig_triggers) return 0;
   memcpy(out_lig_triggers, f->ascii_lig_triggers, sizeof(f->ascii_lig_triggers));
   return 1;
