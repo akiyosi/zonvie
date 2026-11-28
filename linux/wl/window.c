@@ -1175,6 +1175,35 @@ void zwl_ime_cursor(int32_t x, int32_t y, int32_t width, int32_t height) {
 
 static void seat_capabilities(void* d, struct wl_seat* seat, uint32_t caps) {
     (void)d;
+    // A capability that goes leaves its object inert: it is released, so the
+    // device coming back (a mouse plugged in again, a virtual one made anew)
+    // gets one that receives events.
+    if (!(caps & WL_SEAT_CAPABILITY_POINTER) && w.pointer) {
+        // Made for the pointer that goes.
+        if (w.cursor_shape_device) {
+            wl_proxy_marshal_flags(w.cursor_shape_device, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+            w.cursor_shape_device = NULL;
+        }
+        wl_pointer_release(w.pointer);
+        w.pointer = NULL;
+        w.pointer_serial = 0;
+        // A frame the device left unfinished.
+        w.axis_px[0] = w.axis_px[1] = 0;
+        w.axis_steps[0] = w.axis_steps[1] = 0;
+        w.axis_seen = 0;
+        w.axis_recent_n = 0;
+        w.axis_finger = w.axis_stopped = 0;
+    }
+    if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w.keyboard) {
+        wl_keyboard_release(w.keyboard);
+        w.keyboard = NULL;
+        // An inert keyboard sends no leave, and no release for a held key.
+        if (w.kb_surface) {
+            w.kb_surface = NULL;
+            if (w.l->focus) w.l->focus(w.data, 0, 0);
+        }
+        if (w.l->keys_reset) w.l->keys_reset(w.data);
+    }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w.pointer) {
         w.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(w.pointer, &pointer_listener, NULL);
