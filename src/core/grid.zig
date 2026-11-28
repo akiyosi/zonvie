@@ -984,7 +984,7 @@ pub const GridBuf = struct {
     /// Outside [0, rows) x [0, cols) returns `{cp=0, hl=0}`, which is
     /// indistinguishable from a stored U+0000; bounds-check first when that
     /// matters.
-    fn getCell(self: *const GridBuf, row: u32, col: u32) Cell {
+    pub fn getCell(self: *const GridBuf, row: u32, col: u32) Cell {
         if (row >= self.rows or col >= self.cols) return .{ .cp = 0, .hl = 0 };
         const idx: usize = @as(usize, row) * @as(usize, self.cols) + @as(usize, col);
         return self.cells[idx];
@@ -2598,6 +2598,24 @@ pub const Grid = struct {
         if (!buf.putCell(row, col, cp, hl)) return;
         if (self.gridShown(grid_id)) self.glyph_working_set_rev +%= 1;
         // The cursor cell's text changed.
+        if (self.cursor_grid == grid_id and self.cursor_row == row and self.cursor_col == col) {
+            self.cursor_rev +%= 1;
+        }
+    }
+
+    /// gridShown for a caller that writes many cells of one grid.
+    pub fn gridShownForWrite(self: *const Grid, grid_id: i64) bool {
+        return self.gridShown(grid_id);
+    }
+
+    /// putCellGrid for a caller that resolved `buf` (bufFor) and `shown`
+    /// (gridShownForWrite) once for a run of cells of `grid_id`, so a
+    /// grid_line tuple pays the grid lookups once instead of per cell.
+    /// Precondition: the grid holds no overflow cluster the write could
+    /// replace; such cells go through putCellGridCluster.
+    pub fn putCellResolved(self: *Grid, buf: *GridBuf, grid_id: i64, shown: bool, row: u32, col: u32, cp: u32, hl: u32) void {
+        if (!buf.putCell(row, col, cp, hl)) return;
+        if (shown) self.glyph_working_set_rev +%= 1;
         if (self.cursor_grid == grid_id and self.cursor_row == row and self.cursor_col == col) {
             self.cursor_rev +%= 1;
         }
