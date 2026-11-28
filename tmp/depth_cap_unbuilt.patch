@@ -1,0 +1,62 @@
+diff --git a/macos/Sources/Rendering/GridSurfaceRenderer.swift b/macos/Sources/Rendering/GridSurfaceRenderer.swift
+index 04fda8fe..f9d13929 100644
+--- a/macos/Sources/Rendering/GridSurfaceRenderer.swift
++++ b/macos/Sources/Rendering/GridSurfaceRenderer.swift
+@@ -2063,6 +2063,12 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
+     /// Consecutive deep frames; negative while frames submitted before a
+     /// drain are still reporting. Protected by lock.
+     private var deepPresentStreak = 0
++    /// `ZONVIE_DEPTH_CAP=1`: skip a tick's present while two earlier frames
++    /// have not been reported on the glass yet.
++    static let depthCapEnabled: Bool =
++        ProcessInfo.processInfo.environment["ZONVIE_DEPTH_CAP"] == "1"
++    private var outstandingPresents = 0   // Protected by lock
++    private var depthCapSkips = 0         // Main thread only
+     static let injectLateUs: UInt32 = {
+         guard let s = ProcessInfo.processInfo.environment["ZONVIE_INJECT_LATE_US"],
+               let us = UInt32(s) else { return 0 }
+@@ -3695,6 +3701,22 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
+                     return
+                 }
+             }
++            if Self.depthCapEnabled, !view.isPaused {
++                // A tick normally finds ONE frame outstanding: the previous
++                // tick's, which reaches the glass ~8ms from now. Two means
++                // the queue is a vsync deeper than it needs to be. Bounded so
++                // a handler that never fires cannot stop the surface drawing.
++                lock.lock()
++                let outstanding = outstandingPresents
++                lock.unlock()
++                if outstanding >= 2, depthCapSkips < 2 {
++                    depthCapSkips += 1
++                    FrameTracer.trace(.depthDrain, a: UInt64(outstanding))
++                    host?.didDrawFrame()
++                    return
++                }
++                depthCapSkips = 0
++            }
+             if Self.depthDrainEnabled, !view.isPaused {
+                 lock.lock()
+                 let drain = deepPresentStreak >= 3
+@@ -5650,6 +5672,21 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
+                 }
+             }
+         }
++        if Self.depthCapEnabled {
++            // EXPERIMENT (H8, variant 2): count frames presented but not yet
++            // reported by the compositor. The handler fires for a frame that
++            // was never displayed as well.
++            let capLock = lock
++            capLock.lock()
++            outstandingPresents += 1
++            capLock.unlock()
++            drawable.addPresentedHandler { [weak self] _ in
++                guard let self else { return }
++                capLock.lock()
++                self.outstandingPresents = max(0, self.outstandingPresents - 1)
++                capLock.unlock()
++            }
++        }
+         if Self.depthDrainEnabled {
+             // EXPERIMENT (H8): how long this frame takes to reach the glass.
+             let submitNs = FrameTracer.nowNs()
