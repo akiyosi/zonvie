@@ -346,6 +346,8 @@ test "bench: grid_line decode and apply (dense)" {
 // Flush
 // ---------------------------------------------------------------------------
 
+var shape_calls: u64 = 0;
+
 const Sink = struct {
     rows: u64 = 0,
     verts: u64 = 0,
@@ -372,6 +374,7 @@ const Sink = struct {
     fn create(_: ?*anyopaque, _: u32, _: u32) callconv(.c) void {}
     fn shape(_: ?*anyopaque, scalars: [*]const u32, n: usize, _: u32, gids: [*]u32, clusters: [*]u32, xadv: [*]i32, xoff: [*]i32, yoff: [*]i32, cap: usize) callconv(.c) usize {
         if (cap < n) return n;
+        shape_calls += 1;
         for (0..n) |i| {
             gids[i] = scalars[i];
             clusters[i] = @intCast(i);
@@ -465,6 +468,7 @@ fn benchFlush(kind: Kind, shape: FlushShape, copy: bool) !void {
     defer alloc.free(samples);
     sink.rows = 0;
     sink.verts = 0;
+    shape_calls = 0;
     var total_rows: u64 = 0;
     for (0..n + 20) |i| {
         switch (shape) {
@@ -490,7 +494,7 @@ fn benchFlush(kind: Kind, shape: FlushShape, copy: bool) !void {
     const verts_per_flush = @as(f64, @floatFromInt(sink.verts)) / @as(f64, @floatFromInt(n + 20));
     var name_buf: [96]u8 = undefined;
     const name = try std.fmt.bufPrint(&name_buf, "flush_{s}_{s}{s}", .{ @tagName(kind), @tagName(shape), if (copy) "_copy" else "" });
-    std.debug.print("BENCH info {s} rows_per_flush={d:.1} verts_per_flush={d:.0} vertex_bytes_per_flush={d:.0}\n", .{ name, rows_per_flush, verts_per_flush, verts_per_flush * @sizeOf(c_api.Vertex) });
+    std.debug.print("BENCH info {s} rows_per_flush={d:.1} verts_per_flush={d:.0} vertex_bytes_per_flush={d:.0} shape_calls_per_flush={d:.2}\n", .{ name, rows_per_flush, verts_per_flush, verts_per_flush * @sizeOf(c_api.Vertex), @as(f64, @floatFromInt(shape_calls)) / @as(f64, @floatFromInt(n + 20)) });
     report(name, samples, @intFromFloat(@max(1.0, rows_per_flush)), "row");
 }
 

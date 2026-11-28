@@ -2888,7 +2888,9 @@ pub fn generateRowVertices(
 
                         // Runs too long for a fixed-size entry: a small
                         // direct-mapped table of growable entries.
-                        const sc_long = &core.shape_cache_long[@intCast(sc_hash2 & (nvim_core.SHAPE_CACHE_LONG_ENTRIES - 1))];
+                        // Indexed by the hash's high bits: FNV-1a's low bits
+                        // depend only on the scalars' low bits.
+                        const sc_long = &core.shape_cache_long[@intCast((sc_hash2 >> 48) & (nvim_core.SHAPE_CACHE_LONG_ENTRIES - 1))];
                         if (!sc_cache_hit and
                             sc_long.key_hash == sc_hash1 and
                             sc_long.key_hash2 == sc_hash2 and
