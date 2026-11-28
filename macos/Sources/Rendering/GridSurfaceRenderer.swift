@@ -538,6 +538,8 @@ func encodeSurfaceBackBufferToDrawable(
     bilinearSampler: MTLSamplerState?,
     editInputs: SurfaceEditInputs? = nil,
     belowFloats: MTLTexture? = nil,
+    copyScissor: MTLScissorRect? = nil,
+    afterCopy: ((MTLRenderCommandEncoder) -> Void)? = nil,
     makeUniforms: () -> zonvie_shader_uniforms,
     prepareCopy: (MTLRenderPassDescriptor) -> Void = { _ in }
 ) -> SurfaceDrawablePresentation {
@@ -603,6 +605,8 @@ func encodeSurfaceBackBufferToDrawable(
         copyVertexBuffer: copyVB,
         sampler: samp,
         uvScale: surfaceUVScale(logicalSize: pongSize, capacity: backTex),
+        scissor: copyScissor,
+        afterCopy: afterCopy,
         prepare: prepareCopy
     )
     return copied ? .plainCopy : .notEncoded
@@ -1223,6 +1227,8 @@ struct GpuPassSampler {
 
     private var didSetUp = false
 
+    static var active: Bool { ZonvieCore.appLogEnabled || PerfExp.gpuPass }
+
     /// `setUp` once, the first time a frame is drawn with perf logging on.
     /// Nothing here is used with logging off, and the setup allocates two
     /// counter buffers and sleeps 2 ms to calibrate the GPU's clock: a
@@ -1337,7 +1343,7 @@ struct GpuPassSampler {
     // No-op when perf logging is off or the device lacks counter sampling.
     // Must be called BEFORE makeRenderCommandEncoder(rpd).
     mutating func attach(to rpd: MTLRenderPassDescriptor, label: String) {
-        guard timestampsEnabled, ZonvieCore.appLogEnabled, let buf = timestampBuffer else { return }
+        guard timestampsEnabled, GpuPassSampler.active, let buf = timestampBuffer else { return }
         let startIdx = nextIdx
         let endIdx = startIdx + 1
         guard endIdx < buf.sampleCount else { return }
@@ -1364,7 +1370,7 @@ struct GpuPassSampler {
     // to know whether the cost is in vertex/binning, in cross-pass scheduling,
     // or actually in fragment shading.
     mutating func attachFull(to rpd: MTLRenderPassDescriptor, label: String) {
-        guard timestampsEnabled, ZonvieCore.appLogEnabled, let buf = timestampBuffer else { return }
+        guard timestampsEnabled, GpuPassSampler.active, let buf = timestampBuffer else { return }
         let baseIdx = nextIdx
         let endFIdx = baseIdx + 3
         guard endFIdx < buf.sampleCount else { return }
@@ -1390,7 +1396,7 @@ struct GpuPassSampler {
     // Resolved as fragmentInvocations(end - start); overdraw ratio is computed
     // against actual visible pixel area.
     mutating func attachStats(to rpd: MTLRenderPassDescriptor, label: String) {
-        guard statsEnabled, ZonvieCore.appLogEnabled, let buf = statsBuffer else { return }
+        guard statsEnabled, GpuPassSampler.active, let buf = statsBuffer else { return }
         let startIdx = statsSlots.count * 2
         let endIdx = startIdx + 1
         guard endIdx < buf.sampleCount else { return }
@@ -1421,6 +1427,51 @@ struct GpuPassSampler {
 }
 
 extension GpuPassSampler.Frame {
+    /// The same samples as `logResolvedPasses`, as frame-trace events.
+    func traceResolvedPasses() {
+        guard let buf = timestampBuffer, sampleCount > 0,
+              let data = try? buf.resolveCounterRange(0..<sampleCount) else { return }
+        func passId(_ label: String) -> UInt32 {
+            switch label {
+            case "main": return 1
+            case "copy": return 2
+            case "cursor": return 3
+            default: return 9
+            }
+        }
+        data.withUnsafeBytes { raw in
+            let ts = raw.bindMemory(to: MTLCounterResultTimestamp.self)
+            guard ts.count >= sampleCount else { return }
+            func nsOf(_ a: UInt64, _ b: UInt64) -> UInt64 {
+                b >= a ? UInt64(Double(b &- a) * tickPeriodNs) : 0
+            }
+            for slot in slots {
+                FrameTracer.trace(
+                    .gpuPass, a: nsOf(ts[slot.startIdx].timestamp, ts[slot.endIdx].timestamp),
+                    seq: passId(slot.label))
+            }
+            for slot in fullSlots {
+                FrameTracer.trace(
+                    .gpuPass,
+                    a: nsOf(ts[slot.startFIdx].timestamp, ts[slot.endFIdx].timestamp),
+                    b: nsOf(ts[slot.startVIdx].timestamp, ts[slot.endFIdx].timestamp),
+                    seq: passId(slot.label))
+            }
+        }
+        if let sbuf = statsBuffer, !statsSlots.isEmpty,
+           let sdata = try? sbuf.resolveCounterRange(0..<(statsSlots.count * 2)) {
+            sdata.withUnsafeBytes { raw in
+                let st = raw.bindMemory(to: MTLCounterResultStatistic.self)
+                guard st.count >= statsSlots.count * 2 else { return }
+                for slot in statsSlots {
+                    let s = st[slot.startIdx].fragmentInvocations
+                    let e = st[slot.endIdx].fragmentInvocations
+                    FrameTracer.trace(.gpuPass, a: e >= s ? e &- s : 0, seq: 10 + passId(slot.label))
+                }
+            }
+        }
+    }
+
     /// Resolve this frame's counter samples into the `[perf] gpu_passes`,
     /// `gpu_pass_detail` and `gpu_overdraw` lines. Completion handler only.
     func logResolvedPasses() {
@@ -1952,6 +2003,17 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     // Per-pass GPU measurement (stage-boundary timestamps + fragment
     // invocation counters). Render thread only; reset at the top of each draw.
     private var gpuSampler = GpuPassSampler()
+
+    // Perf-experiment state; main thread only.
+    /// The back texture missed a frame that went straight to the drawable.
+    private var expBackTexStale = false
+    /// This frame's back-texture damage is not expressible as its bands.
+    private var expFrameFullDamage = true
+    private var expFrameIndex = 0
+    /// Damage of the last 8 frames, in drawable px rows; bottom < top = none.
+    private var expDamageRing = [(top: Int, bottom: Int)](repeating: (0, Int.max), count: 8)
+    private var expDrawableLastFrame: [ObjectIdentifier: Int] = [:]
+    private var expLastCursorBand: (top: Int, bottom: Int)? = nil
 
     private let inflightSemaphore = DispatchSemaphore(value: 1)  // Max 1 GPU in-flight
     /// How long a frame may wait for an in-flight commit before giving up and
@@ -3674,6 +3736,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 return (hasPresentedOnce, blink.visibleLocked, presentedResetEpoch)
             }()
             f.hasPresentedOnce = renderStateSnapshot.hasPresented
+            if expBackTexStale { f.hasPresentedOnce = false }
             f.cursorBlink = renderStateSnapshot.cursorBlink
             let frameResetEpoch = renderStateSnapshot.resetEpoch
 
@@ -3863,10 +3926,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // cost when perf logging is off (the attach helpers also bail out
             // internally, but beginFrame's removeAlls would otherwise run
             // unconditionally).
-            if ZonvieCore.appLogEnabled {
+            if GpuPassSampler.active {
                 if collectsGpuPerfSamples { gpuSampler.setUpOnce(device: shared.device) }
                 gpuSampler.beginFrame()
             }
+            SurfaceDrawCounters.drawCalls = 0
+            SurfaceDrawCounters.vertices = 0
+            FrameTracer.trace(.drawPhase, seq: 1)
 
             encodeLayerScrollBlits(&f, cmd: cmd, backTex: backTex)
             collectDamageBands(&f, backTex: backTex)
@@ -3922,6 +3988,57 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             if ZonvieCore.appLogEnabled {
                 t_encode_start = CFAbsoluteTimeGetCurrent()
             }
+
+            // Experiment: a smooth-scroll frame clears and redraws every row,
+            // so the back texture adds nothing but the copy. Draw it straight
+            // into the drawable and leave the back texture stale.
+            if PerfExp.direct, f.smoothScrolling, plan.encodesSurfacePass, !plan.loadsPreviousContents,
+               !f.glowEnabled, !f.useGpuScrollCopy,
+               shared.customShaderPostProcess != .afterBloom,
+               gridDrawableSize(view) == view.drawableSize {
+                FrameTracer.trace(.drawableAcquireBegin)
+                let acquiredDirect = view.currentDrawable
+                FrameTracer.trace(.drawableAcquireEnd)
+                guard let drawable = acquiredDirect else {
+                    FrameTracer.trace(.drawSkipNoDrawable)
+                    submitSurfaceFrameWithoutPresenting(cmd: cmd, release: releaseFrameState)
+                    gpuSubmitted = true
+                    bailWithoutSubmit("no drawable (direct)", &f, host: host)
+                    return
+                }
+                rpd.colorAttachments[0].texture = drawable.texture
+                guard encodeBackBufferPass(
+                    &f, plan: plan, rpd: rpd, cmd: cmd, backTex: drawable.texture, view: view, encodeStart: t_encode_start
+                ) else {
+                    abandonSubmittedFrame("render encoder creation failed (direct)", cmd: cmd, release: releaseFrameState, &f, host: host)
+                    gpuSubmitted = true
+                    return
+                }
+                FrameTracer.trace(.drawPhase, seq: 2)
+                shaderCursorMovedThisFrame = false
+                f.cursorInShaderInput = false
+                guard encodeCursorOverlay(&f, cmd: cmd, target: drawable.texture, committedCursor: committedCursor) else {
+                    abandonSubmittedFrame("cursor encoder creation failed (direct)", cmd: cmd, release: releaseFrameState, &f, host: host)
+                    gpuSubmitted = true
+                    return
+                }
+                expBackTexStale = true
+                FrameTracer.trace(.copyExtent, a: UInt64.max, b: UInt64(drawable.texture.height))
+                presentAndCommit(
+                    cmd: cmd, drawable: drawable, view: view,
+                    rowSet: csi, cursorSlot: cci, frameResetEpoch: frameResetEpoch,
+                    hasPresentedOnce: f.hasPresentedOnce
+                )
+                gpuSubmitted = true
+                host?.didDrawFrame()
+                return
+            }
+            if plan.encodesSurfacePass, !plan.loadsPreviousContents {
+                expBackTexStale = false
+            }
+            expFrameFullDamage = !plan.encodesSurfacePass ? false
+                : (!plan.loadsPreviousContents || f.smoothScrolling || f.useGpuScrollCopy
+                    || f.drawableSizeChanged || f.dirtyRectPx != nil || !f.drawsBands)
 
             if !plan.encodesSurfacePass {
                 let reason = f.isBlinkOnlyFrame ? "blink-only" : "noop"
@@ -3982,6 +4099,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             if ZonvieCore.appLogEnabled {
                 t_drawable_start = CFAbsoluteTimeGetCurrent()
             }
+            FrameTracer.trace(.drawPhase, seq: 2)
             FrameTracer.trace(.drawableAcquireBegin)
             let acquired = view.currentDrawable
             // Emitted whether or not a drawable came back: the acquire that
@@ -5077,6 +5195,25 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
             f.cursorInShaderInput = true
         }
+        // Experiments apply only to the plain copy of an uninset surface.
+        let plainCopy = (!runsChain || chain.isEmpty) && source === backTex
+        var copyScissor: MTLScissorRect? = nil
+        if PerfExp.copyScissor {
+            copyScissor = expCopyScissor(&f, committedCursor: committedCursor, target: drawable.texture, plainCopy: plainCopy)
+        }
+        var mergedCursorOk = true
+        var afterCopy: ((MTLRenderCommandEncoder) -> Void)? = nil
+        if PerfExp.mergeCursor, plainCopy {
+            var frameCopy = f
+            afterCopy = { enc in
+                mergedCursorOk = self.encodeCursorOverlay(
+                    &frameCopy, cmd: cmd, target: drawable.texture, committedCursor: committedCursor, into: enc)
+            }
+        }
+        defer {
+            // The overlay pass is skipped when the cursor went into the copy.
+            if afterCopy != nil, mergedCursorOk { f.cursorInShaderInput = true }
+        }
         return encodeSurfaceBackBufferToDrawable(
             cmd: cmd,
             backTex: source,
@@ -5091,6 +5228,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             bilinearSampler: shared.bilinearSampler,
             editInputs: editInputs,
             belowFloats: belowFloats,
+            copyScissor: copyScissor,
+            afterCopy: afterCopy,
             makeUniforms: {
                 var u = shared.makeShaderUniforms(
                     screenResolution: view.drawableSize,
@@ -5360,6 +5499,76 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         ZonvieCore.appLogPerf("[perf] copy_opportunity dirty_rows=\(f.dirtyRows.count) dirty_h_px=\(dirtyHpx) drawable_h_px=\(drawableHpx) dirty_pct=\(String(format: "%.1f", dirtyPct)) category=\(category) noop_eligible=\(noopEligible)")
     }
 
+    /// Experiment: the rows of `target` the copy must refresh — this frame's
+    /// damage plus that of every frame since `target` was last copied into.
+    /// nil means copy everything. Assumes the layer hands back drawables with
+    /// their previous contents intact, which CAMetalLayer does not promise.
+    private func expCopyScissor(
+        _ f: inout MainSurfaceFrame, committedCursor: SurfaceCursorSlot, target: MTLTexture, plainCopy: Bool
+    ) -> MTLScissorRect? {
+        let heightPx = target.height
+        var top = Int.max
+        var bottom = Int.min
+        if expFrameFullDamage || !plainCopy || f.hadActiveScrollOffset {
+            top = 0
+            bottom = heightPx
+        } else {
+            for band in damageBands.bands {
+                top = min(top, Int(band.top_px))
+                bottom = max(bottom, Int(band.bottom_px))
+            }
+        }
+        var cursorBand: (top: Int, bottom: Int)? = nil
+        if f.cursorBlink, f.cursorCount > 0, let cvb = committedCursor.vertexBuffer {
+            let verts = cvb.contents().bindMemory(to: Vertex.self, capacity: f.cursorCount)
+            var y0 = Float.greatestFiniteMagnitude
+            var y1 = -Float.greatestFiniteMagnitude
+            for i in 0..<f.cursorCount {
+                y0 = min(y0, verts[i].position.y)
+                y1 = max(y1, verts[i].position.y)
+            }
+            cursorBand = (Int(y0 + f.cursorLayerOrigin.y) - 2, Int(y1 + f.cursorLayerOrigin.y) + 3)
+        }
+        for band in [cursorBand, expLastCursorBand] {
+            guard let band else { continue }
+            top = min(top, band.top)
+            bottom = max(bottom, band.bottom)
+        }
+        expLastCursorBand = cursorBand
+        expDamageRing[expFrameIndex % expDamageRing.count] = (top, bottom)
+        let id = ObjectIdentifier(target)
+        let last = expDrawableLastFrame[id]
+        if expDrawableLastFrame.count > 16 { expDrawableLastFrame.removeAll(keepingCapacity: true) }
+        expDrawableLastFrame[id] = expFrameIndex
+        let current = expFrameIndex
+        expFrameIndex += 1
+        guard let last, current - last <= expDamageRing.count else {
+            FrameTracer.trace(.copyExtent, a: 0, b: UInt64(heightPx))
+            return nil
+        }
+        var unionTop = Int.max
+        var unionBottom = Int.min
+        for frame in (last + 1)...current {
+            let d = expDamageRing[frame % expDamageRing.count]
+            guard d.bottom > d.top else { continue }
+            unionTop = min(unionTop, d.top)
+            unionBottom = max(unionBottom, d.bottom)
+        }
+        unionTop = max(0, unionTop)
+        unionBottom = min(heightPx, unionBottom)
+        guard unionBottom > unionTop else {
+            // Nothing changed for this drawable; keep a 1px rect so the pass is valid.
+            FrameTracer.trace(.copyExtent, a: 1, b: UInt64(heightPx))
+            return MTLScissorRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        guard unionBottom - unionTop < heightPx else {
+            FrameTracer.trace(.copyExtent, a: 0, b: UInt64(heightPx))
+            return nil
+        }
+        FrameTracer.trace(.copyExtent, a: UInt64(unionBottom - unionTop), b: UInt64(heightPx))
+        return MTLScissorRect(x: 0, y: unionTop, width: target.width, height: unionBottom - unionTop)
+    }
+
     /// The cursor, composited onto `target`: the drawable, or the frame the
     /// custom shader chain reads. Both are laid out as the drawable is.
     /// Returns false only when a cursor was owed and its encoder could not
@@ -5368,7 +5577,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         _ f: inout MainSurfaceFrame,
         cmd: MTLCommandBuffer,
         target: MTLTexture,
-        committedCursor: SurfaceCursorSlot
+        committedCursor: SurfaceCursorSlot,
+        into existingEncoder: MTLRenderCommandEncoder? = nil
     ) -> Bool {
         guard f.cursorBlink, f.cursorCount > 0, let cvb = committedCursor.vertexBuffer else { return true }
         let inset = gridInsetsPx
@@ -5400,6 +5610,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 gpuSampler.attach(to: cursorRPD, label: "cursor")
                 gpuSampler.attachStats(to: cursorRPD, label: "cursor")
             },
+            existingEncoder: existingEncoder,
             bindScrollOffsets: { cursorEnc in
                 bindSurfaceScrollOffsets(encoder: cursorEnc, offsets: f.scrollOffsets)
             }
@@ -5417,6 +5628,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         frameResetEpoch: UInt64,
         hasPresentedOnce hasPresentedOnceSnapshot: Bool
     ) {
+        FrameTracer.trace(.drawPhase, seq: 3)
+        FrameTracer.trace(
+            .drawCounts, a: UInt64(SurfaceDrawCounters.drawCalls), b: UInt64(SurfaceDrawCounters.vertices))
         FrameTracer.tracePresented(drawable)
         var t_present_start: CFAbsoluteTime = 0
         if ZonvieCore.appLogEnabled {
@@ -5467,8 +5681,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // so a value-typed copy keeps this frame's data alive until resolve.
         // Gated on appLogEnabled so when logging is off the copy is empty
         // constants instead of array copies / ref bumps.
-        let gpuFrame = gpuSampler.frameSnapshot(logging: ZonvieCore.appLogEnabled)
+        let gpuFrame = gpuSampler.frameSnapshot(logging: GpuPassSampler.active)
         cmd.addCompletedHandler { [weak self, weak view] completed in
+            if PerfExp.gpuPass { gpuFrame.traceResolvedPasses() }
             if FrameTracer.enabled {
                 // a/b = Metal's own GPU start/end in ns, so GPU execution
                 // can be separated from queue + present scheduling latency.

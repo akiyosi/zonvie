@@ -99,7 +99,7 @@ STRESS_CELLS = {
 
 def main():
     scenario = sys.argv[1] if len(sys.argv) > 1 else "buffer"
-    if scenario not in ("buffer", "tig", *STRESS_CELLS):
+    if scenario not in ("buffer", "tig", "type", *STRESS_CELLS):
         sys.exit(f"unknown scenario: {scenario} "
                  f"(expected buffer, tig, or one of {', '.join(STRESS_CELLS)})")
     secs = float(sys.argv[2]) if len(sys.argv) > 2 else 15.0
@@ -213,6 +213,14 @@ def main():
                "local c = vim.b.terminal_job_id; "
                "if c then vim.fn.chansend(c, 'j') end end, "
                "{['repeat'] = -1})")
+    elif scenario == "type":
+        # One changed row per frame: append a character, then delete it.
+        lua = ("(function() vim.g.zt = 0; vim.api.nvim_feedkeys('A', 'n', false); "
+               f"vim.fn.timer_start({period}, function() vim.g.zt = vim.g.zt + 1; "
+               "if vim.g.zt % 2 == 1 then vim.api.nvim_feedkeys('x', 'n', false) "
+               "else vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("
+               "'<BS>', true, false, true), 'n', false) end end, "
+               "{['repeat'] = -1}); return 1 end)()")
     else:
         lua = (f"vim.fn.timer_start({period}, function() "
                "vim.api.nvim_feedkeys('j', 'n', false) end, "

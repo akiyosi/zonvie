@@ -80,6 +80,29 @@ enum FrameTraceTag: UInt32 {
     /// coreFlushEnd.a is 1 when the transaction was aborted, 0 when committed.
     case coreFlushBegin = 24
     case coreFlushEnd = 25
+    /// One render pass's GPU time. seq = pass id (1 main, 2 copy, 3 cursor),
+    /// a = fragment-stage ns, b = vertex-start..fragment-end ns (0 if unsampled).
+    case gpuPass = 26
+    /// a = draw calls, b = vertices encoded on the main thread for this frame.
+    case drawCounts = 27
+    /// A main-thread phase boundary inside draw(in:). seq = phase id.
+    case drawPhase = 28
+    /// a = scissored copy height in px (0 = full copy), b = drawable height.
+    case copyExtent = 29
+}
+
+/// Perf-investigation switches, read once at startup.
+enum PerfExp {
+    private static let env = ProcessInfo.processInfo.environment
+    /// Per-pass GPU timestamps into the frame trace, without the string logger.
+    static let gpuPass = env["ZONVIE_EXP_GPUPASS"] == "1"
+    /// Smooth-scroll full redraws render straight into the drawable.
+    static let direct = env["ZONVIE_EXP_DIRECT"] == "1"
+    /// The back-buffer copy is scissored to the damage since the drawable's
+    /// last use.
+    static let copyScissor = env["ZONVIE_EXP_COPYSCISSOR"] == "1"
+    /// The cursor is drawn inside the copy pass instead of its own pass.
+    static let mergeCursor = env["ZONVIE_EXP_MERGECURSOR"] == "1"
 }
 
 struct FrameTraceEvent {

@@ -1069,6 +1069,8 @@ func encodeSurfaceRowDraws<C: Collection>(
             encoder.setVertexBytes(&translation, length: MemoryLayout<Float>.size, index: 3)
             encoder.setVertexBuffer(resolved.vb, offset: 0, index: 0)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: resolved.vc)
+            SurfaceDrawCounters.drawCalls += 1
+            SurfaceDrawCounters.vertices += resolved.vc
             if countDrawnRows {
                 drawnRows += 1
             }
@@ -4217,6 +4219,8 @@ func drawSurfaceBackgroundClearBand(
         buffer[5] = br
         encoder.setVertexBytes(buffer.baseAddress!, length: MemoryLayout<Vertex>.stride * 6, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        SurfaceDrawCounters.drawCalls += 1
+        SurfaceDrawCounters.vertices += 6
     }
 }
 
@@ -4397,14 +4401,22 @@ func encodeSurfaceCursorOverlay(
     fixedFloatBands: [GridSurfaceRenderer.FixedFloatBand],
     fixedFloatIntervals: [GridSurfaceRenderer.FixedFloatInterval],
     prepare: (MTLRenderPassDescriptor) -> Void = { _ in },
+    /// Experiment: draw into this open pass instead of making one.
+    existingEncoder: MTLRenderCommandEncoder? = nil,
     bindScrollOffsets: (MTLRenderCommandEncoder) -> Void
 ) -> Bool {
-    let rpd = MTLRenderPassDescriptor()
-    rpd.colorAttachments[0].texture = drawableTexture
-    rpd.colorAttachments[0].loadAction = .load
-    rpd.colorAttachments[0].storeAction = .store
-    prepare(rpd)
-    guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+    let enc: MTLRenderCommandEncoder
+    if let existingEncoder {
+        enc = existingEncoder
+    } else {
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = drawableTexture
+        rpd.colorAttachments[0].loadAction = .load
+        rpd.colorAttachments[0].storeAction = .store
+        prepare(rpd)
+        guard let made = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc = made
+    }
     beginSurfaceRowPass(
         encoder: enc,
         viewportMetrics: viewportMetrics,
@@ -4427,7 +4439,9 @@ func encodeSurfaceCursorOverlay(
     )
     enc.setVertexBuffer(cursorVertexBuffer, offset: 0, index: 0)
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: cursorVertexCount)
-    enc.endEncoding()
+    SurfaceDrawCounters.drawCalls += 1
+    SurfaceDrawCounters.vertices += cursorVertexCount
+    if existingEncoder == nil { enc.endEncoding() }
     return true
 }
 
@@ -4448,14 +4462,19 @@ func encodeSurfaceDrawableCopy(
     sampler: MTLSamplerState,
     /// `input`'s defined region, which `output` covers exactly.
     uvScale: SIMD2<Float>,
+    /// Experiment: copy only this rect and keep the rest of `output`.
+    scissor: MTLScissorRect? = nil,
+    /// Experiment: more draws in the same pass, after the copy.
+    afterCopy: ((MTLRenderCommandEncoder) -> Void)? = nil,
     prepare: (MTLRenderPassDescriptor) -> Void
 ) -> Bool {
     let rpd = MTLRenderPassDescriptor()
     rpd.colorAttachments[0].texture = output
-    rpd.colorAttachments[0].loadAction = .dontCare
+    rpd.colorAttachments[0].loadAction = scissor == nil ? .dontCare : .load
     rpd.colorAttachments[0].storeAction = .store
     prepare(rpd)
     guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+    if let scissor { enc.setScissorRect(scissor) }
     enc.setRenderPipelineState(pipeline)
     enc.setVertexBuffer(copyVertexBuffer, offset: 0, index: 0)
     var scale = uvScale
@@ -4463,8 +4482,17 @@ func encodeSurfaceDrawableCopy(
     enc.setFragmentTexture(input, index: 0)
     enc.setFragmentSamplerState(sampler, index: 0)
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+    SurfaceDrawCounters.drawCalls += 1
+    SurfaceDrawCounters.vertices += 6
+    afterCopy?(enc)
     enc.endEncoding()
     return true
+}
+
+/// Perf-investigation counters; main thread only, reset per frame by draw.
+enum SurfaceDrawCounters {
+    static var drawCalls = 0
+    static var vertices = 0
 }
 
 /// Repaint the background band under every dirty row, before the rows
