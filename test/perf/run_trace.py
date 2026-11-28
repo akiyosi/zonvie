@@ -215,7 +215,12 @@ def main():
                "{['repeat'] = -1})")
     elif scenario == "type":
         # One changed row per frame: append a character, then delete it.
-        lua = ("(function() vim.g.zt = 0; vim.api.nvim_feedkeys('A', 'n', false); "
+        # ZONVIE_TRACE_NORULER=1 keeps the bottom row quiet, so the frame's
+        # damage is the edited row alone.
+        noruler = ("vim.o.ruler = false; "
+                   if os.environ.get("ZONVIE_TRACE_NORULER") == "1" else "")
+        lua = ("(function() vim.g.zt = 0; " + noruler +
+               "vim.api.nvim_feedkeys('A', 'n', false); "
                f"vim.fn.timer_start({period}, function() vim.g.zt = vim.g.zt + 1; "
                "if vim.g.zt % 2 == 1 then vim.api.nvim_feedkeys('x', 'n', false) "
                "else vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("

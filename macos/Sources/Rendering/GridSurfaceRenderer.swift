@@ -3992,6 +3992,17 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // Experiment: a smooth-scroll frame clears and redraws every row,
             // so the back texture adds nothing but the copy. Draw it straight
             // into the drawable and leave the back texture stale.
+            if PerfExp.direct, f.smoothScrolling {
+                // Which condition below refused the direct path, as a bit mask.
+                var refused: UInt64 = 0
+                if !plan.encodesSurfacePass { refused |= 1 }
+                if plan.loadsPreviousContents { refused |= 2 }
+                if f.glowEnabled { refused |= 4 }
+                if f.useGpuScrollCopy { refused |= 8 }
+                if shared.customShaderPostProcess == .afterBloom { refused |= 16 }
+                if gridDrawableSize(view) != view.drawableSize { refused |= 32 }
+                FrameTracer.trace(.drawPhase, a: refused, seq: 9)
+            }
             if PerfExp.direct, f.smoothScrolling, plan.encodesSurfacePass, !plan.loadsPreviousContents,
                !f.glowEnabled, !f.useGpuScrollCopy,
                shared.customShaderPostProcess != .afterBloom,
