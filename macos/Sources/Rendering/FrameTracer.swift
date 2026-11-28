@@ -92,6 +92,13 @@ enum FrameTraceTag: UInt32 {
     /// the core thread to the block running on main: how long the main thread
     /// took to get to it.
     case mainHop = 28
+    /// EXPERIMENT (H7). A held-key draw waited for this tick's reply.
+    /// a = 1 when a commit landed, b = ns waited.
+    case sendWait = 29
+    /// EXPERIMENT (H8). A tick skipped its present to drain the drawable queue.
+    case depthDrain = 30
+    /// EXPERIMENT (H8 test aid). A draw was delayed on purpose.
+    case injectLate = 31
 }
 
 struct FrameTraceEvent {

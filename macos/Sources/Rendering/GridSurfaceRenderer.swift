@@ -2045,9 +2045,46 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
               let us = UInt64(s) else { return 0 }
         return min(us, 12_000) * 1_000
     }()
+    static let sendWaitNs: UInt64 = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_SEND_WAIT_US"],
+              let us = UInt64(s) else { return 0 }
+        return min(us, 4_000) * 1_000
+    }()
+    // EXPERIMENT (perf-inv macos-4, H8). One missed vsync leaves every later
+    // frame of the stream queued a vsync deeper (submit -> glass 41ms instead
+    // of 24ms at 60Hz), because the app keeps presenting one frame per vsync
+    // and the queue never drains. `ZONVIE_DEPTH_DRAIN=1` skips one tick's
+    // present once three consecutive frames report the deeper latency.
+    static let depthDrainEnabled: Bool =
+        ProcessInfo.processInfo.environment["ZONVIE_DEPTH_DRAIN"] == "1"
+    /// Two 60Hz periods: a frame presented at the tick normally reaches the
+    /// glass ~24ms later, a frame queued one deeper ~41ms later.
+    static let depthDrainThresholdNs: UInt64 = 33_300_000
+    /// Consecutive deep frames; negative while frames submitted before a
+    /// drain are still reporting. Protected by lock.
+    private var deepPresentStreak = 0
+    static let injectLateUs: UInt32 = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_INJECT_LATE_US"],
+              let us = UInt32(s) else { return 0 }
+        return min(us, 12_000)
+    }()
+    private var injectCounter = 0
+    static let sendWaitSettleNs: UInt64 = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_SEND_WAIT_SETTLE_US"],
+              let us = UInt64(s) else { return 0 }
+        return min(us, 1_000) * 1_000
+    }()
     /// A commit later than this after an idle tick is left to the next tick:
     /// its GPU work would not make the vsync anyway.
-    static let lateDrawCommitCutoffNs: UInt64 = 10_000_000
+    static let lateDrawCommitCutoffNs: UInt64 = {
+        guard let s = ProcessInfo.processInfo.environment["ZONVIE_LATE_CUTOFF_US"],
+              let us = UInt64(s) else { return 10_000_000 }
+        return min(us, 16_000) * 1_000
+    }()
+    /// `ZONVIE_LATE_WAKE=0` turns off the reason-2 late draw (a commit with no
+    /// tick in the last 25ms), which can present twice in one vsync.
+    static let lateDrawOnWake: Bool =
+        ProcessInfo.processInfo.environment["ZONVIE_LATE_WAKE"] != "0"
     /// The tick that skipped or deferred and is still owed a frame; 0 when
     /// none. Main thread only.
     private var lateDrawPendingTickNs: UInt64 = 0
@@ -2075,7 +2112,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             } else {
                 lateDrawPendingTickNs = 0
             }
-        } else if now - lastDrawBeginNs > 25_000_000 {
+        } else if Self.lateDrawOnWake, now - lastDrawBeginNs > 25_000_000 {
             runLateDraw(view, reason: 2)
         }
     }
@@ -3208,7 +3245,16 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // (dirty rows, dirty rect, or a layer's rows/shift). Empty flushes
         // should not prevent the draw loop from deactivating.
         if !pendingDirtyRows.isEmpty || pendingDirtyRectPx != nil || flushHadLayerWork {
-            lastCommitTime = mach_absolute_time()
+            let nowTicks = mach_absolute_time()
+            // A key's reply can be two flushes ~0.4ms apart; those are one
+            // event, so only a gap over 2ms moves the previous stamp.
+            var tb = mach_timebase_info_data_t()
+            mach_timebase_info(&tb)
+            if lastCommitTime == 0
+                || (nowTicks - lastCommitTime) * UInt64(tb.numer) / UInt64(tb.denom) > 2_000_000 {
+                prevCommitTime = lastCommitTime
+            }
+            lastCommitTime = nowTicks
         }
         lock.unlock()
         flushHadLayerWork = false
@@ -3250,6 +3296,25 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let t = lastCommitTime
         lock.unlock()
         return surfaceHadRecentCommit(lastCommitTime: t, withinNs: withinNs)
+    }
+
+    // EXPERIMENT (perf-inv macos-4, H9): `ZONVIE_GUARD_STREAM2=1` calls a
+    // producer streaming only when its last TWO commits are close together.
+    // One keystroke's commit alone otherwise makes the next tick burn the
+    // whole guard band waiting for a commit that is not coming.
+    static let guardStreamNeedsTwo: Bool =
+        ProcessInfo.processInfo.environment["ZONVIE_GUARD_STREAM2"] == "1"
+    private var prevCommitTime: UInt64 = 0   // Protected by lock
+
+    private func lastTwoCommitsClose() -> Bool {
+        lock.lock()
+        let last = lastCommitTime
+        let prev = prevCommitTime
+        lock.unlock()
+        guard prev != 0, last > prev else { return false }
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return (last - prev) * UInt64(info.numer) / UInt64(info.denom) < 40_000_000
     }
 
 
@@ -3603,7 +3668,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // A scroll's first ~0.6s streams one commit per vsync with no
             // offset yet, and its near misses drop frames the same way.
             let guardBandStreaming = guardBandSmoothScrolling
-                || hadRecentCommit(withinNs: Self.commitGuardBandStreamWindowNs)
+                || (hadRecentCommit(withinNs: Self.commitGuardBandStreamWindowNs)
+                    && (!Self.guardStreamNeedsTwo || lastTwoCommitsClose()))
             // EXPERIMENT: a streaming tick with nothing new yields its frame
             // to the commit (or to the deadline) instead of drawing stale
             // content now or blocking in the guard band.
@@ -3628,6 +3694,65 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                     host?.didDrawFrame()
                     return
                 }
+            }
+            if Self.depthDrainEnabled, !view.isPaused {
+                lock.lock()
+                let drain = deepPresentStreak >= 3
+                if drain { deepPresentStreak = -4 }
+                lock.unlock()
+                if drain {
+                    // Present nothing this tick: the compositor takes a queued
+                    // frame instead, and the commit waits for the next tick.
+                    FrameTracer.trace(.depthDrain)
+                    host?.didDrawFrame()
+                    return
+                }
+            }
+            // EXPERIMENT (H8 test aid): `ZONVIE_INJECT_LATE_US` delays every
+            // 180th running-loop draw so its present misses the compositor's
+            // latch, reproducing the missed vsync on demand.
+            if Self.injectLateUs > 0, !view.isPaused {
+                injectCounter += 1
+                if injectCounter % 180 == 0 {
+                    FrameTracer.trace(.injectLate)
+                    usleep(Self.injectLateUs)
+                }
+            }
+            // EXPERIMENT (perf-inv macos-4, H7): while a synthesized repeat is
+            // held, this tick's send leaves the display-link thread at about
+            // the moment this draw starts, and its reply commits ~0.7ms later.
+            // The tick already holds the PREVIOUS reply, so the guard band
+            // below never waits and every frame shows content one vsync old.
+            // `ZONVIE_SEND_WAIT_US` > 0 waits up to that long for a commit
+            // newer than the one this draw found.
+            if Self.sendWaitNs > 0, let host, host.core?.keyInput.synthesisHeld(by: host) == true,
+               hadRecentCommit(withinNs: Self.commitGuardBandStreamWindowNs),
+               !hadRecentCommit(withinNs: 3_000_000) {
+                lock.lock()
+                let rev0 = commitRevision
+                lock.unlock()
+                let start = FrameTracer.nowNs()
+                var landed = false
+                var lastRev = rev0
+                var lastChangeNs = start
+                // One key's reply can arrive as two flushes ~0.4ms apart, so
+                // after the first lands keep going until the revision has
+                // been still for `sendWaitSettleNs`.
+                while FrameTracer.nowNs() < start + Self.sendWaitNs {
+                    usleep(100)
+                    lock.lock()
+                    let rev = commitRevision
+                    lock.unlock()
+                    let now = FrameTracer.nowNs()
+                    if rev != lastRev {
+                        lastRev = rev
+                        lastChangeNs = now
+                        landed = true
+                    } else if landed, now - lastChangeNs >= Self.sendWaitSettleNs {
+                        break
+                    }
+                }
+                FrameTracer.trace(.sendWait, a: landed ? 1 : 0, b: FrameTracer.nowNs() - start)
             }
             Self.waitCommitGuardBand(
                 shared: shared,
@@ -5523,6 +5648,25 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 } else {
                     ZonvieCore.appLogPerf("[perf] presented first t_ms=\(String(format: "%.3f", t * 1000.0))")
                 }
+            }
+        }
+        if Self.depthDrainEnabled {
+            // EXPERIMENT (H8): how long this frame takes to reach the glass.
+            let submitNs = FrameTracer.nowNs()
+            let depthLock = lock
+            drawable.addPresentedHandler { [weak self] d in
+                guard let self else { return }
+                let t = d.presentedTime
+                guard t > 0 else { return }
+                let glassNs = UInt64(t * 1_000_000_000.0)
+                let deep = glassNs > submitNs && glassNs - submitNs > GridSurfaceRenderer.depthDrainThresholdNs
+                depthLock.lock()
+                if self.deepPresentStreak < 0 {
+                    self.deepPresentStreak += 1
+                } else {
+                    self.deepPresentStreak = deep ? self.deepPresentStreak + 1 : 0
+                }
+                depthLock.unlock()
             }
         }
         FrameTracer.trace(.presentCall)
