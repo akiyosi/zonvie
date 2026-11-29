@@ -67,7 +67,6 @@ const Listener = extern struct {
     ext_frame: ?*const fn (?*anyopaque, i64) callconv(.c) void,
     pointer_window: ?*const fn (?*anyopaque, i64) callconv(.c) void,
     scale: ?*const fn (?*anyopaque, i32) callconv(.c) void,
-    pointer_relative: ?*const fn (?*anyopaque, f64, f64) callconv(.c) void,
 };
 extern "c" fn zwl_open(l: *const Listener, data: ?*anyopaque) c_int;
 extern "c" fn zwl_fd() c_int;
@@ -84,7 +83,6 @@ extern "c" fn zwl_show(app_id: [*:0]const u8, title: [*:0]const u8) void;
 extern "c" fn zwl_repeat_info(rate: *i32, delay: *i32) void;
 extern "c" fn zwl_mods() u32;
 extern "c" fn zwl_cursor(shape: c_int) void;
-extern "c" fn zwl_relative_pointer() c_int;
 extern "c" fn zwl_move() void;
 extern "c" fn zwl_resize(edge: u32) void;
 extern "c" fn zwl_toggle_maximize() void;
@@ -825,11 +823,10 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
         if (hit != null) return setCursor(1);
         if (!p.url_hand) setCursor(9);
     }
-    // A panel drag goes by the pointer's deltas (onPointerRelative): its
-    // popup moves under the pointer, and compositors disagree on whether
-    // the surface coordinates follow it. Without deltas the popup stays
-    // put until the release, where these coordinates are its own.
-    if (p.panel_press != null) return;
+    if (p.panel_press) |*pp| {
+        if (!pp.badge) pointer_rules.dragPanel(p, pp, x, y);
+        return;
+    }
     if (scrollbar.motion(app, p.surface_id, x, y)) return showUrlHand(p, false);
     const cp = app.corep orelse return;
     const name = claimName(p.claim.owner) orelse return updateUrlHand(p, cp, x, y);
@@ -975,10 +972,8 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
         if (pointer_rules.panelAt(p, p.x, p.y)) |h| return pointer_rules.pressPanel(p, h, left, p.x, p.y);
     } else if (left) {
         if (ext == null and chrome.release(app)) return;
-        if (p.panel_press) |pp_held| {
-            var pp = pp_held;
+        if (p.panel_press) |pp| {
             p.panel_press = null;
-            if (!pp.badge and zwl_relative_pointer() == 0) pointer_rules.dragPanel(p, &pp, p.x, p.y);
             return pointer_rules.releasePanel(p, pp, p.x, p.y);
         }
     }
@@ -1183,7 +1178,6 @@ const listener: Listener = .{
     .ext_close = &onExtClose,
     .ext_frame = &onExtFrame,
     .pointer_window = &onPointerWindow,
-    .pointer_relative = &onPointerRelative,
     .scale = &onScale,
 };
 
@@ -1209,19 +1203,6 @@ fn onExtFrame(_: ?*anyopaque, id: i64) callconv(.c) void {
 /// The popup the pointer is in: its events are its host's, at the place
 /// the panel was laid out there (panel_popup.toHost).
 var pointer_popup: ?overlay_layout.Kind = null;
-
-/// The pointer moved by (dx, dy) logical px: a held panel follows the sum
-/// since the press.
-fn onPointerRelative(_: ?*anyopaque, dx: f64, dy: f64) callconv(.c) void {
-    const app = window.app;
-    const p = if (ext_window.pointer_target) |e| &e.pointer else &app.pointer;
-    if (p.panel_press) |*pp| {
-        if (pp.badge) return;
-        pp.rel[0] += dx;
-        pp.rel[1] += dy;
-        pointer_rules.dragPanel(p, pp, pp.x + pp.rel[0], pp.y + pp.rel[1]);
-    }
-}
 
 fn onPointerWindow(_: ?*anyopaque, id: i64) callconv(.c) void {
     pointer_popup = panel_popup.kindOfId(id);

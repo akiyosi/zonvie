@@ -52,10 +52,6 @@ typedef struct {
     // zwl_scale(), which stands until then. Never before the window is
     // mapped, and not while it is on no output.
     void (*scale)(void* data, int32_t scale);
-    // The pointer moved by (dx, dy) logical px, accelerated as the cursor
-    // was: relative to no surface, so unaffected by a surface moving under
-    // it. Only where zwl_relative_pointer() is 1.
-    void (*pointer_relative)(void* data, double dx, double dy);
 } zwl_listener;
 
 // Connects and binds the globals. 0, or -1 when no compositor answers.
@@ -141,8 +137,6 @@ int zwl_popup_open(int64_t id, int64_t parent_id, int32_t x, int32_t y, int32_t 
                    int32_t anchor_x, int32_t anchor_y, int32_t scale);
 // Moves and resizes open popup `id` in place, the arguments as zwl_popup_open's;
 // ext_configure follows. -1 when the compositor cannot (xdg_wm_base < 3).
-// 1 when pointer_relative events come (zwp_relative_pointer_v1).
-int zwl_relative_pointer(void);
 int zwl_popup_move(int64_t id, int32_t x, int32_t y, int32_t w_logical, int32_t h_logical, int32_t anchor_x,
                    int32_t anchor_y, int32_t scale);
 void zwl_ext_resize(int64_t id, int32_t w_px, int32_t h_px);

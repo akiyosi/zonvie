@@ -96,7 +96,6 @@ fn onGlobalRemove(_: ?*anyopaque, _: *Proxy, _: u32) callconv(.c) void {}
 const listener: RegistryListener = .{ .global = onGlobal, .global_remove = onGlobalRemove };
 
 // Opcodes of zwlr_virtual_pointer_v1.
-const op_motion = 0;
 const op_motion_absolute = 1;
 const op_button = 2;
 const op_axis = 3;
@@ -146,16 +145,6 @@ pub const Pointer = struct {
         self.sync();
     }
 
-    /// Moves the pointer by (dx, dy) logical px, as a mouse does: the
-    /// compositor sends relative_motion for it (zwp_relative_pointer_v1),
-    /// which it does not for motion_absolute.
-    pub fn moveBy(self: *Pointer, dx: f64, dy: f64) void {
-        const fx: i32 = @intFromFloat(@round(dx * 256));
-        const fy: i32 = @intFromFloat(@round(dy * 256));
-        _ = wl_proxy_marshal_flags(self.ptr, op_motion, null, 1, 0, self.now(), fx, fy);
-        self.sync();
-    }
-
     pub fn button(self: *Pointer, code: u32, pressed: bool) void {
         _ = wl_proxy_marshal_flags(self.ptr, op_button, null, 1, 0, self.now(), code, @as(u32, @intFromBool(pressed)));
         self.sync();
@@ -176,15 +165,10 @@ pub const Pointer = struct {
         // the press, or the press goes nowhere.
         gui_io.sleepNs(150 * std.time.ns_per_ms);
         self.button(btn_left, true);
-        // Relative steps, as a mouse moves: an app that drags by the
-        // pointer's deltas sees them.
-        var at = from;
         var i: u32 = 1;
         while (i <= steps) : (i += 1) {
             const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
-            const next: [2]f64 = .{ from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t };
-            self.moveBy(next[0] - at[0], next[1] - at[1]);
-            at = next;
+            self.moveTo(from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t);
             gui_io.sleepNs(16 * std.time.ns_per_ms);
         }
         self.button(btn_left, false);

@@ -60,8 +60,6 @@ pub const PanelPress = struct {
     rect: overlay_layout.Rect,
     /// Past the threshold: the panel follows the pointer.
     moved: bool = false,
-    /// The pointer's travel since the press, logical px (relative motion).
-    rel: [2]f64 = .{ 0, 0 },
 };
 
 pub const Cell = struct { grid_id: i64, row: i32, col: i32 };
