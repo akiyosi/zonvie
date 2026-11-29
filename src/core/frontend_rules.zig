@@ -900,16 +900,16 @@ test "the sidebar strip is darker on a dark theme and lighter on a light one" {
 /// How one argument goes into a spawn command so the core's tokenizer
 /// (rpc_session.zig tokenizeCommand) hands it back unchanged: 0 bare, or the
 /// quote to wrap it in. The tokenizer splits on spaces, takes a leading quote
-/// as grouping, never unescapes, and ends a quoted token at its quote (or at
-/// a backslash-quote pair). Null when neither quote can carry the argument
-/// (an empty one, or one with a space and both quote kinds).
+/// as grouping, never unescapes, and ends a quoted token at its quote (a
+/// backslash before it stays in the token). Null when neither quote can
+/// carry the argument (an empty one, or one with a space and both quote
+/// kinds).
 pub fn spawnArgQuote(arg: []const u8) ?u8 {
     if (arg.len == 0) return null;
     const needs_quote = std.mem.indexOfScalar(u8, arg, ' ') != null or arg[0] == '"' or arg[0] == '\'';
     if (!needs_quote) return 0;
-    const ends_in_backslash = arg[arg.len - 1] == '\\';
     for ([_]u8{ '"', '\'' }) |q| {
-        if (std.mem.indexOfScalar(u8, arg, q) == null and !ends_in_backslash) return q;
+        if (std.mem.indexOfScalar(u8, arg, q) == null) return q;
     }
     return null;
 }
@@ -923,20 +923,66 @@ test "spawnArgQuote picks a quote the core's tokenizer gives back unchanged" {
     try std.testing.expectEqual(@as(?u8, '\''), spawnArgQuote("echo \"hi there\""));
     try std.testing.expectEqual(@as(?u8, '"'), spawnArgQuote("'quoted'"));
     try std.testing.expectEqual(@as(?u8, null), spawnArgQuote("it's \"x\""));
-    try std.testing.expectEqual(@as(?u8, null), spawnArgQuote("C:\\My Dir\\"));
+    try std.testing.expectEqual(@as(?u8, '"'), spawnArgQuote("C:\\My Dir\\"));
     try std.testing.expectEqual(@as(?u8, null), spawnArgQuote(""));
 }
 
 /// Whether `arg` is a file argument to nvim: not a flag (`-`), not a command
 /// (`+`), not the value of the option `prev` names (`-u NONE`). After `--`
-/// every token but `-` (stdin) is a file.
+/// every token but `-` (stdin) is a file. A URL (`scp://host/f`, `oil://`)
+/// is no file path either: nvim hands it to a BufReadCmd handler as is.
 pub fn nvimArgIsFile(prev: ?[]const u8, arg: []const u8, after_dash_dash: bool) bool {
     if (arg.len == 0) return false;
+    if (pathIsUrl(arg)) return false;
     if (after_dash_dash) return !std.mem.eql(u8, arg, "-");
     if (arg[0] == '-' or arg[0] == '+') return false;
     const takes_value = [_][]const u8{ "-u", "-i", "-c", "-S", "-s", "-t", "-w", "-W", "-l", "--cmd", "--listen", "--server", "--startuptime" };
     if (prev) |p| for (takes_value) |o| if (std.mem.eql(u8, p, o)) return false;
     return true;
+}
+
+/// Whether `arg`, the value of the option `prev` names, is a path nvim reads
+/// against its own cwd, which is not the shell's (the frontends start nvim in
+/// HOME): `-u init.lua`, `-S Session.vim`. nvim's special values
+/// (`-u NONE`, `-u NORC`, `-i NONE`) and URLs are no paths. After nvim's own
+/// `--` nothing is an option value.
+pub fn nvimOptionValueIsPath(prev: ?[]const u8, arg: []const u8, after_dash_dash: bool) bool {
+    const p = prev orelse return false;
+    if (after_dash_dash or arg.len == 0 or pathIsUrl(arg)) return false;
+    for ([_][]const u8{ "NONE", "NORC", "NOPLUGIN" }) |s| if (std.mem.eql(u8, arg, s)) return false;
+    for ([_][]const u8{ "-u", "-i", "-S", "-s", "-w", "-W", "--startuptime" }) |o| if (std.mem.eql(u8, p, o)) return true;
+    return false;
+}
+
+test "path values of nvim's options are told from the special ones" {
+    try std.testing.expect(nvimOptionValueIsPath("-u", "init.lua", false));
+    try std.testing.expect(nvimOptionValueIsPath("-S", "Session.vim", false));
+    try std.testing.expect(nvimOptionValueIsPath("--startuptime", "t.log", false));
+    try std.testing.expect(!nvimOptionValueIsPath("-u", "NONE", false));
+    try std.testing.expect(!nvimOptionValueIsPath("-i", "NONE", false));
+    try std.testing.expect(!nvimOptionValueIsPath("-c", "set nu", false));
+    try std.testing.expect(!nvimOptionValueIsPath("--listen", "nvim.sock", false));
+    try std.testing.expect(!nvimOptionValueIsPath("-u", "init.lua", true));
+    try std.testing.expect(!nvimOptionValueIsPath(null, "init.lua", false));
+}
+
+/// nvim's path_with_url(): a letter, letters, digits or `-`, then `://` or
+/// `:\\`. A drive letter (`C:\\x`) is one letter before the colon.
+fn pathIsUrl(arg: []const u8) bool {
+    if (arg.len == 0 or !std.ascii.isAlphabetic(arg[0])) return false;
+    var p: usize = 1;
+    while (p < arg.len and (std.ascii.isAlphanumeric(arg[p]) or arg[p] == '-')) p += 1;
+    if (p == 1 or p + 3 > arg.len or arg[p] != ':') return false;
+    return (arg[p + 1] == '/' and arg[p + 2] == '/') or (arg[p + 1] == '\\' and arg[p + 2] == '\\');
+}
+
+test "a URL argument is not a file path" {
+    try std.testing.expect(!nvimArgIsFile(null, "scp://host/notes.txt", false));
+    try std.testing.expect(!nvimArgIsFile(null, "oil:///tmp", false));
+    try std.testing.expect(!nvimArgIsFile(null, "term://bash", true));
+    try std.testing.expect(nvimArgIsFile(null, "C:\\\\share\\x", false));
+    try std.testing.expect(nvimArgIsFile(null, "a:b", false));
+    try std.testing.expect(nvimArgIsFile(null, "my-dir/x://y", false));
 }
 
 test "nvimArgIsFile keeps flags, commands and option values out of the file list" {

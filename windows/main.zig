@@ -193,7 +193,9 @@ fn appendNvimArg(
     after_dash_dash: bool,
 ) void {
     if (!frontend_rules.nvimArgIsFile(prev, arg, after_dash_dash)) {
-        args.append(alloc, arg) catch {};
+        // `-u init.lua`: nvim reads it against HOME, so it goes in absolute too.
+        const value = if (frontend_rules.nvimOptionValueIsPath(prev, arg, after_dash_dash)) absoluteFileArg(alloc, cwd, arg) else arg;
+        args.append(alloc, value) catch {};
         return;
     }
     const abs = absoluteFileArg(alloc, cwd, arg);
@@ -397,6 +399,7 @@ pub fn main() u8 {
                     \\    --nvim <path>                 Path to Neovim executable (overrides config)
                     \\    --nvim=<path>                 Same as above (equals-separated)
                     \\    --log <path>                  Write application logs to specified file path
+                    \\    --log=<path>                  Same as above (equals-separated)
                     \\    --extcmdline                  Enable external command line UI
                     \\    --extpopup                    Enable external popup menu UI
                     \\    --extmessages                 Enable external messages UI
@@ -538,7 +541,7 @@ pub fn main() u8 {
         if (std.mem.eql(u8, arg, "--extcmdline")) {
             ext_cmdline_enabled = true;
             if (applog.isEnabled()) applog.appLog("[win] --extcmdline flag detected (override config)\n", .{});
-        } else if (std.mem.eql(u8, arg, "--extpopup")) {
+        } else if (std.mem.eql(u8, arg, "--extpopup") or std.mem.eql(u8, arg, "--extpopupmenu")) {
             ext_popup_enabled = true;
             if (applog.isEnabled()) applog.appLog("[win] --extpopup flag detected (override config)\n", .{});
         } else if (std.mem.eql(u8, arg, "--extmessages")) {
@@ -551,7 +554,7 @@ pub fn main() u8 {
             ext_windows_enabled = true;
             if (applog.isEnabled()) applog.appLog("[win] --extwindows flag detected (override config)\n", .{});
         } else if (std.mem.eql(u8, arg, "--nvim")) {
-            if (i + 1 < args.len) {
+            if (nextIsValue(args, i)) {
                 cli_nvim_path = args[i + 1];
                 i += 1; // skip the path argument
             }
@@ -560,11 +563,13 @@ pub fn main() u8 {
             cli_nvim_path = arg[7..]; // after "--nvim="
             if (applog.isEnabled()) applog.appLog("[win] --nvim flag detected\n", .{});
         } else if (std.mem.eql(u8, arg, "--log")) {
-            if (i + 1 < args.len) {
+            if (nextIsValue(args, i)) {
                 cli_log_path = args[i + 1];
                 i += 1; // skip the path argument
             }
             if (applog.isEnabled()) applog.appLog("[win] --log flag detected\n", .{});
+        } else if (std.mem.startsWith(u8, arg, "--log=")) {
+            cli_log_path = arg["--log=".len..];
         } else if (std.mem.eql(u8, arg, "--wsl")) {
             wsl_mode = true;
             if (applog.isEnabled()) applog.appLog("[win] --wsl flag detected\n", .{});
@@ -623,7 +628,7 @@ pub fn main() u8 {
             connect_addr = arg["--connect-nvim=".len..];
             if (applog.isEnabled()) applog.appLog("[win] --connect-nvim={s} flag detected\n", .{connect_addr.?});
         } else if (std.mem.eql(u8, arg, "--connect-nvim")) {
-            if (i + 1 < args.len) {
+            if (nextIsValue(args, i)) {
                 connect_addr = args[i + 1];
                 i += 1;
                 if (applog.isEnabled()) applog.appLog("[win] --connect-nvim {s} flag detected\n", .{connect_addr.?});
@@ -639,7 +644,7 @@ pub fn main() u8 {
             connect_addr = arg["--remote-ui=".len..];
             if (applog.isEnabled()) applog.appLog("[win] --remote-ui={s} flag detected (alias of --connect-nvim)\n", .{connect_addr.?});
         } else if (std.mem.eql(u8, arg, "--remote-ui")) {
-            if (i + 1 < args.len) {
+            if (nextIsValue(args, i)) {
                 connect_addr = args[i + 1];
                 i += 1;
                 if (applog.isEnabled()) applog.appLog("[win] --remote-ui {s} flag detected (alias of --connect-nvim)\n", .{connect_addr.?});

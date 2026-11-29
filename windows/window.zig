@@ -1639,14 +1639,17 @@ fn quotedNvimPath(app: *App, buf: []u8) []const u8 {
     return buf[0..w.end];
 }
 
-fn buildNativeNvimCmd(app: *App, buf: []u8) []const u8 {
-    var w = std.Io.Writer.fixed(buf);
-    writeSpawnArg(&w, nvimPathArg(app));
+/// The native spawn command, allocated (caller frees): a fixed buffer cut a
+/// long file list off without a word.
+fn buildNativeNvimCmd(app: *App) []u8 {
+    var aw: std.Io.Writer.Allocating = .init(app.alloc);
+    errdefer aw.deinit();
+    writeSpawnArg(&aw.writer, nvimPathArg(app));
     for (app.nvim_extra_args.items) |arg| {
-        w.writeByte(' ') catch {};
-        writeSpawnArg(&w, arg);
+        aw.writer.writeByte(' ') catch {};
+        writeSpawnArg(&aw.writer, arg);
     }
-    return buf[0..w.end];
+    return aw.toOwnedSlice() catch &.{};
 }
 
 // =========================================================================
@@ -1738,8 +1741,8 @@ fn doEarlyCoreInit(hwnd: c.HWND, app: *App) !void {
         if (log_enabled) applog.appLog("[win] doEarlyCoreInit: connect mode addr={s} rows={d} cols={d}\n", .{ addr, app.surf.surface.rows, app.surf.surface.cols });
         break :blk core.zonvie_core_start_connect(app.corep, addr.ptr, addr.len, app.surf.surface.rows, app.surf.surface.cols);
     } else blk: {
-        var nvim_cmd_buf: [1024]u8 = undefined;
-        const nvim_cmd_slice = buildNativeNvimCmd(app, &nvim_cmd_buf);
+        const nvim_cmd_slice = buildNativeNvimCmd(app);
+        defer app.alloc.free(nvim_cmd_slice);
         const nvim_path_z = app.alloc.dupeZ(u8, nvim_cmd_slice) catch null;
         defer if (nvim_path_z) |p| app.alloc.free(p);
         const nvim_path_ptr: ?[*:0]const u8 = if (nvim_path_z) |p| p.ptr else null;
@@ -5590,6 +5593,8 @@ pub export fn WndProc(
                     // Build nvim command and start nvim
                     var nvim_cmd_buf: [1024]u8 = undefined;
                     var nvim_cmd_slice: []const u8 = undefined;
+                    var native_cmd: []u8 = &.{};
+                    defer app.alloc.free(native_cmd);
 
                     if (app.wsl_mode) {
                         var w = std.Io.Writer.fixed(&nvim_cmd_buf);
@@ -5667,7 +5672,8 @@ pub export fn WndProc(
                     } else {
                         // Local (also a --dialog Local choice): the file and
                         // `--` arguments go with it, as on the early path.
-                        nvim_cmd_slice = buildNativeNvimCmd(app, &nvim_cmd_buf);
+                        native_cmd = buildNativeNvimCmd(app);
+                        nvim_cmd_slice = native_cmd;
                     }
 
                     // Start nvim

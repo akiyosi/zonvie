@@ -759,6 +759,15 @@ ZONVIE_API bool zonvie_core_nvim_arg_is_file(const char *prev, size_t prev_len,
                                              const char *arg, size_t arg_len,
                                              bool after_dash_dash);
 
+/* Whether `arg`, the value of the option `prev` names, is a path nvim reads
+   against its own cwd (`-u init.lua`, `-S Session.vim`); not nvim's special
+   values (`-u NONE`) or a URL. `prev` may be NULL. False after nvim's `--`.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API bool zonvie_core_nvim_option_value_is_path(const char *prev, size_t prev_len,
+                                                      const char *arg, size_t arg_len,
+                                                      bool after_dash_dash);
+
 /* The cells UTF-8 `text` takes on the grid: 2 per wide (CJK, Hangul,
    fullwidth) character and per emoji cluster, 2 per control character (^X,
    a TAB included), 1 otherwise. The rule the core lays out the cmdline with;

@@ -1483,8 +1483,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             // Everything after is nvim's own command line.
             var scan: core.frontend_rules.NvimArgScan = .{};
             for (args[i + 1 ..]) |a| {
+                const prev = scan.prev;
+                const dash_dash = scan.after_dash_dash;
                 if (!scan.isFile(a)) {
-                    extra.append(aa, a) catch return 1;
+                    const value = if (core.frontend_rules.nvimOptionValueIsPath(prev, a, dash_dash)) cli.absolutePath(aa, a) catch return 1 else a;
+                    extra.append(aa, value) catch return 1;
                     continue;
                 }
                 const abs = cli.absolutePath(aa, a) catch return 1;
@@ -1492,9 +1495,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 files.append(aa, aa.dupeZ(u8, abs) catch return 1) catch return 1;
             }
             break;
-        } else if (std.mem.eql(u8, arg, "--nvim") and next != null) {
-            i += 1;
-            cli_nvim_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--nvim")) {
+            if (core.frontend_rules.cliNextIsValue(next)) {
+                i += 1;
+                cli_nvim_path = args[i];
+            }
         } else if (std.mem.startsWith(u8, arg, "--nvim=")) {
             cli_nvim_path = arg["--nvim=".len..];
         } else if (std.mem.startsWith(u8, arg, "--ssh=")) {
@@ -1545,13 +1550,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             connect_addr = arg["--remote-ui=".len..];
         } else if (std.mem.eql(u8, arg, "--connect-nvim") or std.mem.eql(u8, arg, "--remote-ui")) {
             // Bare, it is still this option: never nvim's argument.
-            connect_addr = if (next != null) blk: {
+            connect_addr = if (core.frontend_rules.cliNextIsValue(next)) blk: {
                 i += 1;
                 break :blk args[i];
             } else "";
-        } else if (std.mem.eql(u8, arg, "--log") and next != null) {
-            i += 1;
-            log_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--log")) {
+            if (core.frontend_rules.cliNextIsValue(next)) {
+                i += 1;
+                log_path = args[i];
+            }
+        } else if (std.mem.startsWith(u8, arg, "--log=")) {
+            log_path = arg["--log=".len..];
         } else if (std.mem.eql(u8, arg, "--dialog")) {
             dialog = true;
         } else if (std.mem.startsWith(u8, arg, "--renderer=")) {

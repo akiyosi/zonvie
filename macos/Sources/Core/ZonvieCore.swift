@@ -1894,8 +1894,8 @@ final class ZonvieCore {
         }
 
         // ext_popupmenu: connection dialog (if any) > CLI flag > config file
-        let hasExtPopup = connectionConfig?.extPopupmenu ?? (zonvieArgs.contains("--extpopup") || ZonvieConfig.shared.popup.external)
-        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\(zonvieArgs.contains("--extpopup")), config=\(ZonvieConfig.shared.popup.external))")
+        let hasExtPopup = connectionConfig?.extPopupmenu ?? ((zonvieArgs.contains("--extpopup") || zonvieArgs.contains("--extpopupmenu")) || ZonvieConfig.shared.popup.external)
+        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\((zonvieArgs.contains("--extpopup") || zonvieArgs.contains("--extpopupmenu"))), config=\(ZonvieConfig.shared.popup.external))")
 
         if hasExtPopup {
             ZonvieCore.appLog("[start] enabling ext_popupmenu")
@@ -1966,7 +1966,7 @@ final class ZonvieCore {
                 // with arbitrary CommandLine.arguments. Set an empty
                 // address so the addr.isEmpty branch below returns -3
                 // instead of falling through to a regular nvim spawn.
-                if argIdx + 1 < args.count {
+                if valueFollows {
                     connectAddr = args[argIdx + 1]
                     argIdx += 1
                 } else {
@@ -1977,7 +1977,7 @@ final class ZonvieCore {
             } else if arg == "--remote-ui" {
                 // Mirror --connect-nvim: bare flag with no value yields
                 // an empty address that gets rejected synchronously.
-                if argIdx + 1 < args.count {
+                if valueFollows {
                     connectAddr = args[argIdx + 1]
                     argIdx += 1
                 } else {

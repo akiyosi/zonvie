@@ -45,4 +45,29 @@ pub fn run(alloc: std.mem.Allocator) !void {
             }
         }
     }
+
+    // A URL is handed on as is (not joined to the cwd), a path an option
+    // takes goes in absolute as a file does (nvim runs in HOME), and an
+    // argument with a space and a trailing backslash keeps its neighbours.
+    {
+        var g = try Gui.init(alloc, .{
+            .embedded = true,
+            .nvim_args = &.{ "--startuptime", "tmp/cli_startuptime.log", "zonvie-test://x", "a b\\", "c.txt" },
+        });
+        defer g.deinit();
+        const checks = [_]struct { expr: []const u8, err: anyerror }{
+            .{ .expr = "index(v:argv, 'zonvie-test://x') >= 0", .err = error.UrlArgRewritten },
+            .{ .expr = "isabsolutepath(v:argv[index(v:argv, '--startuptime') + 1])", .err = error.OptionPathNotAbsolute },
+            .{ .expr = "v:argv[-2] =~# 'a b\\\\$' && v:argv[-1] =~# 'c\\.txt$'", .err = error.TrailingBackslashArgMerged },
+            .{ .expr = "argc() == 3", .err = error.FileArgsLost },
+        };
+        for (checks) |ck| {
+            if (try g.evalInt(ck.expr) != 1) {
+                const got = try g.remoteExpr("string(v:argv)");
+                defer alloc.free(got);
+                std.debug.print("[gui] cli_nvim_dash_dash: {s} failed; nvim's argv is {s}\n", .{ ck.expr, got });
+                return ck.err;
+            }
+        }
+    }
 }

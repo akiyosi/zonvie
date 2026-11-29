@@ -437,6 +437,13 @@ fn tokenizeCommandSkipping(cmd: []const u8, out: [][]const u8, skip_leading: ?[]
             arg_start = i;
             while (i < cmd.len) {
                 if (cmd[i] == '\\' and i + 1 < cmd.len and cmd[i + 1] == quote_char) {
+                    // A backslash-quote that ends the token (`"C:\My Dir\"`
+                    // then a space or the end) closes it: the backslash is
+                    // the argument's last character.
+                    if (i + 2 == cmd.len or cmd[i + 2] == ' ') {
+                        i += 1;
+                        break;
+                    }
                     // Skip escaped quote (e.g., \" inside "..." or \' inside '...')
                     i += 2;
                 } else if (cmd[i] == quote_char) {
@@ -463,6 +470,29 @@ fn tokenizeCommandSkipping(cmd: []const u8, out: [][]const u8, skip_leading: ?[]
         }
     }
     return argc;
+}
+
+/// Whether the command's program is ssh given by a path (`C:\...\ssh.exe`),
+/// or, under `cmd /c`, the program cmd runs is ssh. Only the program decides:
+/// file arguments are free to name anything, `ssh.exe` included.
+fn runsSshExe(cmd: []const u8, is_cmd: bool) bool {
+    var toks: [3][]const u8 = undefined;
+    const n = tokenizeCommand(cmd, &toks);
+    if (n == 0) return false;
+    if (std.ascii.endsWithIgnoreCase(toks[0], "ssh.exe")) return true;
+    if (!is_cmd or n < 3 or !std.ascii.eqlIgnoreCase(toks[1], "/c")) return false;
+    // cmd's command may come quoted whole (`cmd /c "devcontainer up ..."`).
+    const prog = toks[2][0 .. std.mem.indexOfScalar(u8, toks[2], ' ') orelse toks[2].len];
+    const base = if (std.mem.lastIndexOfAny(u8, prog, "\\/")) |k| prog[k + 1 ..] else prog;
+    return std.ascii.startsWithIgnoreCase(base, "ssh");
+}
+
+test "only the program makes a command an ssh one" {
+    try std.testing.expect(runsSshExe("C:\\Windows\\System32\\OpenSSH\\ssh.exe -T me@host nvim --embed", false));
+    try std.testing.expect(runsSshExe("cmd /c ssh me@host nvim --embed", true));
+    try std.testing.expect(!runsSshExe("nvim C:\\tools\\ssh.exe", false));
+    try std.testing.expect(!runsSshExe("nvim ssh.exe notes.txt", false));
+    try std.testing.expect(!runsSshExe("cmd /c \"devcontainer up --workspace-folder C:\\ssh-proj\"", true));
 }
 
 pub fn containsPasswordPrompt(data: []const u8) bool {
@@ -2465,10 +2495,8 @@ pub fn runLoop(self: *Core) void {
     // Check for devcontainer: "devcontainer exec ..." or "devcontainer.cmd exec ..."
     const is_devcontainer = std.mem.startsWith(u8, nvim_path, "devcontainer");
     // Check for SSH: starts with "ssh", contains "ssh.exe", or cmd.exe with ssh
-    const contains_ssh_exe = std.mem.indexOf(u8, nvim_path, "ssh.exe") != null;
     const is_ssh = (std.mem.startsWith(u8, nvim_path, "ssh") and !is_ssh_askpass) or
-        contains_ssh_exe or
-        (is_cmd and std.mem.indexOf(u8, nvim_path, "ssh") != null);
+        runsSshExe(nvim_path, is_cmd);
 
     // Remote modes wrap nvim in an indirection (ssh / devcontainer / wsl /
     // shell / cmd). The listen_addr returned by a `:restart` event lives
@@ -4225,6 +4253,11 @@ test "the spawn command tokenizer keeps the quirks both copies had" {
     // An escaped quote is skipped but NOT unescaped: the backslash survives
     // into the argument handed to the child.
     try expectTokens(&buf, "nvim \"a\\\"b\" c", &.{ "nvim", "a\\\"b", "c" });
+
+    // A backslash before the quote that ends the token is the argument's own
+    // last character: `"C:\My Dir\"` does not swallow what follows.
+    try expectTokens(&buf, "nvim \"C:\\My Dir\\\" b.txt", &.{ "nvim", "C:\\My Dir\\", "b.txt" });
+    try expectTokens(&buf, "nvim 'a b\\'", &.{ "nvim", "a b\\" });
 
     // An empty quoted token is dropped, so "" cannot pass an empty argument.
     try expectTokens(&buf, "nvim \"\" x", &.{ "nvim", "x" });

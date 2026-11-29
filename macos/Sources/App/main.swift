@@ -51,12 +51,15 @@ var nvimForwardedArgs: [Int: String] = [:]
 /// same way).
 func absoluteFileArg(_ arg: String, prev: String?, afterDashDash: Bool = false) -> String {
     if arg.hasPrefix("/") { return arg }
-    let isFile = arg.withCString { a in
+    // A file, or a path an option takes (`-u init.lua`): nvim reads both
+    // against its own cwd.
+    let isPath = arg.withCString { a in
         (prev ?? "").withCString { p in
-            zonvie_core_nvim_arg_is_file(prev == nil ? nil : p, strlen(p), a, strlen(a), afterDashDash)
+            zonvie_core_nvim_arg_is_file(prev == nil ? nil : p, strlen(p), a, strlen(a), afterDashDash) ||
+                zonvie_core_nvim_option_value_is_path(prev == nil ? nil : p, strlen(p), a, strlen(a), afterDashDash)
         }
     }
-    if !isFile { return arg }
+    if !isPath { return arg }
     return (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(arg)
 }
 do {
@@ -99,24 +102,29 @@ do {
             // Skip this argument (it's zonvie-specific)
             i += 1
         } else if arg == "--nvim" {
-            // Skip --nvim and its value (nvim path override, space-separated)
-            if i + 1 < args.count {
+            // Skip --nvim and its value (nvim path override, space-separated);
+            // a following flag is no value.
+            if ZonvieCore.cliNextIsValue(args, after: i) {
                 cliNvimPath = args[i + 1]
+                i += 2
+            } else {
+                i += 1
             }
-            i += 2
         } else if arg.hasPrefix("--nvim=") {
             // --nvim=<path> (equals-separated)
             cliNvimPath = String(arg.dropFirst("--nvim=".count))
             i += 1
         } else if arg == "--log" {
-            // Skip --log and its value
-            i += 2
+            // Skip --log and its value, when one follows
+            i += ZonvieCore.cliNextIsValue(args, after: i) ? 2 : 1
+        } else if arg.hasPrefix("--log=") {
+            i += 1
         } else if arg == "--ssh" || arg == "--ssh-identity" ||
                   arg == "--devcontainer" || arg == "--devcontainer-config" {
             // Optional value: take the next token only when it is one, as ZonvieCore.start does.
             i += ZonvieCore.cliNextIsValue(args, after: i) ? 2 : 1
         } else if arg == "--connect-nvim" || arg == "--remote-ui" {
-            i += 2
+            i += ZonvieCore.cliNextIsValue(args, after: i) ? 2 : 1
         } else if arg.hasPrefix("--ssh=") || arg.hasPrefix("--ssh-identity=") ||
                   arg.hasPrefix("--devcontainer=") || arg.hasPrefix("--devcontainer-config=") ||
                   arg.hasPrefix("--connect-nvim=") || arg.hasPrefix("--remote-ui=") {
@@ -205,6 +213,7 @@ if zonvieArgs.contains("--help") || zonvieArgs.contains("-h") {
             --nofork                      Don't fork; stay attached to terminal, keep cwd
             --nvim <path>                 Path to Neovim executable (overrides config)
             --log <path>                  Write application logs to specified file path
+            --log=<path>                  Same as above (equals-separated)
             --extcmdline                  Enable external command line UI
             --extpopup, --extpopupmenu    Enable external popup menu UI
             --extmessages                 Enable external messages UI
@@ -311,7 +320,7 @@ do {
             connectAddrCaptured = String(arg.dropFirst("--connect-nvim=".count))
         } else if arg == "--connect-nvim" {
             connectModeEnabled = true
-            if i + 1 < zonvieArgs.count {
+            if ZonvieCore.cliNextIsValue(zonvieArgs, after: i) {
                 connectAddrCaptured = zonvieArgs[i + 1]
                 i += 1
             } else {
@@ -322,7 +331,7 @@ do {
             connectAddrCaptured = String(arg.dropFirst("--remote-ui=".count))
         } else if arg == "--remote-ui" {
             connectModeEnabled = true
-            if i + 1 < zonvieArgs.count {
+            if ZonvieCore.cliNextIsValue(zonvieArgs, after: i) {
                 connectAddrCaptured = zonvieArgs[i + 1]
                 i += 1
             } else {
@@ -662,8 +671,12 @@ if !noforkMode && !launchedFromFinder {
 // a post-`--` `--log` token (meant for nvim) is not consumed by zonvie.
 var cliLogPath: String? = nil
 for i in 0..<zonvieArgs.count {
-    if zonvieArgs[i] == "--log" && i + 1 < zonvieArgs.count {
+    if zonvieArgs[i] == "--log" && ZonvieCore.cliNextIsValue(zonvieArgs, after: i) {
         cliLogPath = zonvieArgs[i + 1]
+        break
+    }
+    if zonvieArgs[i].hasPrefix("--log=") {
+        cliLogPath = String(zonvieArgs[i].dropFirst("--log=".count))
         break
     }
 }
