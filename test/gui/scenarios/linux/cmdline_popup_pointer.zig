@@ -56,6 +56,10 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var mark = try app_log.lineMark(alloc, log_path);
     try g.remoteSend(":");
     try app_log.waitAfter(alloc, log_path, "[overlay] cmdline", mark, 5_000);
+    // The first layout may come before the cmdline's width does (under a
+    // loaded run, one at half the width came 50 ms before the final one):
+    // the drag starts from where the panel settles.
+    gui_io.sleepNs(300 * std.time.ns_per_ms);
     const p = try lastCmdline(alloc, b, mark);
 
     // From the left part of the panel, clear of the copy button; straight
