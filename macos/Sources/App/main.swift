@@ -69,8 +69,8 @@ do {
     while i < args.count {
         let arg = args[i]
 
-        // After "--", pass all remaining arguments to nvim
-        if arg == "--" {
+        // After the first "--", pass all remaining arguments to nvim
+        if !passAllToNvim && arg == "--" {
             passAllToNvim = true
             i += 1
             continue

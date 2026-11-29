@@ -157,7 +157,7 @@ final class ConnectionMenuViewController: NSViewController {
         extMessagesCheck.state = appConfig.messages.external ? .on : .off
         extTablineCheck.state = appConfig.tabline.external ? .on : .off
         // `--dialog --extwindows` kept ext_windows before the dialog had this box.
-        extWindowsCheck.state = appConfig.windows.external || CommandLine.arguments.contains("--extwindows") ? .on : .off
+        extWindowsCheck.state = appConfig.windows.external || zonvieArgs.contains("--extwindows") ? .on : .off
 
         // -- Environment Variables --
         y = addLabel("Environment Variables (KEY=VALUE per line)", to: container, at: y)

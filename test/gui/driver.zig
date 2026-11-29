@@ -121,6 +121,9 @@ pub const Options = struct {
     /// when that child outlives its UI. A scenario that leaves the server
     /// running ends it itself.
     embedded: bool = false,
+    /// More of the embedded nvim's command line, after the driver's own
+    /// (`embedded` only).
+    nvim_args: []const []const u8 = &.{},
 };
 
 pub const Gui = struct {
@@ -206,8 +209,9 @@ pub const Gui = struct {
         try argv.append(alloc, try alloc.dupe(u8, app_path));
         if (opts.embedded) {
             // --nofork: the forked GUI would not be the child this driver
-            // tracks by pid.
-            try argv.append(alloc, try alloc.dupe(u8, "--nofork"));
+            // tracks by pid. Windows never forks and has no such option; it
+            // would hand the token to nvim.
+            if (builtin.os.tag != .windows) try argv.append(alloc, try alloc.dupe(u8, "--nofork"));
             try argv.append(alloc, try alloc.dupe(u8, "--nvim"));
             try argv.append(alloc, try alloc.dupe(u8, nvim_path));
         } else {
@@ -225,6 +229,7 @@ pub const Gui = struct {
             for ([_][]const u8{ "--", "--clean", "-n", "--listen", g.listen_addr }) |a| {
                 try argv.append(alloc, try alloc.dupe(u8, a));
             }
+            for (opts.nvim_args) |a| try argv.append(alloc, try alloc.dupe(u8, a));
         }
         g.app_argv = try argv.toOwnedSlice(alloc);
 

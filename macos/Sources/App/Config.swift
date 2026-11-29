@@ -425,7 +425,7 @@ extension ZonvieConfig.MsgPosition {
 extension ZonvieConfig {
     /// Resolved tabline style. Returns nil if ext_tabline is not enabled.
     var effectiveTablineStyle: TablineStyle? {
-        guard tabline.external || CommandLine.arguments.contains("--exttabline") else {
+        guard tabline.external || zonvieArgs.contains("--exttabline") else {
             return nil
         }
         return TablineStyle(rawValue: tabline.style) ?? .titlebar

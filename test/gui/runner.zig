@@ -487,6 +487,10 @@ test "gui:blink_survives_popupmenu" {
     try gated(is_macos, @import("scenarios/macos/blink_survives_popupmenu.zig"));
 }
 
+test "gui:cli_nvim_dash_dash" {
+    try gated(true, @import("scenarios/common/cli_nvim_dash_dash.zig"));
+}
+
 test "gui:scrollbar_pointer" {
     // Linux only: linux/scrollbar.zig through the virtual pointer.
     try gated(is_linux, @import("scenarios/linux/scrollbar_pointer.zig"));

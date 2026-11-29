@@ -1885,8 +1885,8 @@ final class ZonvieCore {
         ZonvieCore.appLog("[start] CommandLine.arguments = \(args)")
 
         // ext_cmdline: connection dialog (if any) > CLI flag > config file
-        let hasExtCmdline = connectionConfig?.extCmdline ?? (args.contains("--extcmdline") || ZonvieConfig.shared.cmdline.external)
-        ZonvieCore.appLog("[start] hasExtCmdline = \(hasExtCmdline) (cli=\(args.contains("--extcmdline")), config=\(ZonvieConfig.shared.cmdline.external))")
+        let hasExtCmdline = connectionConfig?.extCmdline ?? (zonvieArgs.contains("--extcmdline") || ZonvieConfig.shared.cmdline.external)
+        ZonvieCore.appLog("[start] hasExtCmdline = \(hasExtCmdline) (cli=\(zonvieArgs.contains("--extcmdline")), config=\(ZonvieConfig.shared.cmdline.external))")
 
         if hasExtCmdline {
             ZonvieCore.appLog("[start] enabling ext_cmdline")
@@ -1894,8 +1894,8 @@ final class ZonvieCore {
         }
 
         // ext_popupmenu: connection dialog (if any) > CLI flag > config file
-        let hasExtPopup = connectionConfig?.extPopupmenu ?? (args.contains("--extpopup") || ZonvieConfig.shared.popup.external)
-        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\(args.contains("--extpopup")), config=\(ZonvieConfig.shared.popup.external))")
+        let hasExtPopup = connectionConfig?.extPopupmenu ?? (zonvieArgs.contains("--extpopup") || ZonvieConfig.shared.popup.external)
+        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\(zonvieArgs.contains("--extpopup")), config=\(ZonvieConfig.shared.popup.external))")
 
         if hasExtPopup {
             ZonvieCore.appLog("[start] enabling ext_popupmenu")
@@ -1903,8 +1903,8 @@ final class ZonvieCore {
         }
 
         // ext_messages: connection dialog (if any) > CLI flag > config file
-        let hasExtMessages = connectionConfig?.extMessages ?? (args.contains("--extmessages") || ZonvieConfig.shared.messages.external)
-        ZonvieCore.appLog("[start] hasExtMessages = \(hasExtMessages) (cli=\(args.contains("--extmessages")), config=\(ZonvieConfig.shared.messages.external))")
+        let hasExtMessages = connectionConfig?.extMessages ?? (zonvieArgs.contains("--extmessages") || ZonvieConfig.shared.messages.external)
+        ZonvieCore.appLog("[start] hasExtMessages = \(hasExtMessages) (cli=\(zonvieArgs.contains("--extmessages")), config=\(ZonvieConfig.shared.messages.external))")
 
         if hasExtMessages {
             ZonvieCore.appLog("[start] enabling ext_messages")
@@ -1912,8 +1912,8 @@ final class ZonvieCore {
         }
 
         // ext_tabline: connection dialog (if any) > CLI flag > config file
-        let hasExtTabline = connectionConfig?.extTabline ?? (args.contains("--exttabline") || ZonvieConfig.shared.tabline.external)
-        ZonvieCore.appLog("[start] hasExtTabline = \(hasExtTabline) (cli=\(args.contains("--exttabline")), config=\(ZonvieConfig.shared.tabline.external))")
+        let hasExtTabline = connectionConfig?.extTabline ?? (zonvieArgs.contains("--exttabline") || ZonvieConfig.shared.tabline.external)
+        ZonvieCore.appLog("[start] hasExtTabline = \(hasExtTabline) (cli=\(zonvieArgs.contains("--exttabline")), config=\(ZonvieConfig.shared.tabline.external))")
 
         if hasExtTabline {
             ZonvieCore.appLog("[start] enabling ext_tabline")
@@ -1921,8 +1921,8 @@ final class ZonvieCore {
         }
 
         // ext_windows: connection dialog (if any) > CLI flag > config file
-        let hasExtWindows = connectionConfig?.extWindows ?? (args.contains("--extwindows") || ZonvieConfig.shared.windows.external)
-        ZonvieCore.appLog("[start] hasExtWindows = \(hasExtWindows) (cli=\(args.contains("--extwindows")), config=\(ZonvieConfig.shared.windows.external))")
+        let hasExtWindows = connectionConfig?.extWindows ?? (zonvieArgs.contains("--extwindows") || ZonvieConfig.shared.windows.external)
+        ZonvieCore.appLog("[start] hasExtWindows = \(hasExtWindows) (cli=\(zonvieArgs.contains("--extwindows")), config=\(ZonvieConfig.shared.windows.external))")
 
         if hasExtWindows {
             ZonvieCore.appLog("[start] enabling ext_windows")
