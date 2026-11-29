@@ -515,7 +515,7 @@ pub fn main() u8 {
         const arg = args[i];
 
         // After "--", pass all remaining arguments to nvim
-        if (std.mem.eql(u8, arg, "--")) {
+        if (!pass_all_to_nvim and std.mem.eql(u8, arg, "--")) {
             pass_all_to_nvim = true;
             continue;
         }
