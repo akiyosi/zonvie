@@ -170,6 +170,8 @@ static struct {
     struct wl_pointer* pointer;
     struct wl_shm* shm;
     struct wl_proxy* cursor_shape_manager;
+    struct wl_proxy* relative_pointer_manager;
+    struct wl_proxy* relative_pointer;
     struct wl_proxy* cursor_shape_device;
     struct wl_cursor_theme* cursor_theme;
     struct wl_surface* cursor_surface;
@@ -498,6 +500,54 @@ static const struct wl_interface cursor_shape_device_interface = {
     "wp_cursor_shape_device_v1", 1, 2, cursor_shape_device_requests, 0, NULL,
 };
 enum { CURSOR_SHAPE_MANAGER_GET_POINTER = 1, CURSOR_SHAPE_DEVICE_SET_SHAPE = 1 };
+
+// relative-pointer-unstable-v1, version 1: the pointer's motion as deltas,
+// whatever surface it is over and wherever that surface has moved to.
+static const struct wl_interface relative_pointer_interface;
+static const struct wl_interface* relative_pointer_types[] = {
+    NULL, NULL, NULL, NULL, NULL, NULL,
+    &relative_pointer_interface, &wl_pointer_interface,
+};
+static const struct wl_message relative_pointer_manager_requests[] = {
+    { "destroy", "", relative_pointer_types + 0 },
+    { "get_relative_pointer", "no", relative_pointer_types + 6 },
+};
+static const struct wl_interface relative_pointer_manager_interface = {
+    "zwp_relative_pointer_manager_v1", 1, 2, relative_pointer_manager_requests, 0, NULL,
+};
+static const struct wl_message relative_pointer_requests[] = {
+    { "destroy", "", relative_pointer_types + 0 },
+};
+static const struct wl_message relative_pointer_events[] = {
+    { "relative_motion", "uuffff", relative_pointer_types + 0 },
+};
+static const struct wl_interface relative_pointer_interface = {
+    "zwp_relative_pointer_v1", 1, 1, relative_pointer_requests, 1, relative_pointer_events,
+};
+enum { RELATIVE_POINTER_MANAGER_GET_RELATIVE_POINTER = 1 };
+
+static void rel_motion(void* d, struct wl_proxy* p, uint32_t utime_hi, uint32_t utime_lo, wl_fixed_t dx, wl_fixed_t dy,
+                       wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel) {
+    (void)d; (void)p; (void)utime_hi; (void)utime_lo; (void)dx_unaccel; (void)dy_unaccel;
+    // The accelerated deltas: the ones the cursor moved by.
+    if (w.l->pointer_relative) w.l->pointer_relative(w.data, wl_fixed_to_double(dx), wl_fixed_to_double(dy));
+}
+static const struct {
+    void (*relative_motion)(void*, struct wl_proxy*, uint32_t, uint32_t, wl_fixed_t, wl_fixed_t, wl_fixed_t, wl_fixed_t);
+} relative_pointer_listener = { rel_motion };
+
+// The pointer's deltas, once there are both a pointer and the manager, in
+// whichever order they came.
+static void relative_pointer_attach(void) {
+    if (w.relative_pointer || !w.pointer || !w.relative_pointer_manager) return;
+    w.relative_pointer = wl_proxy_marshal_flags(w.relative_pointer_manager, RELATIVE_POINTER_MANAGER_GET_RELATIVE_POINTER,
+                                                &relative_pointer_interface, 1, 0, NULL, w.pointer);
+    wl_proxy_add_listener(w.relative_pointer, (void (**)(void))&relative_pointer_listener, NULL);
+}
+
+int zwl_relative_pointer(void) {
+    return w.relative_pointer != NULL;
+}
 
 // xdg-activation-v1, version 1, as the scanner would emit it: a window of
 // this client asks for the keyboard, with a token naming the input that
@@ -1184,6 +1234,10 @@ static void seat_capabilities(void* d, struct wl_seat* seat, uint32_t caps) {
             wl_proxy_marshal_flags(w.cursor_shape_device, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
             w.cursor_shape_device = NULL;
         }
+        if (w.relative_pointer) {
+            wl_proxy_marshal_flags(w.relative_pointer, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+            w.relative_pointer = NULL;
+        }
         wl_pointer_release(w.pointer);
         w.pointer = NULL;
         w.pointer_serial = 0;
@@ -1207,6 +1261,7 @@ static void seat_capabilities(void* d, struct wl_seat* seat, uint32_t caps) {
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w.pointer) {
         w.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(w.pointer, &pointer_listener, NULL);
+        relative_pointer_attach();
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !w.keyboard) {
         w.keyboard = wl_seat_get_keyboard(seat);
@@ -1255,6 +1310,9 @@ static void on_global(void* d, struct wl_registry* reg, uint32_t name, const cha
         w.primary_manager = wl_registry_bind(reg, name, &primary_manager_interface, 1);
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         w.shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (strcmp(iface, relative_pointer_manager_interface.name) == 0) {
+        w.relative_pointer_manager = wl_registry_bind(reg, name, &relative_pointer_manager_interface, 1);
+        relative_pointer_attach();
     } else if (strcmp(iface, cursor_shape_manager_interface.name) == 0) {
         w.cursor_shape_manager = wl_registry_bind(reg, name, &cursor_shape_manager_interface, 1);
     } else if (strcmp(iface, activation_interface.name) == 0) {
