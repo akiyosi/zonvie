@@ -88,7 +88,9 @@ final class CaptionlessWindow: NSWindow {
 /// rests in the band and then moves the window (see CaptionlessWindow).
 /// Until revealed it is click-through.
 final class TitlebarDragBar: NSView {
-    private static let revealDelay: TimeInterval = 2
+    /// How long the pointer rests in the band before the bar (and the window
+    /// buttons, WindowButtonHoverReveal) show: frontend_rules DragBar.reveal_ms.
+    static let revealDelay: TimeInterval = 2
     private var revealWork: DispatchWorkItem?
     private var revealed = false
 

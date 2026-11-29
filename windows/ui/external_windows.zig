@@ -2448,7 +2448,7 @@ fn captionlessHitTest(hwnd: c.HWND, app: *App, msg: c.UINT, wParam: c.WPARAM, lP
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
     const m = captionMetrics(ext_win);
-    if (caption_reveal.buttonAt(m.btn_w, m.band_px, client.right, pt.x, pt.y) != null) return c.HTCLIENT;
+    if (ext_win.caption.drag_bar.revealed and caption_reveal.buttonAt(m.btn_w, m.band_px, client.right, pt.x, pt.y) != null) return c.HTCLIENT;
     if (ext_win.caption.drag_bar.revealed and caption_reveal.inBand(m.band_px, client.right, pt.x, pt.y)) return c.HTCAPTION;
     return c.HTCLIENT;
 }
@@ -2463,7 +2463,7 @@ fn updateCaptionPointer(hwnd: c.HWND, app: *App, ext_win: *app_mod.ExternalWindo
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
     const p = input.cursorClientPos(hwnd);
-    const btn = if (cap.revealed) caption_reveal.buttonAt(m.btn_w, m.band_px, client.right, p.x, p.y) else null;
+    const btn = if (cap.drag_bar.revealed) caption_reveal.buttonAt(m.btn_w, m.band_px, client.right, p.x, p.y) else null;
     if (btn != cap.hovered_btn) {
         cap.hovered_btn = btn;
         changed = true;
@@ -2490,6 +2490,8 @@ fn dragBarAllowed(app: *const App, ext_win: *const app_mod.ExternalWindow) bool 
 
 /// A left press on a window button. True when it was one.
 fn captionMouseDown(hwnd: c.HWND, app: *App, ext_win: *app_mod.ExternalWindow, x: c_int, y: c_int) bool {
+    // The buttons show with the drag bar; a hidden one takes no click.
+    if (!ext_win.caption.drag_bar.revealed) return false;
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
     const m = captionMetrics(ext_win);
@@ -2571,7 +2573,7 @@ fn captionVerts(
     if (cap.drag_bar.revealed) {
         idx = app_mod.addRectVerts(out, idx, n.x(0), n.y(0), n.dx(@max(0, group_left)), n.dy(band), colorrefRgba(pal.wbtn_hover_bg), solid, grid_id);
     }
-    if (!caption_reveal.buttonsShown(true, cap.revealed, cap.pressed_btn != null)) return idx;
+    if (!caption_reveal.buttonsShown(true, cap.drag_bar.revealed, cap.pressed_btn != null)) return idx;
 
     const lit = cap.pressed_btn orelse cap.hovered_btn;
     if (lit) |b| {
@@ -2604,7 +2606,7 @@ fn captionVerts(
 fn drawCaptionOverlay(g: *d3d11.Renderer, app: *App, ext_win: *app_mod.ExternalWindow, grid_id: i64) !?c.RECT {
     if (!caption_reveal.externalLayout(app).captionless()) return null;
     const cap = ext_win.caption;
-    if (!cap.drag_bar.revealed and !caption_reveal.buttonsShown(true, cap.revealed, cap.pressed_btn != null)) return null;
+    if (!cap.drag_bar.revealed and !caption_reveal.buttonsShown(true, cap.drag_bar.revealed, cap.pressed_btn != null)) return null;
     if (g.width == 0 or g.height == 0) return null;
     const m = captionMetrics(ext_win);
     var verts: [CAPTION_MAX_VERTS]app_mod.Vertex = undefined;

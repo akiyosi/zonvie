@@ -1,0 +1,3 @@
+# titlebar_style = "hidden" for hidden_titlebar_reveal.
+[window]
+titlebar_style = "hidden"

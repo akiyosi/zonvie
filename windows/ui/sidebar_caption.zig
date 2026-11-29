@@ -95,9 +95,17 @@ pub fn captionButtonsHoverGated(app: *const App) bool {
 }
 
 /// Whether the main window's buttons (and a captionless sidebar's toggle)
-/// are drawn: under hover reveal only while the pointer is in the band.
+/// are drawn: under hover reveal only once the pointer has rested in the band
+/// and the drag bar shows, as on every frontend.
 pub fn captionButtonsShown(app: *const App) bool {
-    return caption_reveal.buttonsShown(captionButtonsHoverGated(app), app.caption_buttons_revealed, app.tabline_state.pressed_window_btn != null);
+    return caption_reveal.buttonsShown(captionButtonsHoverGated(app), app.drag_bar.revealed, app.tabline_state.pressed_window_btn != null);
+}
+
+/// The button at client (x, y) when the buttons are drawn: a hidden one takes
+/// no click, and the pointer over its spot still arms the reveal.
+fn shownButtonAt(app: *const App, client_w: c_int, x: c_int, y: c_int) ?u8 {
+    if (!captionButtonsShown(app)) return null;
+    return buttonAt(app, enabled(app), client_w, x, y);
 }
 
 pub const Columns = struct { lo: c_int, hi: c_int };
@@ -267,7 +275,7 @@ fn toggleLeftPx(app: *const App, width: c_int) c_int {
 pub fn bandHitTest(app: *App, hwnd: c.HWND, x: c_int, y: c_int) c.LRESULT {
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
-    if (buttonAt(app, enabled(app), client.right, x, y) != null) return c.HTCLIENT;
+    if (shownButtonAt(app, client.right, x, y) != null) return c.HTCLIENT;
     // The title band is chrome across the window: all of it moves the window.
     if (titleBand(app)) return c.HTCAPTION;
     if (enabled(app) and coveredPx(app) > 0 and tabline_mod.pointInSidebar(app, hwnd, x)) return c.HTCAPTION;
@@ -439,7 +447,7 @@ pub fn onMouseMove(hwnd: c.HWND, app: *App, x: c_int, y: c_int) bool {
     if (!drawsBand(app)) return false;
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
-    const btn = buttonAt(app, enabled(app), client.right, x, y);
+    const btn = shownButtonAt(app, client.right, x, y);
     if (app.tabline_state.pressed_window_btn) |pressed| {
         if (btn != pressed) {
             app.tabline_state.pressed_window_btn = null;
@@ -484,7 +492,7 @@ pub fn onMouseDown(hwnd: c.HWND, app: *App, msg: c.UINT, x: c_int, y: c_int) boo
     if (!drawsBand(app)) return false;
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
-    const btn = buttonAt(app, enabled(app), client.right, x, y) orelse return false;
+    const btn = shownButtonAt(app, client.right, x, y) orelse return false;
     if (msg == c.WM_LBUTTONDOWN) {
         app.tabline_state.pressed_window_btn = btn;
         _ = c.SetCapture(hwnd);
