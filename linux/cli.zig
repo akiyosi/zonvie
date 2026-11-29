@@ -44,6 +44,7 @@ const usage =
     \\    --nofork                      Don't fork; stay attached to terminal, keep cwd
     \\    --nvim <path>                 Path to Neovim executable (overrides config)
     \\    --log <path>                  Write application logs to specified file path
+    \\    --log=<path>                  Same as above (equals-separated)
     \\    --extcmdline                  Enable external command line UI
     \\    --extpopup, --extpopupmenu    Enable external popup menu UI
     \\    --extmessages                 Enable external messages UI
@@ -208,8 +209,9 @@ pub fn detach() bool {
 /// `arg` made absolute against this process's cwd when nvim would read it
 /// as a file: the core starts nvim in $HOME unless the cwd is inherited.
 pub fn absoluteFileArg(alloc: std.mem.Allocator, prev: ?[]const u8, arg: []const u8, after_dash_dash: bool) ![]const u8 {
-    if (!core.frontend_rules.nvimArgIsFile(prev, arg, after_dash_dash)) return arg;
-    return absolutePath(alloc, arg);
+    if (core.frontend_rules.nvimArgIsFile(prev, arg, after_dash_dash) or
+        core.frontend_rules.nvimOptionValueIsPath(prev, arg, after_dash_dash)) return absolutePath(alloc, arg);
+    return arg;
 }
 
 /// `path` against this process's cwd, unless it is absolute already.

@@ -2231,6 +2231,17 @@ pub export fn zonvie_core_nvim_arg_is_file(
     return frontend_rules.nvimArgIsFile(if (prev) |p| p[0..prev_len] else null, a[0..arg_len], after_dash_dash);
 }
 
+pub export fn zonvie_core_nvim_option_value_is_path(
+    prev: ?[*]const u8,
+    prev_len: usize,
+    arg: ?[*]const u8,
+    arg_len: usize,
+    after_dash_dash: bool,
+) callconv(.c) bool {
+    const a = arg orelse return false;
+    return frontend_rules.nvimOptionValueIsPath(if (prev) |p| p[0..prev_len] else null, a[0..arg_len], after_dash_dash);
+}
+
 pub export fn zonvie_core_display_width(text: ?[*]const u8, len: usize) callconv(.c) u32 {
     const t = text orelse return 0;
     return flush_mod.countDisplayWidth(t[0..len]);
