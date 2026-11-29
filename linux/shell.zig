@@ -44,7 +44,7 @@ const copy_tries = 10;
 /// Callable from any thread; at most one refresh is outstanding.
 pub fn queueRefresh(app: *App) void {
     if (app.ui_idle_queued.swap(true, .acq_rel)) return;
-    _ = glib.g_idle_add(&idleRefresh, app);
+    _ = glib.idleAdd(&idleRefresh, app);
 }
 
 fn idleRefresh(data: ?*anyopaque) callconv(.c) c_int {
@@ -217,6 +217,9 @@ fn labelSize(b: *Builder, in: *const Inputs, lines: []const []const u8) [2]i32 {
     return .{ w + 2 * pad_x_pt * in.scale, @as(i32, @intCast(lines.len)) * in.cell_h + 2 * pad_y_pt * in.scale };
 }
 
+/// The minis' corner as last logged.
+var mini_place: [2]i32 = .{ -1, -1 };
+
 /// The toast hangs from the top-right of msg_pos.ext_float's target, the
 /// minis from the bottom-right of msg_pos.mini's, as macOS and Windows
 /// place them; the confirm prompt is centred across the view. Returns the
@@ -229,6 +232,13 @@ fn buildMessages(b: *Builder, in: *const Inputs) ?overlay_layout.Rect {
     // Minis: one label each, stacked upwards from the corner.
     {
         const r = overlay_layout.msgTargetOn(1, in.pos.mini, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h);
+        // The corner's margins from the view's right and bottom, logical
+        // px: what the GUI harness reads the minis' place from, on a change.
+        const place: [2]i32 = .{ @divTrunc(in.view.w - r.right, in.scale) + margin_pt, @divTrunc(in.view.h - r.bottom, in.scale) + margin_pt };
+        if (!std.mem.eql(i32, &place, &mini_place)) {
+            mini_place = place;
+            applog.appLog("[mini_pos] end={d} bottom={d}\n", .{ place[0], place[1] });
+        }
         var bottom = in.view.y + r.bottom - m;
         var i: usize = in.ui.minis.len;
         while (i > 0) {
@@ -468,8 +478,14 @@ pub fn rebuild(app: *App, request_frame: bool) void {
     app.mu.lockUncancelable(clock.io());
     app.confirm_rect = confirm_rect;
     app.mu.unlock(clock.io());
+    const over_from = [3]usize{ layer.solid.items.len, layer.round.items.len, layer.text.items.len };
     buildCopyButtons(app, &b, &in);
     buildPreedit(app, &b, &in);
+    layer.over_panels = .{
+        .{ over_from[0], layer.solid.items.len },
+        .{ over_from[1], layer.round.items.len },
+        .{ over_from[2], layer.text.items.len },
+    };
     if (app.progress.len != 0) {
         const size = labelSize(&b, &in, &.{app.progress});
         _ = label(&b, &in, in.view.x + @divTrunc(in.view.w - size[0], 2), in.view.y + @divTrunc(in.view.h - size[1], 2), &.{app.progress}, look(&in, 0));

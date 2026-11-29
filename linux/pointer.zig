@@ -244,8 +244,9 @@ pub fn dragPanel(p: *Pointer, pp: *PanelPress, x: f64, y: f64) void {
     const dx = x - pp.x;
     const dy = y - pp.y;
     if (!pp.moved and @abs(dx) < panel_drag_threshold and @abs(dy) < panel_drag_threshold) return;
-    pp.moved = true;
     const app = p.app;
+    if (!pp.moved) @import("panel_popup.zig").beginDrag(app, pp.kind);
+    pp.moved = true;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
@@ -285,16 +286,19 @@ pub fn panelHover(p: *Pointer, at: ?[2]f64) void {
     app.mu.lockUncancelable(clock.io());
     const badge_changed = app.msg_chrome.pointer(on_show, on_badge);
     app.mu.unlock(clock.io());
+    if (grid != p.msg_hover) if (app.corep) |cp| {
+        if (p.msg_hover != 0) core.zonvie_core_set_msg_hover(cp, p.msg_hover, 0);
+        if (grid != 0) core.zonvie_core_set_msg_hover(cp, grid, 1);
+        p.msg_hover = grid;
+        // What the GUI harness reads the hover from.
+        applog.appLog("[msg_hover] surface={d} grid={d}\n", .{ p.surface_id, grid });
+        // Both transitions move the earliest deadline (zonvie_core.h).
+        core_timers.scheduleMsg(app);
+    };
+    // Last: a popup's draw dispatches the pointer events queued behind this
+    // one, which come back here, and the hover they set must not be undone
+    // by this call's.
     if (badge_changed) app.queueRenderAll();
-    if (grid == p.msg_hover) return;
-    const cp = app.corep orelse return;
-    if (p.msg_hover != 0) core.zonvie_core_set_msg_hover(cp, p.msg_hover, 0);
-    if (grid != 0) core.zonvie_core_set_msg_hover(cp, grid, 1);
-    p.msg_hover = grid;
-    // What the GUI harness reads the hover from.
-    applog.appLog("[msg_hover] surface={d} grid={d}\n", .{ p.surface_id, grid });
-    // Both transitions move the earliest deadline (zonvie_core.h).
-    core_timers.scheduleMsg(app);
 }
 
 /// The pointer is off the view.

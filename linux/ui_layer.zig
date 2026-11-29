@@ -145,6 +145,10 @@ pub const Layer = struct {
     round: std.ArrayListUnmanaged(core.Vertex) = .empty,
     text: std.ArrayListUnmanaged(core.Vertex) = .empty,
     hits: std.ArrayListUnmanaged(Hit) = .empty,
+    /// The part of solid, round and text (from, to) that belongs over the
+    /// ext UI panels: their copy buttons and the IME's composition. The
+    /// rest (the sidebar, the header) lies under a panel dragged over it.
+    over_panels: [3][2]usize = @splat(.{ 0, 0 }),
 
     pub fn deinit(self: *Layer, alloc: std.mem.Allocator) void {
         self.solid.deinit(alloc);
@@ -158,6 +162,7 @@ pub const Layer = struct {
         self.round.clearRetainingCapacity();
         self.text.clearRetainingCapacity();
         self.hits.clearRetainingCapacity();
+        self.over_panels = @splat(.{ 0, 0 });
     }
 
     /// Draws the same pixels as `other` (the hits draw nothing).

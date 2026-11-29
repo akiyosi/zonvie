@@ -12,6 +12,13 @@
 //! window again. The pointer over a popup is handled as the pointer over
 //! the place in its host's view the panel was laid out at (toHost), so the
 //! panels' hit-testing is the layout's whether they are popups or not.
+//!
+//! A panel being dragged is two surfaces. The one pressed stays where it
+//! was, drawn transparent, for as long as the button is held (the holder):
+//! the pointer's coordinates are relative to it, and compositors disagree
+//! on what they are once the pressed surface itself moves. The panel is
+//! shown by a second surface that follows the drag and is the panel's popup
+//! from the release on.
 //! Main thread only.
 
 const std = @import("std");
@@ -25,6 +32,7 @@ const applog = @import("app_log.zig");
 const Kind = overlay_layout.Kind;
 
 extern "c" fn zwl_popup_open(id: i64, parent_id: i64, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, scale: i32) c_int;
+extern "c" fn zwl_popup_move(id: i64, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, scale: i32) c_int;
 extern "c" fn zwl_ext_close(id: i64) void;
 extern "c" fn zwl_ext_make_current(id: i64) c_int;
 extern "c" fn zwl_ext_swap(id: i64) c_int;
@@ -45,7 +53,21 @@ pub const Popup = struct {
     rect: overlay_layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// Its host view's origin in the host window, logical px, as opened.
     view_at_pt: [2]i32 = .{ 0, 0 },
+    /// Its top-left in the host window, logical px, where the compositor
+    /// last configured it: what the pointer over it is relative to. A move
+    /// takes effect at the configure that answers it, not when asked for.
+    placed_pt: [2]i32 = .{ 0, 0 },
     scale: i32 = 1,
+    /// Which of the kind's two surface ids the popup has (idOf).
+    alt: bool = false,
+    /// A drag keeps the surface pressed, under the kind's other id.
+    holding: bool = false,
+    /// The holder's top-left in the host window, logical px, and its size.
+    hold_at_pt: [2]i32 = .{ 0, 0 },
+    hold_size_pt: [2]i32 = .{ 1, 1 },
+    /// The holder still shows the panel: cleared once the popup that takes
+    /// over is drawn, so the panel is never missing from the screen.
+    hold_clear_owed: bool = false,
     /// The surface exists.
     shown: bool = false,
     /// It was configured, so a buffer may be attached.
@@ -53,14 +75,25 @@ pub const Popup = struct {
     dirty: bool = false,
 };
 
-/// A popup's id among wl/window.c's windows: negative, so never a grid's.
-fn idOf(kind: Kind) i64 {
-    return -(@as(i64, @intFromEnum(kind)) + 1);
+/// A kind's two ids among wl/window.c's windows: negative, so never a
+/// grid's.
+fn idFor(kind: Kind, alt: bool) i64 {
+    return -(@as(i64, @intFromEnum(kind)) + 1) - @as(i64, if (alt) 4 else 0);
+}
+
+/// The id of popup `p`'s surface.
+fn idOf(p: *const Popup) i64 {
+    return idFor(p.kind, p.alt);
+}
+
+/// The id of the surface a drag of `p` holds.
+fn holderId(p: *const Popup) i64 {
+    return idFor(p.kind, !p.alt);
 }
 
 pub fn kindOfId(id: i64) ?Kind {
-    if (id >= 0 or id < -4) return null;
-    return @enumFromInt(@as(u8, @intCast(-id - 1)));
+    if (id >= 0 or id < -8) return null;
+    return @enumFromInt(@as(u8, @intCast(@mod(-id - 1, 4))));
 }
 
 /// The panels become popups. Call once the window exists.
@@ -136,16 +169,33 @@ pub fn update(app: *App) void {
             render(app, p);
             continue;
         }
-        // xdg_popup (v2) has no way to move one: it is made anew.
-        hide(app, p);
+        const a = popup_place.anchor(wnt.frame.origin_pt, wnt.view_pt[0], wnt.view_pt[1]);
+        // Moved in place where the compositor can; else made anew.
+        if (p.shown and p.host == wnt.host and p.scale == wnt.scale and zwl_popup_move(
+            idOf(p),
+            wnt.at_pt[0] + wnt.frame.origin_pt[0],
+            wnt.at_pt[1] + wnt.frame.origin_pt[1],
+            wnt.frame.size_pt[0],
+            wnt.frame.size_pt[1],
+            wnt.at_pt[0] + a.point[0],
+            wnt.at_pt[1] + a.point[1],
+            wnt.scale,
+        ) == 0) {
+            p.frame = wnt.frame;
+            p.rect = wnt.rect;
+            p.view_at_pt = wnt.at_pt;
+            // Drawn at the configure that places it.
+            p.configured = false;
+            continue;
+        }
+        closeShown(p);
         p.host = wnt.host;
         p.frame = wnt.frame;
         p.rect = wnt.rect;
         p.view_at_pt = wnt.at_pt;
         p.scale = wnt.scale;
-        const a = popup_place.anchor(wnt.frame.origin_pt, wnt.view_pt[0], wnt.view_pt[1]);
         const rc = zwl_popup_open(
-            idOf(p.kind),
+            idOf(p),
             if (wnt.host == 1) 0 else wnt.host,
             wnt.at_pt[0] + wnt.frame.origin_pt[0],
             wnt.at_pt[1] + wnt.frame.origin_pt[1],
@@ -166,14 +216,61 @@ pub fn update(app: *App) void {
 /// popup is made anew for every move and resize: remaking them each time
 /// compiled and linked the program and uploaded the UI atlas again.
 fn hide(app: *App, p: *Popup) void {
+    _ = app;
+    dropHolder(p);
+    if (!p.shown) return;
+    closeShown(p);
+    applog.appLog("[panel_popup] hide {s}\n", .{@tagName(p.kind)});
+}
+
+/// The popup's own surface goes; a drag's holder stays.
+fn closeShown(p: *Popup) void {
     if (!p.shown) return;
     p.shown = false;
     p.configured = false;
     p.dirty = false;
     // Leaves the main window's surface current.
-    zwl_ext_close(idOf(p.kind));
-    _ = app;
-    applog.appLog("[panel_popup] hide {s}\n", .{@tagName(p.kind)});
+    zwl_ext_close(idOf(p));
+}
+
+fn dropHolder(p: *Popup) void {
+    if (!p.holding) return;
+    p.holding = false;
+    p.hold_clear_owed = false;
+    zwl_ext_close(holderId(p));
+}
+
+/// A drag of panel `kind` begins: the surface pressed becomes the holder
+/// and the next update opens the popup that follows the drag.
+pub fn beginDrag(app: *App, kind: Kind) void {
+    if (!app.panel_popups) return;
+    const p = &app.popups[@intFromEnum(kind)];
+    if (!p.shown or p.holding) return;
+    p.holding = true;
+    p.hold_at_pt = p.placed_pt;
+    p.hold_size_pt = p.frame.size_pt;
+    p.hold_clear_owed = true;
+    p.alt = !p.alt;
+    p.shown = false;
+    p.configured = false;
+    p.dirty = false;
+}
+
+/// The button was let go: the holder goes.
+pub fn endDrag(app: *App, kind: Kind) void {
+    if (!app.panel_popups) return;
+    dropHolder(&app.popups[@intFromEnum(kind)]);
+}
+
+/// The holder shows nothing from here on; it keeps a buffer, so it stays
+/// mapped and keeps the pointer.
+fn clearHolder(p: *Popup) void {
+    p.hold_clear_owed = false;
+    const id = holderId(p);
+    if (zwl_ext_make_current(id) != 0) return;
+    defer _ = zwl_ext_make_current(0);
+    gl_renderer.clearTransparent(@intCast(p.hold_size_pt[0] * p.scale), @intCast(p.hold_size_pt[1] * p.scale));
+    _ = zwl_ext_swap(id);
 }
 
 /// Gives a hidden popup's GL objects back, once it will not be shown again.
@@ -187,7 +284,7 @@ fn release(p: *Popup) void {
 /// Draws popup `p` now, or at the frame callback of the frame before.
 fn render(app: *App, p: *Popup) void {
     if (!p.shown or !p.configured) return;
-    if (zwl_ext_frame_pending(idOf(p.kind)) != 0) {
+    if (zwl_ext_frame_pending(idOf(p)) != 0) {
         p.dirty = true;
         return;
     }
@@ -195,7 +292,7 @@ fn render(app: *App, p: *Popup) void {
 }
 
 fn draw(app: *App, p: *Popup) void {
-    const id = idOf(p.kind);
+    const id = idOf(p);
     {
         if (zwl_ext_make_current(id) != 0) return;
         defer _ = zwl_ext_make_current(0);
@@ -229,23 +326,26 @@ pub fn queueRender(app: *App) void {
     for (&app.popups) |*p| render(app, p);
 }
 
-/// wl/window.c: popup `kind` was configured.
-pub fn onConfigure(app: *App, kind: Kind) void {
-    const p = &app.popups[@intFromEnum(kind)];
-    if (!p.shown) return;
+/// wl/window.c: the popup with surface `id` was configured.
+pub fn onConfigure(app: *App, id: i64) void {
+    const p = &app.popups[@intFromEnum(kindOfId(id).?)];
+    if (!p.shown or id != idOf(p)) return;
     p.configured = true;
+    p.placed_pt = .{ p.view_at_pt[0] + p.frame.origin_pt[0], p.view_at_pt[1] + p.frame.origin_pt[1] };
     draw(app, p);
+    if (p.holding and p.hold_clear_owed) clearHolder(p);
 }
 
-/// wl/window.c: the compositor dismissed popup `kind`. The next update
-/// makes it again if its panel is still open.
-pub fn onDismissed(app: *App, kind: Kind) void {
-    hide(app, &app.popups[@intFromEnum(kind)]);
+/// wl/window.c: the compositor dismissed the popup with surface `id`. The
+/// next update makes it again if its panel is still open.
+pub fn onDismissed(app: *App, id: i64) void {
+    const p = &app.popups[@intFromEnum(kindOfId(id).?)];
+    if (id == idOf(p)) hide(app, p) else dropHolder(p);
 }
 
-pub fn onFrame(app: *App, kind: Kind) void {
-    const p = &app.popups[@intFromEnum(kind)];
-    if (p.dirty) draw(app, p);
+pub fn onFrame(app: *App, id: i64) void {
+    const p = &app.popups[@intFromEnum(kindOfId(id).?)];
+    if (id == idOf(p) and p.dirty) draw(app, p);
 }
 
 /// Surface `surface_id` is about to close: its popups go first, since a
@@ -257,14 +357,15 @@ pub fn surfaceClosing(app: *App, surface_id: i64) void {
     }
 }
 
-/// A point of popup `kind` (logical px from its top-left) as its host and
-/// the point of the host's window the panel was laid out at there.
-pub fn toHost(app: *App, kind: Kind, x: f64, y: f64) struct { host: i64, x: f64, y: f64 } {
-    const p = &app.popups[@intFromEnum(kind)];
+/// A point of the popup surface `id` (logical px from its top-left) as its
+/// host and that point in the host's window.
+pub fn toHost(app: *App, id: i64, x: f64, y: f64) struct { host: i64, x: f64, y: f64 } {
+    const p = &app.popups[@intFromEnum(kindOfId(id).?)];
+    const at = if (p.holding and id == holderId(p)) p.hold_at_pt else p.placed_pt;
     return .{
         .host = p.host,
-        .x = x + @as(f64, @floatFromInt(p.view_at_pt[0] + p.frame.origin_pt[0])),
-        .y = y + @as(f64, @floatFromInt(p.view_at_pt[1] + p.frame.origin_pt[1])),
+        .x = x + @as(f64, @floatFromInt(at[0])),
+        .y = y + @as(f64, @floatFromInt(at[1])),
     };
 }
 
@@ -288,13 +389,16 @@ fn fallBack(app: *App) void {
     app.queueRenderAll();
 }
 
-test "a popup's id is negative and names its panel back" {
+test "a popup's ids are negative and name its panel back" {
     inline for (.{ Kind.cmdline, Kind.popupmenu, Kind.msg_show, Kind.msg_history }) |k| {
-        try std.testing.expect(idOf(k) < 0);
-        try std.testing.expectEqual(@as(?Kind, k), kindOfId(idOf(k)));
+        inline for (.{ false, true }) |alt| {
+            try std.testing.expect(idFor(k, alt) < 0);
+            try std.testing.expectEqual(@as(?Kind, k), kindOfId(idFor(k, alt)));
+        }
+        try std.testing.expect(idFor(k, false) != idFor(k, true));
     }
     // Grid ids (external windows) and the main window are no popup.
     try std.testing.expectEqual(@as(?Kind, null), kindOfId(0));
     try std.testing.expectEqual(@as(?Kind, null), kindOfId(4));
-    try std.testing.expectEqual(@as(?Kind, null), kindOfId(-5));
+    try std.testing.expectEqual(@as(?Kind, null), kindOfId(-9));
 }
