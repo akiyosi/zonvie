@@ -754,23 +754,29 @@ fn frameKey(app: *App, t: *const Target, fx: bool) u64 {
 /// The UI layer over the whole window: its solid quads, then its text from
 /// its own atlas. Takes App.mu. The window's context current.
 fn drawUi(app: *App, t: *Target) void {
-    drawUiAt(app, t, t.fb_w_px, t.fb_h_px, 0, 0);
+    drawUiAt(app, t, t.fb_w_px, t.fb_h_px, 0, 0, false);
 }
 
 /// The main window's UI layer into a surface whose top-left is (x_px, y_px)
-/// of that window (a panel's popup): what of the layer lies over it.
+/// of that window (a panel's popup): the part of the layer that belongs
+/// over the panels (Layer.over_panels).
 pub fn drawUiShifted(app: *App, t: *Target, x_px: i32, y_px: i32) void {
-    drawUiAt(app, t, app.win_w_px, app.win_h_px, -x_px, -y_px);
+    drawUiAt(app, t, app.win_w_px, app.win_h_px, -x_px, -y_px, true);
 }
 
 /// The layer, laid out for a window of win_w x win_h px, with that window's
-/// top-left at (ox, oy) of the target's framebuffer.
-fn drawUiAt(app: *App, t: *Target, win_w: u32, win_h: u32, ox: i32, oy: i32) void {
+/// top-left at (ox, oy) of the target's framebuffer: all of it, or the part
+/// over the panels alone.
+fn drawUiAt(app: *App, t: *Target, win_w: u32, win_h: u32, ox: i32, oy: i32, over_panels_only: bool) void {
     if (t.program == 0 or win_w == 0 or win_h == 0 or t.fb_h_px == 0) return;
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
     const layer = &app.chrome_layer;
-    if (layer.solid.items.len == 0 and layer.text.items.len == 0) return;
+    const o = layer.over_panels;
+    const solid = if (over_panels_only) layer.solid.items[o[0][0]..o[0][1]] else layer.solid.items;
+    const round = if (over_panels_only) layer.round.items[o[1][0]..o[1][1]] else layer.round.items;
+    const text = if (over_panels_only) layer.text.items[o[2][0]..o[2][1]] else layer.text.items;
+    if (solid.len == 0 and text.len == 0) return;
     // The window is the target for this pass.
     const view = .{ t.w_px, t.h_px, t.ox_px, t.oy_px };
     t.w_px = win_w;
@@ -791,13 +797,13 @@ fn drawUiAt(app: *App, t: *Target, win_w: u32, win_h: u32, ox: i32, oy: i32) voi
     gl.glEnable(gl.GL_BLEND);
     gl.glBlendFunc(gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
     endScissor(t);
-    drawVerts(app, t, layer.solid.items, surface_layer, 0);
-    if (layer.round.items.len != 0) {
+    drawVerts(app, t, solid, surface_layer, 0);
+    if (round.len != 0) {
         gl.glUniform1i(t.u_mode, 2);
-        drawVerts(app, t, layer.round.items, surface_layer, 0);
+        drawVerts(app, t, round, surface_layer, 0);
         gl.glUniform1i(t.u_mode, 0);
     }
-    if (layer.text.items.len == 0) return;
+    if (text.len == 0) return;
     const a = &app.ui_atlas;
     if (a.pixels.len == 0) return;
     gl.glActiveTexture(gl.GL_TEXTURE0);
@@ -807,7 +813,7 @@ fn drawUiAt(app: *App, t: *Target, win_w: u32, win_h: u32, ox: i32, oy: i32) voi
         gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, ui_layer.atlas_size, ui_layer.atlas_size, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, a.pixels.ptr);
         t.ui_gen = a.gen;
     }
-    drawVerts(app, t, layer.text.items, surface_layer, 0);
+    drawVerts(app, t, text, surface_layer, 0);
     gl.glBindTexture(gl.GL_TEXTURE_2D, app.glyph_tex.tex);
 }
 
