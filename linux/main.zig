@@ -793,8 +793,8 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     const app = window.app;
     var wx = sx;
     var wy = sy;
-    if (pointer_popup) |kind| {
-        const h = panel_popup.toHost(app, kind, sx, sy);
+    if (pointer_popup) |id| {
+        const h = panel_popup.toHost(app, id, sx, sy);
         wx = h.x;
         wy = h.y;
         ext_window.onPointerWindow(app, if (h.host == 1) 0 else h.host);
@@ -974,6 +974,7 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
         if (ext == null and chrome.release(app)) return;
         if (p.panel_press) |pp| {
             p.panel_press = null;
+            panel_popup.endDrag(app, pp.kind);
             return pointer_rules.releasePanel(p, pp, p.x, p.y);
         }
     }
@@ -1185,27 +1186,27 @@ const listener: Listener = .{
 // panel's popup by a negative one (panel_popup.kindOfId).
 
 fn onExtConfigure(_: ?*anyopaque, id: i64, w: i32, h: i32) callconv(.c) void {
-    if (panel_popup.kindOfId(id)) |kind| return panel_popup.onConfigure(window.app, kind);
+    if (panel_popup.kindOfId(id) != null) return panel_popup.onConfigure(window.app, id);
     ext_window.onConfigure(window.app, id, w, h);
     panel_popup.update(window.app);
 }
 
 fn onExtClose(_: ?*anyopaque, id: i64) callconv(.c) void {
-    if (panel_popup.kindOfId(id)) |kind| return panel_popup.onDismissed(window.app, kind);
+    if (panel_popup.kindOfId(id) != null) return panel_popup.onDismissed(window.app, id);
     ext_window.onClose(window.app, id);
 }
 
 fn onExtFrame(_: ?*anyopaque, id: i64) callconv(.c) void {
-    if (panel_popup.kindOfId(id)) |kind| return panel_popup.onFrame(window.app, kind);
+    if (panel_popup.kindOfId(id) != null) return panel_popup.onFrame(window.app, id);
     ext_window.onFrame(window.app, id);
 }
 
-/// The popup the pointer is in: its events are its host's, at the place
-/// the panel was laid out there (panel_popup.toHost).
-var pointer_popup: ?overlay_layout.Kind = null;
+/// The popup surface the pointer is in: its events are its host's, at the
+/// place that surface is there (panel_popup.toHost).
+var pointer_popup: ?i64 = null;
 
 fn onPointerWindow(_: ?*anyopaque, id: i64) callconv(.c) void {
-    pointer_popup = panel_popup.kindOfId(id);
+    pointer_popup = if (panel_popup.kindOfId(id) != null) id else null;
     if (pointer_popup == null) ext_window.onPointerWindow(window.app, id);
 }
 

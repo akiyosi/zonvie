@@ -244,8 +244,9 @@ pub fn dragPanel(p: *Pointer, pp: *PanelPress, x: f64, y: f64) void {
     const dx = x - pp.x;
     const dy = y - pp.y;
     if (!pp.moved and @abs(dx) < panel_drag_threshold and @abs(dy) < panel_drag_threshold) return;
-    pp.moved = true;
     const app = p.app;
+    if (!pp.moved) @import("panel_popup.zig").beginDrag(app, pp.kind);
+    pp.moved = true;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());

@@ -879,6 +879,13 @@ pub fn renderExternal(app: *App, t: *Target, p: *postfx.PostFx, surface_id: i64)
 }
 
 /// A panel popup's render signal (panel_popup.zig): panel `kind` at
+/// Clears the current surface, `w_px` x `h_px`, to transparent.
+pub fn clearTransparent(w_px: u32, h_px: u32) void {
+    gl.glViewport(0, 0, @intCast(w_px), @intCast(h_px));
+    gl.glClearColor(0, 0, 0, 0);
+    gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+}
+
 /// `inner` (target px) over a transparent clear, so its shadow falls on
 /// whatever is under the popup; `view` is where the panel is on the main
 /// view. Takes App.mu.
