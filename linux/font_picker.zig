@@ -17,7 +17,7 @@ const max_families = 400;
 
 /// From on_guifont (core thread) when the payload is "*".
 pub fn request(app: *App) void {
-    _ = glib.g_idle_add(&idleOpen, app);
+    _ = glib.idleAdd(&idleOpen, app);
 }
 
 fn idleOpen(data: ?*anyopaque) callconv(.c) c_int {

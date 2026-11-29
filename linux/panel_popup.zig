@@ -25,6 +25,7 @@ const applog = @import("app_log.zig");
 const Kind = overlay_layout.Kind;
 
 extern "c" fn zwl_popup_open(id: i64, parent_id: i64, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, scale: i32) c_int;
+extern "c" fn zwl_popup_move(id: i64, x: i32, y: i32, w: i32, h: i32, anchor_x: i32, anchor_y: i32, scale: i32) c_int;
 extern "c" fn zwl_ext_close(id: i64) void;
 extern "c" fn zwl_ext_make_current(id: i64) c_int;
 extern "c" fn zwl_ext_swap(id: i64) c_int;
@@ -45,6 +46,10 @@ pub const Popup = struct {
     rect: overlay_layout.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     /// Its host view's origin in the host window, logical px, as opened.
     view_at_pt: [2]i32 = .{ 0, 0 },
+    /// Its top-left in the host window, logical px, where the compositor
+    /// last configured it: what the pointer over it is relative to. A move
+    /// takes effect at the configure that answers it, not when asked for.
+    placed_pt: [2]i32 = .{ 0, 0 },
     scale: i32 = 1,
     /// The surface exists.
     shown: bool = false,
@@ -136,14 +141,32 @@ pub fn update(app: *App) void {
             render(app, p);
             continue;
         }
-        // xdg_popup (v2) has no way to move one: it is made anew.
+        const a = popup_place.anchor(wnt.frame.origin_pt, wnt.view_pt[0], wnt.view_pt[1]);
+        // Moved in place where the compositor can: a popup made anew ends a
+        // drag on it, as its surface goes from under the held button.
+        if (p.shown and p.host == wnt.host and p.scale == wnt.scale and zwl_popup_move(
+            idOf(p.kind),
+            wnt.at_pt[0] + wnt.frame.origin_pt[0],
+            wnt.at_pt[1] + wnt.frame.origin_pt[1],
+            wnt.frame.size_pt[0],
+            wnt.frame.size_pt[1],
+            wnt.at_pt[0] + a.point[0],
+            wnt.at_pt[1] + a.point[1],
+            wnt.scale,
+        ) == 0) {
+            p.frame = wnt.frame;
+            p.rect = wnt.rect;
+            p.view_at_pt = wnt.at_pt;
+            // Drawn at the configure that places it.
+            p.configured = false;
+            continue;
+        }
         hide(app, p);
         p.host = wnt.host;
         p.frame = wnt.frame;
         p.rect = wnt.rect;
         p.view_at_pt = wnt.at_pt;
         p.scale = wnt.scale;
-        const a = popup_place.anchor(wnt.frame.origin_pt, wnt.view_pt[0], wnt.view_pt[1]);
         const rc = zwl_popup_open(
             idOf(p.kind),
             if (wnt.host == 1) 0 else wnt.host,
@@ -234,6 +257,7 @@ pub fn onConfigure(app: *App, kind: Kind) void {
     const p = &app.popups[@intFromEnum(kind)];
     if (!p.shown) return;
     p.configured = true;
+    p.placed_pt = .{ p.view_at_pt[0] + p.frame.origin_pt[0], p.view_at_pt[1] + p.frame.origin_pt[1] };
     draw(app, p);
 }
 
@@ -263,8 +287,8 @@ pub fn toHost(app: *App, kind: Kind, x: f64, y: f64) struct { host: i64, x: f64,
     const p = &app.popups[@intFromEnum(kind)];
     return .{
         .host = p.host,
-        .x = x + @as(f64, @floatFromInt(p.view_at_pt[0] + p.frame.origin_pt[0])),
-        .y = y + @as(f64, @floatFromInt(p.view_at_pt[1] + p.frame.origin_pt[1])),
+        .x = x + @as(f64, @floatFromInt(p.placed_pt[0])),
+        .y = y + @as(f64, @floatFromInt(p.placed_pt[1])),
     };
 }
 

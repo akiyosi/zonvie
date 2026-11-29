@@ -285,16 +285,19 @@ pub fn panelHover(p: *Pointer, at: ?[2]f64) void {
     app.mu.lockUncancelable(clock.io());
     const badge_changed = app.msg_chrome.pointer(on_show, on_badge);
     app.mu.unlock(clock.io());
+    if (grid != p.msg_hover) if (app.corep) |cp| {
+        if (p.msg_hover != 0) core.zonvie_core_set_msg_hover(cp, p.msg_hover, 0);
+        if (grid != 0) core.zonvie_core_set_msg_hover(cp, grid, 1);
+        p.msg_hover = grid;
+        // What the GUI harness reads the hover from.
+        applog.appLog("[msg_hover] surface={d} grid={d}\n", .{ p.surface_id, grid });
+        // Both transitions move the earliest deadline (zonvie_core.h).
+        core_timers.scheduleMsg(app);
+    };
+    // Last: a popup's draw dispatches the pointer events queued behind this
+    // one, which come back here, and the hover they set must not be undone
+    // by this call's.
     if (badge_changed) app.queueRenderAll();
-    if (grid == p.msg_hover) return;
-    const cp = app.corep orelse return;
-    if (p.msg_hover != 0) core.zonvie_core_set_msg_hover(cp, p.msg_hover, 0);
-    if (grid != 0) core.zonvie_core_set_msg_hover(cp, grid, 1);
-    p.msg_hover = grid;
-    // What the GUI harness reads the hover from.
-    applog.appLog("[msg_hover] surface={d} grid={d}\n", .{ p.surface_id, grid });
-    // Both transitions move the earliest deadline (zonvie_core.h).
-    core_timers.scheduleMsg(app);
 }
 
 /// The pointer is off the view.

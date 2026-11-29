@@ -88,7 +88,7 @@ pub fn activateCursorSurface(app: *App) void {
 
 pub fn queueApply(app: *App) void {
     if (app.ext_idle_queued.swap(true, .acq_rel)) return;
-    _ = glib.g_idle_add(&idleApply, app);
+    _ = glib.idleAdd(&idleApply, app);
 }
 
 fn idleApply(data: ?*anyopaque) callconv(.c) c_int {
@@ -328,7 +328,7 @@ pub fn rescale(app: *App, old: i32, new: i32) void {
 /// Callable from any thread: the cell size changed, and every external
 /// window takes the size its grid's rows and columns now need.
 pub fn queueRefit(app: *App) void {
-    _ = glib.g_idle_add(&idleRefit, app);
+    _ = glib.idleAdd(&idleRefit, app);
 }
 
 fn idleRefit(data: ?*anyopaque) callconv(.c) c_int {

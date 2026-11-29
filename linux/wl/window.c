@@ -59,6 +59,8 @@ static const struct wl_interface* xdg_types[] = {
     &xdg_positioner_interface,
     // xdg_popup.grab (22)
     &wl_seat_interface, NULL,
+    // xdg_popup.reposition (24)
+    &xdg_positioner_interface, NULL,
 };
 
 static const struct wl_message xdg_wm_base_requests[] = {
@@ -71,7 +73,7 @@ static const struct wl_message xdg_wm_base_events[] = {
     { "ping", "u", xdg_types + 0 },
 };
 static const struct wl_interface xdg_wm_base_interface = {
-    "xdg_wm_base", 2, 4, xdg_wm_base_requests, 1, xdg_wm_base_events,
+    "xdg_wm_base", 3, 4, xdg_wm_base_requests, 1, xdg_wm_base_events,
 };
 
 static const struct wl_message xdg_surface_requests[] = {
@@ -85,7 +87,7 @@ static const struct wl_message xdg_surface_events[] = {
     { "configure", "u", xdg_types + 0 },
 };
 static const struct wl_interface xdg_surface_interface = {
-    "xdg_surface", 2, 5, xdg_surface_requests, 1, xdg_surface_events,
+    "xdg_surface", 3, 5, xdg_surface_requests, 1, xdg_surface_events,
 };
 
 static const struct wl_message xdg_toplevel_requests[] = {
@@ -109,7 +111,7 @@ static const struct wl_message xdg_toplevel_events[] = {
     { "close", "", xdg_types + 0 },
 };
 static const struct wl_interface xdg_toplevel_interface = {
-    "xdg_toplevel", 2, 14, xdg_toplevel_requests, 2, xdg_toplevel_events,
+    "xdg_toplevel", 3, 14, xdg_toplevel_requests, 2, xdg_toplevel_events,
 };
 
 static const struct wl_message xdg_positioner_requests[] = {
@@ -120,25 +122,31 @@ static const struct wl_message xdg_positioner_requests[] = {
     { "set_gravity", "u", xdg_types + 0 },
     { "set_constraint_adjustment", "u", xdg_types + 0 },
     { "set_offset", "ii", xdg_types + 0 },
+    { "set_reactive", "3", xdg_types + 0 },
+    { "set_parent_size", "3ii", xdg_types + 0 },
+    { "set_parent_configure", "3u", xdg_types + 0 },
 };
 static const struct wl_interface xdg_positioner_interface = {
-    "xdg_positioner", 2, 7, xdg_positioner_requests, 0, NULL,
+    "xdg_positioner", 3, 10, xdg_positioner_requests, 0, NULL,
 };
 
 static const struct wl_message xdg_popup_requests[] = {
     { "destroy", "", xdg_types + 0 },
     { "grab", "ou", xdg_types + 22 },
+    { "reposition", "3ou", xdg_types + 24 },
 };
 static const struct wl_message xdg_popup_events[] = {
     { "configure", "iiii", xdg_types + 0 },
     { "popup_done", "", xdg_types + 0 },
+    { "repositioned", "3u", xdg_types + 0 },
 };
 static const struct wl_interface xdg_popup_interface = {
-    "xdg_popup", 2, 2, xdg_popup_requests, 2, xdg_popup_events,
+    "xdg_popup", 3, 3, xdg_popup_requests, 3, xdg_popup_events,
 };
 
 enum { XDG_WM_BASE_CREATE_POSITIONER = 1, XDG_WM_BASE_GET_XDG_SURFACE = 2, XDG_WM_BASE_PONG = 3 };
 enum { XDG_SURFACE_GET_POPUP = 2 };
+enum { XDG_POPUP_REPOSITION = 2 };
 enum { XDG_SURFACE_GET_TOPLEVEL = 1, XDG_SURFACE_ACK_CONFIGURE = 4 };
 enum { XDG_TOPLEVEL_SET_TITLE = 2, XDG_TOPLEVEL_SET_APP_ID = 3 };
 
@@ -248,6 +256,8 @@ static struct {
     // without them every frame is drawn whole.
     int has_buffer_age;
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_with_damage;
+
+    uint32_t wm_base_version;
 
     // External windows (zwl_ext_open).
     struct zwl_ext {
@@ -1165,6 +1175,35 @@ void zwl_ime_cursor(int32_t x, int32_t y, int32_t width, int32_t height) {
 
 static void seat_capabilities(void* d, struct wl_seat* seat, uint32_t caps) {
     (void)d;
+    // A capability that goes leaves its object inert: it is released, so the
+    // device coming back (a mouse plugged in again, a virtual one made anew)
+    // gets one that receives events.
+    if (!(caps & WL_SEAT_CAPABILITY_POINTER) && w.pointer) {
+        // Made for the pointer that goes.
+        if (w.cursor_shape_device) {
+            wl_proxy_marshal_flags(w.cursor_shape_device, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
+            w.cursor_shape_device = NULL;
+        }
+        wl_pointer_release(w.pointer);
+        w.pointer = NULL;
+        w.pointer_serial = 0;
+        // A frame the device left unfinished.
+        w.axis_px[0] = w.axis_px[1] = 0;
+        w.axis_steps[0] = w.axis_steps[1] = 0;
+        w.axis_seen = 0;
+        w.axis_recent_n = 0;
+        w.axis_finger = w.axis_stopped = 0;
+    }
+    if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && w.keyboard) {
+        wl_keyboard_release(w.keyboard);
+        w.keyboard = NULL;
+        // An inert keyboard sends no leave, and no release for a held key.
+        if (w.kb_surface) {
+            w.kb_surface = NULL;
+            if (w.l->focus) w.l->focus(w.data, 0, 0);
+        }
+        if (w.l->keys_reset) w.l->keys_reset(w.data);
+    }
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !w.pointer) {
         w.pointer = wl_seat_get_pointer(seat);
         wl_pointer_add_listener(w.pointer, &pointer_listener, NULL);
@@ -1197,7 +1236,9 @@ static void on_global(void* d, struct wl_registry* reg, uint32_t name, const cha
         if (v > (uint32_t)wl_compositor_interface.version) v = (uint32_t)wl_compositor_interface.version;
         w.compositor = wl_registry_bind(reg, name, &wl_compositor_interface, v);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
-        w.wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, version < 2 ? version : 2);
+        // 3 moves a popup in place (xdg_popup.reposition); 2 makes it anew.
+        w.wm_base_version = version < 3 ? version : 3;
+        w.wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, w.wm_base_version);
         wl_proxy_add_listener(w.wm_base, (void (**)(void))&wm_base_listener, NULL);
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !w.seat) {
         // 5: pointer events come in frames, a wheel's notches with them.
@@ -1630,10 +1671,29 @@ static void popup_done(void* d, struct wl_proxy* p) {
     struct zwl_ext* e = d;
     if (w.l->ext_close) w.l->ext_close(w.data, e->id);
 }
+// The configure that follows carries the new place.
+static void popup_repositioned(void* d, struct wl_proxy* p, uint32_t token) { (void)d; (void)p; (void)token; }
 static const struct {
     void (*configure)(void*, struct wl_proxy*, int32_t, int32_t, int32_t, int32_t);
     void (*popup_done)(void*, struct wl_proxy*);
-} popup_listener = { popup_configure, popup_done };
+    void (*repositioned)(void*, struct wl_proxy*, uint32_t);
+} popup_listener = { popup_configure, popup_done, popup_repositioned };
+
+// The popup's top-left goes (x, y) from the parent's: the anchor is a point
+// inside the parent, as the positioner wants, and the offset carries the
+// rest. Past an output's edge the compositor slides it.
+static struct wl_proxy* popup_positioner(int32_t x, int32_t y, int32_t w_logical, int32_t h_logical, int32_t anchor_x,
+                                         int32_t anchor_y) {
+    struct wl_proxy* pos = wl_proxy_marshal_flags(w.wm_base, XDG_WM_BASE_CREATE_POSITIONER, &xdg_positioner_interface,
+                                                  wl_proxy_get_version(w.wm_base), 0, NULL);
+    wl_proxy_marshal_flags(pos, 1, NULL, 1, 0, w_logical, h_logical);
+    wl_proxy_marshal_flags(pos, 2, NULL, 1, 0, anchor_x, anchor_y, 1, 1);
+    wl_proxy_marshal_flags(pos, 3, NULL, 1, 0, 5); // anchor: top_left
+    wl_proxy_marshal_flags(pos, 4, NULL, 1, 0, 8); // gravity: bottom_right
+    wl_proxy_marshal_flags(pos, 5, NULL, 1, 0, 1 | 2); // slide_x | slide_y
+    wl_proxy_marshal_flags(pos, 6, NULL, 1, 0, x - anchor_x, y - anchor_y);
+    return pos;
+}
 
 int zwl_popup_open(int64_t id, int64_t parent_id, int32_t x, int32_t y, int32_t w_logical, int32_t h_logical,
                    int32_t anchor_x, int32_t anchor_y, int32_t scale) {
@@ -1658,26 +1718,28 @@ int zwl_popup_open(int64_t id, int64_t parent_id, int32_t x, int32_t y, int32_t 
         return -1;
     }
     e->id = id;
-    // The popup's top-left goes (x, y) from the parent's: the anchor is a
-    // point inside the parent, as the positioner wants, and the offset
-    // carries the rest. Past an output's edge the compositor slides it.
-    struct wl_proxy* pos = wl_proxy_marshal_flags(w.wm_base, XDG_WM_BASE_CREATE_POSITIONER, &xdg_positioner_interface,
-                                                  1, 0, NULL);
-    wl_proxy_marshal_flags(pos, 1, NULL, 1, 0, w_logical, h_logical);
-    wl_proxy_marshal_flags(pos, 2, NULL, 1, 0, anchor_x, anchor_y, 1, 1);
-    wl_proxy_marshal_flags(pos, 3, NULL, 1, 0, 5); // anchor: top_left
-    wl_proxy_marshal_flags(pos, 4, NULL, 1, 0, 8); // gravity: bottom_right
-    wl_proxy_marshal_flags(pos, 5, NULL, 1, 0, 1 | 2); // slide_x | slide_y
-    wl_proxy_marshal_flags(pos, 6, NULL, 1, 0, x - anchor_x, y - anchor_y);
-    e->xdg_surface = wl_proxy_marshal_flags(w.wm_base, XDG_WM_BASE_GET_XDG_SURFACE, &xdg_surface_interface, 1, 0, NULL,
-                                            e->surface);
+    struct wl_proxy* pos = popup_positioner(x, y, w_logical, h_logical, anchor_x, anchor_y);
+    e->xdg_surface = wl_proxy_marshal_flags(w.wm_base, XDG_WM_BASE_GET_XDG_SURFACE, &xdg_surface_interface,
+                                            wl_proxy_get_version(w.wm_base), 0, NULL, e->surface);
     wl_proxy_add_listener(e->xdg_surface, (void (**)(void))&ext_surface_listener, e);
-    e->popup = wl_proxy_marshal_flags(e->xdg_surface, XDG_SURFACE_GET_POPUP, &xdg_popup_interface, 1, 0, NULL,
-                                      parent_surface, pos);
+    e->popup = wl_proxy_marshal_flags(e->xdg_surface, XDG_SURFACE_GET_POPUP, &xdg_popup_interface,
+                                      wl_proxy_get_version(e->xdg_surface), 0, NULL, parent_surface, pos);
     wl_proxy_add_listener(e->popup, (void (**)(void))&popup_listener, e);
     wl_proxy_marshal_flags(pos, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
     // No input region for keys: a popup without a grab never has the focus.
     wl_surface_commit(e->surface);
+    wl_display_flush(w.display);
+    return 0;
+}
+
+int zwl_popup_move(int64_t id, int32_t x, int32_t y, int32_t w_logical, int32_t h_logical, int32_t anchor_x,
+                   int32_t anchor_y, int32_t scale) {
+    struct zwl_ext* e = ext_of_id(id);
+    if (!e || !e->popup || w.wm_base_version < 3) return -1;
+    wl_egl_window_resize(e->egl_window, w_logical * scale, h_logical * scale, 0, 0);
+    struct wl_proxy* pos = popup_positioner(x, y, w_logical, h_logical, anchor_x, anchor_y);
+    wl_proxy_marshal_flags(e->popup, XDG_POPUP_REPOSITION, NULL, wl_proxy_get_version(e->popup), 0, pos, 0);
+    wl_proxy_marshal_flags(pos, 0, NULL, 1, WL_MARSHAL_FLAG_DESTROY);
     wl_display_flush(w.display);
     return 0;
 }
