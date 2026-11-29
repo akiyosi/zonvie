@@ -478,8 +478,14 @@ pub fn rebuild(app: *App, request_frame: bool) void {
     app.mu.lockUncancelable(clock.io());
     app.confirm_rect = confirm_rect;
     app.mu.unlock(clock.io());
+    const over_from = [3]usize{ layer.solid.items.len, layer.round.items.len, layer.text.items.len };
     buildCopyButtons(app, &b, &in);
     buildPreedit(app, &b, &in);
+    layer.over_panels = .{
+        .{ over_from[0], layer.solid.items.len },
+        .{ over_from[1], layer.round.items.len },
+        .{ over_from[2], layer.text.items.len },
+    };
     if (app.progress.len != 0) {
         const size = labelSize(&b, &in, &.{app.progress});
         _ = label(&b, &in, in.view.x + @divTrunc(in.view.w - size[0], 2), in.view.y + @divTrunc(in.view.h - size[1], 2), &.{app.progress}, look(&in, 0));
