@@ -2848,11 +2848,16 @@ fn onGridLine(
         // Resolved once per grid_line tuple (grid_id is constant within
         // it); used by the repeat clamp below. A per-cell sub_grids
         // lookup here would be a hash probe on the grid_line hot path.
-        const grid_cols: u32 = if (grid.bufForConst(grid_id)) |buf| buf.cols else blk: {
+        const tuple_buf = grid.bufFor(grid_id);
+        const grid_cols: u32 = if (tuple_buf) |buf| buf.cols else blk: {
             // Neovim always sends grid_resize first; every cell is dropped.
             if (log.cb != null) log.write("grid_line to grid {d} before its grid_resize\n", .{grid_id});
             break :blk 0;
         };
+        // Also per tuple: whether the grid reaches a surface, and whether it
+        // holds overflow clusters a plain cell write could have to replace.
+        const grid_shown = grid.gridShown(grid_id);
+        var grid_has_overflow = grid.overflowCountForGrid(grid_id) != 0;
 
         // "hl" is a state that persists across cell tuples within THIS grid_line event.
         // - If hl is omitted, keep previous hl value.
@@ -2928,7 +2933,8 @@ fn onGridLine(
                     }
                 } else {
                     // hl_state == -1 and col > 0 -> inherit from left cell
-                    hl_to_use = grid.getCellHLGrid(grid_id, row, col - 1);
+                    // repeat was clamped against grid_cols, so the buffer exists.
+                    hl_to_use = tuple_buf.?.getCell(row, col - 1).hl;
                 }
 
                 if (grid.shader_inputs_enabled) {
@@ -2939,21 +2945,26 @@ fn onGridLine(
                     // the underlined preedit hl for the normal
                     // one, and that must not read as typing the
                     // text a second time.
-                    const was = grid.getCellGrid(grid_id, row, col);
+                    const was = tuple_buf.?.getCell(row, col);
                     if (was.cp != cp) {
                         changed_lo = @min(changed_lo, col);
                         changed_hi = @max(changed_hi, col + 1);
                     }
                 }
 
-                try grid.putCellGridCluster(
-                    grid_id,
-                    row,
-                    col,
-                    cp,
-                    hl_to_use,
-                    if (has_overflow) cp_buf[1..cp_count] else &.{},
-                );
+                if (has_overflow or grid_has_overflow) {
+                    try grid.putCellGridCluster(
+                        grid_id,
+                        row,
+                        col,
+                        cp,
+                        hl_to_use,
+                        if (has_overflow) cp_buf[1..cp_count] else &.{},
+                    );
+                    grid_has_overflow = grid.overflowCountForGrid(grid_id) != 0;
+                } else {
+                    grid.putCellResolved(tuple_buf.?, grid_id, grid_shown, row, col, cp, hl_to_use);
+                }
 
                 col += 1;
             }
