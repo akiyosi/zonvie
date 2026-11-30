@@ -121,6 +121,35 @@ pub fn trimBoxDrawingSpanY(scalar: u32, span: GlyphSpanY, top: f32, bottom: f32)
     };
 }
 
+/// A glyph quad's horizontal extent and the texture u range it samples.
+pub const GlyphSpanX = struct { x0: f32, x1: f32, u0: f32, u1: f32 };
+
+/// `span` cut off at `x_max`, its texture u range cut in proportion;
+/// unchanged when it ends at or before `x_max`. A span that starts past
+/// `x_max` comes back empty (x0 == x1).
+pub fn clipSpanX(span: GlyphSpanX, x_max: f32) GlyphSpanX {
+    const width = span.x1 - span.x0;
+    if (width <= 0 or span.x1 <= x_max) return span;
+    const x1 = @max(span.x0, x_max);
+    return .{
+        .x0 = span.x0,
+        .x1 = x1,
+        .u0 = span.u0,
+        .u1 = span.u0 + (x1 - span.x0) * (span.u1 - span.u0) / width,
+    };
+}
+
+test "clipSpanX cuts the quad and its texture span in proportion" {
+    const s = clipSpanX(.{ .x0 = 0, .x1 = 15, .u0 = 0, .u1 = 0.3 }, 10);
+    try std.testing.expectEqual(@as(f32, 10), s.x1);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), s.u1, 1e-6);
+    const kept = clipSpanX(.{ .x0 = 0, .x1 = 8, .u0 = 0, .u1 = 0.3 }, 10);
+    try std.testing.expectEqual(@as(f32, 8), kept.x1);
+    try std.testing.expectEqual(@as(f32, 0.3), kept.u1);
+    const past = clipSpanX(.{ .x0 = 12, .x1 = 15, .u0 = 0, .u1 = 0.3 }, 10);
+    try std.testing.expectEqual(past.x0, past.x1);
+}
+
 test "trimBoxDrawingSpanY trims box drawing only, in proportion" {
     const span = GlyphSpanY{ .y0 = 9, .y1 = 22, .v0 = 0, .v1 = 1.3 };
     const trimmed = trimBoxDrawingSpanY(0x2502, span, 10, 20);

@@ -42,7 +42,11 @@ typedef struct zonvie_glyph_bitmap {
                                     Need not equal the font's nominal ascent — the frontend may
                                     re-balance it so ascent + descent fits the cell height
                                     (macOS centres the ink box; Windows sends DWrite's ascent). */
-    float    descent_px;         /* font descent in pixels (stored; not used for placement) */
+    float    descent_px;         /* font descent in pixels, as a distance below the baseline:
+                                    the core reads its absolute value, so either sign is
+                                    accepted. With ascent_px it gives the text line a glyph
+                                    is resampled about when the core fits it into its cells
+                                    (see on_atlas_upload); it does not place the baseline. */
     uint32_t bytes_per_pixel;    /* 1=grayscale (R8), 3=ClearType RGB, 4=RGBA */
 } zonvie_glyph_bitmap;
 
@@ -57,7 +61,23 @@ typedef int (*zonvie_rasterize_glyph_fn)(
 );
 
 /* Phase 2: Upload a glyph bitmap to the atlas texture at specified coordinates.
-   The bitmap pointer is the same one returned by the most recent on_rasterize_glyph.
+   The core fits a glyph's ink horizontally into the cells Neovim gave its
+   character. It does so for a non-ASCII character, by its base scalar: a
+   shaped glyph when it alone draws one scalar, and whatever the scalar
+   rasterizer returns for a cell (an emoji sequence or a fallback cluster
+   included). ASCII, glyphs that join their neighbours (box drawing,
+   Powerline, cursive scripts) and shaped multi-scalar clusters (ligatures,
+   a base composed with its marks) are uploaded as rasterized. A
+   private-use icon in one cell may also use the cell after it when that
+   cell holds a space. So the bitmap passed here is one of:
+     - the one the most recent rasterize callback returned, unchanged;
+     - that bitmap's pixels with only bearing_x changed (ink moved in);
+     - a core-owned copy area-resampled down to the cells' width, with the
+       rasterizer's bytes_per_pixel, rows stored top first, a positive
+       tightly packed pitch, and its own width, height and bearings.
+   advance_26_6, ascent_px and descent_px are the rasterizer's in every case.
+   The pixels are valid only during this call. The frontend reads only this
+   bitmap, never its own rasterizer state.
    Frontend must upload the glyph pixels at (dest_x, dest_y) with size (width x height).
    An upload that does not land must be reported by calling
    zonvie_core_abort_flush from inside this callback; the core then does not

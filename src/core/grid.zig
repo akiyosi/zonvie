@@ -2597,8 +2597,9 @@ pub const Grid = struct {
     fn putCellBuf(self: *Grid, buf: *GridBuf, grid_id: i64, row: u32, col: u32, cp: u32, hl: u32) void {
         if (!buf.putCell(row, col, cp, hl)) return;
         if (self.gridShown(grid_id)) self.glyph_working_set_rev +%= 1;
-        // The cursor cell's text changed.
-        if (self.cursor_grid == grid_id and self.cursor_row == row and self.cursor_col == col) {
+        if (self.cursor_grid == grid_id and self.cursor_row == row and
+            col >= self.cursor_col and col - self.cursor_col <= cursor_glyph_reach_cols)
+        {
             self.cursor_rev +%= 1;
         }
     }
@@ -2611,10 +2612,18 @@ pub const Grid = struct {
     pub fn putCellResolved(self: *Grid, buf: *GridBuf, grid_id: i64, shown: bool, row: u32, col: u32, cp: u32, hl: u32) void {
         if (!buf.putCell(row, col, cp, hl)) return;
         if (shown) self.glyph_working_set_rev +%= 1;
-        if (self.cursor_grid == grid_id and self.cursor_row == row and self.cursor_col == col) {
+        if (self.cursor_grid == grid_id and self.cursor_row == row and
+            col >= self.cursor_col and col - self.cursor_col <= cursor_glyph_reach_cols)
+        {
             self.cursor_rev +%= 1;
         }
     }
+
+    /// Cells after the cursor's own whose text its drawing depends on: the
+    /// continuation that makes its character double-width, then the cell
+    /// after the character, whose being blank lets an icon be drawn over it
+    /// (glyph_fit.fitFor). A change to any of them redraws the cursor.
+    const cursor_glyph_reach_cols: u32 = 2;
 
     /// Atomically update a cell and its trailing cluster codepoints.
     /// Scratch/map growth happens before the base cell changes, so OOM cannot
@@ -2705,10 +2714,11 @@ pub const Grid = struct {
             self.glyph_working_set_rev +%= 1;
         }
 
-        // Advance cursor_rev if cursor is in scroll region (cursor text may change)
+        // Advance cursor_rev if the region moves a cell the cursor draws
+        // from: its own, or one within cursor_glyph_reach_cols after it.
         if (self.cursor_grid == grid_id and
             self.cursor_row >= top and self.cursor_row < bot and
-            self.cursor_col >= left and self.cursor_col < right)
+            self.cursor_col +| cursor_glyph_reach_cols >= left and self.cursor_col < right)
         {
             self.cursor_rev +%= 1;
         }
@@ -4598,6 +4608,43 @@ fn checkSubgridResizeAllocationFailure(alloc: std.mem.Allocator) !void {
 
 test "subgrid resize OOM preserves cells and row metadata" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkSubgridResizeAllocationFailure, .{});
+}
+
+test "cursor_rev advances when a cell the cursor's glyph depends on changes" {
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    try grid.resizeGrid(1, 3, 8);
+    grid.cursor_grid = 1;
+    grid.cursor_row = 1;
+    grid.cursor_col = 2;
+
+    // The cursor's own cell, a double-width continuation at +1, and the
+    // cell after the character at +1 or +2, which an icon is drawn over.
+    for ([_]u32{ 2, 3, 4 }) |col| {
+        const before = grid.cursor_rev;
+        grid.putCellGrid(1, 1, col, 'a' + col, 0);
+        try std.testing.expect(grid.cursor_rev != before);
+    }
+    // The same through the grid_line path that resolved the grid once.
+    const buf = grid.bufFor(1).?;
+    for ([_]u32{ 2, 3, 4 }) |col| {
+        const before = grid.cursor_rev;
+        grid.putCellResolved(buf, 1, true, 1, col, 'A' + col, 0);
+        try std.testing.expect(grid.cursor_rev != before);
+    }
+    // Further along the row, before the cursor, or on another row: not.
+    const settled = grid.cursor_rev;
+    grid.putCellGrid(1, 1, 5, 'x', 0);
+    grid.putCellGrid(1, 1, 1, 'x', 0);
+    grid.putCellGrid(1, 0, 3, 'x', 0);
+    try std.testing.expectEqual(settled, grid.cursor_rev);
+
+    // A scroll region that starts just after the cursor moves those cells.
+    grid.scrollGrid(1, 0, 3, 3, 8, 1, 0);
+    try std.testing.expect(grid.cursor_rev != settled);
+    const after_scroll = grid.cursor_rev;
+    grid.scrollGrid(1, 0, 3, 5, 8, 1, 0);
+    try std.testing.expectEqual(after_scroll, grid.cursor_rev);
 }
 
 test "grid position setters reject frontend-unrepresentable coordinates" {

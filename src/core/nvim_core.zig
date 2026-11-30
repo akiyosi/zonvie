@@ -19,6 +19,7 @@ const shelf_packer = @import("shelf_packer.zig");
 const vertexgen = @import("vertexgen.zig");
 const pointer_target = @import("pointer_target.zig");
 const font_slots = @import("font_slots.zig");
+const glyph_fit = @import("glyph_fit.zig");
 const clock = @import("clock.zig");
 const frontend_rules = @import("frontend_rules.zig");
 
@@ -1200,6 +1201,11 @@ pub const Core = struct {
     shaping_col_widths: std.ArrayListUnmanaged(u32) = .empty,
     /// Maps each shaping_scalars entry back to its composited column index.
     shaping_src_cols: std.ArrayListUnmanaged(u32) = .empty,
+    /// Pixels of the last glyph resampled to fit its cells (glyph_fit). Valid
+    /// until the next fit; on_atlas_upload reads them synchronously.
+    glyph_fit_buf: std.ArrayListUnmanaged(u8) = .empty,
+    /// glyph_fit.downscale's intermediate pass; reused across fits.
+    glyph_fit_scratch: std.ArrayListUnmanaged(u32) = .empty,
 
     /// Per-instance emoji cluster context for the current rasterize callback.
     /// Set during flush vertex generation, read by on_rasterize_glyph callbacks.
@@ -1547,6 +1553,8 @@ pub const Core = struct {
         self.shaping_scalars.deinit(self.alloc);
         self.shaping_col_widths.deinit(self.alloc);
         self.shaping_src_cols.deinit(self.alloc);
+        self.glyph_fit_buf.deinit(self.alloc);
+        self.glyph_fit_scratch.deinit(self.alloc);
 
         // Glow state.
         self.freeGlowGroupNames();
@@ -2439,6 +2447,13 @@ pub const Core = struct {
         if (self.glyph_keys_by_id) |buf| {
             @memset(buf, GLYPH_CACHE_INVALID_KEY);
         }
+    }
+
+    /// Drop every cached glyph whose bitmap may have been fitted to the cell
+    /// width. ASCII is never fitted (glyph_fit.fitFor), so its table stays.
+    pub fn resetFittedGlyphCaches(self: *Core) void {
+        if (self.glyph_keys_non_ascii) |buf| @memset(buf, GLYPH_CACHE_INVALID_KEY);
+        if (self.glyph_keys_by_id) |buf| @memset(buf, GLYPH_CACHE_INVALID_KEY);
     }
 
     /// Reset shaping result cache. Called on guifont/font feature change.
@@ -3450,7 +3465,7 @@ pub const Core = struct {
                     if ((scalar_entry.bbox_size_px[0] <= 0 or scalar_entry.bbox_size_px[1] <= 0) and
                         self.cb.on_rasterize_glyph != null)
                     {
-                        scalar_entry = self.ensureGlyphPhase2(0, @intCast(scalar), c_style) orelse {
+                        scalar_entry = self.ensureGlyphPhase2(0, @intCast(scalar), c_style, .none) orelse {
                             if (self.flush_aborted) return false;
                             skipped += 1;
                             continue;
@@ -3466,7 +3481,7 @@ pub const Core = struct {
                 }
 
                 // Rasterize + pack + upload
-                if (self.ensureGlyphByID(0, gid, c_style)) |entry| {
+                if (self.ensureGlyphByID(0, gid, c_style, .none)) |entry| {
                     cache[probe.insert] = entry;
                     keys[probe.insert] = key;
                     var scalar_entry = entry;
@@ -3474,7 +3489,7 @@ pub const Core = struct {
                     if ((entry.bbox_size_px[0] <= 0 or entry.bbox_size_px[1] <= 0) and
                         self.cb.on_rasterize_glyph != null)
                     {
-                        scalar_entry = self.ensureGlyphPhase2(0, @intCast(scalar), c_style) orelse {
+                        scalar_entry = self.ensureGlyphPhase2(0, @intCast(scalar), c_style, .none) orelse {
                             if (self.flush_aborted) return false;
                             rasterized += 1;
                             continue;
@@ -3517,6 +3532,7 @@ pub const Core = struct {
         rasterize: c_api.RasterizeGlyphFn,
         rasterize_ex: ?c_api.RasterizeGlyphExFn,
         arm_transient_retry: bool,
+        fit: glyph_fit.Fit,
     ) ?c_api.GlyphEntry {
         const log_on = self.log.cb != null;
         const t_total: i128 = if (log_on) clock.nowNs() else 0;
@@ -3547,11 +3563,102 @@ pub const Core = struct {
             return blankGlyphEntry(&bm);
         }
 
+        if (fit != .none) {
+            const fitted = self.fitBitmapToCells(&bm, fit, self.cellWidthPx(font_id), .{
+                .id = key,
+                .by_id = rasterize == self.cb.on_rasterize_glyph_by_id,
+                .font_id = font_id,
+                .style_flags = style_flags,
+            });
+            return self.packAndUploadBitmap(&fitted);
+        }
         return self.packAndUploadBitmap(&bm);
     }
 
+    /// The cell width glyphs of `font_id` are laid out in.
+    fn cellWidthPx(self: *const Core, font_id: u32) u32 {
+        if (font_id == 0) return self.cell_w_px;
+        return self.font_slots.slots[font_id].cell_w_px;
+    }
+
+    /// What was rasterized, for the fit's log line only.
+    const FitSubject = struct {
+        /// A scalar, or a glyph id when `by_id`.
+        id: u32,
+        by_id: bool,
+        font_id: u32,
+        style_flags: u32,
+    };
+
+    /// `bm` with its ink moved or resampled into `fit`'s cells, each
+    /// `cell_w_px` wide (glyph_fit.plan). A scaled result points into
+    /// glyph_fit_buf and is stored top row first.
+    ///
+    /// The bitmap crosses the C ABI. One the plan cannot read (no pixels, an
+    /// unknown pixel format, a pitch shorter than a row, a size no glyph has)
+    /// or a scratch buffer that cannot grow comes back unchanged: the glyph
+    /// is then drawn as rasterized, which is what it was before fitting.
+    fn fitBitmapToCells(self: *Core, bm: *const c_api.GlyphBitmap, fit: glyph_fit.Fit, cell_w_px: u32, subject: FitSubject) c_api.GlyphBitmap {
+        const bpp = bm.bytes_per_pixel;
+        const pixels = bm.pixels orelse return bm.*;
+        const avail_w_px = std.math.mul(u32, fit.cols(), cell_w_px) catch return bm.*;
+        if (avail_w_px == 0 or bm.width == 0 or bm.height == 0) return bm.*;
+        if (bm.width > glyph_fit.MAX_SRC_PX or bm.height > glyph_fit.MAX_SRC_PX) return bm.*;
+        if (bpp != 1 and bpp != 3 and bpp != 4) return bm.*;
+        const pitch_abs: u32 = @abs(bm.pitch);
+        if (@as(u64, pitch_abs) < @as(u64, bm.width) * bpp) return bm.*;
+        const src: glyph_fit.BitmapView = .{
+            .pixels = pixels,
+            .width = bm.width,
+            .height = bm.height,
+            .pitch = pitch_abs,
+            .bytes_per_pixel = bpp,
+            .bottom_up = bm.pitch < 0,
+        };
+        const ink = glyph_fit.inkSpan(src, glyph_fit.INK_THRESHOLD) orelse return bm.*;
+        const slack_px = fit.slackPx(cell_w_px);
+        var out = bm.*;
+        // The frontends disagree on the descent's sign (FreeType's is
+        // negative); the line box takes it as a distance.
+        const line: glyph_fit.LineBox = .{ .ascent_px = bm.ascent_px, .descent_px = @abs(bm.descent_px) };
+        const fit_plan = glyph_fit.plan(bm.bearing_x, bm.bearing_y, bm.height, ink, avail_w_px, slack_px, line);
+        if (self.log.cb != null) {
+            // ink0 is the span with no threshold: its excess over `ink` is
+            // the fringe the threshold set aside.
+            const ink0 = glyph_fit.inkSpan(src, 0) orelse ink;
+            self.log.write("[glyph_fit] id=0x{x} by_id={} font={d} style={d} fit={s} bpp={d} size={d}x{d} bearing_x={d} ink0={d}..{d} ink={d}..{d} avail={d} slack={d} plan={s}\n", .{
+                subject.id, subject.by_id, subject.font_id, subject.style_flags, @tagName(fit),
+                bpp,        bm.width,      bm.height,       bm.bearing_x,        ink0.lo,
+                ink0.hi,    ink.lo,        ink.hi,          avail_w_px,          slack_px,
+                @tagName(fit_plan),
+            });
+        }
+        switch (fit_plan) {
+            .keep => {},
+            .shift => |dx| out.bearing_x +|= dx,
+            .scale => |s| {
+                // The cell width crosses the ABI too: a row of dst_w pixels
+                // must still be a pitch.
+                const pitch = std.math.cast(i32, @as(u64, s.dst_w) * bpp) orelse return bm.*;
+                const len = @as(usize, s.dst_w) * s.dst_h * bpp;
+                self.glyph_fit_buf.resize(self.alloc, len) catch return bm.*;
+                self.glyph_fit_scratch.resize(self.alloc, glyph_fit.downscaleScratchLen(bm.height, s.dst_w, bpp)) catch return bm.*;
+                glyph_fit.downscale(src, s.src_lo, s.src_hi, self.glyph_fit_buf.items, s.dst_w, s.dst_h, self.glyph_fit_scratch.items);
+                out.pixels = self.glyph_fit_buf.items.ptr;
+                out.width = s.dst_w;
+                out.height = s.dst_h;
+                out.pitch = pitch;
+                out.bearing_x = s.bearing_x;
+                out.bearing_y = s.bearing_y;
+            },
+        }
+        return out;
+    }
+
     /// `font_id` 0 is the global font; another goes to the _ex callback.
-    pub fn ensureGlyphPhase2(self: *Core, font_id: u32, scalar: u32, style_flags: u32) ?c_api.GlyphEntry {
+    /// `fit` is glyph_fit.fitFor for the cell being drawn. Callers cache the
+    /// result under a key that includes it (glyph_fit.keyWithFit).
+    pub fn ensureGlyphPhase2(self: *Core, font_id: u32, scalar: u32, style_flags: u32, fit: glyph_fit.Fit) ?c_api.GlyphEntry {
         return self.ensureGlyphRasterized(
             font_id,
             scalar,
@@ -3562,6 +3669,7 @@ pub const Core = struct {
             // reprobe exists for: a font the frontend had not finished
             // loading yet answers on a later attempt.
             true,
+            fit,
         );
     }
 
@@ -3570,7 +3678,8 @@ pub const Core = struct {
     /// A zero result is a cacheable blank but does not itself arm maintenance:
     /// primary-face misses commonly succeed through the caller's scalar/fallback
     /// font path. Only a final scalar miss starts the bounded retry episode.
-    pub fn ensureGlyphByID(self: *Core, font_id: u32, glyph_id: u32, style_flags: u32) ?c_api.GlyphEntry {
+    /// `fit` as for ensureGlyphPhase2.
+    pub fn ensureGlyphByID(self: *Core, font_id: u32, glyph_id: u32, style_flags: u32, fit: glyph_fit.Fit) ?c_api.GlyphEntry {
         return self.ensureGlyphRasterized(
             font_id,
             glyph_id,
@@ -3583,6 +3692,7 @@ pub const Core = struct {
             // omitted — the two bodies were maintained apart — so it is
             // preserved here and named, not quietly changed.
             false,
+            fit,
         );
     }
 
@@ -4241,6 +4351,12 @@ pub const Core = struct {
         // used the wide one and paid a full regeneration plus a cursor_rev bump
         // for every pixel of a live drag-resize.
         const vertex_content_changed = cell_dims_changed or grid_dims_changed;
+
+        // A fitted glyph was sized for the cell width it was rasterized
+        // under. The frontend changes its rasterizer scale and reports the
+        // new cell width as two separate steps, so glyphs fitted in between
+        // carry the old width.
+        if (cw != self.cell_w_px) self.resetFittedGlyphCaches();
 
         self.drawable_w_px = dw;
         self.drawable_h_px = dh;
@@ -7514,13 +7630,204 @@ test "a rasterize miss and an atlas reset are reported through on_callback_error
     core.cb.on_atlas_create = AtlasFailureTestState.create;
     core.cb.on_callback_error = AtlasFailureTestState.callbackError;
 
-    _ = core.ensureGlyphPhase2(0, 'A', 0);
+    _ = core.ensureGlyphPhase2(0, 'A', 0, .none);
     try std.testing.expectEqual(@as(u32, 1), state.error_calls);
     try std.testing.expectEqual(@intFromEnum(c_api.CallbackErrorCode.glyph_rasterize), state.last_error_code);
 
     core.replaceAtlas(false);
     try std.testing.expectEqual(@as(u32, 2), state.error_calls);
     try std.testing.expectEqual(@intFromEnum(c_api.CallbackErrorCode.atlas_full), state.last_error_code);
+}
+
+const GlyphFitTestState = struct {
+    /// A 20x10 solid glyph, inked in every column: two 10px cells wide.
+    pixels: [200]u8 = [_]u8{255} ** 200,
+    upload_w: u32 = 0,
+    upload_h: u32 = 0,
+    upload_solid: bool = false,
+    raster_calls: u32 = 0,
+    /// Inked columns of the glyph (<= 20); its rows keep a pitch of 20.
+    width: u32 = 20,
+
+    fn rasterize(ctx: ?*anyopaque, _: u32, _: u32, out: *c_api.GlyphBitmap) callconv(.c) c_int {
+        const s: *GlyphFitTestState = @ptrCast(@alignCast(ctx.?));
+        s.raster_calls += 1;
+        out.* = std.mem.zeroes(c_api.GlyphBitmap);
+        out.pixels = &s.pixels;
+        out.width = s.width;
+        out.height = 10;
+        out.pitch = 20;
+        out.bearing_x = 0;
+        out.bearing_y = 8;
+        out.advance_26_6 = 20 * 64;
+        // A line 8px up and 2px down: its center is 3px above the baseline.
+        out.ascent_px = 8;
+        out.descent_px = 2;
+        out.bytes_per_pixel = 1;
+        return 1;
+    }
+
+    fn upload(ctx: ?*anyopaque, _: u32, _: u32, w: u32, h: u32, bm: *const c_api.GlyphBitmap) callconv(.c) void {
+        const s: *GlyphFitTestState = @ptrCast(@alignCast(ctx.?));
+        s.upload_w = w;
+        s.upload_h = h;
+        s.upload_solid = true;
+        const px = bm.pixels.?;
+        const pitch: usize = @intCast(bm.pitch);
+        var y: usize = 0;
+        while (y < h) : (y += 1) {
+            for (px[y * pitch ..][0..w]) |b| {
+                if (b != 255) s.upload_solid = false;
+            }
+        }
+    }
+
+    fn create(_: ?*anyopaque, _: u32, _: u32) callconv(.c) void {}
+
+    fn install(s: *GlyphFitTestState, core: *Core) void {
+        core.ctx = s;
+        core.cell_w_px = 10;
+        core.cb.on_rasterize_glyph = rasterize;
+        core.cb.on_rasterize_glyph_by_id = rasterize;
+        core.cb.on_atlas_upload = upload;
+        core.cb.on_atlas_create = create;
+    }
+};
+
+test "a glyph wider than its one cell is resampled into it and centered" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{};
+    state.install(&core);
+
+    const e = core.ensureGlyphPhase2(0, 0x25A0, 0, .one).?;
+    try std.testing.expectEqual(@as(f32, 0), e.bbox_origin_px[0]);
+    try std.testing.expectEqual(@as(f32, 10), e.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(f32, 5), e.bbox_size_px[1]);
+    // Scaled by 1/2 about the line's center y = 3: the top 8 goes to
+    // 3 + 5 / 2 = 5.5, rounded to 6, so the 5-row result spans 1..6.
+    try std.testing.expectEqual(@as(f32, 1), e.bbox_origin_px[1]);
+    // The atlas receives the resampled pixels, not the rasterizer's.
+    try std.testing.expectEqual(@as(u32, 10), state.upload_w);
+    try std.testing.expectEqual(@as(u32, 5), state.upload_h);
+    try std.testing.expect(state.upload_solid);
+}
+
+test "a glyph that fits its cells is uploaded as rasterized" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{};
+    state.install(&core);
+
+    const e = core.ensureGlyphByID(0, 7, 0, .two).?;
+    try std.testing.expectEqual(@as(f32, 0), e.bbox_origin_px[0]);
+    try std.testing.expectEqual(@as(f32, 20), e.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(u32, 20), state.upload_w);
+}
+
+test "an unfitted glyph is drawn as rasterized, overhang and all" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{};
+    state.install(&core);
+
+    const e = core.ensureGlyphPhase2(0, 'W', 0, .none).?;
+    try std.testing.expectEqual(@as(f32, 20), e.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(u32, 20), state.upload_w);
+}
+
+test "a glyph fitted to a per-grid font uses that font's cell width" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{};
+    state.install(&core);
+    core.cb.on_rasterize_glyph_ex = struct {
+        fn f(ctx: ?*anyopaque, _: u32, scalar: u32, style: u32, out: *c_api.GlyphBitmap) callconv(.c) c_int {
+            return GlyphFitTestState.rasterize(ctx, scalar, style, out);
+        }
+    }.f;
+    core.font_slots.markLoaded(3, 4, 10);
+
+    const e = core.ensureGlyphPhase2(3, 0x25A0, 0, .one).?;
+    try std.testing.expectEqual(@as(f32, 4), e.bbox_size_px[0]);
+}
+
+test "a glyph that overhangs its cell by a pixel is uploaded as rasterized" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{ .width = 11 };
+    state.install(&core);
+
+    const e = core.ensureGlyphPhase2(0, 0x2014, 0, .one).?;
+    try std.testing.expectEqual(@as(f32, 11), e.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(u32, 11), state.upload_w);
+    try std.testing.expectEqual(@as(u32, 10), state.upload_h);
+}
+
+test "an italic one-cell glyph keeps its size up to a cell and a half" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{ .width = 15 };
+    state.install(&core);
+
+    const leaning = core.ensureGlyphPhase2(0, 0xE9, c_api.STYLE_ITALIC, .one_slanted).?;
+    try std.testing.expectEqual(@as(f32, 15), leaning.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(f32, 0), leaning.bbox_origin_px[0]);
+
+    // Drawn for two cells by a fallback font: no slant explains that.
+    state.width = 20;
+    const wide = core.ensureGlyphPhase2(0, 0x25A0, c_api.STYLE_ITALIC, .one_slanted).?;
+    try std.testing.expectEqual(@as(f32, 10), wide.bbox_size_px[0]);
+}
+
+test "an icon given two cells keeps its size" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var state = GlyphFitTestState{ .width = 15 };
+    state.install(&core);
+
+    const e = core.ensureGlyphPhase2(0, 0xF07B, 0, .two).?;
+    try std.testing.expectEqual(@as(f32, 15), e.bbox_size_px[0]);
+    try std.testing.expectEqual(@as(f32, 0), e.bbox_origin_px[0]);
+    try std.testing.expectEqual(@as(u32, 15), state.upload_w);
+}
+
+test "a bitmap larger than any glyph is not read for fitting" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    // One byte behind a claimed 8193x1 bitmap: scanning it would read past it.
+    var one = [_]u8{255};
+    var bm = std.mem.zeroes(c_api.GlyphBitmap);
+    bm.pixels = &one;
+    bm.width = glyph_fit.MAX_SRC_PX + 1;
+    bm.height = 1;
+    bm.pitch = @intCast(glyph_fit.MAX_SRC_PX + 1);
+    bm.bytes_per_pixel = 1;
+
+    const out = core.fitBitmapToCells(&bm, .one, 10, .{ .id = 0x25A0, .by_id = false, .font_id = 0, .style_flags = 0 });
+    try std.testing.expectEqual(bm.width, out.width);
+    try std.testing.expectEqual(bm.pixels, out.pixels);
+}
+
+test "a cell width change drops fitted glyph cache entries and keeps ASCII" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.initGlyphCache();
+    _ = core.updateLayoutPxLocked(800, 600, 10, 20);
+
+    core.glyph_keys_non_ascii.?[3] = 42;
+    core.glyph_keys_by_id.?[3] = 42;
+    core.glyph_valid_ascii.?[5] = true;
+
+    // A drawable-only resize keeps every glyph.
+    _ = core.updateLayoutPxLocked(900, 600, 10, 20);
+    try std.testing.expectEqual(@as(u64, 42), core.glyph_keys_non_ascii.?[3]);
+    try std.testing.expectEqual(@as(u64, 42), core.glyph_keys_by_id.?[3]);
+
+    _ = core.updateLayoutPxLocked(900, 600, 20, 20);
+    try std.testing.expectEqual(GLYPH_CACHE_INVALID_KEY, core.glyph_keys_non_ascii.?[3]);
+    try std.testing.expectEqual(GLYPH_CACHE_INVALID_KEY, core.glyph_keys_by_id.?[3]);
+    try std.testing.expect(core.glyph_valid_ascii.?[5]);
 }
 
 test "aborted atlas upload rolls back shelf allocation" {
@@ -7532,14 +7839,14 @@ test "aborted atlas upload rolls back shelf allocation" {
     core.cb.on_atlas_upload = AtlasFailureTestState.upload;
     core.cb.on_atlas_create = AtlasFailureTestState.create;
 
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0) == null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0, .none) == null);
     const after_first = core.atlas_packer.?;
     try std.testing.expectEqual(@as(u32, 1), after_first.next_x);
     try std.testing.expectEqual(@as(u32, 1), after_first.next_y);
     try std.testing.expectEqual(@as(u32, 0), after_first.row_h);
 
     core.flush_aborted = false;
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0) == null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0, .none) == null);
     const after_second = core.atlas_packer.?;
     try std.testing.expectEqual(after_first.next_x, after_second.next_x);
     try std.testing.expectEqual(after_first.next_y, after_second.next_y);
@@ -7556,7 +7863,7 @@ test "atlas create abort stops raster and retries creation" {
     core.cb.on_atlas_upload = AtlasFailureTestState.upload;
     core.cb.on_atlas_create = AtlasFailureTestState.create;
 
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0) == null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0, .none) == null);
     try std.testing.expectEqual(@as(u32, 1), state.create_calls);
     try std.testing.expectEqual(@as(u32, 0), state.raster_calls);
     try std.testing.expectEqual(@as(u32, 0), state.upload_calls);
@@ -7565,7 +7872,7 @@ test "atlas create abort stops raster and retries creation" {
 
     state.abort_create = false;
     core.flush_aborted = false;
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0) != null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0, .none) != null);
     try std.testing.expectEqual(@as(u32, 2), state.create_calls);
     try std.testing.expectEqual(@as(u32, 1), state.raster_calls);
     try std.testing.expectEqual(@as(u32, 1), state.upload_calls);
@@ -7580,7 +7887,7 @@ test "atlas reset create abort stops before upload" {
     core.cb.on_atlas_upload = AtlasFailureTestState.upload;
     core.cb.on_atlas_create = AtlasFailureTestState.create;
 
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0) != null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'A', 0, .none) != null);
     const uploads_before = state.upload_calls;
     core.atlas_w = config.atlas_size_max;
     core.atlas_h = config.atlas_size_max;
@@ -7589,7 +7896,7 @@ test "atlas reset create abort stops before upload" {
     core.atlas_full_resets_this_flush = 0;
     state.abort_create = true;
 
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'B', 0) == null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'B', 0, .none) == null);
     try std.testing.expectEqual(uploads_before, state.upload_calls);
     try std.testing.expect(!core.atlas_initialized);
     try std.testing.expect(core.atlas_packer == null);
@@ -7605,11 +7912,11 @@ test "rasterizer miss returns a cacheable blank while explicit abort stays null"
     core.cb.on_atlas_upload = AtlasFailureTestState.upload;
     core.cb.on_atlas_create = AtlasFailureTestState.create;
 
-    const id_blank = core.ensureGlyphByID(0, 123, c_api.STYLE_BOLD).?;
+    const id_blank = core.ensureGlyphByID(0, 123, c_api.STYLE_BOLD, .none).?;
     try std.testing.expectEqual(@as(f32, 0), id_blank.bbox_size_px[0]);
     try std.testing.expect(!core.transient_glyph_has_negative);
 
-    const scalar_blank = core.ensureGlyphPhase2(0, 'A', 0).?;
+    const scalar_blank = core.ensureGlyphPhase2(0, 'A', 0, .none).?;
     try std.testing.expectEqual(@as(f32, 0), scalar_blank.bbox_size_px[0]);
     try std.testing.expect(core.transient_glyph_has_negative);
     const first_retry_at = core.transient_glyph_retry_at.?;
@@ -7620,7 +7927,7 @@ test "rasterizer miss returns a cacheable blank while explicit abort stays null"
     core.resetAtlasMaintenanceBackoff();
     state.abort_raster = true;
     core.flush_aborted = false;
-    try std.testing.expect(core.ensureGlyphPhase2(0, 'B', 0) == null);
+    try std.testing.expect(core.ensureGlyphPhase2(0, 'B', 0, .none) == null);
     try std.testing.expect(core.flush_aborted);
     try std.testing.expect(!core.transient_glyph_has_negative);
     try std.testing.expect(core.transient_glyph_retry_at == null);
@@ -9641,9 +9948,9 @@ test "glyph rasterization dispatches font 0 to the old callback and others to th
     core.cb.on_rasterize_glyph_ex = S.ex;
     core.cb.on_atlas_upload = S.upload;
     core.cb.on_atlas_create = S.create;
-    _ = core.ensureGlyphPhase2(0, 'A', 0);
+    _ = core.ensureGlyphPhase2(0, 'A', 0, .none);
     try std.testing.expectEqual(@as(u32, 1), S.legacy_calls);
-    _ = core.ensureGlyphPhase2(4, 'B', 0);
+    _ = core.ensureGlyphPhase2(4, 'B', 0, .none);
     try std.testing.expectEqual(@as(u32, 1), S.legacy_calls);
     try std.testing.expectEqual(@as(u32, 4), S.ex_font);
 }

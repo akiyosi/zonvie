@@ -29,6 +29,7 @@ const font_slots = @import("font_slots.zig");
 const Core = nvim_core.Core;
 const vertexgen = @import("vertexgen.zig");
 const block_elements = @import("block_elements.zig");
+const glyph_fit = @import("glyph_fit.zig");
 const shelf_packer = @import("shelf_packer.zig");
 
 // Emoji cluster context: set before ensureGlyphPhase2 so the frontend
@@ -874,6 +875,21 @@ pub const RenderCells = struct {
     /// Pre-populated by the caller before generateRowVertices so the
     /// unified 5-pass pipeline does not need scroll-flag computation.
     deco_base_flags: std.ArrayListUnmanaged(u32) = .empty,
+
+    /// The cells the character at `col` takes: 2 when the next cell is its
+    /// zero continuation (Neovim's double-width representation), else 1.
+    pub fn cellCols(self: *const RenderCells, col: u32) u32 {
+        const next = @as(usize, col) + 1;
+        return if (next < self.scalars.items.len and self.scalars.items[next] == 0) 2 else 1;
+    }
+
+    /// Whether the cell after the character at `col`, which takes `cols`
+    /// cells, holds a space. False at the end of the row: nothing is drawn
+    /// past the grid.
+    pub inline fn nextIsBlank(self: *const RenderCells, col: u32, cols: u32) bool {
+        const next = @as(usize, col) + cols;
+        return next < self.scalars.items.len and self.scalars.items[next] == ' ';
+    }
 
     pub fn ensureTotalCapacity(self: *RenderCells, alloc: std.mem.Allocator, n: usize) !void {
         try self.scalars.ensureTotalCapacity(alloc, n);
@@ -2399,9 +2415,22 @@ const GlyphQuadEmitter = struct {
     }
 };
 
+/// The fit of the character `scalar` at `col` of the row, which takes `cols`
+/// cells and is drawn in `c_style`.
+inline fn cellFit(rc: *const RenderCells, col: u32, scalar: u32, cols: u32, c_style: u32) glyph_fit.Fit {
+    return glyph_fit.fitFor(.{
+        .scalar = scalar,
+        .cols = cols,
+        .italic = c_style & c_api.STYLE_ITALIC != 0,
+        // Read only for the few characters it decides anything for.
+        .next_is_blank = glyph_fit.usesNextCell(scalar, cols) and rc.nextIsBlank(col, cols),
+    });
+}
+
 /// Phase 2 glyph for the cell cluster at `src_col` headed by `scalar`, through
 /// the non-ASCII cluster cache. `set_emoji` hands the rasterizer the whole
-/// cluster on a miss. Null on a miss; the caller checks `flush_aborted`.
+/// cluster on a miss. `cols` is the cells the cluster takes; the glyph is
+/// fitted as cellFit says. Null on a miss; the caller checks `flush_aborted`.
 fn resolveClusterGlyph(
     core: *Core,
     font_id: u32,
@@ -2409,6 +2438,7 @@ fn resolveClusterGlyph(
     row: u32,
     src_col: u32,
     scalar: u32,
+    cols: u32,
     c_style: u32,
     style_index: u32,
     set_emoji: bool,
@@ -2418,8 +2448,9 @@ fn resolveClusterGlyph(
     ensure_ns: *i64,
 ) ?c_api.GlyphEntry {
     const extras = getOverflowForCell(core, rc, row, src_col);
-    const key = clusterCacheKey(scalar, style_index, font_id, extras);
-    const hash = clusterCacheHash(scalar, style_index, font_id, extras);
+    const fit = cellFit(rc, src_col, scalar, cols, c_style);
+    const key = glyph_fit.keyWithFit(clusterCacheKey(scalar, style_index, font_id, extras), fit);
+    const hash = glyph_fit.hashWithFit(clusterCacheHash(scalar, style_index, font_id, extras), fit);
     const cacheable = cache != null and keys != null and keys.?.len > 0;
     if (cacheable) {
         const probe = nvim_core.glyphCacheProbe(keys.?, key, hash);
@@ -2428,7 +2459,7 @@ fn resolveClusterGlyph(
     if (set_emoji) setEmojiClusterFromOverflow(core, rc, row, src_col, scalar);
     defer core.emoji_cluster_len = 0;
     const t_ens: i128 = if (timing) clock.nowNs() else 0;
-    const entry_opt = core.ensureGlyphPhase2(font_id, scalar, c_style);
+    const entry_opt = core.ensureGlyphPhase2(font_id, scalar, c_style, fit);
     if (timing) ensure_ns.* += @intCast(@max(0, clock.nowNs() - t_ens));
     const entry = entry_opt orelse return null;
     if (cacheable) {
@@ -3096,7 +3127,8 @@ pub fn generateRowVertices(
                                 ge = ge_cache[cache_key];
                             } else {
                                 const t_ens: i128 = if (log_glyph_timing) clock.nowNs() else 0;
-                                const ge_opt = core.ensureGlyphPhase2(font_id, scalar, c_style);
+                                // ASCII: glyph_fit.fitFor is always .none.
+                                const ge_opt = core.ensureGlyphPhase2(font_id, scalar, c_style, .none);
                                 if (log_glyph_timing) atlas_ensure_ns_acc += @intCast(@max(0, clock.nowNs() - t_ens));
                                 if (ge_opt) |entry| {
                                     ge = entry;
@@ -3289,7 +3321,7 @@ pub fn generateRowVertices(
                                 // and rasterizer-input tests at the end of this
                                 // file, and on the glass by the test/gui
                                 // scenario visual/emoji_cluster_cache.
-                                if (resolveClusterGlyph(core, font_id, rc, r, fb_src_col, fb_scalar, c_style, style_index, false, glyph_cache_non_ascii, glyph_keys_non_ascii, log_glyph_timing, &atlas_ensure_ns_acc)) |fb_ge| {
+                                if (resolveClusterGlyph(core, font_id, rc, r, fb_src_col, fb_scalar, fb_col_w, c_style, style_index, false, glyph_cache_non_ascii, glyph_keys_non_ascii, log_glyph_timing, &atlas_ensure_ns_acc)) |fb_ge| {
                                     try quads.emit(fb_ge, fallback_base_x, null, fb_scalar);
                                 } else {
                                     if (core.flush_aborted) return error.FlushAborted;
@@ -3334,20 +3366,46 @@ pub fn generateRowVertices(
                         const src_col = core.shaping_src_cols.items[@intCast(this_cluster)];
                         const cell_is_emoji_cluster = cellIsEmojiCluster(core, rc, r, src_col);
                         const cluster_is_emoji = isEmojiPresentation(first_scalar) or cell_is_emoji_cluster;
+                        // The cells of the cluster's base scalar (0 when the
+                        // cluster is a zero-width scalar of its own).
+                        const base_cols: u32 = core.shaping_col_widths.items[@intCast(this_cluster)];
+                        // A shaped glyph is fitted only when it alone draws
+                        // one scalar where the pen stands. A multi-scalar
+                        // cluster (a ligature, a base with marks) spans its
+                        // cells by design; one of several glyphs for a scalar,
+                        // or a glyph the font offsets, is placed against its
+                        // neighbours and must not move apart from them.
+                        //
+                        // Every shaped glyph of the row passes here, most of
+                        // them ASCII, which is never fitted. It must cost
+                        // ASCII one comparison, so the rest sits behind a
+                        // branch the compiler is told not to flatten into
+                        // work done for every glyph.
+                        var gid_fit: glyph_fit.Fit = .none;
+                        if (first_scalar >= 0x80) {
+                            @branchHint(.unlikely);
+                            if (gid != 0 and !cluster_is_emoji and
+                                next_cluster == this_cluster + 1 and
+                                (gi == 0 or bufs.clusters.items[gi - 1] != this_cluster) and
+                                bufs.x_off.items[gi] == 0)
+                            {
+                                gid_fit = cellFit(rc, src_col, first_scalar, base_cols, c_style);
+                            }
+                        }
                         var glyph_ok = gid_blk: {
                             if (gid == 0 or cluster_is_emoji) {
                                 break :gid_blk false;
                             }
                             if (glyph_cache_id != null and glyph_keys_id != null and GLYPH_CACHE_NON_ASCII_SIZE > 0) {
                                 const slot_key = nvim_core.glyphCacheSlotKey(gid, style_index, font_id);
-                                const key = slot_key.key;
-                                const probe = nvim_core.glyphCacheProbe(glyph_keys_id.?, key, slot_key.hash);
+                                const key = glyph_fit.keyWithFit(slot_key.key, gid_fit);
+                                const probe = nvim_core.glyphCacheProbe(glyph_keys_id.?, key, glyph_fit.hashWithFit(slot_key.hash, gid_fit));
                                 if (probe.hit) |hit_idx| {
                                     ge = glyph_cache_id.?[hit_idx];
                                     break :gid_blk true;
                                 }
                                 const t_ens_gid1: i128 = if (log_glyph_timing) clock.nowNs() else 0;
-                                const ent1_opt = core.ensureGlyphByID(font_id, gid, c_style);
+                                const ent1_opt = core.ensureGlyphByID(font_id, gid, c_style, gid_fit);
                                 if (log_glyph_timing) atlas_ensure_ns_acc += @intCast(@max(0, clock.nowNs() - t_ens_gid1));
                                 if (ent1_opt) |entry| {
                                     ge = entry;
@@ -3359,7 +3417,7 @@ pub fn generateRowVertices(
                                 break :gid_blk false;
                             }
                             const t_ens_gid2: i128 = if (log_glyph_timing) clock.nowNs() else 0;
-                            const ent2_opt = core.ensureGlyphByID(font_id, gid, c_style);
+                            const ent2_opt = core.ensureGlyphByID(font_id, gid, c_style, gid_fit);
                             if (log_glyph_timing) atlas_ensure_ns_acc += @intCast(@max(0, clock.nowNs() - t_ens_gid2));
                             if (ent2_opt) |entry| {
                                 ge = entry;
@@ -3382,7 +3440,7 @@ pub fn generateRowVertices(
                                 // extras, exactly what buildEmojiCluster hands
                                 // the rasterizer, so clusters sharing a first
                                 // scalar (e.g., 👩‍💻 vs 👩‍🔬) get distinct entries.
-                                if (resolveClusterGlyph(core, font_id, rc, r, src_col, first_scalar, c_style, style_index, cluster_is_emoji, glyph_cache_non_ascii, glyph_keys_non_ascii, false, &atlas_ensure_ns_acc)) |fb_ge| {
+                                if (resolveClusterGlyph(core, font_id, rc, r, src_col, first_scalar, base_cols, c_style, style_index, cluster_is_emoji, glyph_cache_non_ascii, glyph_keys_non_ascii, false, &atlas_ensure_ns_acc)) |fb_ge| {
                                     ge = fb_ge;
                                     glyph_ok = true;
                                 } else if (core.flush_aborted) {
@@ -3421,7 +3479,8 @@ pub fn generateRowVertices(
                                     continue;
                                 }
                                 const mc_t_ens: i128 = if (log_glyph_timing) clock.nowNs() else 0;
-                                const mc_ge_opt = core.ensureGlyphPhase2(font_id, mc_scalar, c_style);
+                                const mc_fit = cellFit(rc, core.shaping_src_cols.items[@intCast(mci)], mc_scalar, mc_col_w, c_style);
+                                const mc_ge_opt = core.ensureGlyphPhase2(font_id, mc_scalar, c_style, mc_fit);
                                 if (log_glyph_timing) atlas_ensure_ns_acc += @intCast(@max(0, clock.nowNs() - mc_t_ens));
                                 if (mc_ge_opt) |mc_ge| {
                                     try quads.emit(mc_ge, mc_base_x, null, mc_scalar);
@@ -3569,7 +3628,7 @@ pub fn generateRowVertices(
                                 const cs: u32 = @as(u32, if (cell_style_flags & STYLE_BOLD != 0) c_api.STYLE_BOLD else 0) |
                                     @as(u32, if (cell_style_flags & STYLE_ITALIC != 0) c_api.STYLE_ITALIC else 0);
                                 defer core.emoji_cluster_len = 0;
-                                if (try ensureCachedPhase2Glyph(core, font_id, scalar, cs, overflow)) |entry| {
+                                if (try ensureCachedPhase2Glyph(core, font_id, scalar, cellFit(rc, col_i, scalar, rc.cellCols(col_i), cs), cs, overflow)) |entry| {
                                     ge = entry;
                                     break :blk true;
                                 }
@@ -5107,6 +5166,9 @@ pub const CursorCellQuads = struct {
     cell: grid_mod.Cell,
     /// The grid's per-grid font (0 = global), as RowGenParams.font_id.
     font_id: u32 = 0,
+    /// The cell after the character holds a space (RenderCells.nextIsBlank):
+    /// the row may have drawn an icon over it.
+    next_is_blank: bool = false,
 };
 
 pub const CursorEmitResult = enum {
@@ -5183,8 +5245,19 @@ pub fn emitCursorQuads(core: *Core, out: *std.ArrayListUnmanaged(c_api.Vertex), 
 
     var ge: c_api.GlyphEntry = undefined;
     var glyph_ok = false;
+    // The glyph was fitted into more cells than the cursor covers.
+    var wider_than_cursor = false;
     if (core.isPhase2Atlas()) {
-        if (try ensureCachedPhase2Glyph(core, q.font_id, cp, c_style, overflow)) |entry| {
+        // The fit the row gave this character, so this is the row's glyph.
+        const cursor_cols: u32 = if (q.width > q.cell_w) 2 else 1;
+        const fit = glyph_fit.fitFor(.{
+            .scalar = cp,
+            .cols = cursor_cols,
+            .italic = c_style & c_api.STYLE_ITALIC != 0,
+            .next_is_blank = q.next_is_blank,
+        });
+        wider_than_cursor = fit.cols() > cursor_cols;
+        if (try ensureCachedPhase2Glyph(core, q.font_id, cp, fit, c_style, overflow)) |entry| {
             ge = entry;
             glyph_ok = true;
         } else if (core.flush_aborted) {
@@ -5200,8 +5273,13 @@ pub fn emitCursorQuads(core: *Core, out: *std.ArrayListUnmanaged(c_api.Vertex), 
     if (!glyph_ok or ge.bbox_size_px[0] <= 0 or ge.bbox_size_px[1] <= 0) return .ok;
 
     const baseline_y: f32 = q.y0 + q.top_pad + ge.ascent_px;
-    const gx0: f32 = q.x0 + ge.bbox_origin_px[0];
-    const gx1: f32 = gx0 + ge.bbox_size_px[0];
+    const raw_gx0: f32 = q.x0 + ge.bbox_origin_px[0];
+    var span_x: vertexgen.GlyphSpanX = .{ .x0 = raw_gx0, .x1 = raw_gx0 + ge.bbox_size_px[0], .u0 = ge.uv_min[0], .u1 = ge.uv_max[0] };
+    // An icon drawn over the blank after it is wider than the cursor. Only
+    // the part under the cursor is inverted; the row's own quad keeps
+    // drawing the rest in the text colour.
+    if (wider_than_cursor) span_x = vertexgen.clipSpanX(span_x, q.x0 + q.width);
+    if (span_x.x1 <= span_x.x0) return .ok;
     const raw_gy0: f32 = baseline_y - (ge.bbox_origin_px[1] + ge.bbox_size_px[1]);
     const span = vertexgen.trimBoxDrawingSpanY(
         cp,
@@ -5212,14 +5290,14 @@ pub fn emitCursorQuads(core: *Core, out: *std.ArrayListUnmanaged(c_api.Vertex), 
     try out.ensureUnusedCapacity(core.alloc, 6);
     VH.pushGlyphQuadAssumeCapacity(
         out,
-        gx0,
+        span_x.x0,
         span.y0,
-        gx1,
+        span_x.x1,
         span.y1,
-        .{ ge.uv_min[0], span.v0 },
-        .{ ge.uv_max[0], span.v0 },
-        .{ ge.uv_min[0], span.v1 },
-        .{ ge.uv_max[0], span.v1 },
+        .{ span_x.u0, span.v0 },
+        .{ span_x.u1, span.v0 },
+        .{ span_x.u0, span.v1 },
+        .{ span_x.u1, span.v1 },
         VH.rgb(q.fg_rgb),
         q.grid_id,
         cursorGlyphDecoFlags(ge.bytes_per_pixel),
@@ -5273,6 +5351,11 @@ fn sendGridCursor(
             }
             const cell_idx: usize = @as(usize, cur_row) * @as(usize, buf.cols) + @as(usize, cursor_col);
             const cursor_cell: grid_mod.Cell = if (cell_idx < buf.cells.len) buf.cells[cell_idx] else .{ .cp = 0, .hl = 0 };
+            // RenderCells.nextIsBlank for the cursor's character, read from
+            // the grid the row was composed from.
+            const after_col: u32 = cursor_col + @as(u32, if (is_double_width) 2 else 1);
+            const after_idx: usize = @as(usize, cur_row) * @as(usize, buf.cols) + @as(usize, after_col);
+            const next_is_blank = after_col < buf.cols and after_idx < buf.cells.len and buf.cells[after_idx].cp == ' ';
             const attr = if (self.grid.cursor_attr_id != 0) self.hl.get(self.grid.cursor_attr_id) else null;
             self.log.write("[ext_cursor] shape={s} pct={d} cursor_style_enabled={}\n", .{
                 @tagName(self.grid.cursor_shape), @max(@as(u32, 1), @min(self.grid.cursor_cell_percentage, 100)), self.grid.cursor_style_enabled,
@@ -5288,6 +5371,7 @@ fn sendGridCursor(
                 .cell_h = cellH,
                 .top_pad = topPad,
                 .width = if (is_double_width) cellW * 2 else cellW,
+                .next_is_blank = next_is_blank,
                 .shape = @intFromEnum(self.grid.cursor_shape),
                 .pct = self.grid.cursor_cell_percentage,
                 // attr_id 0 swaps the default colours (per the Nvim spec).
@@ -8225,10 +8309,17 @@ fn clusterCacheHash(first_scalar: u32, style_index: u32, font_id: u32, overflow:
 /// Resolve a cursor scalar through the same persistent Phase 2 caches used by
 /// row generation. Cursor movement must not rasterize and pack a duplicate
 /// atlas entry for a glyph that is already present in the retained row set.
+/// `fit` is the cell's glyph_fit.fitFor, so the glyph is the one row
+/// generation fitted, found under the row's cache keys. One case differs: a
+/// base with extras that the font shapes to a single glyph is resolved
+/// unfitted by glyph id, as the row resolves it, and then also stored under
+/// the cluster key carrying `fit`. The row reads that key only when its own
+/// shaping of the cluster yields no glyph, which this branch excludes.
 fn ensureCachedPhase2Glyph(
     core: *Core,
     font_id: u32,
     scalar: u32,
+    fit: glyph_fit.Fit,
     style_flags: u32,
     overflow: ?[]const u32,
 ) !?c_api.GlyphEntry {
@@ -8262,8 +8353,8 @@ fn ensureCachedPhase2Glyph(
         if (core.glyph_cache_non_ascii) |cache| {
             if (core.glyph_keys_non_ascii) |keys| {
                 if (cache.len != 0 and cache.len == keys.len) {
-                    const key = clusterCacheKey(scalar, style_index, font_id, overflow);
-                    const hash = clusterCacheHash(scalar, style_index, font_id, overflow);
+                    const key = glyph_fit.keyWithFit(clusterCacheKey(scalar, style_index, font_id, overflow), fit);
+                    const hash = glyph_fit.hashWithFit(clusterCacheHash(scalar, style_index, font_id, overflow), fit);
                     const probe = nvim_core.glyphCacheProbe(keys, key, hash);
                     if (probe.hit) |hit| return cache[hit];
                     non_ascii_insert = probe.insert;
@@ -8289,7 +8380,7 @@ fn ensureCachedPhase2Glyph(
         core.emoji_cluster_buf[0] = scalar;
         for (extras, 0..) |extra, i| core.emoji_cluster_buf[i + 1] = extra;
         core.emoji_cluster_len = @intCast(1 + extras.len);
-        resolved = core.ensureGlyphPhase2(font_id, scalar, style_flags);
+        resolved = core.ensureGlyphPhase2(font_id, scalar, style_flags, fit);
     } else if (core.cb.on_shape_text_run != null) {
         if (core.cb.on_rasterize_glyph_by_id != null) {
             var glyph_ids: [8]u32 = undefined;
@@ -8320,16 +8411,20 @@ fn ensureCachedPhase2Glyph(
             // row glyph-ID cache only for the unambiguous single-glyph result;
             // every abnormal result safely falls back to scalar rasterization.
             if (glyph_count == 1 and glyph_ids[0] != 0 and clusters[0] == 0) {
+                // Row generation fits a shaped glyph only when it alone
+                // draws a single scalar where the pen stands; with extras it
+                // is a multi-scalar cluster.
+                const gid_fit: glyph_fit.Fit = if (extras.len == 0 and x_off[0] == 0) fit else .none;
                 if (core.glyph_cache_by_id) |cache| {
                     if (core.glyph_keys_by_id) |keys| {
                         if (cache.len != 0 and cache.len == keys.len) {
                             const gid = glyph_ids[0];
                             const slot_key = nvim_core.glyphCacheSlotKey(gid, style_index, font_id);
-                            const key = slot_key.key;
-                            const probe = nvim_core.glyphCacheProbe(keys, key, slot_key.hash);
+                            const key = glyph_fit.keyWithFit(slot_key.key, gid_fit);
+                            const probe = nvim_core.glyphCacheProbe(keys, key, glyph_fit.hashWithFit(slot_key.hash, gid_fit));
                             if (probe.hit) |hit| {
                                 resolved = cache[hit];
-                            } else if (core.ensureGlyphByID(font_id, gid, style_flags)) |entry| {
+                            } else if (core.ensureGlyphByID(font_id, gid, style_flags, gid_fit)) |entry| {
                                 cache[probe.insert] = entry;
                                 keys[probe.insert] = key;
                                 resolved = entry;
@@ -8340,7 +8435,7 @@ fn ensureCachedPhase2Glyph(
                     }
                 }
                 if (resolved == null) {
-                    resolved = core.ensureGlyphByID(font_id, glyph_ids[0], style_flags);
+                    resolved = core.ensureGlyphByID(font_id, glyph_ids[0], style_flags, gid_fit);
                     if (core.flush_aborted) return null;
                 }
                 // A shaped glyph-ID may be unsupported by the selected face
@@ -8372,7 +8467,7 @@ fn ensureCachedPhase2Glyph(
             core.emoji_cluster_len = 0;
             core.cluster_is_text = false;
         }
-        resolved = core.ensureGlyphPhase2(font_id, scalar, style_flags);
+        resolved = core.ensureGlyphPhase2(font_id, scalar, style_flags, fit);
         if (core.flush_aborted) return null;
     }
 
@@ -11083,15 +11178,15 @@ test "cursor Phase 2 glyphs reuse persistent scalar and cluster cache entries" {
     core.cb.on_atlas_upload = State.upload;
     core.cb.on_atlas_create = State.create;
 
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'A', 0, null) != null);
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'A', 0, null) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'A', glyph_fit.fitFor(.{ .scalar = 'A', .cols = 1 }), 0, null) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'A', glyph_fit.fitFor(.{ .scalar = 'A', .cols = 1 }), 0, null) != null);
     try std.testing.expectEqual(@as(u32, 1), state.raster_calls);
 
     const cluster_a = [_]u32{ 0x200D, 0x1F4BB };
     const cluster_b = [_]u32{ 0x200D, 0x1F52C };
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, 0, &cluster_a) != null);
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, 0, &cluster_a) != null);
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, 0, &cluster_b) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, glyph_fit.fitFor(.{ .scalar = 0x1F469, .cols = 2 }), 0, &cluster_a) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, glyph_fit.fitFor(.{ .scalar = 0x1F469, .cols = 2 }), 0, &cluster_a) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x1F469, glyph_fit.fitFor(.{ .scalar = 0x1F469, .cols = 2 }), 0, &cluster_b) != null);
     try std.testing.expectEqual(@as(u32, 3), state.raster_calls);
 }
 
@@ -11172,7 +11267,7 @@ test "a cursor on a combining-mark cluster is shaped by the text font, not the e
     core.cb.on_atlas_create = State.create;
 
     const combining = [_]u32{0x0301};
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'e', 0, &combining) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 'e', glyph_fit.fitFor(.{ .scalar = 'e', .cols = 1 }), 0, &combining) != null);
     try std.testing.expectEqual(@as(u8, 0), core.emoji_cluster_len);
     try std.testing.expectEqual(@as(usize, 2), state.shaped_len);
     try std.testing.expectEqual(@as(u32, 1), state.by_id_calls);
@@ -11288,7 +11383,7 @@ test "cursor Phase 2 cache uses canonical ASCII slots and row glyph IDs" {
     core.glyph_cache_ascii.?[old_style_major_index] = aliased_entry;
     core.glyph_valid_ascii.?[old_style_major_index] = true;
 
-    const ascii = (try ensureCachedPhase2Glyph(&core, 0, 'A', c_api.STYLE_BOLD, null)).?;
+    const ascii = (try ensureCachedPhase2Glyph(&core, 0, 'A', glyph_fit.fitFor(.{ .scalar = 'A', .cols = 1 }), c_api.STYLE_BOLD, null)).?;
     try std.testing.expectEqual(@as(f32, 11), ascii.bbox_size_px[0]);
 
     var state = State{};
@@ -11302,15 +11397,17 @@ test "cursor Phase 2 cache uses canonical ASCII slots and row glyph IDs" {
     const gid: u32 = 77;
     const style_index: u32 = 0;
     const slot_key = nvim_core.glyphCacheSlotKey(gid, style_index, 0);
-    const key = slot_key.key;
-    const probe = nvim_core.glyphCacheProbe(core.glyph_keys_by_id.?, key, slot_key.hash);
+    // The row stores a single-scalar shaped glyph under its fitted key.
+    const fit = glyph_fit.fitFor(.{ .scalar = 0x754C, .cols = 2 });
+    const key = glyph_fit.keyWithFit(slot_key.key, fit);
+    const probe = nvim_core.glyphCacheProbe(core.glyph_keys_by_id.?, key, glyph_fit.hashWithFit(slot_key.hash, fit));
     var shaped_entry = std.mem.zeroes(c_api.GlyphEntry);
     shaped_entry.bbox_size_px = .{ 7, 1 };
     core.glyph_cache_by_id.?[probe.insert] = shaped_entry;
     core.glyph_keys_by_id.?[probe.insert] = key;
 
-    const first = (try ensureCachedPhase2Glyph(&core, 0, 0x754C, 0, null)).?;
-    const second = (try ensureCachedPhase2Glyph(&core, 0, 0x754C, 0, null)).?;
+    const first = (try ensureCachedPhase2Glyph(&core, 0, 0x754C, glyph_fit.fitFor(.{ .scalar = 0x754C, .cols = 2 }), 0, null)).?;
+    const second = (try ensureCachedPhase2Glyph(&core, 0, 0x754C, glyph_fit.fitFor(.{ .scalar = 0x754C, .cols = 2 }), 0, null)).?;
     try std.testing.expectEqual(@as(f32, 7), first.bbox_size_px[0]);
     try std.testing.expectEqual(@as(f32, 7), second.bbox_size_px[0]);
     try std.testing.expectEqual(@as(u32, 1), state.shape_calls);
@@ -11318,7 +11415,7 @@ test "cursor Phase 2 cache uses canonical ASCII slots and row glyph IDs" {
 
     // A shaped primary-face miss falls back to the scalar/font path without
     // arming a retry storm when the fallback renders successfully.
-    const fallback = (try ensureCachedPhase2Glyph(&core, 0, 0x4E2D, 0, null)).?;
+    const fallback = (try ensureCachedPhase2Glyph(&core, 0, 0x4E2D, glyph_fit.fitFor(.{ .scalar = 0x4E2D, .cols = 2 }), 0, null)).?;
     try std.testing.expectEqual(@as(f32, 1), fallback.bbox_size_px[0]);
     try std.testing.expectEqual(@as(u32, 2), state.shape_calls);
     try std.testing.expectEqual(@as(u32, 1), state.by_id_calls);
@@ -11617,10 +11714,14 @@ test "box drawing glyph quads are trimmed to their cell rows" {
     core.cb.on_atlas_create = State.create;
     const gid: u32 = 42;
     const slot_key = nvim_core.glyphCacheSlotKey(gid, 0, 0);
-    const key = slot_key.key;
-    const probe = nvim_core.glyphCacheProbe(core.glyph_keys_by_id.?, key, slot_key.hash);
-    core.glyph_cache_by_id.?[probe.insert] = entry;
-    core.glyph_keys_by_id.?[probe.insert] = key;
+    // The shaper below answers this id for both U+2502 (never fitted) and
+    // U+2190 (fitted into its one cell), which the row caches apart.
+    for ([_]glyph_fit.Fit{ glyph_fit.fitFor(.{ .scalar = 0x2502, .cols = 1 }), glyph_fit.fitFor(.{ .scalar = 0x2190, .cols = 1 }) }) |fit| {
+        const key = glyph_fit.keyWithFit(slot_key.key, fit);
+        const probe = nvim_core.glyphCacheProbe(core.glyph_keys_by_id.?, key, glyph_fit.hashWithFit(slot_key.hash, fit));
+        core.glyph_cache_by_id.?[probe.insert] = entry;
+        core.glyph_keys_by_id.?[probe.insert] = key;
+    }
 
     for ([_]bool{ true, false }) |shaped| {
         if (!shaped) {
@@ -11653,6 +11754,219 @@ test "box drawing glyph quads are trimmed to their cell rows" {
         try std.testing.expectApproxEqAbs(@as(f32, 22), arrow[1], 0.001);
         try std.testing.expect(!State.anySeparator(out.items[arrow_stats.pass_ends[1]..arrow_stats.pass_ends[2]]));
     }
+}
+
+test "RenderCells.nextIsBlank: the cell after the character, never past the row" {
+    var rc: RenderCells = .{};
+    defer rc.scalars.deinit(std.testing.allocator);
+    try rc.scalars.appendSlice(std.testing.allocator, &.{ 0xF07B, ' ', 'a' });
+    try std.testing.expect(rc.nextIsBlank(0, 1));
+    try std.testing.expect(!rc.nextIsBlank(1, 1));
+    try std.testing.expect(!rc.nextIsBlank(2, 1));
+
+    rc.scalars.clearRetainingCapacity();
+    try rc.scalars.appendSlice(std.testing.allocator, &.{ 0x754C, 0, ' ' });
+    try std.testing.expect(rc.nextIsBlank(0, 2));
+
+    rc.scalars.clearRetainingCapacity();
+    try rc.scalars.appendSlice(std.testing.allocator, &.{0xF07B});
+    try std.testing.expect(!rc.nextIsBlank(0, 1));
+}
+
+/// A phase-2 frontend whose every glyph is a solid 15x10 bitmap: one and a
+/// half 10px cells wide.
+const WideGlyphFrontend = struct {
+    pixels: [150]u8 = [_]u8{255} ** 150,
+    raster_calls: u32 = 0,
+    /// Glyphs the shaper answers for each scalar, all in that scalar's cluster.
+    glyphs_per_scalar: u32 = 1,
+
+    fn raster(ctx: ?*anyopaque, _: u32, _: u32, out: *c_api.GlyphBitmap) callconv(.c) c_int {
+        const self: *WideGlyphFrontend = @ptrCast(@alignCast(ctx.?));
+        self.raster_calls += 1;
+        out.* = .{ .pixels = &self.pixels, .width = 15, .height = 10, .pitch = 15, .bearing_x = 0, .bearing_y = 8, .advance_26_6 = 15 * 64, .ascent_px = 8, .descent_px = 2, .bytes_per_pixel = 1 };
+        return 1;
+    }
+
+    fn shape(
+        ctx: ?*anyopaque,
+        _: [*]const u32,
+        scalar_count: usize,
+        _: u32,
+        out_glyph_ids: [*]u32,
+        out_clusters: [*]u32,
+        out_x_advance: [*]i32,
+        out_x_offset: [*]i32,
+        out_y_offset: [*]i32,
+        out_cap: usize,
+    ) callconv(.c) usize {
+        const self: *WideGlyphFrontend = @ptrCast(@alignCast(ctx.?));
+        const n = scalar_count * self.glyphs_per_scalar;
+        if (out_cap < n) return n;
+        for (0..n) |i| {
+            out_glyph_ids[i] = @intCast(40 + i);
+            out_clusters[i] = @intCast(i / self.glyphs_per_scalar);
+            out_x_advance[i] = 0;
+            out_x_offset[i] = 0;
+            out_y_offset[i] = 0;
+        }
+        return n;
+    }
+
+    fn upload(_: ?*anyopaque, _: u32, _: u32, _: u32, _: u32, _: *const c_api.GlyphBitmap) callconv(.c) void {}
+    fn create(_: ?*anyopaque, _: u32, _: u32) callconv(.c) void {}
+
+    fn install(self: *WideGlyphFrontend, core: *Core, shaped: bool) void {
+        core.ctx = self;
+        core.cell_w_px = 10;
+        core.cb.on_rasterize_glyph = raster;
+        core.cb.on_atlas_upload = upload;
+        core.cb.on_atlas_create = create;
+        core.cb.on_shape_text_run = if (shaped) shape else null;
+        core.cb.on_rasterize_glyph_by_id = if (shaped) raster else null;
+    }
+
+    /// The row `scalars` on a grid exactly that wide; returns the glyph
+    /// pass's vertices in `out`.
+    fn row(core: *Core, out: *std.ArrayListUnmanaged(c_api.Vertex), scalars: []const u32) ![]const c_api.Vertex {
+        const n: u32 = @intCast(scalars.len);
+        try core.grid.resizeGrid(1, 1, n);
+        try core.row_cells.ensureTotalCapacity(core.alloc, n);
+        core.row_cells.setLen(n);
+        @memset(core.row_cells.deco_base_flags.items, 0);
+        @memset(core.row_cells.glow_arr.items, 0);
+        for (scalars, 0..) |s, i| core.row_cells.set(i, s, 0xFFFFFF, 0, highlight.Highlights.SP_NOT_SET, 1, 0, 0);
+        out.clearRetainingCapacity();
+        const stats = try generateRowVertices(core, .{
+            .row = 0,
+            .cols = n,
+            .cell_w = 10,
+            .cell_h = 10,
+            .top_pad = 0,
+            .default_bg = 0,
+            .blur_enabled = false,
+            .background_opacity = 1,
+            .is_cmdline = false,
+            .glow_enabled = false,
+        }, out);
+        return out.items[stats.pass_ends[1]..stats.pass_ends[2]];
+    }
+
+    /// The x extent of one quad (six vertices).
+    fn extentX(quad: []const c_api.Vertex) [2]f32 {
+        var lo: f32 = std.math.inf(f32);
+        var hi: f32 = -std.math.inf(f32);
+        for (quad[0..6]) |v| {
+            lo = @min(lo, v.position[0]);
+            hi = @max(hi, v.position[0]);
+        }
+        return .{ lo, hi };
+    }
+};
+
+test "row: an icon uses the blank cell after it and shrinks when a character takes that cell" {
+    for ([_]bool{ false, true }) |shaped| {
+        var core = Core.initForTest(std.testing.allocator);
+        defer core.deinitForTest();
+        try core.initGlyphCache();
+        var frontend = WideGlyphFrontend{};
+        frontend.install(&core, shaped);
+        var out: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+        defer out.deinit(core.alloc);
+
+        // The blank after the icon is the icon's to draw over.
+        const spilled = try WideGlyphFrontend.row(&core, &out, &.{ 0xF07B, ' ' });
+        try std.testing.expectEqual(@as(usize, 6), spilled.len);
+        try std.testing.expectEqual([2]f32{ 0, 15 }, WideGlyphFrontend.extentX(spilled));
+
+        // The same row once a character is typed there: regenerated in
+        // one piece, the icon is back inside its own cell.
+        const packed_row = try WideGlyphFrontend.row(&core, &out, &.{ 0xF07B, 0x25A0 });
+        try std.testing.expectEqual(@as(usize, 12), packed_row.len);
+        try std.testing.expectEqual([2]f32{ 0, 10 }, WideGlyphFrontend.extentX(packed_row[0..6]));
+        try std.testing.expectEqual([2]f32{ 10, 20 }, WideGlyphFrontend.extentX(packed_row[6..12]));
+
+        // And spills again when the character is deleted.
+        const again = try WideGlyphFrontend.row(&core, &out, &.{ 0xF07B, ' ' });
+        try std.testing.expectEqual([2]f32{ 0, 15 }, WideGlyphFrontend.extentX(again));
+    }
+}
+
+test "row: an icon in the last column is fitted into its own cell" {
+    for ([_]bool{ false, true }) |shaped| {
+        var core = Core.initForTest(std.testing.allocator);
+        defer core.deinitForTest();
+        try core.initGlyphCache();
+        var frontend = WideGlyphFrontend{};
+        frontend.install(&core, shaped);
+        var out: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+        defer out.deinit(core.alloc);
+
+        const verts = try WideGlyphFrontend.row(&core, &out, &.{ ' ', 0xF07B });
+        try std.testing.expectEqual(@as(usize, 6), verts.len);
+        try std.testing.expectEqual([2]f32{ 10, 20 }, WideGlyphFrontend.extentX(verts));
+    }
+}
+
+test "row: a one-scalar cluster shaped into two glyphs is drawn as rasterized" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.initGlyphCache();
+    var frontend = WideGlyphFrontend{ .glyphs_per_scalar = 2 };
+    frontend.install(&core, true);
+    var out: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+    defer out.deinit(core.alloc);
+
+    // Fitted, either glyph would be resampled to the 10px cell.
+    const verts = try WideGlyphFrontend.row(&core, &out, &.{ 0x25A0, 'a' });
+    try std.testing.expect(verts.len >= 12);
+    try std.testing.expectEqual([2]f32{ 0, 15 }, WideGlyphFrontend.extentX(verts[0..6]));
+    try std.testing.expectEqual([2]f32{ 0, 15 }, WideGlyphFrontend.extentX(verts[6..12]));
+}
+
+test "cursor: the icon under it is the row's glyph, inverted only inside the cursor box" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.initGlyphCache();
+    var frontend = WideGlyphFrontend{};
+    frontend.install(&core, false);
+    var out: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+    defer out.deinit(core.alloc);
+
+    _ = try WideGlyphFrontend.row(&core, &out, &.{ 0xF07B, ' ' });
+    const row_raster_calls = frontend.raster_calls;
+    const icon = (try ensureCachedPhase2Glyph(&core, 0, 0xF07B, .two, 0, null)).?;
+    try std.testing.expectEqual(row_raster_calls, frontend.raster_calls);
+
+    var cursor: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+    defer cursor.deinit(core.alloc);
+    const q = CursorCellQuads{
+        .grid_id = 1,
+        .row = 0,
+        .col = 0,
+        .x0 = 0,
+        .y0 = 0,
+        .cell_w = 10,
+        .cell_h = 10,
+        .top_pad = 0,
+        .width = 10,
+        .shape = 0,
+        .pct = 100,
+        .bg_rgb = 0xFFFFFF,
+        .fg_rgb = 0x000000,
+        .cell = .{ .cp = 0xF07B, .hl = 0 },
+        .next_is_blank = true,
+    };
+    try std.testing.expectEqual(CursorEmitResult.ok, try emitCursorQuads(&core, &cursor, q));
+    // The cursor asked for the glyph the row cached: nothing rasterized.
+    try std.testing.expectEqual(row_raster_calls, frontend.raster_calls);
+    try std.testing.expectEqual(@as(usize, 12), cursor.items.len);
+    const glyph = cursor.items[6..12];
+    try std.testing.expectEqual([2]f32{ 0, 10 }, WideGlyphFrontend.extentX(glyph));
+    var u_max: f32 = -std.math.inf(f32);
+    for (glyph) |v| u_max = @max(u_max, v.texCoord[0]);
+    const u_cut = icon.uv_min[0] + (icon.uv_max[0] - icon.uv_min[0]) * 10.0 / 15.0;
+    try std.testing.expectApproxEqAbs(u_cut, u_max, 1e-6);
 }
 
 test "shaping includes overflow tails in input and cache key" {
@@ -12328,7 +12642,7 @@ test "a cursor on a .notdef base with a combining mark rasterizes the text clust
     var font = NotdefKanaFont{ .core = &core };
     font.install(&core);
 
-    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x304B, 0, &.{0x3099}) != null);
+    try std.testing.expect(try ensureCachedPhase2Glyph(&core, 0, 0x304B, glyph_fit.fitFor(.{ .scalar = 0x304B, .cols = 2 }), 0, &.{0x3099}) != null);
     try std.testing.expectEqual(@as(u32, 1), font.scalar_calls);
     try std.testing.expectEqual([2]u32{ 0x304B, 0x3099 }, font.text_cluster[0]);
     try std.testing.expectEqual(@as(u8, 0), font.emoji_cluster_lens[0]);
@@ -21088,10 +21402,10 @@ test "a non-zero font never reads or writes the ASCII direct cache" {
         core.cb.on_atlas_create = State.create;
         try core.initGlyphCache();
         core.glyph_valid_ascii.?[a_index] = true;
-        _ = try ensureCachedPhase2Glyph(&core, 1, 'A', 0, null);
+        _ = try ensureCachedPhase2Glyph(&core, 1, 'A', glyph_fit.fitFor(.{ .scalar = 'A', .cols = 1 }), 0, null);
         try std.testing.expectEqual(@as(u32, 1), state.raster_calls);
         core.glyph_valid_ascii.?[a_index] = false;
-        _ = try ensureCachedPhase2Glyph(&core, 1, 'B', 0, null);
+        _ = try ensureCachedPhase2Glyph(&core, 1, 'B', glyph_fit.fitFor(.{ .scalar = 'B', .cols = 1 }), 0, null);
         try std.testing.expect(!core.glyph_valid_ascii.?[@as(usize, 'B') * 4]);
     }
 
@@ -21844,3 +22158,6 @@ test "a row shift whose text scratch cannot grow marks its surface for a full te
     noteCellTextPlaneChanges(&core);
     try std.testing.expect(core.cell_text_plane_sig.contains(1));
 }
+
+
+
