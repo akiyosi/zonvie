@@ -405,6 +405,13 @@ pub const Renderer = struct {
     /// so the paint loop that drives the ease runs at the display rate
     /// instead of spinning; every other present stays unthrottled.
     vsync_next_present: bool = false,
+    /// Flags the swapchain was created with; ResizeBuffers must repeat them.
+    swapchain_flags: c.UINT = 0,
+    /// The swapchain's frame-latency waitable object, owned. Null when the
+    /// swapchain does not offer one; presents then go unpaced.
+    frame_latency_waitable: c.HANDLE = null,
+    /// The wait that pays for the next present has already been done.
+    frame_latency_taken: bool = false,
     layer_cb_valid: bool = false,
 
     // User-supplied custom post-process shaders (Phase 2 macOS parity).
@@ -894,6 +901,8 @@ pub const Renderer = struct {
         safeRelease(&self.swapchain);
         safeRelease(&self.swapchain1);
         safeRelease(&self.swapchain3);
+        if (self.frame_latency_waitable) |h| _ = c.CloseHandle(h);
+        self.frame_latency_waitable = null;
 
         safeRelease(&self.infoq);
         safeRelease(&self.dbg);
@@ -1084,7 +1093,7 @@ pub const Renderer = struct {
         const sc_vtbl = sc.*.lpVtbl;
         const resize_buf = sc_vtbl.*.ResizeBuffers orelse return error.D3DResizeBuffersFailed;
 
-        const hr_rb = resize_buf(sc, 0, w, h, c.DXGI_FORMAT_UNKNOWN, 0);
+        const hr_rb = resize_buf(sc, 0, w, h, c.DXGI_FORMAT_UNKNOWN, self.swapchain_flags);
         if (c.FAILED(hr_rb)) {
             if (isDeviceLost(hr_rb)) self.device_lost = true;
             return error.D3DResizeBuffersFailed;
@@ -1555,6 +1564,25 @@ pub const Renderer = struct {
         if (!presented) return error.PresentFailed;
     }
 
+    /// A few refreshes: long enough for a late vblank, short enough that a
+    /// window whose frames are not retired keeps answering input.
+    const frame_latency_timeout_ms: c.DWORD = 50;
+
+    /// Block until the swapchain can take another frame. A paint that calls
+    /// this before it snapshots draws the newest state and samples the ease
+    /// time right before its frame is shown, instead of queueing frames that
+    /// DXGI holds for several refreshes. The waitable object is a semaphore
+    /// that every present pays for exactly once: a paint that waited and did
+    /// not present keeps what it took, and presentSwapchain waits for a
+    /// present nobody waited for. The timeout bounds the stall when frames
+    /// are not being retired. No-op without a waitable object. UI thread.
+    pub fn waitForFrameLatency(self: *Renderer) void {
+        const h = self.frame_latency_waitable orelse return;
+        if (self.frame_latency_taken) return;
+        _ = c.WaitForSingleObject(h, frame_latency_timeout_ms);
+        self.frame_latency_taken = true;
+    }
+
     /// Present the current buffer: Present1 with `params` while swapchain1
     /// works, else plain Present (zeroed params mean a full frame). Records
     /// device loss; on success marks the first present and rotates buffers.
@@ -1562,6 +1590,8 @@ pub const Renderer = struct {
     fn presentSwapchain(self: *Renderer, sc: *c.IDXGISwapChain, params: *c.DXGI_PRESENT_PARAMETERS) bool {
         const sync_interval: c.UINT = @intFromBool(self.vsync_next_present);
         self.vsync_next_present = false;
+        self.waitForFrameLatency();
+        self.frame_latency_taken = false;
         var hrp: c.HRESULT = -1;
         const present1_fn = if (self.swapchain1) |sc1p| sc1p.*.lpVtbl.*.Present1 else null;
         if (present1_fn) |present1| {
@@ -1924,7 +1954,7 @@ pub const Renderer = struct {
         const dst_ptr: [*]u8 = @ptrCast(mapped.pData);
         const dst: []u8 = dst_ptr[0..bytes];
         const src: []const u8 = std.mem.sliceAsBytes(verts);
-        std.mem.copyForwards(u8, dst, src);
+        @memcpy(dst, src);
 
         unmap0(ctx, res);
     }
@@ -2154,6 +2184,7 @@ pub const Renderer = struct {
             // Always premultiplied alpha: WS_EX_NOREDIRECTIONBITMAP requires
             // the composition path.
             sd1.AlphaMode = c.DXGI_ALPHA_MODE_PREMULTIPLIED;
+            sd1.Flags = c.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
             sc1_buf_count = @intCast(sd1.BufferCount);
 
             const fac_vtbl = factory2.?.lpVtbl;
@@ -2183,6 +2214,25 @@ pub const Renderer = struct {
         self.swapchain_buf_count = sc1_buf_count;
         self.swapchain_buf_index = 0;
         self.swapchain3 = null;
+
+        // One queued frame, and the object that says when the next may be
+        // drawn. A swapchain without IDXGISwapChain2 keeps the flag (it was
+        // created with it) and simply is not waited on.
+        self.swapchain_flags = c.DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        if (self.frame_latency_waitable) |old| _ = c.CloseHandle(old);
+        self.frame_latency_waitable = null;
+        self.frame_latency_taken = false;
+        if (self.swapchain1.?.lpVtbl.*.QueryInterface) |sc_qi| {
+            var sc2: ?*c.IDXGISwapChain2 = null;
+            defer safeRelease(&sc2);
+            if (!c.FAILED(sc_qi(self.swapchain1.?, &c.IID_IDXGISwapChain2, @ptrCast(&sc2))) and sc2 != null) {
+                const sc2_vtbl = sc2.?.lpVtbl;
+                if (sc2_vtbl.*.SetMaximumFrameLatency) |set_latency| _ = set_latency(sc2.?, 1);
+                if (sc2_vtbl.*.GetFrameLatencyWaitableObject) |get_waitable| {
+                    self.frame_latency_waitable = get_waitable(sc2.?);
+                }
+            }
+        }
 
         if (self.swapchain) |sc0p| {
             const sc0_vtbl = sc0p.*.lpVtbl;
