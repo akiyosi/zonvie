@@ -764,7 +764,15 @@ final class ZonvieCore {
             // Declares the callbacks layout this frontend was built against;
             // zonvie_core_create returns NULL on a mismatch.
             abi_version: UInt32(ZONVIE_CALLBACKS_ABI_VERSION),
+            // The callbacks below that reach Metal objects each run inside
+            // their own autorelease pool. The core calls them on its own
+            // thread, which has no run loop to drain one, and reading a
+            // buffer's length or contents() there leaves an autoreleased
+            // reference: without a pool, no row buffer the thread ever
+            // touched is released, a destroyed grid's included.
             on_vertices_row: { ctx, gridId, rowStart, rowCount, verts, vertCount, flags, totalRows, totalCols in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx else { return }
 
                 let core = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
@@ -1148,6 +1156,8 @@ final class ZonvieCore {
                 zonvie_macos_atlas_create(ctx, atlasW, atlasH)
             },
             on_flush_begin: { ctx in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx else { return }
                 FrameTracer.trace(.coreFlushBegin)
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
@@ -1217,6 +1227,8 @@ final class ZonvieCore {
                 // every one here made each pay its copy work and backpressure.
             },
             on_flush_end: { ctx in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx else { return }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 defer {
@@ -1509,6 +1521,8 @@ final class ZonvieCore {
             },
 
             on_grid_row_scroll: { ctx, gridId, rowStart, rowEnd, colStart, colEnd, rowsDelta, totalRows, totalCols in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx else { return }
                 let core = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 let gid = Int64(gridId)
@@ -1589,6 +1603,8 @@ final class ZonvieCore {
                 me.onMainGridSize(rows: rows, cols: cols)
             },
             on_surface_layout: { ctx, surfaceId, layers, count, surfaceRows, surfaceCols in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx, let layers else { return }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 var parsed: [SurfaceLayer] = []
@@ -1616,6 +1632,8 @@ final class ZonvieCore {
                 )
             },
             on_grid_destroy: { ctx, gridId in
+                let pool = objc_autoreleasePoolPush()
+                defer { objc_autoreleasePoolPop(pool) }
                 guard let ctx else { return }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 // Outside a flush bracket there is no on_flush_end to publish
