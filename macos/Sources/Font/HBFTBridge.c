@@ -205,6 +205,10 @@ static zonvie_ft_hb_font* zonvie_ft_hb_font_create_impl(const uint8_t* font_byte
   const uint32_t scale_px = f->strike_px ? f->strike_px : pixel_size;
   hb_font_set_scale(f->hb_font, (int)(scale_px * 64), (int)(scale_px * 64));
   hb_ft_font_set_load_flags(f->hb_font, FT_LOAD_DEFAULT);
+  // Shaping reads advances from hmtx through hb-ot: the FreeType funcs load
+  // and hint every glyph just to get its advance. A fixed-strike face keeps
+  // the FreeType funcs, whose metrics are the strike's.
+  if (f->strike_px == 0) hb_ot_font_set_funcs(f->hb_font);
 
   f->hb_buf = hb_buffer_create();
   if (!f->hb_buf) goto fail;
@@ -299,6 +303,13 @@ static void apply_variations(zonvie_ft_hb_font* f, const zonvie_font_feature* in
     hb_font_set_scale(f->hb_font,
                       (int)(f->pixel_size * 64),
                       (int)(f->pixel_size * 64));
+    if (f->strike_px == 0) {
+      // hb_ft_font_changed does not reach a font on the hb-ot funcs, so the
+      // instance is handed over directly.
+      float design[32];
+      for (FT_UInt a = 0; a < num_axes; a++) design[a] = (float)coords[a] / 65536.0f;
+      hb_font_set_var_coords_design(f->hb_font, design, num_axes);
+    }
 
     // Advances (e.g. under wdth) belong to the new instance.
     build_ascii_tables(f);

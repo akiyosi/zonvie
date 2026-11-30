@@ -25,7 +25,7 @@ case "${CONFIGURATION}" in
         ZIG_OPT=Debug
         ;;
     Release|Profile)
-        ZIG_OPT=ReleaseSafe
+        ZIG_OPT=ReleaseFast
         ;;
     *)
         ZIG_OPT=ReleaseSafe

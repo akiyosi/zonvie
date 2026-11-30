@@ -1852,6 +1852,8 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
         paintMainWithoutRenderer(app, &ps, log_enabled);
         return;
     }
+    // Before the snapshot, so the frame draws the state at wake-up.
+    if (app.renderer) |*r| r.waitForFrameLatency();
 
     var dirty: ?c.RECT =
         if (ps.rcPaint.right > ps.rcPaint.left and ps.rcPaint.bottom > ps.rcPaint.top)

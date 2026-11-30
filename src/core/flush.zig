@@ -2882,6 +2882,41 @@ pub fn generateRowVertices(
                             }
                         }
 
+                        // Runs too long for a fixed-size entry: a small 2-way
+                        // table of growable entries, its set chosen by the
+                        // hash's high bits (FNV-1a's low bits depend only on
+                        // the scalars' low bits). The entry is the way that
+                        // holds this key, else the one to replace: an unused
+                        // way, else the one not used last.
+                        const sc_long_set = core.shape_cache_long[@intCast(((sc_hash2 >> 48) & (nvim_core.SHAPE_CACHE_LONG_SETS - 1)) * 2)..][0..2];
+                        var sc_long_way: usize = if (sc_long_set[0].glyph_count == 0) 0 else if (sc_long_set[1].glyph_count == 0) 1 else @intFromBool(sc_long_set[0].used_last);
+                        for (sc_long_set, 0..) |*e, way| {
+                            if (e.glyph_count > 0 and e.key_hash == sc_hash1 and e.key_hash2 == sc_hash2) sc_long_way = way;
+                        }
+                        const sc_long = &sc_long_set[sc_long_way];
+                        if (!sc_cache_hit and
+                            sc_long.key_hash == sc_hash1 and
+                            sc_long.key_hash2 == sc_hash2 and
+                            sc_long.font_gen == sc_font_gen and
+                            sc_long.scalar_count == @as(u32, @intCast(scalar_count)) and
+                            sc_long.glyph_count > 0 and
+                            sc_long.data.items.len == @as(usize, sc_long.glyph_count) * 5)
+                        {
+                            const n: usize = sc_long.glyph_count;
+                            const d = sc_long.data.items;
+                            final_glyph_count = n;
+                            try bufs.setLen(core.alloc, n);
+                            @memcpy(bufs.glyph_ids.items[0..n], d[0..n]);
+                            @memcpy(bufs.clusters.items[0..n], d[n .. 2 * n]);
+                            @memcpy(bufs.x_adv.items[0..n], @as([]const i32, @ptrCast(d[2 * n .. 3 * n])));
+                            @memcpy(bufs.x_off.items[0..n], @as([]const i32, @ptrCast(d[3 * n .. 4 * n])));
+                            @memcpy(bufs.y_off.items[0..n], @as([]const i32, @ptrCast(d[4 * n .. 5 * n])));
+                            sc_long.used_last = true;
+                            sc_long_set[1 - sc_long_way].used_last = false;
+                            sc_cache_hit = true;
+                            stats.shape_cache_hits += 1;
+                        }
+
                         if (!sc_cache_hit) {
                             stats.shape_cache_misses += 1;
                             try bufs.setLen(core.alloc, scalar_count);
@@ -2983,6 +3018,27 @@ pub fn generateRowVertices(
                                     @memcpy(sc_store.x_adv[0..final_glyph_count], bufs.x_adv.items[0..final_glyph_count]);
                                     @memcpy(sc_store.x_off[0..final_glyph_count], bufs.x_off.items[0..final_glyph_count]);
                                     @memcpy(sc_store.y_off[0..final_glyph_count], bufs.y_off.items[0..final_glyph_count]);
+                                }
+                            } else if (!shape_callback_fallback) {
+                                const n = final_glyph_count;
+                                // An entry grows once to its longest run; a
+                                // failed growth only leaves the run uncached.
+                                if (sc_long.data.resize(core.alloc, n * 5)) |_| {
+                                    const d = sc_long.data.items;
+                                    sc_long.key_hash = sc_hash1;
+                                    sc_long.key_hash2 = sc_hash2;
+                                    sc_long.font_gen = sc_font_gen;
+                                    sc_long.scalar_count = @intCast(scalar_count);
+                                    sc_long.glyph_count = @intCast(n);
+                                    sc_long.used_last = true;
+                                    sc_long_set[1 - sc_long_way].used_last = false;
+                                    @memcpy(d[0..n], bufs.glyph_ids.items[0..n]);
+                                    @memcpy(d[n .. 2 * n], bufs.clusters.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[2 * n .. 3 * n])), bufs.x_adv.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[3 * n .. 4 * n])), bufs.x_off.items[0..n]);
+                                    @memcpy(@as([]i32, @ptrCast(d[4 * n .. 5 * n])), bufs.y_off.items[0..n]);
+                                } else |_| {
+                                    sc_long.glyph_count = 0;
                                 }
                             }
                         }
