@@ -122,8 +122,8 @@ struct TitlebarLayout: Equatable {
     let style: TitlebarStyle
     let tabline: Tabline
 
-    /// No caption band: the window buttons show only while the pointer is in
-    /// the top band, and resting there reveals a drag bar.
+    /// No caption band: the window buttons and a drag bar show once the
+    /// pointer has rested in the top band.
     var captionless: Bool {
         switch style {
         case .native, .unified: return false
@@ -201,7 +201,8 @@ final class WindowButtonHoverReveal: NSObject {
     /// The titlebar view holding the buttons; its visible rect is the hover zone.
     private weak var trackedView: NSView?
     private var trackingArea: NSTrackingArea?
-    private var hovered = false
+    private var revealed = false
+    private var revealWork: DispatchWorkItem?
 
     /// Shown regardless of the pointer (a left sidebar open under the lights).
     var pinned = false {
@@ -228,16 +229,42 @@ final class WindowButtonHoverReveal: NSObject {
 
     // A plain NSObject owner: the selectors must be AppKit's `mouseEntered:`,
     // not the Swift-derived `mouseEnteredWith:`.
-    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) { hovered = true; apply(animated: true) }
-    @objc(mouseExited:) func mouseExited(with event: NSEvent) { hovered = false; apply(animated: true) }
+    // The buttons show once the pointer has rested in the band, with the drag
+    // bar (TitlebarDragBar.revealDelay), as on every frontend.
+    @objc(mouseEntered:) func mouseEntered(with event: NSEvent) {
+        revealWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.revealed = true
+            self.apply(animated: true)
+        }
+        revealWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + TitlebarDragBar.revealDelay, execute: work)
+    }
+
+    @objc(mouseExited:) func mouseExited(with event: NSEvent) {
+        revealWork?.cancel()
+        revealWork = nil
+        revealed = false
+        apply(animated: true)
+    }
+
+    private var shown: Bool { pinned || revealed }
 
     private func apply(animated: Bool) {
         guard let window else { return }
-        let alpha: CGFloat = pinned || hovered ? 1 : 0
+        let shown = self.shown
         let views = Self.buttonTypes.compactMap { window.standardWindowButton($0) } + [companion].compactMap { $0 }
+        // Hidden, not only transparent: a button at alpha 0 still takes the
+        // click, and before the reveal there is nothing there to click. The
+        // tracking area is the titlebar view's, so hiding the buttons keeps it.
+        if shown { for view in views { view.isHidden = false } }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = animated ? 0.15 : 0
-            for view in views { (animated ? view.animator() : view).alphaValue = alpha }
+            for view in views { (animated ? view.animator() : view).alphaValue = shown ? 1 : 0 }
+        } completionHandler: { [weak self] in
+            guard let self, !self.shown else { return }
+            for view in views { view.isHidden = true }
         }
     }
 }

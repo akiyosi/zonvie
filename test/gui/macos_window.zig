@@ -560,6 +560,20 @@ pub fn dragBetween(from_pid: i32, x0: f64, y0: f64, to_pid: i32, x1: f64, y1: f6
     return true;
 }
 
+/// Move the pointer to (x, y), CGWindowList coordinates, ownership-checked
+/// like the click below. It stays there: the caller puts it back with the
+/// point this returns, or null when nothing was posted.
+pub fn moveTo(pid: i32, x: f64, y: f64) ?[2]f64 {
+    const was = cursorLocation();
+    if (!postMouseChecked(pid, kCGEventMouseMoved, x, y)) return null;
+    return .{ was.x, was.y };
+}
+
+/// Put the pointer back where moveTo found it.
+pub fn restorePointer(at: [2]f64) void {
+    _ = CGWarpMouseCursorPosition(.{ .x = at[0], .y = at[1] });
+}
+
 /// One left click at (x, y), CGWindowList coordinates. Every event is
 /// ownership-checked like the drag above, and the press and release are at
 /// the same point, so nothing is dragged. The pointer is put back.

@@ -482,6 +482,11 @@ test "gui:hidden_main_parks_draw_loop" {
     try gated(is_macos, @import("scenarios/macos/hidden_main_parks_draw_loop.zig"));
 }
 
+test "gui:hidden_titlebar_reveal" {
+    // macOS only: AppKit's standard window buttons and CGEvent pointer moves.
+    try gated(is_macos and can_capture, @import("scenarios/macos/hidden_titlebar_reveal.zig"));
+}
+
 test "gui:blink_survives_popupmenu" {
     // macOS only: the blink gate is ZonvieCore's.
     try gated(is_macos, @import("scenarios/macos/blink_survives_popupmenu.zig"));
