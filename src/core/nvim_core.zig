@@ -531,9 +531,13 @@ pub const ShapeCacheEntry = struct {
 };
 
 /// Runs whose result exceeds SHAPE_CACHE_MAX_GLYPHS. `data` holds glyph_ids,
-/// clusters, x_adv, x_off, y_off back to back, glyph_count each.
-pub const SHAPE_CACHE_LONG_ENTRIES: usize = 64;
+/// clusters, x_adv, x_off, y_off back to back, glyph_count each. The table is
+/// SHAPE_CACHE_LONG_SETS sets (a power of 2) of two ways.
+pub const SHAPE_CACHE_LONG_SETS: usize = 128;
+pub const SHAPE_CACHE_LONG_ENTRIES: usize = SHAPE_CACHE_LONG_SETS * 2;
 pub const ShapeCacheLongEntry = struct {
+    /// Of its set's two ways, this one was hit or stored last.
+    used_last: bool = false,
     key_hash: u64 = 0,
     key_hash2: u64 = 0,
     font_gen: u64 = 0,
