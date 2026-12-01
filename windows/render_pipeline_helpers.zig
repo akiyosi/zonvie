@@ -1942,3 +1942,31 @@ pub fn nextEnvAssignment(buf: []u16, len: usize, pos: *usize) ?EnvAssignment {
     }
     return null;
 }
+
+pub const LayerRowClearTerms = struct {
+    opacity: f32,
+    blur_enabled: bool,
+    /// The core sent this row no vertices.
+    row_is_empty: bool,
+    /// The row is drawn at an ease offset, under its region's scissor.
+    easing: bool,
+    /// ZONVIE_LAYER_TRANSLUCENT.
+    layer_is_translucent: bool,
+};
+
+/// Whether a layer row's rectangle is overwritten with the surface background
+/// before the row is drawn.
+///
+/// A translucent surface resets every row, because a background blended over
+/// its own previous output compounds toward opaque; an opaque one resets only
+/// a row the core emptied, which has no quads of its own to cover what it
+/// used to show. An eased row is reset with its whole region instead.
+///
+/// A translucent layer is the exception to all of it. Its blended
+/// backgrounds composite over the layers beneath, which the band being
+/// repainted has just redrawn: resetting the row would erase them, and
+/// nothing accumulates because they were redrawn first.
+pub fn layerRowClearsFirst(t: LayerRowClearTerms) bool {
+    if (t.easing or t.layer_is_translucent) return false;
+    return t.opacity < 1.0 or t.blur_enabled or t.row_is_empty;
+}

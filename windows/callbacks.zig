@@ -2815,6 +2815,7 @@ pub fn onSurfaceLayout(
             .mouse_enabled = (l.flags & core.LAYER_MOUSE_ENABLED) != 0,
             .is_float = (l.flags & core.LAYER_FLOAT) != 0,
             .is_msg = (l.flags & core.LAYER_MSG) != 0,
+            .is_translucent = (l.flags & core.LAYER_TRANSLUCENT) != 0,
         };
     }
     tbs.stageLayers(staged);
