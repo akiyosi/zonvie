@@ -1309,6 +1309,8 @@ inline fn composeRowRuns(
     glow_enabled: bool,
     glow_all: bool,
     glow_hl_ids: ?*std.AutoHashMap(u32, void),
+    /// Compose `bg_layer` (GridRowSource.layer_blend) rather than `bg`.
+    layer_blend: bool,
     comptime count_hl_cache: bool,
     hl_hits: *u32,
     hl_misses: *u32,
@@ -1340,7 +1342,7 @@ inline fn composeRowRuns(
         const ds: usize = @as(usize, c);
         const de: usize = @as(usize, run_end);
         @memset(dst.fg_rgbs.items[ds..de], a.fg);
-        @memset(dst.bg_rgbs.items[ds..de], a.bg);
+        @memset(dst.bg_rgbs.items[ds..de], if (layer_blend) a.bg_layer else a.bg);
         @memset(dst.sp_rgbs.items[ds..de], a.sp);
         @memset(dst.grid_ids.items[ds..de], grid_id);
         @memset(dst.style_flags_arr.items[ds..de], a.style_flags);
@@ -1541,6 +1543,12 @@ pub const VH = struct {
         v[5] = .{ .position = p3, .texCoord = uv_bottom, .color = col, .grid_id = grid_id, .deco_flags = deco_flags, .deco_phase = deco_phase };
     }
 };
+
+/// The alpha a blended background composites with: `blend` is the top byte
+/// of a `bg_layer` value, a percentage of transparency.
+inline fn blendAlpha(blend: u32) f32 {
+    return 1.0 - @as(f32, @floatFromInt(blend)) / 100.0;
+}
 
 pub const RowGenParams = struct {
     row: u32,
@@ -1776,6 +1784,10 @@ const GridRowSource = struct {
     is_cmdline: bool,
     /// See RowGenParams.skip_default_bg.
     skip_default_bg: bool,
+    /// The grid is a float layer and some highlight has a blend: its rows
+    /// compose `bg_layer`, so a blended background keeps its own colour and
+    /// alpha for the frontend to composite over the layers beneath.
+    layer_blend: bool,
     /// Cell size and font this grid is drawn with (Core.gridRender).
     render: Core.GridRender,
 };
@@ -1812,6 +1824,7 @@ inline fn composeGridRow(
         tables.glow_enabled,
         tables.glow_all,
         tables.glow_hl_ids,
+        src.layer_blend,
         true,
         hl_hits,
         hl_misses,
@@ -1896,7 +1909,9 @@ fn sendCellTextRow(core: *Core, src: GridRowSource, row: u32) void {
         texels[c * texel_stride ..][0..texel_stride].* = c_api.packCellTexel(
             rc.scalars.items[c],
             rc.fg_rgbs.items[c],
-            rc.bg_rgbs.items[c],
+            // The texel contract is the opaque colour, also on a float layer
+            // whose row composed `bg_layer`.
+            highlight.flatBg(core.hl.default_bg, rc.bg_rgbs.items[c]),
             rc.style_flags_arr.items[c],
             mask,
         );
@@ -2219,6 +2234,7 @@ fn emitGridPass(
         // regenerateRootsWhoseDefaultBgRuleFlipped; a layer's own flag is
         // never set, which is its answer.
         .skip_default_bg = buf.skip_default_bg_last,
+        .layer_blend = buf.layer_blend_last,
         .render = core.gridRender(grid_id),
     };
     const pass = emitGridRows(core, row_cb, src, tables, full_regen, perf, log_empty_rows);
@@ -2616,6 +2632,19 @@ pub fn generateRowVertices(
             const y0: f32 = @as(f32, @floatFromInt(r)) * cellH;
             const y1: f32 = y0 + cellH;
 
+            // A float layer's blended run (GridRowSource.layer_blend): its
+            // own colour at the blend's alpha, for the frontend to composite.
+            // No other row carries the top byte.
+            const run_blend: u32 = run_bg >> 24;
+            if (run_blend != 0) {
+                if (run_blend < 100) {
+                    try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
+                    try VH.pushSolidQuad(out, core.alloc, x0, y0, x1, y1, VH.rgba(run_bg, blendAlpha(run_blend)), run_grid_id, run_deco | c_api.DECO_BLEND_BG);
+                }
+                c = end;
+                continue;
+            }
+
             const is_default_bg = run_bg == p.default_bg;
             if (is_default_bg and p.skip_default_bg) {
                 c = end;
@@ -2634,18 +2663,22 @@ pub fn generateRowVertices(
         // Normal, which Neovim never sends per window.
         const margin_bg = if (cols > 0) rc.bg_rgbs.items[@intCast(cols - 1)] else p.default_bg;
         const margin_is_default = margin_bg == p.default_bg;
-        if (!(margin_is_default and p.skip_default_bg) and (p.margin_right_px > 0 or p.margin_bottom_px > 0)) {
-            const bg_alpha: f32 = if (!margin_is_default) 1.0 else if (p.blur_enabled) 0.5 else p.background_opacity;
+        // The margin follows its cell: a blended float cell blends it too.
+        const margin_blend: u32 = margin_bg >> 24;
+        const margin_deco: u32 = if (margin_blend != 0) c_api.DECO_BLEND_BG else 0;
+        const margin_omitted = if (margin_blend != 0) margin_blend >= 100 else margin_is_default and p.skip_default_bg;
+        if (!margin_omitted and (p.margin_right_px > 0 or p.margin_bottom_px > 0)) {
+            const bg_alpha: f32 = if (margin_blend != 0) blendAlpha(margin_blend) else if (!margin_is_default) 1.0 else if (p.blur_enabled) 0.5 else p.background_opacity;
             const gid = if (cols > 0) rc.grid_ids.items[0] else 0;
             const x_end: f32 = @as(f32, @floatFromInt(cols)) * cellW;
             const y0: f32 = @as(f32, @floatFromInt(r)) * cellH;
             if (p.margin_right_px > 0) {
                 try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
-                try VH.pushSolidQuad(out, core.alloc, x_end, y0, x_end + p.margin_right_px, y0 + cellH, VH.rgba(margin_bg, bg_alpha), gid, 0);
+                try VH.pushSolidQuad(out, core.alloc, x_end, y0, x_end + p.margin_right_px, y0 + cellH, VH.rgba(margin_bg, bg_alpha), gid, margin_deco);
             }
             if (p.margin_bottom_px > 0) {
                 try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
-                try VH.pushSolidQuad(out, core.alloc, 0, y0 + cellH, x_end + p.margin_right_px, y0 + cellH + p.margin_bottom_px, VH.rgba(margin_bg, bg_alpha), gid, 0);
+                try VH.pushSolidQuad(out, core.alloc, 0, y0 + cellH, x_end + p.margin_right_px, y0 + cellH + p.margin_bottom_px, VH.rgba(margin_bg, bg_alpha), gid, margin_deco);
             }
         }
         if (log_enabled) stats.bg_ns = @intCast(@max(0, clock.nowNs() - t_bg_start));
@@ -3934,6 +3967,7 @@ pub const FlushCtx = struct {
         // No error may leave the open bracket: a `try` below fails to compile.
         errdefer comptime unreachable;
         regenerateRootsWhoseDefaultBgRuleFlipped(ctx.core);
+        regenerateLayersWhoseBlendRuleFlipped(ctx.core);
 
         // === PERF LOG: flush開始 ===
         const perf_enabled = ctx.core.log.cb != null;
@@ -4868,6 +4902,34 @@ fn regenerateRootsWhoseDefaultBgRuleFlipped(self: *Core) void {
         if (skip != sg.skip_default_bg_last) {
             sg.skip_default_bg_last = skip;
             sg.markAllDirty();
+        }
+    }
+}
+
+/// Whether `grid_id`'s rows carry blended backgrounds for the frontend to
+/// composite: it is a float layer of some surface, with something beneath it
+/// to show, and a highlight with a blend exists. A split or a surface root
+/// has nothing beneath, so its rows keep the colour mixed with the default.
+fn gridCompositesBlend(self: *Core, grid_id: i64) bool {
+    if (!self.hl.hasBlend()) return false;
+    if (self.grid.isSurfaceRoot(grid_id)) return false;
+    if (placedSurfaceForGrid(&self.grid, grid_id) == null) return false;
+    const layer = self.grid.win_layer.get(grid_id) orelse return false;
+    return layer.zindex > 0;
+}
+
+/// A grid's rows differ by whether it composites blends (GridRowSource
+/// .layer_blend), so that answer changing regenerates every one of its rows:
+/// the first blended highlight defined or the last one gone, a float turned
+/// into a split, a float moved to a window of its own. Answered once per
+/// flush, against what the rows were last generated under.
+fn regenerateLayersWhoseBlendRuleFlipped(self: *Core) void {
+    var it = self.grid.sub_grids.iterator();
+    while (it.next()) |e| {
+        const want = gridCompositesBlend(self, e.key_ptr.*);
+        if (want != e.value_ptr.layer_blend_last) {
+            e.value_ptr.layer_blend_last = want;
+            e.value_ptr.markAllDirty();
         }
     }
 }
@@ -15873,6 +15935,7 @@ test "composeRowRuns writes one row's attributes, scalars and glow" {
         false,
         false,
         null,
+        false,
         true,
         &hits,
         &misses,
@@ -15900,7 +15963,7 @@ test "composeRowRuns writes one row's attributes, scalars and glow" {
 
     // Glow is opt-in: left alone when disabled, filled when enabled.
     @memset(dst.glow_arr.items[0..cols], 0);
-    composeRowRuns(&core, &dst, core.grid.main_buf.cells, 1, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), true, true, null, false, &hits, &misses);
+    composeRowRuns(&core, &dst, core.grid.main_buf.cells, 1, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), true, true, null, false, false, &hits, &misses);
     for (0..cols) |i| try std.testing.expectEqual(@as(u8, 1), dst.glow_arr.items[i]);
 
     // The other glow branch: with glow_all off, only the runs whose hl is in
@@ -15910,7 +15973,7 @@ test "composeRowRuns writes one row's attributes, scalars and glow" {
     defer ids.deinit();
     try ids.put(7, {});
     @memset(dst.glow_arr.items[0..cols], 0xFF);
-    composeRowRuns(&core, &dst, core.grid.main_buf.cells, 1, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), true, false, &ids, false, &hits, &misses);
+    composeRowRuns(&core, &dst, core.grid.main_buf.cells, 1, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), true, false, &ids, false, false, &hits, &misses);
     for (0..cols) |i| {
         const expected: u8 = if (hls[i] == 7) 1 else 0;
         try std.testing.expectEqual(expected, dst.glow_arr.items[i]);
@@ -19765,7 +19828,7 @@ test "composeRowRuns composes any grid's cells, and blanks a short row's tail" {
     var hits: u32 = 0;
     var misses: u32 = 0;
     const sg = core.grid.sub_grids.getPtr(2).?;
-    composeRowRuns(&core, &dst, sg.cells, 2, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), false, false, null, false, &hits, &misses);
+    composeRowRuns(&core, &dst, sg.cells, 2, 0, cols, hl_cache, hl_valid, @intCast(hl_valid.len), false, false, null, false, false, &hits, &misses);
 
     const a5 = core.hl.getWithStyles(5);
     for (0..cols) |c| {
@@ -19780,7 +19843,7 @@ test "composeRowRuns composes any grid's cells, and blanks a short row's tail" {
     // blank at hl 0, exactly as the per-cell path substituted.
     @memset(hl_valid, false);
     const short_start: usize = sg.cells.len - 3;
-    composeRowRuns(&core, &dst, sg.cells, 2, short_start, cols, hl_cache, hl_valid, @intCast(hl_valid.len), false, false, null, false, &hits, &misses);
+    composeRowRuns(&core, &dst, sg.cells, 2, short_start, cols, hl_cache, hl_valid, @intCast(hl_valid.len), false, false, null, false, false, &hits, &misses);
     const a0 = core.hl.getWithStyles(0);
     for (0..3) |c| {
         try std.testing.expectEqual(@as(u32, 'Z'), dst.scalars.items[c]);
@@ -22161,3 +22224,202 @@ test "a row shift whose text scratch cannot grow marks its surface for a full te
 
 
 
+
+/// Test capture: the MAIN rows one grid was sent and their background quads.
+const BlendRowCapture = struct {
+    grid_id: i64 = 3,
+    sends: usize = 0,
+    /// Background vertices of the last row sent.
+    bg_verts: usize = 0,
+    first_bg: [4]f32 = .{ 0, 0, 0, 0 },
+    first_bg_flags: u32 = 0,
+    /// Across every row sent.
+    blend_bg_verts: usize = 0,
+    texel_bg: u32 = 0,
+
+    fn onRow(
+        ctx: ?*anyopaque,
+        grid_id: i64,
+        _: u32,
+        row_count: u32,
+        verts: ?[*]const c_api.Vertex,
+        vert_count: usize,
+        flags: u32,
+        _: u32,
+        _: u32,
+    ) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (grid_id != self.grid_id or flags & c_api.VERT_UPDATE_MAIN == 0 or row_count == 0) return;
+        self.sends += 1;
+        self.bg_verts = 0;
+        const v = (verts orelse return)[0..vert_count];
+        for (v) |x| {
+            if (x.texCoord[0] >= 0) continue;
+            if (x.deco_flags & ~(c_api.DECO_SCROLLABLE | c_api.DECO_BLEND_BG) != 0) continue;
+            if (self.bg_verts == 0) {
+                self.first_bg = x.color;
+                self.first_bg_flags = x.deco_flags;
+            }
+            self.bg_verts += 1;
+            if (x.deco_flags & c_api.DECO_BLEND_BG != 0) self.blend_bg_verts += 1;
+        }
+    }
+
+    /// The float sits at main-grid row 1, column 1.
+    fn onText(ctx: ?*anyopaque, r: *const c_api.zonvie_cell_text_row) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (r.grid != 1 or r.row != 1) return;
+        for (0..r.count) |i| {
+            if (r.col + i == 1) self.texel_bg = r.texels[i * c_api.cell_text_store.texel_stride + 2];
+        }
+    }
+
+    fn expectBg(self: *const @This(), rgb: u32, alpha: f32, blended: bool) !void {
+        const want = VH.rgba(rgb, alpha);
+        for (want, self.first_bg) |w, got| try std.testing.expectApproxEqAbs(w, got, 0.001);
+        try std.testing.expectEqual(blended, self.first_bg_flags & c_api.DECO_BLEND_BG != 0);
+    }
+};
+
+/// A 4x8 main grid and grid 3, two rows of three cells of `hl`, placed at
+/// (1,1) as a float (zindex 50) or as a split.
+fn setUpBlendCore(core: *Core, cap: *BlendRowCapture, hl: u32, float: bool) !void {
+    core.hl.setDefaults(0xFFFFFF, 0x222222, null);
+    try core.hl.define(1, null, 0x00FF00, null, false, 30, .{}, false);
+    try core.hl.define(2, null, null, null, false, 30, .{}, false);
+    try core.hl.define(4, null, 0x00FF00, null, false, 0, .{}, false);
+    try core.hl.define(5, null, 0x00FF00, null, false, 100, .{}, false);
+    try core.grid.resize(4, 8);
+    try core.grid.resizeGrid(3, 2, 3);
+    if (float) {
+        try core.grid.setWinFloatPos(3, 101, 1, 1, 50, 0, 1, true);
+    } else {
+        try core.grid.setWinPos(3, 101, 1, 1);
+    }
+    for (0..2) |r| for (0..3) |c| core.grid.putCellGrid(3, @intCast(r), @intCast(c), ' ', hl);
+    core.grid.cursor_visible = false;
+    core.cell_w_px = 10;
+    core.cell_h_px = 10;
+    core.drawable_w_px = 80;
+    core.drawable_h_px = 40;
+    core.ctx = cap;
+    core.cb.on_vertices_row = BlendRowCapture.onRow;
+}
+
+test "a float layer's blended run is one BLEND_BG quad with the raw colour" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 1, true);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 2), cap.sends);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(0x00FF00, 0.7, true);
+}
+
+test "the same highlight on a split keeps the pre-mixed opaque colour" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 1, false);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(core.hl.getWithStyles(1).bg, 1.0, false);
+    try std.testing.expectEqual(@as(usize, 0), cap.blend_bg_verts);
+}
+
+test "a float cell with no background of its own blends too" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 2, true);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(0x222222, 0.7, true);
+}
+
+test "a float run without a blend is the quad a split draws" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 4, true);
+    try std.testing.expect(core.hl.hasBlend());
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(0x00FF00, 1.0, false);
+    try std.testing.expectEqual(@as(usize, 0), cap.blend_bg_verts);
+}
+
+test "blend 100 emits no background quad on a float" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 5, true);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 2), cap.sends);
+    try std.testing.expectEqual(@as(usize, 0), cap.bg_verts);
+}
+
+test "a float's rows regenerate when the first blended highlight appears or the last one goes" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 4, true);
+    // Leave no blended highlight defined.
+    try core.hl.define(1, null, 0x00FF00, null, false, 0, .{}, false);
+    try core.hl.define(2, null, null, null, false, 0, .{}, false);
+    try core.hl.define(5, null, 0x00FF00, null, false, 0, .{}, false);
+    try std.testing.expect(!core.hl.hasBlend());
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try flush_ctx.onFlush(4, 8);
+
+    cap = .{};
+    try core.hl.define(9, null, 0x0000FF, null, false, 40, .{}, false);
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 2), cap.sends);
+
+    cap = .{};
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 0), cap.sends);
+
+    try core.hl.define(9, null, 0x0000FF, null, false, 0, .{}, false);
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 2), cap.sends);
+}
+
+test "a float that becomes a split drops its BLEND_BG quads" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 1, true);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expect(cap.blend_bg_verts != 0);
+
+    cap = .{};
+    try core.grid.setWinPos(3, 101, 1, 1);
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 2), cap.sends);
+    try std.testing.expectEqual(@as(usize, 0), cap.blend_bg_verts);
+    try cap.expectBg(core.hl.getWithStyles(1).bg, 1.0, false);
+}
+
+test "the cell-text texel keeps the pre-mixed background on a blended float" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 1, true);
+    core.grid.shader_inputs_enabled = true;
+    core.grid.cell_text_enabled = true;
+    core.cb.on_cell_text_row = BlendRowCapture.onText;
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expect(cap.blend_bg_verts != 0);
+    try std.testing.expectEqual(core.hl.getWithStyles(1).bg, cap.texel_bg);
+}

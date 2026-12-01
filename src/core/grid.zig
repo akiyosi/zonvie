@@ -847,6 +847,10 @@ pub const GridBuf = struct {
     /// the default-background runs dropped (blur + the surface hosting a
     /// layer). See regenerateRootsWhoseDefaultBgRuleFlipped.
     skip_default_bg_last: bool = false,
+    /// For a sub-grid: whether the last flush generated its rows as a float
+    /// layer that composites blended backgrounds. See
+    /// regenerateLayersWhoseBlendRuleFlipped.
+    layer_blend_last: bool = false,
     scroll_notify_pending: bool = false, // Independent of row-shift provenance; survives a pre-dispatch flush abort
     scroll_notify_rows: i32 = 0, // Signed rows accumulated for the pending notification; one event can cover several scrolls
     row_scroll_notify_pending: bool = false, // Consumed separately from on_grid_scroll notification delivery
