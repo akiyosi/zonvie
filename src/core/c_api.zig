@@ -69,6 +69,9 @@ pub const DECO_COLOR_EMOJI: u32 = 1 << 10; // Color glyph (emoji): sample RGBA, 
 pub const DECO_SOLID_GLYPH: u32 = 1 << 11;
 // Box-drawing glyph on the default grid: window separators under multigrid.
 pub const DECO_SEPARATOR: u32 = 1 << 12;
+// Background quad of a float layer whose highlight has a blend: color[3] is
+// 1 - blend/100 and the rgb is the highlight's own background.
+pub const DECO_BLEND_BG: u32 = 1 << 13;
 
 /// One grid placed on one surface. Mirrors `zonvie_layer` in
 /// include/zonvie_core.h.
@@ -76,6 +79,7 @@ pub const LAYER_FOLLOWS_SCROLL: u32 = 1 << 0;
 pub const LAYER_MOUSE_ENABLED: u32 = 1 << 1;
 pub const LAYER_FLOAT: u32 = 1 << 2;
 pub const LAYER_MSG: u32 = 1 << 3;
+pub const LAYER_TRANSLUCENT: u32 = 1 << 4;
 
 pub const Layer = extern struct {
     grid_id: i64,

@@ -228,6 +228,16 @@ typedef int (*zonvie_atlas_ensure_glyph_styled_fn)(
    separators under ext_multigrid. A frontend may fade these where the grid
    runs under window chrome; any other use may ignore the bit. */
 #define ZONVIE_DECO_SEPARATOR     (1u << 12)
+/* Background quad of a float layer whose highlight has a blend ('winblend',
+   'pumblend', or a blend= attribute). color[3] is 1 - blend/100 and the rgb
+   is the highlight's own background, not mixed with the default background.
+   A consumer composites it over the pixels beneath, once per repaint of
+   those pixels: blending it again over its own earlier result darkens it.
+   Never set on a surface root or a split: nothing lies beneath those, so
+   their backgrounds stay the pre-mixed opaque colour. A quad without this
+   bit keeps the meaning color[3] always had (the default background's
+   window opacity), which a consumer may ignore. */
+#define ZONVIE_DECO_BLEND_BG      (1u << 13)
 
 typedef struct __attribute__((aligned(16))) zonvie_vertex {
     /* Grid-local pixels: the origin is the top-left of the grid this vertex
@@ -463,6 +473,12 @@ typedef void (*zonvie_on_external_window_close_fn)(
    float: iBelowFloats keeps it and the shader layer table does not mark it
    ZONVIE_SHADER_LAYER_FLOAT (zonvie_shader_layer_flags). */
 #define ZONVIE_LAYER_MSG (1u << 3)
+/* This float layer may carry ZONVIE_DECO_BLEND_BG quads. Conservative: set
+   on every FLOAT layer while any highlight with a blend is defined. A
+   consumer must not treat such a layer as hiding what is beneath it, and
+   must not carry its pixels by a scroll copy: they hold the layers beneath
+   as well, which did not scroll. */
+#define ZONVIE_LAYER_TRANSLUCENT (1u << 4)
 
 typedef struct zonvie_layer {
     int64_t  grid_id;
