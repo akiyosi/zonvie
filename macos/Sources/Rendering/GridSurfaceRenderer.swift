@@ -4387,6 +4387,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 // A grid in its own font: its rows and margin are not on the
                 // surface's row lattice the blit and its overlap rules assume.
                 refusalReason = "font"
+            } else if layer.isTranslucent {
+                // Its pixels hold the layers beneath as well, which did not
+                // scroll with it.
+                refusalReason = "translucent"
             } else {
                 plan = RowScrollBlitPlan.make(
                     rowStart: scroll.rowStart,
@@ -4773,7 +4777,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             /// encodeSurfaceRowDraws skips in every pass, so .load would
             /// keep its old glyphs — on the blur arm too. Returns the
             /// number of rows overwritten.
+            ///
+            /// A translucent layer overwrites nothing: its blended
+            /// backgrounds composite over the layers beneath, which the
+            /// bands redrew before it (collectDamageBands damages this
+            /// layer's rows, or all of it when it redraws whole), so its
+            /// old glyphs are already gone and a clear would erase what
+            /// shows through.
             func clearEmptyLayerRows<S: Sequence>(_ rows: S) -> Int where S.Element == Int {
+                if layer.isTranslucent { return 0 }
                 var cleared = 0
                 enc.setRenderPipelineState(use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!)
                 for row in rows where row >= 0 && row < rowCount && resolveLayerRow(row) == nil {
