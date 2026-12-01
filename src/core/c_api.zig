@@ -367,6 +367,7 @@ pub const BufferEntry = extern struct {
 };
 
 /// Resolved Pmenu / PmenuSel colors (0x00RRGGBB), passed with popupmenu_show.
+/// The two backgrounds carry the highlight's blend percentage in the top byte.
 pub const PopupmenuColors = extern struct {
     pmenu_bg: u32,
     pmenu_fg: u32,

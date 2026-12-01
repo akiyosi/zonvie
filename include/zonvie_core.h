@@ -745,7 +745,16 @@ typedef struct zonvie_popupmenu_item {
 
 /* Resolved Pmenu / PmenuSel colors (0x00RRGGBB).
    Passed alongside popupmenu_show so the frontend can style the container
-   and selection without reverse-engineering colors from vertex data. */
+   and selection without reverse-engineering colors from vertex data.
+
+   The two backgrounds carry the highlight's blend in bits 24..31, as a
+   percentage of transparency (0..100): 'pumblend', which Neovim sends as
+   the blend of the Pmenu attributes. 0 is opaque. The colour is the
+   highlight's own, not mixed with the default background, and is the rgb
+   the popupmenu grid's background quads carry; with a blend those quads are
+   ZONVIE_DECO_BLEND_BG at alpha 1 - blend/100, and a frontend that paints a
+   fill of its own under the grid gives it that alpha too. A consumer masks
+   the colour with 0xFFFFFF. The foregrounds have no such byte. */
 typedef struct zonvie_popupmenu_colors {
     uint32_t pmenu_bg;
     uint32_t pmenu_fg;

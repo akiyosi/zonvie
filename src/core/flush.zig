@@ -4915,8 +4915,13 @@ fn regenerateRootsWhoseDefaultBgRuleFlipped(self: *Core) void {
 /// composite: it is a float layer of some surface, with something beneath it
 /// to show, and a highlight with a blend exists. A split or a surface root
 /// has nothing beneath, so its rows keep the colour mixed with the default.
+///
+/// The popupmenu grid is a surface of its own, but one the window system
+/// composites over the editor: 'pumblend' reaches it as the blend of the
+/// Pmenu attributes, and its rows carry it.
 fn gridCompositesBlend(self: *Core, grid_id: i64) bool {
     if (!self.hl.hasBlend()) return false;
+    if (grid_id == grid_mod.POPUPMENU_GRID_ID) return true;
     if (self.grid.isSurfaceRoot(grid_id)) return false;
     if (placedSurfaceForGrid(&self.grid, grid_id) == null) return false;
     const layer = self.grid.win_layer.get(grid_id) orelse return false;
@@ -6585,10 +6590,13 @@ pub fn sendPopupmenuShow(self: *Core) bool {
     // set the container background directly (no vertex color guessing).
     const pmenu_attr = self.hl.getWithStyles(pmenu_hl_id);
     const pmenu_sel_attr = self.hl.getWithStyles(pmenu_sel_hl_id);
+    // The backgrounds go out as the popupmenu grid's rows draw them
+    // (gridCompositesBlend): their own colour, with 'pumblend' in the top
+    // byte for the frontend's fill.
     const colors = c_api.PopupmenuColors{
-        .pmenu_bg = pmenu_attr.bg,
+        .pmenu_bg = pmenu_attr.bg_layer,
         .pmenu_fg = pmenu_attr.fg,
-        .pmenu_sel_bg = pmenu_sel_attr.bg,
+        .pmenu_sel_bg = pmenu_sel_attr.bg_layer,
         .pmenu_sel_fg = pmenu_sel_attr.fg,
     };
     if (self.cb.on_popupmenu_show) |cb| {
@@ -6652,6 +6660,10 @@ pub fn sendPopupmenuShow(self: *Core) bool {
         return false;
     };
     self.grid.clearGrid(pum_grid_id);
+    // The grid is made inside the flush, after
+    // regenerateLayersWhoseBlendRuleFlipped settled every other grid. Every
+    // row is rewritten below, so the rule is set without regenerating.
+    if (self.grid.sub_grids.getPtr(pum_grid_id)) |sg| sg.layer_blend_last = gridCompositesBlend(self, pum_grid_id);
 
     // Write items to grid (with scroll offset)
     for (items[display_start..display_end], 0..) |item, row_idx| {
@@ -22531,4 +22543,82 @@ test "a background with a set top byte stays opaque outside a blending float" {
     try flush_ctx.onFlush(4, 8);
     try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
     try cap.expectBg(0x00FF00, 1.0, false);
+}
+
+test "the popupmenu grid blends with Pmenu's own blend, and its colours say so" {
+    // 'pumblend' reaches a UI as the blend of the Pmenu attributes. The
+    // popupmenu grid is a surface of its own, composited by the window
+    // system, so its rows carry that blend and the callback's colours carry
+    // it for the frontend's own fill.
+    const State = struct {
+        cap: BlendRowCapture = .{ .grid_id = grid_mod.POPUPMENU_GRID_ID },
+        colors: ?c_api.PopupmenuColors = null,
+
+        fn onShow(ctx: ?*anyopaque, _: ?*const anyopaque, _: usize, _: i32, _: i32, _: i32, _: i64, colors: ?*const c_api.PopupmenuColors) callconv(.c) void {
+            const cap: *BlendRowCapture = @ptrCast(@alignCast(ctx.?));
+            const self: *@This() = @fieldParentPtr("cap", cap);
+            self.colors = colors.?.*;
+        }
+    };
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try initTxnCore(&core);
+    core.hl.setDefaults(0xFFFFFF, 0x222222, null);
+    try core.hl.define(20, 0xEEEEEE, 0x402050, null, false, 30, .{}, false);
+    try core.hl.define(21, 0x101010, 0xA0A0FF, null, false, 30, .{}, false);
+    try core.hl.setGroup("Pmenu", 20);
+    try core.hl.setGroup("PmenuSel", 21);
+    var state = State{};
+    core.ctx = &state.cap;
+    core.cb.on_vertices_row = BlendRowCapture.onRow;
+    core.cb.on_popupmenu_show = State.onShow;
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(24, 80);
+
+    var items = [_]grid_mod.PopupmenuItem{ .{ .word = "alpha" }, .{ .word = "beta" } };
+    try core.grid.setPopupmenuShow(&items, -1, 2, 3, 2);
+    try flush_ctx.onFlush(24, 80);
+
+    const colors = state.colors.?;
+    try std.testing.expectEqual(@as(u32, 0x402050 | (30 << 24)), colors.pmenu_bg);
+    try std.testing.expectEqual(@as(u32, 0xA0A0FF | (30 << 24)), colors.pmenu_sel_bg);
+    try std.testing.expectEqual(@as(u32, 0xEEEEEE), colors.pmenu_fg);
+    try std.testing.expect(state.cap.sends != 0);
+    try std.testing.expect(state.cap.blend_bg_verts != 0);
+    try state.cap.expectBg(0x402050, 0.7, true);
+}
+
+test "an unblended Pmenu leaves the popupmenu grid and its colours opaque" {
+    const State = struct {
+        cap: BlendRowCapture = .{ .grid_id = grid_mod.POPUPMENU_GRID_ID },
+        colors: ?c_api.PopupmenuColors = null,
+
+        fn onShow(ctx: ?*anyopaque, _: ?*const anyopaque, _: usize, _: i32, _: i32, _: i32, _: i64, colors: ?*const c_api.PopupmenuColors) callconv(.c) void {
+            const cap: *BlendRowCapture = @ptrCast(@alignCast(ctx.?));
+            const self: *@This() = @fieldParentPtr("cap", cap);
+            self.colors = colors.?.*;
+        }
+    };
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try initTxnCore(&core);
+    core.hl.setDefaults(0xFFFFFF, 0x222222, null);
+    try core.hl.define(20, 0xEEEEEE, 0x402050, null, false, 0, .{}, false);
+    try core.hl.setGroup("Pmenu", 20);
+    // A blend elsewhere must not leak into the menu.
+    try core.hl.define(30, null, 0x00FF00, null, false, 50, .{}, false);
+    var state = State{};
+    core.ctx = &state.cap;
+    core.cb.on_vertices_row = BlendRowCapture.onRow;
+    core.cb.on_popupmenu_show = State.onShow;
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(24, 80);
+
+    var items = [_]grid_mod.PopupmenuItem{.{ .word = "alpha" }};
+    try core.grid.setPopupmenuShow(&items, -1, 2, 3, 2);
+    try flush_ctx.onFlush(24, 80);
+
+    try std.testing.expectEqual(@as(u32, 0x402050), state.colors.?.pmenu_bg);
+    try std.testing.expectEqual(@as(usize, 0), state.cap.blend_bg_verts);
+    try state.cap.expectBg(0x402050, 1.0, false);
 }
