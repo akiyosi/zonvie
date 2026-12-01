@@ -6688,6 +6688,9 @@ pub const App = struct {
 
     // ext_popupmenu: Pmenu bg color (0x00RRGGBB) from on_popupmenu_show callback
     popupmenu_bg_rgb: u32 = 0xFFFFFFFF,
+    /// The alpha 'pumblend' asks the popupmenu's fill for (1 = opaque); set
+    /// with popupmenu_bg_rgb.
+    popupmenu_bg_alpha: f32 = 1.0,
 
     // Colorscheme default colors (0x00RRGGBB, or 0xFFFFFFFF = not set)
     colorscheme_bg: u32 = 0xFFFFFFFF,

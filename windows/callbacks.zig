@@ -2528,7 +2528,9 @@ pub fn onPopupmenuShow(
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (colors) |clrs| {
         app.mu.lockUncancelable(core.clock.io());
-        app.popupmenu_bg_rgb = clrs.pmenu_bg;
+        // The top byte is the blend ('pumblend'), not part of the colour.
+        app.popupmenu_bg_rgb = clrs.pmenu_bg & 0xFFFFFF;
+        app.popupmenu_bg_alpha = core.popupmenuBgAlpha(clrs.pmenu_bg);
         app.mu.unlock(core.clock.io());
         if (applog.isEnabled()) applog.appLog("[win] on_popupmenu_show: pmenu_bg=0x{x:0>6}\n", .{clrs.pmenu_bg});
     }
@@ -2538,6 +2540,7 @@ pub fn onPopupmenuHide(ctx: ?*anyopaque) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
     app.mu.lockUncancelable(core.clock.io());
     app.popupmenu_bg_rgb = 0xFFFFFFFF;
+    app.popupmenu_bg_alpha = 1.0;
     app.mu.unlock(core.clock.io());
     if (applog.isEnabled()) applog.appLog("[win] on_popupmenu_hide\n", .{});
 }

@@ -270,6 +270,10 @@ test "gui:visual_partial_matches_full_winblend_blur" {
     try gated(can_capture and redraws_partially, @import("scenarios/visual/partial_matches_full_winblend_blur.zig"));
 }
 
+test "gui:ext_popupmenu_pumblend" {
+    try gated(is_macos and can_capture, @import("scenarios/macos/ext_popupmenu_pumblend.zig"));
+}
+
 test "gui:visual_winblend_scroll_matches_full" {
     try gated(can_capture and redraws_partially, @import("scenarios/visual/winblend_scroll_matches_full.zig"));
 }

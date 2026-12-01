@@ -6083,10 +6083,15 @@ final class ZonvieCore {
         let adjustedBg = shaderActive ? bgColor : bgColor.adjustedForCmdlineBackground()
         var adjR: CGFloat = 0, adjG: CGFloat = 0, adjB: CGFloat = 0, adjA: CGFloat = 0
         adjustedBg.usingColorSpace(.sRGB)?.getRed(&adjR, green: &adjG, blue: &adjB, alpha: &adjA)
-        adjA = (shaderActive || ZonvieConfig.shared.blurEnabled) ? 0.0 : 1.0
 
-        var origR: CGFloat = 0, origG: CGFloat = 0, origB: CGFloat = 0, origA: CGFloat = 0
+        var origR: CGFloat = 0, origG: CGFloat = 0, origB: CGFloat = 0, origA: CGFloat = 1
         bgColor.usingColorSpace(.sRGB)?.getRed(&origR, green: &origG, blue: &origB, alpha: &origA)
+        // Under 'pumblend' (the popupmenu colour's alpha, onPopupmenuShow)
+        // the Pmenu cells let the container's fill through as they do under
+        // blur: the fill carries the menu's alpha once, where an opaque cell
+        // over it would hide what is behind the window. The core flags these
+        // cells ZONVIE_DECO_BLEND_BG then, so the shaders honour the 0.
+        adjA = (shaderActive || ZonvieConfig.shared.blurEnabled || origA < 1.0) ? 0.0 : 1.0
 
         ZonvieCore.replaceDecoratedBackgroundColor(
             in: &adjustedVertices,
@@ -7208,7 +7213,11 @@ final class ZonvieCore {
         guard let context = makeDecoratedGridContext(gridId: gridId) else { return }
 
         let theme = decoratedThemeColors(kind: kind)
-        updateDecoratedBackground(context: context, gridView: gridView, themeBg: theme.bg, bgColor: bgColor)
+        // Only the popupmenu's colour carries a blend ('pumblend') as its
+        // alpha; another surface's colour comes from a vertex, whose alpha is
+        // a transport value.
+        let blendAlpha = kind == .popupmenu ? (self.popupmenuBgColor?.alphaComponent ?? 1.0) : 1.0
+        updateDecoratedBackground(context: context, gridView: gridView, themeBg: theme.bg, bgColor: bgColor, blendAlpha: blendAlpha)
         updateDecoratedLayout(kind: kind, context: context, gridView: gridView, rows: rows, cols: cols)
         // Chrome must be updated AFTER layout so border uses the new layer.bounds
         updateDecoratedWindowChrome(kind: kind, containerView: context.containerView, borderColor: theme.border)
@@ -7249,14 +7258,15 @@ final class ZonvieCore {
         return DecoratedGridContext(window: window, containerView: containerView, renderer: renderer, scale: scale)
     }
 
-    private func updateDecoratedBackground(context: DecoratedGridContext, gridView: ExternalGridView, themeBg: NSColor?, bgColor: NSColor?) {
+    /// `blendAlpha` thins the fill by 'pumblend' (1 = no blend).
+    private func updateDecoratedBackground(context: DecoratedGridContext, gridView: ExternalGridView, themeBg: NSColor?, bgColor: NSColor?, blendAlpha: CGFloat) {
         let resolvedBg = themeBg ?? bgColor
         guard let resolvedBg else { return }
 
         let adjustedBg = resolvedBg.adjustedForCmdlineBackground()
-        let containerAlpha = ZonvieConfig.shared.blurEnabled
+        let containerAlpha = (ZonvieConfig.shared.blurEnabled
             ? CGFloat(ZonvieConfig.shared.backgroundAlpha)
-            : 1.0
+            : 1.0) * blendAlpha
         context.containerView.layer?.backgroundColor = adjustedBg.withAlphaComponent(containerAlpha).cgColor
 
         // Margin (padding) clear: match the grid CONTENT's background so a
@@ -7280,7 +7290,9 @@ final class ZonvieCore {
         // safe (see installDecoratedExternalWindowShell).
         let shaderActive = (terminalView?.renderer?.shared.customShaderPipelines.isEmpty == false)
         let marginBg = shaderActive ? resolvedBg : adjustedBg
-        let marginAlpha = resolveSurfaceBackgroundAlpha(
+        // A blended popupmenu's padding lets the container through as its
+        // cells do.
+        let marginAlpha = blendAlpha < 1.0 ? 0.0 : resolveSurfaceBackgroundAlpha(
             blurEnabled: ZonvieConfig.shared.blurEnabled,
             decoratedSurface: true
         )
@@ -8081,8 +8093,13 @@ final class ZonvieCore {
         // This runs on the core thread; store it thread-safely so the
         // main-thread container bg update can read it.
         if let c = colors?.pointee {
-            self.popupmenuBgColor = Self.rgbColor(c.pmenu_bg)
-            ZonvieCore.appLog("[popupmenu] pmenu_bg=\(String(format: "#%06X", c.pmenu_bg)) pmenu_sel_bg=\(String(format: "#%06X", c.pmenu_sel_bg))")
+            // The top byte is the blend ('pumblend', 0...100), not part of
+            // the colour. It rides on the colour's alpha: the container fill
+            // and the Pmenu cells both read it from there.
+            let blend = min(c.pmenu_bg >> 24, 100)
+            self.popupmenuBgColor = Self.rgbColor(c.pmenu_bg & 0xFFFFFF)
+                .withAlphaComponent(1.0 - CGFloat(blend) / 100.0)
+            ZonvieCore.appLog("[popupmenu] pmenu_bg=\(String(format: "#%06X", c.pmenu_bg & 0xFFFFFF)) pmenu_sel_bg=\(String(format: "#%06X", c.pmenu_sel_bg & 0xFFFFFF)) blend=\(blend)")
         }
     }
 

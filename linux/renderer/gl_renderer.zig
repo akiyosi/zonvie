@@ -1098,7 +1098,9 @@ fn drawPanel(app: *App, t: *Target, kind: overlay_layout.Kind, r: overlay_layout
         // At the window's opacity, as Windows paints every panel's one bg
         // rect: what is under it shows through. The compositor's blur acts
         // on the window, so under a panel it shows the editor unblurred.
-        const fill: [4]f32 = if (kind == .popupmenu) .{ pmenu_panel[0], pmenu_panel[1], pmenu_panel[2], opacity } else .{ panel[0], panel[1], panel[2], opacity };
+        // 'pumblend' thins the popupmenu's fill further; the core sends the
+        // cells that are not let through (PmenuSel) at the same alpha.
+        const fill: [4]f32 = if (kind == .popupmenu) .{ pmenu_panel[0], pmenu_panel[1], pmenu_panel[2], opacity * app.pmenu_alpha } else .{ panel[0], panel[1], panel[2], opacity };
         t.scratch.clearRetainingCapacity();
         // Rounded as macOS's panels. The border is a ring around the
         // panel, not a shape under it, which a translucent fill would let

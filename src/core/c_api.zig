@@ -4695,3 +4695,16 @@ test "fill_layers: a special grid's negative id reads back exactly" {
     try std.testing.expectEqual(@as(i32, 1), u.iLayerCount);
     try std.testing.expectEqual(@as(f32, -100.0), u.iLayers[2][2]);
 }
+
+/// The alpha a `PopupmenuColors` background asks a frontend's own fill for:
+/// 1 - blend/100, from the blend percentage in its top byte.
+pub fn popupmenuBgAlpha(bg: u32) f32 {
+    return 1.0 - @as(f32, @floatFromInt(@min(bg >> 24, 100))) / 100.0;
+}
+
+test "popupmenuBgAlpha reads the blend in a popupmenu background's top byte" {
+    try std.testing.expectEqual(@as(f32, 1.0), popupmenuBgAlpha(0x402050));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), popupmenuBgAlpha(0x402050 | (30 << 24)), 0.0001);
+    try std.testing.expectEqual(@as(f32, 0.0), popupmenuBgAlpha(0x402050 | (100 << 24)));
+    try std.testing.expectEqual(@as(f32, 0.0), popupmenuBgAlpha(0xFF402050));
+}
