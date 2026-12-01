@@ -46,12 +46,11 @@ fn maskAt(h: *Harness, grid: i64, row: u32, col: u32) u32 {
     return if (cell.hl < masks.len) masks[cell.hl] else 0;
 }
 
+/// Waits rather than reads once: the layer's markers reach other rows in
+/// later redraw flushes than the row a scenario waited on, so a blank row
+/// can still read 0 right after its neighbour matched.
 fn expectMask(h: *Harness, grid: i64, row: u32, buf_col: u32, want: u32) !void {
-    const got = maskAt(h, grid, row, buf_col + sign_cols);
-    if (got != want) {
-        std.debug.print("[e2e] row {d} col {d}: mask {b}, want {b}\n", .{ row, buf_col, got, want });
-        return error.MaskMismatch;
-    }
+    return waitMask(h, grid, row, buf_col, want);
 }
 
 const Probe = struct { grid: i64, row: u32, col: u32, want: u32 };
