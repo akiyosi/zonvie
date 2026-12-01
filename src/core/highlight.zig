@@ -39,6 +39,11 @@ pub const ResolvedAttr = struct {
 pub const ResolvedAttrWithStyles = struct {
     fg: u32,
     bg: u32,
+    /// The background a float layer draws: the low 24 bits are the colour
+    /// before any blend, the top byte is the blend percentage (0 = opaque,
+    /// and then this equals `bg`). `bg` stays the colour mixed with the
+    /// default background, for a grid with nothing beneath it to show.
+    bg_layer: u32,
     sp: u32,
     bold: bool,
     italic: bool,
@@ -91,6 +96,14 @@ fn blendRgb(base: u32, top: u32, transparency: u8) u32 {
     return (r << 16) | (g << 8) | b;
 }
 
+/// The opaque colour a `ResolvedAttrWithStyles.bg_layer` value stands for
+/// where nothing can show through: its blend mixed against `default_bg`.
+pub fn flatBg(default_bg: u32, layered: u32) u32 {
+    const blend: u8 = @intCast(layered >> 24);
+    if (blend == 0) return layered;
+    return blendRgb(default_bg, layered & 0xFFFFFF, blend);
+}
+
 pub const Highlights = struct {
     alloc: std.mem.Allocator,
     map: std.AutoHashMap(u32, Attr),
@@ -131,6 +144,14 @@ pub const Highlights = struct {
     /// longer than this cannot be brought up to date by appending.
     first_named_min: u32 = std.math.maxInt(u32),
     default_colors_changed: bool = false,
+
+    /// How many defined attributes carry a blend. Zero means no row of any
+    /// grid can hold a blended background.
+    blend_attr_count: u32 = 0,
+
+    pub fn hasBlend(self: *const Highlights) bool {
+        return self.blend_attr_count != 0;
+    }
 
     pub fn init(alloc: std.mem.Allocator) Highlights {
         return .{
@@ -174,6 +195,7 @@ pub const Highlights = struct {
         self.freeAttrNames();
         self.attr_names.clearRetainingCapacity();
         self.map.clearRetainingCapacity();
+        self.blend_attr_count = 0;
         self.glyph_style_rev +%= 1;
         self.default_fg = 0x00FFFFFF;
         self.default_bg = 0x00000000;
@@ -263,6 +285,8 @@ pub const Highlights = struct {
     fn publish(self: *Highlights, id: u32, a: Attr) void {
         const old = self.map.get(id);
         self.map.putAssumeCapacity(id, a);
+        if (old) |o| self.blend_attr_count -= @intFromBool(o.blend != 0);
+        self.blend_attr_count += @intFromBool(a.blend != 0);
         if (old == null or old.?.bold != a.bold or old.?.italic != a.italic) {
             self.glyph_style_rev +%= 1;
         }
@@ -349,6 +373,12 @@ pub const Highlights = struct {
         // Use SP_NOT_SET sentinel for "not set" - decoration code will fall back to fg
         // This correctly handles the case where special is explicitly set to black (0x000000)
         const sp: u32 = raw.sp orelse SP_NOT_SET;
+        // Reverse draws the raw foreground as the background, and the blend
+        // belongs to the colour that moved to the foreground.
+        const bg_layer: u32 = if (raw.reverse or raw.blend == 0)
+            bg
+        else
+            (raw.bg orelse self.default_bg) | (@as(u32, raw.blend) << 24);
 
         // Pre-compute style_flags. The constants are declared above; the
         // comment here used to point at nvim_core.zig, which only aliases two
@@ -366,6 +396,7 @@ pub const Highlights = struct {
         return .{
             .fg = fg,
             .bg = bg,
+            .bg_layer = bg_layer,
             .sp = sp,
             .bold = raw.bold,
             .italic = raw.italic,
@@ -566,4 +597,48 @@ test "resolveTabChunk carries bold italic underline strikethrough" {
     const all = TAB_CHUNK_BOLD | TAB_CHUNK_ITALIC | TAB_CHUNK_UNDERLINE | TAB_CHUNK_STRIKETHROUGH;
     try std.testing.expectEqual(all, hl.resolveTabChunk(8).flags);
     try std.testing.expectEqual(TAB_CHUNK_ITALIC, hl.resolveTabChunk(9).flags);
+}
+
+test "bg_layer carries the raw background and the blend; bg keeps the pre-blend" {
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    hl.setDefaults(0xFFFFFF, 0x222222, null);
+    try hl.define(1, 0xAAAAAA, 0x00FF00, null, false, 50, .{}, false);
+    try hl.define(2, null, null, null, false, 30, .{}, false);
+    try hl.define(3, 0x123456, 0x00FF00, null, true, 50, .{}, false);
+    try hl.define(4, null, 0x00FF00, null, false, 0, .{}, false);
+
+    const a1 = hl.getWithStyles(1);
+    try std.testing.expectEqual(blendRgb(0x222222, 0x00FF00, 50), a1.bg);
+    try std.testing.expectEqual(@as(u32, 0x00FF00 | (50 << 24)), a1.bg_layer);
+    try std.testing.expectEqual(a1.bg, flatBg(0x222222, a1.bg_layer));
+
+    // No explicit bg: the layer value still carries the blend.
+    const a2 = hl.getWithStyles(2);
+    try std.testing.expectEqual(@as(u32, 0x222222), a2.bg);
+    try std.testing.expectEqual(@as(u32, 0x222222 | (30 << 24)), a2.bg_layer);
+    try std.testing.expectEqual(a2.bg, flatBg(0x222222, a2.bg_layer));
+
+    // Reverse: the drawn background is the raw fg, opaque.
+    const a3 = hl.getWithStyles(3);
+    try std.testing.expectEqual(@as(u32, 0x123456), a3.bg);
+    try std.testing.expectEqual(a3.bg, a3.bg_layer);
+
+    const a4 = hl.getWithStyles(4);
+    try std.testing.expectEqual(a4.bg, a4.bg_layer);
+
+    try std.testing.expect(hl.hasBlend());
+}
+
+test "hasBlend follows redefinition and reset" {
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try std.testing.expect(!hl.hasBlend());
+    try hl.define(1, null, 0x00FF00, null, false, 50, .{}, false);
+    try std.testing.expect(hl.hasBlend());
+    try hl.define(1, null, 0x00FF00, null, false, 0, .{}, false);
+    try std.testing.expect(!hl.hasBlend());
+    try hl.define(2, null, null, null, false, 10, .{}, false);
+    hl.reset();
+    try std.testing.expect(!hl.hasBlend());
 }
