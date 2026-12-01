@@ -4855,6 +4855,9 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
             .flags = (if (pos.follows_scroll) c_api.LAYER_FOLLOWS_SCROLL else 0) |
                 (if (pos.mouse_enabled) c_api.LAYER_MOUSE_ENABLED else 0) |
                 (if (ent.zindex > 0) c_api.LAYER_FLOAT else 0) |
+                // The same answer its rows are generated under
+                // (gridCompositesBlend), restated on this loop's own terms.
+                (if (ent.zindex > 0 and self.hl.hasBlend()) c_api.LAYER_TRANSLUCENT else 0) |
                 // msg_set_pos is the only placement without a window id.
                 (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0),
         }) catch |err| {
@@ -22422,4 +22425,59 @@ test "the cell-text texel keeps the pre-mixed background on a blended float" {
     try flush_ctx.onFlush(4, 8);
     try std.testing.expect(cap.blend_bg_verts != 0);
     try std.testing.expectEqual(core.hl.getWithStyles(1).bg, cap.texel_bg);
+}
+
+test "a float layer is TRANSLUCENT only while a blended highlight is defined" {
+    const State = struct {
+        calls: usize = 0,
+        count: usize = 0,
+        layers: [8]c_api.Layer = undefined,
+
+        fn onLayout(ctx: ?*anyopaque, _: i64, layers: [*]const c_api.Layer, count: usize, _: u32, _: u32) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            self.count = @min(count, self.layers.len);
+            for (0..self.count) |i| self.layers[i] = layers[i];
+        }
+
+        fn translucent(self: *const @This(), i: usize) bool {
+            return self.layers[i].flags & c_api.LAYER_TRANSLUCENT != 0;
+        }
+    };
+
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+
+    var state = State{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = State.onLayout;
+
+    // A split, then a float over it.
+    try core.grid.resizeGrid(2, 4, 10);
+    try core.grid.setWinPos(2, 100, 0, 0);
+    try core.grid.resizeGrid(3, 2, 6);
+    try core.grid.setWinFloatPos(3, 101, 1, 3, 50, 0, 1, true);
+
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(usize, 3), state.count);
+    for (0..3) |i| try std.testing.expect(!state.translucent(i));
+
+    // The flag alone republishes the layout.
+    const before = state.calls;
+    try core.hl.define(9, null, 0x0000FF, null, false, 40, .{}, false);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(before + 1, state.calls);
+    try std.testing.expectEqual(@as(i64, 2), state.layers[1].grid_id);
+    try std.testing.expectEqual(@as(i64, 3), state.layers[2].grid_id);
+    try std.testing.expect(!state.translucent(0));
+    try std.testing.expect(!state.translucent(1));
+    try std.testing.expect(state.translucent(2));
+
+    try core.hl.define(9, null, 0x0000FF, null, false, 0, .{}, false);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(before + 2, state.calls);
+    for (0..3) |i| try std.testing.expect(!state.translucent(i));
 }
