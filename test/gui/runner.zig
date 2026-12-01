@@ -262,6 +262,22 @@ test "gui:visual_partial_matches_full_float_move" {
     try gated(can_capture, @import("scenarios/visual/partial_matches_full_float_move.zig"));
 }
 
+test "gui:visual_partial_matches_full_winblend" {
+    try gated(can_capture and redraws_partially, @import("scenarios/visual/partial_matches_full_winblend.zig"));
+}
+
+test "gui:visual_partial_matches_full_winblend_blur" {
+    try gated(can_capture and redraws_partially, @import("scenarios/visual/partial_matches_full_winblend_blur.zig"));
+}
+
+test "gui:visual_winblend_scroll_matches_full" {
+    try gated(can_capture and redraws_partially, @import("scenarios/visual/winblend_scroll_matches_full.zig"));
+}
+
+test "gui:visual_winblend_scroll_matches_full_blur" {
+    try gated(can_capture and redraws_partially, @import("scenarios/visual/winblend_scroll_matches_full_blur.zig"));
+}
+
 test "gui:visual_split_divider_survives_layer_redraw" {
     try gated(can_capture, @import("scenarios/visual/split_divider_survives_layer_redraw.zig"));
 }
