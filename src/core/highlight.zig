@@ -382,9 +382,9 @@ pub const Highlights = struct {
         // Reverse draws the raw foreground as the background, and the blend
         // belongs to the colour that moved to the foreground.
         const bg_layer: u32 = if (raw.reverse or raw.blend == 0)
-            bg
+            bg & 0xFFFFFF
         else
-            (raw.bg orelse self.default_bg) | (@as(u32, raw.blend) << 24);
+            ((raw.bg orelse self.default_bg) & 0xFFFFFF) | (@as(u32, raw.blend) << 24);
 
         // Pre-compute style_flags. The constants are declared above; the
         // comment here used to point at nvim_core.zig, which only aliases two

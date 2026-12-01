@@ -1566,6 +1566,9 @@ pub const RowGenParams = struct {
     /// that background itself, and a second premultiplied `over` compounds
     /// alpha under blur.
     skip_default_bg: bool = false,
+    /// The row composed `bg_layer` (GridRowSource.layer_blend): only then
+    /// does a background's top byte hold a blend.
+    layer_blend: bool = false,
     /// Leftover frame pixels of a per-grid-font window, painted with the
     /// row's last cell background: right of the last column on every row,
     /// and below the last row on that row only.
@@ -1869,6 +1872,7 @@ fn generateGridRow(
     p.is_cmdline = src.is_cmdline;
     p.glow_enabled = glow_enabled;
     p.skip_default_bg = src.skip_default_bg;
+    p.layer_blend = src.layer_blend;
     return generateRowVertices(core, p, out);
 }
 
@@ -1911,7 +1915,7 @@ fn sendCellTextRow(core: *Core, src: GridRowSource, row: u32) void {
             rc.fg_rgbs.items[c],
             // The texel contract is the opaque colour, also on a float layer
             // whose row composed `bg_layer`.
-            highlight.flatBg(core.hl.default_bg, rc.bg_rgbs.items[c]),
+            if (src.layer_blend) highlight.flatBg(core.hl.default_bg, rc.bg_rgbs.items[c]) else rc.bg_rgbs.items[c],
             rc.style_flags_arr.items[c],
             mask,
         );
@@ -2634,8 +2638,8 @@ pub fn generateRowVertices(
 
             // A float layer's blended run (GridRowSource.layer_blend): its
             // own colour at the blend's alpha, for the frontend to composite.
-            // No other row carries the top byte.
-            const run_blend: u32 = run_bg >> 24;
+            // On any other row the top byte is not a blend, whatever it holds.
+            const run_blend: u32 = if (p.layer_blend) run_bg >> 24 else 0;
             if (run_blend != 0) {
                 if (run_blend < 100) {
                     try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
@@ -2664,7 +2668,7 @@ pub fn generateRowVertices(
         const margin_bg = if (cols > 0) rc.bg_rgbs.items[@intCast(cols - 1)] else p.default_bg;
         const margin_is_default = margin_bg == p.default_bg;
         // The margin follows its cell: a blended float cell blends it too.
-        const margin_blend: u32 = margin_bg >> 24;
+        const margin_blend: u32 = if (p.layer_blend) margin_bg >> 24 else 0;
         const margin_deco: u32 = if (margin_blend != 0) c_api.DECO_BLEND_BG else 0;
         const margin_omitted = if (margin_blend != 0) margin_blend >= 100 else margin_is_default and p.skip_default_bg;
         if (!margin_omitted and (p.margin_right_px > 0 or p.margin_bottom_px > 0)) {
@@ -22506,4 +22510,25 @@ test "a float layer is TRANSLUCENT only while one of its cells has a blended hig
     notifySurfaceLayouts(&core);
     try std.testing.expectEqual(before + 2, state.calls);
     for (0..4) |i| try std.testing.expect(!state.translucent(i));
+}
+
+test "a background with a set top byte stays opaque outside a blending float" {
+    // Neovim sends 24-bit colours, but nothing masks what arrives; only a
+    // float layer's bg_layer may put a blend in the top byte.
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var cap = BlendRowCapture{};
+    try setUpBlendCore(&core, &cap, 7, false);
+    try core.hl.define(7, null, 0x3200FF00, null, false, 0, .{}, false);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(0x00FF00, 1.0, false);
+
+    // And on a float it is the highlight's blend that counts, not the byte.
+    try core.grid.setWinFloatPos(3, 101, 1, 1, 50, 0, 1, true);
+    cap = .{};
+    try flush_ctx.onFlush(4, 8);
+    try std.testing.expectEqual(@as(usize, 6), cap.bg_verts);
+    try cap.expectBg(0x00FF00, 1.0, false);
 }
