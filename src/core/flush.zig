@@ -4855,9 +4855,7 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
             .flags = (if (pos.follows_scroll) c_api.LAYER_FOLLOWS_SCROLL else 0) |
                 (if (pos.mouse_enabled) c_api.LAYER_MOUSE_ENABLED else 0) |
                 (if (ent.zindex > 0) c_api.LAYER_FLOAT else 0) |
-                // The same answer its rows are generated under
-                // (gridCompositesBlend), restated on this loop's own terms.
-                (if (ent.zindex > 0 and self.hl.hasBlend()) c_api.LAYER_TRANSLUCENT else 0) |
+                (if (ent.zindex > 0 and gridHasBlendedCell(self, &sg)) c_api.LAYER_TRANSLUCENT else 0) |
                 // msg_set_pos is the only placement without a window id.
                 (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0),
         }) catch |err| {
@@ -4919,6 +4917,22 @@ fn gridCompositesBlend(self: *Core, grid_id: i64) bool {
     if (placedSurfaceForGrid(&self.grid, grid_id) == null) return false;
     const layer = self.grid.win_layer.get(grid_id) orelse return false;
     return layer.zindex > 0;
+}
+
+/// Whether any cell of `buf` has a highlight with a blend: what makes a float
+/// layer ZONVIE_LAYER_TRANSLUCENT. Asked of the cells rather than recorded
+/// while rows are generated, so the layout that carries the answer never
+/// depends on having been collected after that flush's rows. One hash lookup
+/// per run of equal ids, and none at all while no highlight has a blend.
+fn gridHasBlendedCell(self: *Core, buf: *const grid_mod.GridBuf) bool {
+    if (!self.hl.hasBlend()) return false;
+    var last: ?u32 = null;
+    for (buf.cells) |cell| {
+        if (cell.hl == last) continue;
+        last = cell.hl;
+        if (self.hl.blends(cell.hl)) return true;
+    }
+    return false;
 }
 
 /// A grid's rows differ by whether it composites blends (GridRowSource
@@ -22427,7 +22441,7 @@ test "the cell-text texel keeps the pre-mixed background on a blended float" {
     try std.testing.expectEqual(core.hl.getWithStyles(1).bg, cap.texel_bg);
 }
 
-test "a float layer is TRANSLUCENT only while a blended highlight is defined" {
+test "a float layer is TRANSLUCENT only while one of its cells has a blended highlight" {
     const State = struct {
         calls: usize = 0,
         count: usize = 0,
@@ -22465,6 +22479,16 @@ test "a float layer is TRANSLUCENT only while a blended highlight is defined" {
     try std.testing.expectEqual(@as(usize, 3), state.count);
     for (0..3) |i| try std.testing.expect(!state.translucent(i));
 
+    // A second float that never holds a blended cell, and a split that does:
+    // only a float with such a cell is translucent.
+    try core.grid.resizeGrid(4, 2, 6);
+    try core.grid.setWinFloatPos(4, 102, 5, 3, 60, 0, 1, true);
+    core.grid.putCellGrid(3, 1, 2, 'x', 9);
+    core.grid.putCellGrid(2, 0, 0, 'x', 9);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(usize, 4), state.count);
+    for (0..4) |i| try std.testing.expect(!state.translucent(i));
+
     // The flag alone republishes the layout.
     const before = state.calls;
     try core.hl.define(9, null, 0x0000FF, null, false, 40, .{}, false);
@@ -22472,12 +22496,14 @@ test "a float layer is TRANSLUCENT only while a blended highlight is defined" {
     try std.testing.expectEqual(before + 1, state.calls);
     try std.testing.expectEqual(@as(i64, 2), state.layers[1].grid_id);
     try std.testing.expectEqual(@as(i64, 3), state.layers[2].grid_id);
+    try std.testing.expectEqual(@as(i64, 4), state.layers[3].grid_id);
     try std.testing.expect(!state.translucent(0));
     try std.testing.expect(!state.translucent(1));
     try std.testing.expect(state.translucent(2));
+    try std.testing.expect(!state.translucent(3));
 
     try core.hl.define(9, null, 0x0000FF, null, false, 0, .{}, false);
     notifySurfaceLayouts(&core);
     try std.testing.expectEqual(before + 2, state.calls);
-    for (0..3) |i| try std.testing.expect(!state.translucent(i));
+    for (0..4) |i| try std.testing.expect(!state.translucent(i));
 }

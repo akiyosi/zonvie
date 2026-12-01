@@ -153,6 +153,12 @@ pub const Highlights = struct {
         return self.blend_attr_count != 0;
     }
 
+    /// Whether attribute `id` carries a blend.
+    pub fn blends(self: *const Highlights, id: u32) bool {
+        const a = self.map.get(id) orelse return false;
+        return a.blend != 0;
+    }
+
     pub fn init(alloc: std.mem.Allocator) Highlights {
         return .{
             .alloc = alloc,

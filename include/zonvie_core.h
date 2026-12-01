@@ -473,9 +473,11 @@ typedef void (*zonvie_on_external_window_close_fn)(
    float: iBelowFloats keeps it and the shader layer table does not mark it
    ZONVIE_SHADER_LAYER_FLOAT (zonvie_shader_layer_flags). */
 #define ZONVIE_LAYER_MSG (1u << 3)
-/* This float layer may carry ZONVIE_DECO_BLEND_BG quads. Conservative: set
-   on every FLOAT layer while any highlight with a blend is defined. A
-   consumer must not treat such a layer as hiding what is beneath it, and
+/* This float layer may carry ZONVIE_DECO_BLEND_BG quads: some cell of it has
+   a highlight with a blend. Its rows then draw over what is beneath them and
+   may leave pixels of it showing (a blend of 100 emits no quad at all). A
+   consumer must not treat such a layer as hiding what is beneath it, must
+   not clear its rows to a background of its own before drawing them, and
    must not carry its pixels by a scroll copy: they hold the layers beneath
    as well, which did not scroll. */
 #define ZONVIE_LAYER_TRANSLUCENT (1u << 4)
