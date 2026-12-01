@@ -483,6 +483,10 @@ pub const SurfaceLayer = struct {
     /// Neovim's message grid (ZONVIE_LAYER_MSG). It is also is_float, but
     /// iBelowFloats keeps it.
     is_msg: bool = false,
+    /// ZONVIE_LAYER_TRANSLUCENT: its blended backgrounds composite over the
+    /// layers beneath, so its rows are never reset before they are drawn and
+    /// its pixels are never carried by a scroll copy.
+    is_translucent: bool = false,
     /// A grid drawn in its own font (on_grid_font), stamped at commit
     /// (App.commitGridFonts): its cell and the pixel box the core clips it
     /// to, margin included. 0 = the surface's cell.
@@ -4477,6 +4481,9 @@ pub fn planLayerFrame(
             if (scroll.total_rows != layer.rows or scroll.total_cols != layer.cols)
                 break :ladder "size";
             if (any_font_layer) break :ladder "font";
+            // Its pixels hold the layers beneath as well, which did not
+            // scroll with it.
+            if (layer.is_translucent) break :ladder "translucent";
             const made = core.row_scroll.make(
                 scroll.row_start,
                 scroll.row_end,
@@ -4767,7 +4774,13 @@ fn drawLayerRowUnder(
     // default-bg run (flush.zig, skip_default_bg), so no other pass
     // repaints the columns this layer's row no longer covers.
     var encoded = false;
-    if (d.ease_offset_px == null and (g.opacity < 1.0 or g.blur_enabled or verts_len == 0)) {
+    if (render_pipeline_helpers.layerRowClearsFirst(.{
+        .opacity = g.opacity,
+        .blur_enabled = g.blur_enabled,
+        .row_is_empty = verts_len == 0,
+        .easing = d.ease_offset_px != null,
+        .layer_is_translucent = d.layer.is_translucent,
+    })) {
         g.drawClearRowOverwrite() catch return .{ .encoded = encoded, .failed = true };
         encoded = true;
     }
@@ -4838,7 +4851,10 @@ fn drawEasedRegion(
     const sc = layerRowsScissor(d_, region_start, region_end) orelse return out;
     var sc_mut = sc;
     f(d_.ctx_ptr, 1, &sc_mut);
-    g.drawClearRowOverwrite() catch {
+    // A translucent layer's region is not reset: the layers beneath were
+    // redrawn for it (an eased layer is damaged whole), and its blended
+    // backgrounds composite over them.
+    if (!d_.layer.is_translucent) g.drawClearRowOverwrite() catch {
         out.failed += 1;
         return out;
     };
@@ -5626,13 +5642,18 @@ fn drawBelowFloats(
         // A layer row overwrites its band with the bg first, as
         // drawLayerRowUnder does, so a translucent row does not blend over
         // the root beneath it.
-        const overwrite = g.opacity < 1.0 or g.blur_enabled;
         for (0..row_limit) |ri| {
             if (ri >= region[0] and ri < region[1]) continue;
             var sc = layerRowsScissor(d, @intCast(ri), @as(u32, @intCast(ri)) + 1) orelse continue;
             sc_fn(ctx, 1, &sc);
             const empty = rows[ri].slot == SLOT_NONE or src.pool.slotPtrConst(rows[ri].slot).verts.items.len == 0;
-            if (overwrite or empty) g.drawClearRowOverwrite() catch {
+            if (render_pipeline_helpers.layerRowClearsFirst(.{
+                .opacity = g.opacity,
+                .blur_enabled = g.blur_enabled,
+                .row_is_empty = empty,
+                .easing = false,
+                .layer_is_translucent = layer.is_translucent,
+            })) g.drawClearRowOverwrite() catch {
                 ok = false;
             };
             drawBelowRow(g, &state.row_vbs.items[ri], rows[ri], src.pool, ri, d.origin_x, d.origin_y, d.row_h_px, vp_w, vp_h, null) catch {
@@ -5643,7 +5664,7 @@ fn drawBelowFloats(
             if (layerRowsScissor(d, region[0], region[1])) |sc0| {
                 var sc = sc0;
                 sc_fn(ctx, 1, &sc);
-                g.drawClearRowOverwrite() catch {
+                if (!layer.is_translucent) g.drawClearRowOverwrite() catch {
                     ok = false;
                 };
                 for (region[0]..region[1]) |ri| {
@@ -6667,6 +6688,9 @@ pub const App = struct {
 
     // ext_popupmenu: Pmenu bg color (0x00RRGGBB) from on_popupmenu_show callback
     popupmenu_bg_rgb: u32 = 0xFFFFFFFF,
+    /// The alpha 'pumblend' asks the popupmenu's fill for (1 = opaque); set
+    /// with popupmenu_bg_rgb.
+    popupmenu_bg_alpha: f32 = 1.0,
 
     // Colorscheme default colors (0x00RRGGBB, or 0xFFFFFFFF = not set)
     colorscheme_bg: u32 = 0xFFFFFFFF,

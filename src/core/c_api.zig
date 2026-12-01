@@ -69,6 +69,9 @@ pub const DECO_COLOR_EMOJI: u32 = 1 << 10; // Color glyph (emoji): sample RGBA, 
 pub const DECO_SOLID_GLYPH: u32 = 1 << 11;
 // Box-drawing glyph on the default grid: window separators under multigrid.
 pub const DECO_SEPARATOR: u32 = 1 << 12;
+// Background quad of a float layer whose highlight has a blend: color[3] is
+// 1 - blend/100 and the rgb is the highlight's own background.
+pub const DECO_BLEND_BG: u32 = 1 << 13;
 
 /// One grid placed on one surface. Mirrors `zonvie_layer` in
 /// include/zonvie_core.h.
@@ -76,6 +79,7 @@ pub const LAYER_FOLLOWS_SCROLL: u32 = 1 << 0;
 pub const LAYER_MOUSE_ENABLED: u32 = 1 << 1;
 pub const LAYER_FLOAT: u32 = 1 << 2;
 pub const LAYER_MSG: u32 = 1 << 3;
+pub const LAYER_TRANSLUCENT: u32 = 1 << 4;
 
 pub const Layer = extern struct {
     grid_id: i64,
@@ -363,6 +367,7 @@ pub const BufferEntry = extern struct {
 };
 
 /// Resolved Pmenu / PmenuSel colors (0x00RRGGBB), passed with popupmenu_show.
+/// The two backgrounds carry the highlight's blend percentage in the top byte.
 pub const PopupmenuColors = extern struct {
     pmenu_bg: u32,
     pmenu_fg: u32,
@@ -4689,4 +4694,17 @@ test "fill_layers: a special grid's negative id reads back exactly" {
     fillLayers(&u, &layers, 30);
     try std.testing.expectEqual(@as(i32, 1), u.iLayerCount);
     try std.testing.expectEqual(@as(f32, -100.0), u.iLayers[2][2]);
+}
+
+/// The alpha a `PopupmenuColors` background asks a frontend's own fill for:
+/// 1 - blend/100, from the blend percentage in its top byte.
+pub fn popupmenuBgAlpha(bg: u32) f32 {
+    return 1.0 - @as(f32, @floatFromInt(@min(bg >> 24, 100))) / 100.0;
+}
+
+test "popupmenuBgAlpha reads the blend in a popupmenu background's top byte" {
+    try std.testing.expectEqual(@as(f32, 1.0), popupmenuBgAlpha(0x402050));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), popupmenuBgAlpha(0x402050 | (30 << 24)), 0.0001);
+    try std.testing.expectEqual(@as(f32, 0.0), popupmenuBgAlpha(0x402050 | (100 << 24)));
+    try std.testing.expectEqual(@as(f32, 0.0), popupmenuBgAlpha(0xFF402050));
 }

@@ -288,7 +288,9 @@ fn onPopupmenuShow(
     const app = appFrom(ctx);
     lock(app);
     defer unlock(app);
-    app.pmenu_bg = c.pmenu_bg;
+    // The top byte is the blend ('pumblend'), not part of the colour.
+    app.pmenu_bg = c.pmenu_bg & 0xFFFFFF;
+    app.pmenu_alpha = core.popupmenuBgAlpha(c.pmenu_bg);
 }
 
 fn onCmdlineShow(

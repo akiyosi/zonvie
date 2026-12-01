@@ -176,6 +176,8 @@ pub const App = struct {
     ui: ui_state.UiState = .{},
     /// Pmenu's background from on_popupmenu_show; the popupmenu panel's fill.
     pmenu_bg: u32 = 0,
+    /// The alpha 'pumblend' asks the popupmenu's fill for (1 = opaque).
+    pmenu_alpha: f32 = 1,
     /// The cmdline's firstc from on_cmdline_show: '/' and '?' get the
     /// search icon, the rest the chevron.
     cmdline_firstc: u8 = 0,

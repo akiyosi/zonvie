@@ -20,6 +20,11 @@ using namespace metal;
 // Box-drawing glyph on the default grid (window separators): fades in over
 // DrawableSize.separatorFadePx from the surface top.
 #define DECO_SEPARATOR     (1u << 12)
+// Background of a float layer whose highlight has a blend: color.a is the
+// alpha it composites over the layers beneath with. Every other background's
+// alpha is a transport value the passes below ignore. Not a visual
+// decoration: it stays out of DECO_VISUAL_MASK.
+#define DECO_BLEND_BG      (1u << 13)
 
 // Mask for visual decoration flags (excludes transport-only flags like SCROLLABLE)
 #define DECO_VISUAL_MASK (DECO_UNDERCURL | DECO_UNDERLINE | DECO_UNDERDOUBLE | DECO_UNDERDOTTED | DECO_UNDERDASHED | DECO_STRIKETHROUGH | DECO_CURSOR | DECO_OVERLINE | DECO_SOLID_GLYPH)
@@ -380,6 +385,12 @@ fragment float4 ps_main(VSOut in [[stage_in]],
             return in.color;
         }
 
+        // A blended float background composites over what is beneath through
+        // this pipeline's straight-alpha `over`. The band being repainted
+        // redrew those layers first, so it lands on them exactly once.
+        if (in.deco_flags & DECO_BLEND_BG) {
+            return float4(in.color.rgb, in.color.a);
+        }
         // Regular solid color (background)
         // When blur is disabled (backgroundAlpha >= 1.0), force opaque rendering
         if (backgroundAlpha >= 1.0) {
@@ -449,6 +460,12 @@ fragment float4 ps_background(VSOut in [[stage_in]],
         discard_fragment();
     }
 
+    // A blended float background must not overwrite the layers it shows:
+    // ps_glyph composites it in the blending pass.
+    if (in.deco_flags & DECO_BLEND_BG) {
+        discard_fragment();
+    }
+
     // A partial redraw can load old glyph pixels. Overwrite them with a fully
     // transparent background instead of discarding, while still allowing the
     // underlying NSVisualEffectView/paddingView to show through. Premultiplied:
@@ -487,6 +504,16 @@ fragment float4 ps_glyph(VSOut in [[stage_in]],
 
     // Clip scrolled content in margin area (same as ps_main)
     clipScrolledContent(in, drawableSize, fixedFloatBands, fixedFloatBandCount, fixedFloatIntervals);
+
+    // The one background this pass draws: a blended float background, which
+    // ps_background left alone so that it composites here instead of
+    // overwriting. This pipeline's alpha factors are (one,
+    // oneMinusSourceAlpha), so the alpha it leaves is that of a float over an
+    // opaque window: under blur the float's own area is somewhat less
+    // see-through to the desktop than ps_unified_blur makes it.
+    if (in.uv.x < 0.0 && (in.deco_flags & DECO_BLEND_BG) && (in.deco_flags & DECO_VISUAL_MASK) == 0) {
+        return float4(in.color.rgb, in.color.a);
+    }
 
     // Handle decorations (underlines, undercurl, etc.)
     if (in.uv.x < 0.0 && (in.deco_flags & DECO_VISUAL_MASK) != 0) {
@@ -610,15 +637,24 @@ fragment float4 ps_unified_blur(VSOut in [[stage_in]],
     if (is_bg) {
         // Background path: overwrite tile with new bg color (matches the
         // previous (one, zero) blend behavior of ps_background).
+        float4 bg;
         if (backgroundAlpha <= 0.0) {
             // Do not preserve a loaded glyph pixel. A zero-alpha overwrite
             // remains transparent to the underlying NSVisualEffectView.
-            return float4(0.0);
+            bg = float4(0.0);
+        } else if (backgroundAlpha >= 1.0) {
+            bg = float4(in.color.rgb, 1.0);
+        } else {
+            bg = float4(in.color.rgb, backgroundAlpha);
         }
-        if (backgroundAlpha >= 1.0) {
-            return float4(in.color.rgb, 1.0);
+        // A blended float background moves the tile toward what the float
+        // would have written opaque, by its blend alpha: the layers beneath
+        // show through, and so does the window's own translucency. The band
+        // being repainted rewrote the tile first, so this lands once.
+        if (in.deco_flags & DECO_BLEND_BG) {
+            return mix(current, bg, in.color.a);
         }
-        return float4(in.color.rgb, backgroundAlpha);
+        return bg;
     }
 
     bool is_decoration = (in.uv.x < 0.0) && ((in.deco_flags & DECO_VISUAL_MASK) != 0);
@@ -832,6 +868,8 @@ fragment float4 ps_glow_occlude(VSOut in [[stage_in]],
     // Only plain background quads: a decoration sits on top of one, and
     // attenuating twice over the same pixel would square the factor.
     if (in.deco_flags & DECO_VISUAL_MASK) discard_fragment();
+    // A blended float background covers what is beneath by its own alpha.
+    if (in.deco_flags & DECO_BLEND_BG) return float4(0.0, 0.0, 0.0, in.color.a);
     // Exactly ps_main's background rules. The Zig-side vertex alpha is a
     // transport value that pass ignores -- under blur the core stamps 0.5 on
     // the default background while the screen shows the configured opacity --

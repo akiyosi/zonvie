@@ -1173,6 +1173,10 @@ struct SurfaceLayer {
     /// Neovim's msg grid (ZONVIE_LAYER_MSG). Also `isFloat`, but not a
     /// win_float_pos float: iBelowFloats keeps it.
     var isMsg: Bool = false
+    /// ZONVIE_LAYER_TRANSLUCENT: its blended backgrounds composite over the
+    /// layers beneath. Its rows are never reset before they are drawn, its
+    /// pixels are never carried by a scroll copy, and it hides nothing.
+    var isTranslucent: Bool = false
     /// A grid drawn in its own font (on_grid_font): its cell and the pixel
     /// box the core clips it to, margin included. 0 = the surface's cell.
     var cellWidthPx: Int = 0
@@ -3702,8 +3706,10 @@ final class SurfaceFixedFloatMask {
     static let maxRects = 16
 
     /// Whether `layer` is a fixed float scrolled content must not bleed over.
+    /// A translucent float shows the content under it, so that content is
+    /// drawn and the float composites over it.
     static func masks(_ layer: SurfaceLayer, rootGridId: Int64) -> Bool {
-        layer.isFloat && layer.gridId != rootGridId && !layer.followsScroll
+        layer.isFloat && layer.gridId != rootGridId && !layer.followsScroll && !layer.isTranslucent
     }
 
     /// Glow is off while a scroll eases against a fixed float: the bloom pass

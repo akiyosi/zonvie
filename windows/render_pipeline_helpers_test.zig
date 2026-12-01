@@ -2300,3 +2300,20 @@ test "a shifted viewport clips an eased edge slot" {
     const local = rootRowLocalTopPx(s, rows - 1, row_h_px, @floatFromInt(3 * row_h_px));
     try std.testing.expect(local + @as(f32, @floatFromInt(row_h_px)) > @as(f32, @floatFromInt(rows * row_h_px)));
 }
+
+test "a layer row is reset before it is drawn, unless it composites over what is beneath" {
+    const clears = helpers.layerRowClearsFirst;
+    // An opaque surface resets only a row the core emptied.
+    try std.testing.expect(!clears(.{ .opacity = 1.0, .blur_enabled = false, .row_is_empty = false, .easing = false, .layer_is_translucent = false }));
+    try std.testing.expect(clears(.{ .opacity = 1.0, .blur_enabled = false, .row_is_empty = true, .easing = false, .layer_is_translucent = false }));
+    // A translucent surface resets every row.
+    try std.testing.expect(clears(.{ .opacity = 0.8, .blur_enabled = false, .row_is_empty = false, .easing = false, .layer_is_translucent = false }));
+    try std.testing.expect(clears(.{ .opacity = 1.0, .blur_enabled = true, .row_is_empty = false, .easing = false, .layer_is_translucent = false }));
+    // An eased row is reset with its region, not on its own.
+    try std.testing.expect(!clears(.{ .opacity = 0.8, .blur_enabled = true, .row_is_empty = true, .easing = true, .layer_is_translucent = false }));
+    // A translucent layer never resets: that would erase the layers its
+    // blended backgrounds composite over.
+    for ([_]f32{ 1.0, 0.8 }) |opacity| for ([_]bool{ false, true }) |blur| for ([_]bool{ false, true }) |empty| {
+        try std.testing.expect(!clears(.{ .opacity = opacity, .blur_enabled = blur, .row_is_empty = empty, .easing = false, .layer_is_translucent = true }));
+    };
+}

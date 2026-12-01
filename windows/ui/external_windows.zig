@@ -539,6 +539,8 @@ fn drawDecoratedExternalSurface(
     const content = verts[0..vert_count];
     const window_w: f32 = @floatFromInt(g.width);
     const window_h: f32 = @floatFromInt(g.height);
+    // Set by a surface whose fill carries all its alpha (see DrawOpts).
+    var clear_transparent = false;
     const total: usize = switch (kind) {
         .cmdline, .msg_show, .msg_history => blk: {
             app.mu.lockUncancelable(core.clock.io());
@@ -600,13 +602,18 @@ fn drawDecoratedExternalSurface(
             // The Pmenu bg from on_popupmenu_show, not the first bg quad: that
             // can be the PmenuSel row.
             const pmenu_rgb: u32 = if (app.popupmenu_bg_rgb != 0xFFFFFFFF) app.popupmenu_bg_rgb else app.cached_pmenu_bg;
+            const pmenu_alpha: f32 = app.popupmenu_bg_alpha;
+            clear_transparent = pmenu_alpha < 1.0;
             const shader_active = if (app.external_windows.get(grid_id)) |ew| ew.renderer.custom_shader_pipelines.items.len != 0 else false;
             app.mu.unlock(core.clock.io());
 
             // As the cmdline and macOS's popupmenu: one bg rect at the window
             // opacity (lightened, or raw under a shader) and the Pmenu cells
             // made transparent, so blur and shaders show through them. Other
-            // cells (PmenuSel, the scrollbar) stay opaque.
+            // cells (PmenuSel, the scrollbar) stay opaque, unless 'pumblend'
+            // is set: the rect then takes its alpha as well, and the core
+            // sends those cells at that alpha, so what is behind the window
+            // shows through the whole menu.
             var pmenu_orig: ?[3]f32 = null;
             var idx: usize = 0;
             if (pmenu_rgb != 0xFFFFFFFF) {
@@ -617,7 +624,7 @@ fn drawDecoratedExternalSurface(
                 };
                 pmenu_orig = orig;
                 const adjusted = if (shader_active) orig else app_mod.adjustBrightnessForCmdline(orig[0], orig[1], orig[2]);
-                idx = app_mod.addRectVerts(out, 0, -1.0, 1.0, 2.0, 2.0, .{ adjusted[0], adjusted[1], adjusted[2], app.config.window.opacity }, .{ -1.0, -1.0 }, grid_id);
+                idx = app_mod.addRectVerts(out, 0, -1.0, 1.0, 2.0, 2.0, .{ adjusted[0], adjusted[1], adjusted[2], app.config.window.opacity * pmenu_alpha }, .{ -1.0, -1.0 }, grid_id);
             }
 
             // The popupmenu has no insets: its content starts at the window's
@@ -628,7 +635,7 @@ fn drawDecoratedExternalSurface(
         .normal => unreachable,
     };
     const drawn = scratch.items[0..total];
-    try g.drawEx(drawn, &[_]app_mod.Vertex{}, null, .{});
+    try g.drawEx(drawn, &[_]app_mod.Vertex{}, null, .{ .clear_transparent = clear_transparent });
     if (glow.enabled) {
         g.drawBloomFromVerts(drawn, &[_]app_mod.Vertex{}, glow.intensity, 0, 0, g.width, g.height);
     }

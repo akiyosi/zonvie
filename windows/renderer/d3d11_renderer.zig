@@ -1173,6 +1173,12 @@ pub const Renderer = struct {
     };
 
     pub const DrawOpts = struct {
+        // Clear to transparent instead of the default background at the
+        // window opacity: for a surface whose own fill carries all the alpha
+        // it should have (the popupmenu under 'pumblend'), which a clear in
+        // its colour would compound.
+        clear_transparent: bool = false,
+
         // If dirty_rect == null but we are doing partial redraw into a persistent back buffer,
         // we must NOT clear. (Row-mode present step uses this.)
         preserve_on_null_dirty: bool = false,
@@ -1294,6 +1300,7 @@ pub const Renderer = struct {
         // the rest with the default bg.
         const clear_rgb = if (opts.island) |card| card.ground_rgb else bg_rgb;
         const clear: [4]f32 = blk: {
+            if (opts.clear_transparent) break :blk .{ 0, 0, 0, 0 };
             if (clear_rgb == 0xFFFFFFFF) {
                 break :blk .{ 0, 0, 0, self.opacity };
             }

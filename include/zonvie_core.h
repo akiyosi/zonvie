@@ -228,6 +228,16 @@ typedef int (*zonvie_atlas_ensure_glyph_styled_fn)(
    separators under ext_multigrid. A frontend may fade these where the grid
    runs under window chrome; any other use may ignore the bit. */
 #define ZONVIE_DECO_SEPARATOR     (1u << 12)
+/* Background quad of a float layer whose highlight has a blend ('winblend',
+   'pumblend', or a blend= attribute). color[3] is 1 - blend/100 and the rgb
+   is the highlight's own background, not mixed with the default background.
+   A consumer composites it over the pixels beneath, once per repaint of
+   those pixels: blending it again over its own earlier result darkens it.
+   Never set on a surface root or a split: nothing lies beneath those, so
+   their backgrounds stay the pre-mixed opaque colour. A quad without this
+   bit keeps the meaning color[3] always had (the default background's
+   window opacity), which a consumer may ignore. */
+#define ZONVIE_DECO_BLEND_BG      (1u << 13)
 
 typedef struct __attribute__((aligned(16))) zonvie_vertex {
     /* Grid-local pixels: the origin is the top-left of the grid this vertex
@@ -463,6 +473,14 @@ typedef void (*zonvie_on_external_window_close_fn)(
    float: iBelowFloats keeps it and the shader layer table does not mark it
    ZONVIE_SHADER_LAYER_FLOAT (zonvie_shader_layer_flags). */
 #define ZONVIE_LAYER_MSG (1u << 3)
+/* This float layer may carry ZONVIE_DECO_BLEND_BG quads: some cell of it has
+   a highlight with a blend. Its rows then draw over what is beneath them and
+   may leave pixels of it showing (a blend of 100 emits no quad at all). A
+   consumer must not treat such a layer as hiding what is beneath it, must
+   not clear its rows to a background of its own before drawing them, and
+   must not carry its pixels by a scroll copy: they hold the layers beneath
+   as well, which did not scroll. */
+#define ZONVIE_LAYER_TRANSLUCENT (1u << 4)
 
 typedef struct zonvie_layer {
     int64_t  grid_id;
@@ -727,7 +745,16 @@ typedef struct zonvie_popupmenu_item {
 
 /* Resolved Pmenu / PmenuSel colors (0x00RRGGBB).
    Passed alongside popupmenu_show so the frontend can style the container
-   and selection without reverse-engineering colors from vertex data. */
+   and selection without reverse-engineering colors from vertex data.
+
+   The two backgrounds carry the highlight's blend in bits 24..31, as a
+   percentage of transparency (0..100): 'pumblend', which Neovim sends as
+   the blend of the Pmenu attributes. 0 is opaque. The colour is the
+   highlight's own, not mixed with the default background, and is the rgb
+   the popupmenu grid's background quads carry; with a blend those quads are
+   ZONVIE_DECO_BLEND_BG at alpha 1 - blend/100, and a frontend that paints a
+   fill of its own under the grid gives it that alpha too. A consumer masks
+   the colour with 0xFFFFFF. The foregrounds have no such byte. */
 typedef struct zonvie_popupmenu_colors {
     uint32_t pmenu_bg;
     uint32_t pmenu_fg;
