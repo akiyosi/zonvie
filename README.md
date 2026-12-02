@@ -418,6 +418,8 @@ The `"titlebar"` style draws the same multi-line label in each tab, up to 4 line
 | `preserve_alpha` | Keep the terminal's alpha through the shader so window transparency/blur shows through it (true/false, default false). Default false forces opaque output (matching Ghostty). Best for passthrough/tint shaders (CRT, scanline); additive/emissive shaders may over-brighten in transparent regions. |
 | `paths` | Array of GLSL file paths. **Absolute paths only** — entries are opened verbatim, so launches from Finder / Explorer break with relative paths. Multiple entries form a chain: each pass's output feeds the next; the final pass writes to the swapchain. Drop-in compatible with Shadertoy / Ghostty shader source. |
 
+This is the default chain. Neovim can define more chains and switch between them at runtime; see [zonvie.shader](#zonvieshader-runtime-shader-chains).
+
 Supported uniforms (Shadertoy + Ghostty 1.1+):
 `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iFrameRate`, `iSampleRate`,
 `iDate`, `iWindowOffset`, `iWindowSize` (drop-in for ext windows),
@@ -491,6 +493,107 @@ vim.g.zonvie_glow = {
 ```
 
 Zonvie reads this variable on startup (with automatic retry for lazy plugin initialization) and applies a Dual Kawase bloom shader to matching highlight groups.
+
+### zonvie.shader (runtime shader chains)
+
+`zonvie.shader` defines post-process shader chains from Lua and switches
+between them. A chain is the same thing as the `[shaders]` chain: a list of
+GLSL passes, each pass's output feeding the next. Zonvie compiles a chain
+when it is defined, so switching later costs nothing.
+
+```lua
+zonvie.shader.define(name, spec)   -- define or redefine a chain
+zonvie.shader.use(name)            -- show a defined chain
+zonvie.shader.use(nil)             -- back to the [shaders] chain
+zonvie.shader.use(false)           -- no shader
+zonvie.shader.undefine(name)       -- remove a chain
+```
+
+`spec` fields:
+
+| Field | Description |
+|-------|-------------|
+| `paths` | List of GLSL files. Neovim reads them (`~` and relative paths follow Neovim's rules) and sends the text, so the files only need to be visible to Neovim. |
+| `sources` | List of GLSL source strings. Exactly one of `paths` and `sources` is required. |
+| `preserve_alpha` | Boolean. Defaults to the `[shaders] preserve_alpha` value. |
+| `on_result` | `function(ok, err)`, called once the chain has been compiled. Without it, a failure is shown with `vim.notify` as a warning. |
+
+`define` with an existing name rebuilds that chain; if the new one fails to
+compile, the old one stays. `use` raises an error for a name that was not
+defined, and `use(name, { win = ... })` is not supported yet (the chain is
+global to the Zonvie window). Using the chain already in use does nothing.
+`undefine` of the chain in use falls back to the `[shaders]` chain.
+
+The `[shaders]` section of `config.toml` stays the default chain: it is what
+`use(nil)` selects, and what shows until `use` is called. `use(false)` turns
+shaders off entirely, which `use(nil)` does not. `[shaders] enabled = false`
+only makes the default chain empty; the API still works.
+
+Switch chains by mode. Define once, outside the autocmd:
+
+```lua
+zonvie.shader.define("insert", { paths = { "~/shaders/warm.glsl" } })
+zonvie.shader.define("normal", { paths = { "~/shaders/cool.glsl" } })
+
+vim.api.nvim_create_autocmd("ModeChanged", {
+  callback = function()
+    local m = vim.fn.mode()
+    zonvie.shader.use(m == "i" and "insert" or "normal")
+  end,
+})
+```
+
+Redefine on save while editing a shader:
+
+```lua
+vim.api.nvim_create_autocmd("BufWritePost", {
+  pattern = "*.glsl",
+  callback = function(ev)
+    zonvie.shader.define("dev", {
+      paths = { ev.file },
+      on_result = function(ok, err) if ok then zonvie.shader.use("dev") end end,
+    })
+  end,
+})
+```
+
+The API is available while `init.lua` runs, so `define` and `use` can go in
+your config. When Zonvie attaches to a Neovim that is already running (a
+socket connection), `init.lua` has already run and the API did not exist
+then; call it from a `UIEnter` autocmd instead.
+
+Limits:
+
+- 8 passes per chain, 16 defined chains, 1 MiB per source, names of 1 to 63 bytes.
+  A `define` over a limit is rejected and reported like a compile failure.
+- Highlight groups declared with `@zonvie-hl-groups` share one 32-bit mask
+  across all defined chains, including the `[shaders]` chain. Each chain gets
+  a contiguous range as long as its own declaration, and a group named by two
+  chains uses a bit in each. The Tree-sitter samples in `contrib/shaders/`
+  declare 13 to 14 groups each, so two of them fit at once. A shader reads its
+  own groups from bit 0 exactly as before, so existing shaders need no change.
+  A chain that does not fit is rejected. `undefine` frees its range.
+- When a definition is rejected or fails to compile, the chain shown before
+  stays on screen. A chain with several passes fails as a whole if any pass
+  fails (the `[shaders]` chain still skips a failed pass).
+
+Costs:
+
+- A defined chain that reads cell text or `iCellAge` makes Zonvie send that
+  data whether or not the chain is in use. `undefine` chains you no longer need.
+- A declared group that is a `:hi link` in Neovim is rewritten to its
+  resolved definition, and stays so after `undefine`.
+- `define` compiles on the main thread, so the UI stops for the duration. On
+  one Apple Silicon machine (Debug build) a minimal single-colour shader took
+  about 3 ms once warm and 60 to 80 ms for the first compile in the process.
+  `contrib/shaders/ts_threads.glsl` took 10.6 ms the first time and 336.8 ms
+  when defined again under another name: a chain's highlight bit range is
+  compiled into the shader, so the same source with another range is a cold
+  compile. These are measurements on one machine, not guarantees. `use` does
+  not compile.
+
+Platform status: macOS: tested; Windows, Linux: implemented, not yet verified
+on a real machine.
 
 ### zonvie_option_as_meta (RPC notification)
 
