@@ -1725,6 +1725,15 @@ final class ZonvieCore {
                 // Core thread, grid_mu held. Only the CPU mirror is written.
                 guard me.flushWantsCellText, let shared = me.terminalView?.renderer.shared else { return }
                 shared.cellText.apply(row)
+            },
+            on_shader_chains_changed: { ctx in
+                guard let ctx else { return }
+                let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                // Core RPC thread (or a result reporter's); the registry is
+                // read and compiled against on the main thread.
+                DispatchQueue.main.async { [weak me] in
+                    me?.terminalView?.renderer?.shared.syncShaderChainsFromCore()
+                }
             }
         )
 
@@ -3174,16 +3183,36 @@ final class ZonvieCore {
         zonvie_shader_fill_colors(core, &u)
     }
 
-    /// `hlGroupsSource` is the loaded chain's sources joined in load order;
-    /// its `@zonvie-hl-groups:` lines are declared before cell text turns on.
-    func setShaderInputsEnabled(editInputs: Bool, cellText: Bool, hlGroupsSource: String) {
-        guard let core else { return }
-        var source = hlGroupsSource
-        source.withUTF8 { zonvie_core_set_shader_hl_groups(core, $0.baseAddress, $0.count) }
-        var flags: UInt32 = 0
-        if editInputs { flags |= UInt32(ZONVIE_SHADER_INPUT_CELL_AGE) }
-        if cellText { flags |= UInt32(ZONVIE_SHADER_INPUT_CELL_TEXT) }
-        zonvie_core_set_shader_inputs_enabled(core, Int32(flags))
+    /// Main thread, after SharedRenderResources repointed the active chain.
+    /// Every surface drops its iPrevFrame history and draws again. When "no
+    /// chain" and "a chain" traded places, the decorated surfaces redo what
+    /// depends on that (prepareExternalVertexArray, updateDecoratedBackground):
+    /// their margin now, their cells by a resend of those surfaces only.
+    func activeShaderChainChanged(presenceChanged: Bool) {
+        terminalView?.renderer?.activeShaderChainChanged()
+        externalGridViewsLock.lock()
+        let views = externalGridViews
+        externalGridViewsLock.unlock()
+        var decorated: [Int64] = []
+        for (gridId, gridView) in views {
+            gridView.activeShaderChainChanged()
+            let kind = classifyExternalGridKind(gridId)
+            guard presenceChanged, kind != .normal,
+                  let context = makeDecoratedGridContext(gridId: gridId) else { continue }
+            let theme = decoratedThemeColors(kind: kind)
+            let blendAlpha = kind == .popupmenu ? (self.popupmenuBgColor?.alphaComponent ?? 1.0) : 1.0
+            updateDecoratedBackground(context: context, gridView: gridView, themeBg: theme.bg, bgColor: nil, blendAlpha: blendAlpha)
+            decorated.append(gridId)
+        }
+        requestRedraw()
+        guard !decorated.isEmpty else { return }
+        // One main-queue turn later, as the external-window path does: the
+        // resend takes grid_mu, which a caller up this stack may hold.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let corePtr = self.core else { return }
+            for gridId in decorated { zonvie_core_force_resend_surface(corePtr, gridId) }
+            self.scheduleFlushRetry()
+        }
     }
 
     /// Neovim changed the main grid size itself (`:set columns=` / `:set lines=`).

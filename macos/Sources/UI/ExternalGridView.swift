@@ -693,6 +693,16 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// iPrevFrame for this surface. Its own, because this view has its own
     /// drawable and history.
     private let customShaderFeedback = SurfaceFeedbackTextures()
+    /// Main thread, between frames, when the active chain changed: the new
+    /// chain's first frame must not read the old chain's output as iPrevFrame,
+    /// and a frame with no dirty row must still present through the new chain.
+    func activeShaderChainChanged() {
+        customShaderFeedback.invalidate()
+        lock.lock()
+        hasPresentedOnce = false
+        lock.unlock()
+        requestRedraw()
+    }
     private let customShaderRowOffset = SurfaceRowOffsetTexture()
     /// iBelowFloats for this window, at the back buffer's extent. Nil while
     /// no loaded shader reads it; remade only when the extent changes.

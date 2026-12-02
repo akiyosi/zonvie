@@ -385,6 +385,37 @@ test "gui:visual_ts_shader_samples" {
     try gated(can_capture, @import("scenarios/visual/ts_shader_samples.zig"));
 }
 
+test "gui:visual_shader_dynamic_switch" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_switch.zig"));
+}
+
+test "gui:visual_shader_dynamic_failure" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_failure.zig"));
+}
+
+test "gui:visual_shader_dynamic_hl_ranges" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_hl_ranges.zig"));
+}
+
+test "gui:visual_shader_dynamic_init" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_init.zig"));
+}
+
+test "gui:shader_dynamic_animation_stops" {
+    // macOS only: counts the macOS renderer's draw(in:) log lines.
+    try gated(is_macos, @import("scenarios/macos/shader_dynamic_animation_stops.zig"));
+}
+
+test "gui:shader_dynamic_decorated" {
+    // macOS only: enumerates the app's windows to find the ext-cmdline.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_dynamic_decorated.zig"));
+}
+
+test "gui:shader_dynamic_extwin" {
+    // macOS only: captures an external window by its window number.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_dynamic_extwin.zig"));
+}
+
 test "gui:visual_ts_shader_windows" {
     try gated(can_capture, @import("scenarios/visual/ts_shader_windows.zig"));
 }

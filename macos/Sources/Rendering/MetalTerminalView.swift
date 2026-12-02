@@ -448,9 +448,9 @@ final class MetalTerminalView: GridInputView {
             // Do not request redraw here; Neovim will redraw on the next "flush" after resize.
         }
 
-        renderer.shared.onShaderEditInputsChanged = { [weak self] editInputs, cellText, hlGroupsSource in
-            self?.core?.setShaderInputsEnabled(
-                editInputs: editInputs, cellText: cellText, hlGroupsSource: hlGroupsSource)
+        renderer.shared.shaderCorePointer = { [weak self] in self?.core?.corePtr }
+        renderer.shared.onActiveShaderChainChanged = { [weak self] presenceChanged in
+            self?.core?.activeShaderChainChanged(presenceChanged: presenceChanged)
         }
 
         renderer.onCommitPublished = { [weak self] in
