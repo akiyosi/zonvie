@@ -182,6 +182,65 @@ pub fn runCompileFailureWarns(alloc: std.mem.Allocator) !void {
     };
 }
 
+fn isFailedUseWarning(e: Event) bool {
+    return std.mem.indexOf(u8, e.content, "zonvie: shader 'a': shader chain failed to compile; keeping the current chain") != null;
+}
+
+// use() of a chain whose only compile failed keeps the current chain and
+// says so.
+pub fn runUseOfFailedChainWarns(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{ .ext_messages = true, .msg_routes = &all_to_mini });
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    h.core.shaderChainResult("a", 1, false, "boom");
+    try h.command("lua zonvie.shader.use('a')");
+    h.waitMsgShow(isFailedUseWarning, h.opts.timeout_ms) catch |e| {
+        h.dumpMsgShows();
+        return e;
+    };
+}
+
+// An identical define replaces on_result; the new callback hears the known
+// result.
+pub fn runIdenticalDefineCallsNewOnResult(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    const spec = "lua zonvie.shader.define('a', { sources = { '" ++ trivial_src ++ "' }, on_result = function(ok) vim.g.";
+    try h.command(spec ++ "r1 = tostring(ok) end })");
+    try waitChain(h, "a", 1);
+    h.core.shaderChainResult("a", 1, true, null);
+    try h.waitLua("tostring(vim.g.r1)", "true", h.opts.timeout_ms);
+    try h.command(spec ++ "r2 = tostring(ok) end })");
+    try h.waitLua("tostring(vim.g.r2)", "true", h.opts.timeout_ms);
+    try waitChain(h, "a", 1);
+}
+
+fn generationOf(h: *Harness, name: []const u8) u32 {
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    const c = h.core.shader_registry.find(name) orelse return 0;
+    return c.generation;
+}
+
+// Frontends cache compiled chains by (name, generation): a name defined
+// again after undefine must not get a generation it had before.
+pub fn runUndefineThenDefineGetsNewGeneration(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command("lua zonvie.shader.define('x', { sources = { '" ++ trivial_src ++ "' } })");
+    try waitChain(h, "x", 1);
+    try h.command("lua zonvie.shader.undefine('x') zonvie.shader.define('x', { sources = { '// other\\n" ++ trivial_src ++ "' } })");
+    h.waitUntil({}, struct {
+        fn check(_: void, hh: *Harness) bool {
+            return generationOf(hh, "x") > 1;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] chain 'x' stayed at generation {d}\n", .{generationOf(h, "x")});
+        return e;
+    };
+}
+
 /// `false <prefix>` when `code` raises an error whose text starts with `prefix`.
 fn expectLuaError(h: *Harness, alloc: std.mem.Allocator, code: []const u8, prefix: []const u8) !void {
     const expr = try std.fmt.allocPrint(
@@ -203,6 +262,8 @@ pub fn runLuaErrors(alloc: std.mem.Allocator) !void {
     try expectLuaError(h, alloc, "zonvie.shader.define('a', {})", define_prefix);
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = {}, sources = {} })", define_prefix);
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { sources = { 1 } })", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { sources = {} })", "zonvie.shader.define: sources must be a non-empty list of strings");
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { a = 'x' } })", "zonvie.shader.define: paths must be a non-empty list of strings");
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { '/nonexistent/none.glsl' } })", define_prefix);
     try expectLuaError(h, alloc, "zonvie.shader.use('never-defined')", "zonvie.shader.use: 'never-defined' is not defined");
     try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 0 })", "zonvie.shader.use: per-window shaders are not supported yet");
@@ -244,7 +305,8 @@ pub fn runTwoChainsDifferentGroups(alloc: std.mem.Allocator) !void {
     try h.command("lua zonvie.shader.define('a', { sources = { '// @zonvie-hl-groups: Comment\\n" ++ trivial_src ++ "' } })");
     try h.command("lua zonvie.shader.define('b', { sources = { '// @zonvie-hl-groups: String Comment\\n" ++ trivial_src ++ "' } })");
     try waitChain(h, "a", 1);
-    try waitChain(h, "b", 1);
+    // Generations are registry-wide.
+    try waitChain(h, "b", 2);
 
     // Extmark highlights name the groups directly, whatever the syntax or
     // Tree-sitter setup is.
@@ -260,7 +322,6 @@ pub fn runTwoChainsDifferentGroups(alloc: std.mem.Allocator) !void {
     try waitMask(h, g, 0, 2, 0);
 }
 
-/// `// @zonvie-hl-groups:` line naming `n` groups, G01 G02 ...
 /// Define `name` with a declaration of `n` groups, G01 G02 ...; `tail` is
 /// extra spec fields.
 fn defineGroups(h: *Harness, alloc: std.mem.Allocator, name: []const u8, n: usize, tail: []const u8) !void {
@@ -286,9 +347,10 @@ pub fn runRejectedRedefineKeepsName(alloc: std.mem.Allocator) !void {
 
     try defineGroups(h, alloc, "a", 1, "");
     try waitChain(h, "a", 1);
-    // big takes 30 bits; with a's one, one bit is left.
+    // big takes 30 bits; with a's one, one bit is left. Generations are
+    // registry-wide, so big's first is 2.
     try defineGroups(h, alloc, "big", 30, "");
-    try waitChain(h, "big", 1);
+    try waitChain(h, "big", 2);
 
     try defineGroups(h, alloc, "a", 4, record_rejection);
     try h.waitLua("tostring(vim.g.rej)", "rejected", h.opts.timeout_ms);
@@ -358,7 +420,8 @@ pub fn runUseSwitchSendsNothing(alloc: std.mem.Allocator) !void {
     try h.command("lua zonvie.shader.define('a', { sources = { '// @zonvie-hl-groups: Comment\\nuint t = zonvieCellText;\\n" ++ trivial_src ++ "' } })");
     try h.command("lua zonvie.shader.define('b', { sources = { '// @zonvie-hl-groups: String\\n" ++ trivial_src ++ "' } })");
     try waitChain(h, "a", 1);
-    try waitChain(h, "b", 1);
+    // Generations are registry-wide.
+    try waitChain(h, "b", 2);
     // Each define of a group-declaring chain sends one unlink call; both are out before the baseline.
     try h.waitUntil({}, struct {
         fn check(_: void, hh: *Harness) bool {

@@ -645,3 +645,18 @@ test "e2e:shader_dynamic_api_use_switch_sends_nothing" {
     try requireNvim();
     try @import("scenarios/shader_dynamic_api.zig").runUseSwitchSendsNothing(testing.allocator);
 }
+
+test "e2e:shader_dynamic_api_use_of_failed_chain_warns" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runUseOfFailedChainWarns(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_identical_define_calls_new_on_result" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runIdenticalDefineCallsNewOnResult(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_undefine_then_define_gets_new_generation" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runUndefineThenDefineGetsNewGeneration(testing.allocator);
+}
