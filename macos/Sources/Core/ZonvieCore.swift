@@ -6071,7 +6071,9 @@ final class ZonvieCore {
         let kind = classifyExternalGridKind(gridId)
         guard kind != .normal else { return (vertices, nil) }
 
-        let shaderActive = (terminalView?.renderer?.shared.customShaderPipelines.isEmpty == false)
+        // Core thread (on_vertices_row): the published flag, not the arrays a
+        // main-thread switch rewrites.
+        let shaderActive = terminalView?.renderer?.shared.shaderChainActive.withLock { $0 } ?? false
 
         // When a custom post-process shader is active, skip the decorated-surface
         // background rewrite below — the +0.05 "panel" lightening

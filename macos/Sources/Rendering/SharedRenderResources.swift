@@ -302,6 +302,11 @@ final class SharedRenderResources {
     /// `shaderWantsCellText` published for the core thread, which latches it
     /// once per flush (ZonvieCore on_flush_begin).
     let cellTextOptIn = OSAllocatedUnfairLock(initialState: false)
+    /// `!customShaderPipelines.isEmpty` published for the core thread
+    /// (ZonvieCore prepareExternalVertexArray, run from on_vertices_row). The
+    /// arrays are rewritten on the main thread by a switch, so the core
+    /// thread must not read them; main-thread readers keep the arrays.
+    let shaderChainActive = OSAllocatedUnfairLock(initialState: false)
     /// True when the active chain reads the cell-age inputs / the cell text:
     /// what a surface binds for the chain it draws.
     private(set) var activeChainUsesEditInputs: Bool = false
@@ -1461,6 +1466,8 @@ extension SharedRenderResources {
         appliedShaderChain = (label, chain.generation)
         customShaderPipelines = chain.pipelines
         customShaderPipelinesDecorated = chain.decorated
+        let active = !chain.pipelines.isEmpty
+        shaderChainActive.withLock { $0 = active }
         anyCustomShaderNeedsAnimation = chain.needsAnimation
         shaderWantsPrevFrame = chain.usesPrevFrame
         shaderOwnsCursor = chain.ownsCursor
