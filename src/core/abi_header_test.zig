@@ -65,6 +65,8 @@ const pairs = .{
     .{ c.zonvie_cell_text_row, c_api.zonvie_cell_text_row },
     .{ c.zonvie_shader_layer, c_api.zonvie_shader_layer },
     .{ c.zonvie_shader_result, c_api.zonvie_shader_result },
+    .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
+    .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
     .{ c.zonvie_surface_frame_terms, frontend_rules.SurfaceFrameTerms },
     .{ c.zonvie_surface_frame_decision, frontend_rules.SurfaceFrameDecision },
 };
@@ -160,6 +162,23 @@ test "extern structs and callbacks match include/zonvie_core.h" {
     try std.testing.expectEqual(@as(u32, c.ZONVIE_CALLBACKS_ABI_VERSION), c_api.CALLBACKS_ABI_VERSION);
 }
 
+test "the shader chain structs match field by field and the callback is the last field" {
+    inline for (.{
+        .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
+        .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
+    }) |p| {
+        try std.testing.expectEqual(@sizeOf(p[0]), @sizeOf(p[1]));
+        inline for (@typeInfo(p[1]).@"struct".fields) |f| {
+            try std.testing.expectEqual(@offsetOf(p[0], f.name), @offsetOf(p[1], f.name));
+        }
+    }
+    const cf = @typeInfo(c.zonvie_callbacks).@"struct".fields;
+    const zf = @typeInfo(c_api.Callbacks).@"struct".fields;
+    try std.testing.expectEqualStrings("on_shader_chains_changed", cf[cf.len - 1].name);
+    try std.testing.expectEqualStrings("on_shader_chains_changed", zf[zf.len - 1].name);
+    try std.testing.expectEqual(@sizeOf(c.zonvie_callbacks), @offsetOf(c.zonvie_callbacks, "on_shader_chains_changed") + @sizeOf(?*const fn (?*anyopaque) callconv(.c) void));
+}
+
 test "the header's Ghostty colour uniforms sit at 976/992/1008/1024 in 1040 bytes" {
     const U = c.zonvie_shader_uniforms;
     try std.testing.expectEqual(@as(usize, 1040), @sizeOf(U));
@@ -218,6 +237,10 @@ const constant_pairs = .{
     .{ c.ZONVIE_SHADER_LAYER_BORDER, c_api.SHADER_LAYER_BORDER },
     .{ c.ZONVIE_SHADER_INPUT_CELL_AGE, c_api.SHADER_INPUT_CELL_AGE },
     .{ c.ZONVIE_SHADER_INPUT_CELL_TEXT, c_api.SHADER_INPUT_CELL_TEXT },
+    .{ c.ZONVIE_SHADER_NAME_MAX, c_api.SHADER_NAME_MAX },
+    .{ c.ZONVIE_SHADER_ACTIVE_DEFAULT, c_api.SHADER_ACTIVE_DEFAULT },
+    .{ c.ZONVIE_SHADER_ACTIVE_NONE, c_api.SHADER_ACTIVE_NONE },
+    .{ c.ZONVIE_SHADER_ACTIVE_NAMED, c_api.SHADER_ACTIVE_NAMED },
     .{ c.ZONVIE_CELL_ATTR_BOLD, highlight.STYLE_BOLD },
     .{ c.ZONVIE_CELL_ATTR_ITALIC, highlight.STYLE_ITALIC },
     .{ c.ZONVIE_CELL_ATTR_STRIKETHROUGH, highlight.STYLE_STRIKETHROUGH },

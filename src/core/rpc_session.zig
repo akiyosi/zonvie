@@ -13,6 +13,7 @@ const log_mod = @import("log.zig");
 const Logger = log_mod.Logger;
 const flush = @import("flush.zig");
 const nvim_core = @import("nvim_core.zig");
+const shader_registry = @import("shader_registry.zig");
 const font_slots = @import("font_slots.zig");
 const Core = nvim_core.Core;
 const Callbacks = nvim_core.Callbacks;
@@ -2415,6 +2416,53 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
                 self.grid_mu.unlock(clock.io());
             }
         }
+    } else if (std.mem.eql(u8, method, "zonvie_shader_define")) {
+        // params[0] = { name = <str>, sources = { <str>, ... }, preserve_alpha = <bool>? }
+        if (params.len > 0 and params[0] == .map) define: {
+            var name: ?[]const u8 = null;
+            var sources_val: ?[]mp.Value = null;
+            var preserve_alpha: shader_registry.PreserveAlpha = .from_config;
+            for (params[0].map) |pair| {
+                if (pair.key != .str) continue;
+                if (std.mem.eql(u8, pair.key.str, "name")) {
+                    if (pair.val == .str) name = pair.val.str;
+                } else if (std.mem.eql(u8, pair.key.str, "sources")) {
+                    if (pair.val == .arr) sources_val = pair.val.arr;
+                } else if (std.mem.eql(u8, pair.key.str, "preserve_alpha")) {
+                    if (pair.val == .bool) preserve_alpha = if (pair.val.bool) .on else .off;
+                }
+            }
+            if (name == null or sources_val == null) {
+                self.log.write("zonvie_shader_define: malformed arguments ignored\n", .{});
+                break :define;
+            }
+            // More passes than the registry allows are rejected by it as
+            // TooManyPasses; an empty list stands in for any such count.
+            var sources: [shader_registry.max_passes][]const u8 = undefined;
+            const n = sources_val.?.len;
+            if (n <= sources.len) {
+                for (sources_val.?, 0..) |v, i| {
+                    if (v != .str) {
+                        self.log.write("zonvie_shader_define: a non-string source, call ignored\n", .{});
+                        break :define;
+                    }
+                    sources[i] = v.str;
+                }
+            }
+            self.shaderDefine(name.?, if (n <= sources.len) sources[0..n] else &.{}, preserve_alpha);
+        }
+    } else if (std.mem.eql(u8, method, "zonvie_shader_undefine")) {
+        if (params.len > 0 and params[0] == .str) self.shaderUndefine(params[0].str);
+    } else if (std.mem.eql(u8, method, "zonvie_shader_use")) {
+        // [<str>] named, [nil] the [shaders] chain, [false] none.
+        if (params.len > 0) {
+            switch (params[0]) {
+                .str => |s| self.shaderUse(.{ .named = s }),
+                .nil => self.shaderUse(.default),
+                .bool => |b| if (!b) self.shaderUse(.none),
+                else => {},
+            }
+        }
     } else if (std.mem.eql(u8, method, "zonvie_agent_status")) {
         // Custom RPC notification: AI-agent work state for one tabpage.
         // params[0] = { tab, state: Integer 0..4 | 0x80|(1 or 4), title: String }
@@ -3027,6 +3075,8 @@ pub fn runLoop(self: *Core) void {
         self.markShaderHlUnlinkPendingLocked();
         self.grid_mu.unlock(clock.io());
         self.sendShaderHlUnlink();
+        // Shader results that arose before attach were held for this point.
+        self.sendShaderResults();
 
         if (self.stdout_file == null) {
             self.log.write("read transport is null\n", .{});
@@ -3545,6 +3595,10 @@ fn cleanupSession(
         p.destroy();
         self.session_pipe = null;
     }
+
+    // The chains Neovim defined end with its session; the frontend must not
+    // keep drawing them.
+    self.resetShaderChainsForSession();
 
     self.log.write("cleanupSession: returning (term_present={any})\n", .{session_term != null});
     return session_term;
