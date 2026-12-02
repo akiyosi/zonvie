@@ -1687,9 +1687,9 @@ pub export fn zonvie_core_set_shader_hl_groups(p: ?*zonvie_core, source: ?[*]con
 }
 
 pub const SHADER_NAME_MAX: u32 = 63;
-pub const SHADER_ACTIVE_DEFAULT: u32 = 0;
-pub const SHADER_ACTIVE_NONE: u32 = 1;
-pub const SHADER_ACTIVE_NAMED: u32 = 2;
+pub const SHADER_ACTIVE_DEFAULT = frontend_rules.SHADER_ACTIVE_DEFAULT;
+pub const SHADER_ACTIVE_NONE = frontend_rules.SHADER_ACTIVE_NONE;
+pub const SHADER_ACTIVE_NAMED = frontend_rules.SHADER_ACTIVE_NAMED;
 
 comptime {
     std.debug.assert(SHADER_NAME_MAX == shader_registry.max_name_bytes);

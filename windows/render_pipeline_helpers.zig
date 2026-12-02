@@ -187,6 +187,7 @@ pub const ActiveOperationFlags = struct {
     paint: bool = false,
     shader_present: bool = false,
     glow_prepare: bool = false,
+    shader_sync: bool = false,
     device_recovery: bool = false,
     external_create: bool = false,
     main_resize: bool = false,
@@ -197,6 +198,7 @@ pub const ActiveOperationFlags = struct {
         return self.paint or
             self.shader_present or
             self.glow_prepare or
+            self.shader_sync or
             self.device_recovery or
             self.external_create or
             self.main_resize or

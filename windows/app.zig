@@ -224,6 +224,10 @@ pub const WM_APP_MSG_DISMISS: c.UINT = c.WM_APP + 44;
 /// Test only (ZONVIE_TEST_FULL_REDRAW=1): repaint the main window whole, so a
 /// gui-test can compare it with the partial frame before it.
 pub const WM_APP_TEST_FULL_REDRAW: c.UINT = c.WM_APP + 43;
+/// Posted from on_shader_chains_changed (core RPC thread, or the UI thread
+/// inside zonvie_core_shader_chain_result). The UI-thread handler compiles
+/// new shader chains and installs the active one.
+pub const WM_APP_SHADER_CHAINS: c.UINT = c.WM_APP + 45;
 
 // =========================================================================
 // Timer IDs and timing constants
@@ -6369,6 +6373,18 @@ pub const App = struct {
     // D3DCompile/CreateShader can pump messages. Treat the one-time bloom
     // warm-up like paint/recovery so reentrant destruction is deferred.
     glow_prepare_in_progress: bool = false,
+    // A WM_APP_SHADER_CHAINS sync is compiling shader chains; guarded like
+    // glow prepare for the same reason.
+    shader_sync_in_progress: bool = false,
+    // A WM_APP_SHADER_CHAINS refused by d3dOperationBlocked; the
+    // finishActiveOperation that ends the blocking operation posts it again.
+    shader_sync_deferred: bool = false,
+    // ZONVIE_SHADER_INPUT_* the core produces: the [shaders] chain's flags
+    // OR every defined chain's. Written by the UI thread under `mu`; the core
+    // thread reads it under `mu` at flush begin. `shader_input_union_sent`
+    // (UI thread only) is the union the core was last told about.
+    shader_input_union: u32 = 0,
+    shader_input_union_sent: u32 = 0,
     // Set by the tray menu's "Quit" so the next WM_CLOSE runs the real
     // graceful-quit path instead of hiding back to the tray (close_to_tray).
     tray_quit_requested: bool = false,
@@ -6444,6 +6460,10 @@ pub const App = struct {
     // with glow disabled clears it so later runtime re-enable warms renderers
     // created while glow was off.
     glow_prepare_posted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    // Coalesces WM_APP_SHADER_CHAINS: claimed by on_shader_chains_changed,
+    // cleared by the handler before it reads the core's state, so a change
+    // landing during a sync posts another.
+    shader_chains_posted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // DWrite rasterization perf counters (accumulated during flush, reported by onFlushEnd)
     rasterize_call_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -6923,6 +6943,7 @@ pub const App = struct {
         return self.wm_paint_in_progress or
             self.in_present_shader_animation_frame or
             self.glow_prepare_in_progress or
+            self.shader_sync_in_progress or
             self.device_lost_recovering or
             self.main_resize_in_progress or
             self.main_dpi_change_in_progress;
@@ -7007,6 +7028,7 @@ pub const App = struct {
             .paint = self.wm_paint_in_progress,
             .shader_present = self.in_present_shader_animation_frame,
             .glow_prepare = self.glow_prepare_in_progress,
+            .shader_sync = self.shader_sync_in_progress,
             .device_recovery = self.device_lost_recovering,
             .external_create = self.external_window_create_in_progress,
             .main_resize = self.main_resize_in_progress,
@@ -7040,6 +7062,16 @@ pub const App = struct {
                 _ = c.InvalidateRect(ext_win_ptr.*.hwnd, null, c.FALSE);
             }
             self.mu.unlock(core.clock.io());
+        }
+        if (self.shader_sync_deferred) {
+            self.shader_sync_deferred = false;
+            if (self.hwnd) |main_hwnd| {
+                if (self.shader_chains_posted.cmpxchgStrong(false, true, .release, .monotonic) == null and
+                    c.PostMessageW(main_hwnd, WM_APP_SHADER_CHAINS, 0, 0) == 0)
+                {
+                    self.shader_chains_posted.store(false, .release);
+                }
+            }
         }
         return false;
     }
