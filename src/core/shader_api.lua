@@ -61,6 +61,12 @@ function S.define(name, spec)
   end
   local list = spec.paths or spec.sources
   if type(list) ~= 'table' then fail('define', "'paths' and 'sources' must be lists of strings") end
+  -- The core drops an empty chain, so the name would be defined here only.
+  local n = 0
+  for _ in pairs(list) do n = n + 1 end
+  if n == 0 or n ~= #list then
+    fail('define', (spec.paths and 'paths' or 'sources') .. ' must be a non-empty list of strings')
+  end
   local sources = {}
   for i, item in ipairs(list) do
     if type(item) ~= 'string' then fail('define', 'entry ' .. i .. ' must be a string') end
@@ -101,18 +107,36 @@ function S.undefine(name)
   notify('zonvie_shader_undefine', name)
 end
 
+-- Run a user's on_result; an error it raises is shown, not swallowed.
+function S._call(name, cb, ok, msg)
+  local cb_ok, err = pcall(cb, ok, msg)
+  if not cb_ok then
+    local text = tostring(err)
+    vim.schedule(function()
+      vim.notify("zonvie: on_result for shader '" .. name .. "' raised: " .. text, vim.log.levels.ERROR)
+    end)
+  end
+end
+
 -- Called by the core. An empty name is a message about the config-file chain.
 -- Generation 0 is a define the core rejected, or a use of a name it does not
 -- know; only the first can name a chain this side thinks is defined, and it
 -- leaves no chain behind only when the name was new to the core.
-function S._result(name, generation, ok, msg)
+-- `rep` marks a known result sent again for an identical define: it reaches
+-- on_result only, so a broken chain redefined from an autocmd does not warn
+-- on every call.
+function S._result(name, generation, ok, msg, rep)
   local cb = on_result[name]
+  if rep then
+    if cb then S._call(name, cb, ok, msg) end
+    return
+  end
   if generation == 0 and not ok and not redefine[name] then
     defined[name] = nil
     on_result[name] = nil
   end
   if cb then
-    pcall(cb, ok, msg)
+    S._call(name, cb, ok, msg)
   elseif not ok then
     local text = tostring(msg)
     vim.schedule(function()

@@ -47,6 +47,10 @@ pub const Registry = struct {
     active_kind: Kind = .default,
     active_name: ?[]u8 = null,
     rev: u32 = 0,
+    // The last generation handed out. Frontends key their compiled-chain
+    // caches by (name, generation), so a generation is never reused within
+    // this registry's lifetime: not after undefine, clear or resetSession.
+    last_generation: u32 = 0,
 
     pub fn init(alloc: std.mem.Allocator) Registry {
         return .{ .alloc = alloc };
@@ -105,7 +109,7 @@ pub const Registry = struct {
             freeList(self.alloc, c.hl_names);
             c.sources = new_sources;
             c.preserve_alpha = preserve_alpha;
-            c.generation += 1;
+            c.generation = self.nextGeneration();
             c.state = .pending;
             c.hl_shift = shift;
             c.hl_names = new_names;
@@ -114,7 +118,7 @@ pub const Registry = struct {
             const owned_name = try self.alloc.dupe(u8, name);
             self.chains.appendAssumeCapacity(.{
                 .name = owned_name,
-                .generation = 1,
+                .generation = self.nextGeneration(),
                 .sources = new_sources,
                 .preserve_alpha = preserve_alpha,
                 .state = .pending,
@@ -209,13 +213,13 @@ pub const Registry = struct {
     }
 
     /// Record a compile result. Returns false (and changes nothing) when
-    /// `generation` is not that chain's current generation.
+    /// `generation` is not that chain's current generation, or when that
+    /// generation already has a result: a later report flipping ok to failed
+    /// would leave good_generation naming sources a redefine frees.
     pub fn recordResult(self: *Registry, name: []const u8, generation: u32, ok: bool) bool {
         const c = self.find(name) orelse return false;
-        if (c.generation != generation) return false;
-        const state: CompileState = if (ok) .ok else .failed;
-        if (c.state == state) return true;
-        c.state = state;
+        if (c.generation != generation or c.state != .pending) return false;
+        c.state = if (ok) .ok else .failed;
         if (ok) {
             if (c.good_sources) |g| freeList(self.alloc, g);
             c.good_sources = null;
@@ -258,6 +262,18 @@ pub const Registry = struct {
         if (had) self.rev +%= 1;
     }
 
+    /// Removes every chain and the selection; active becomes .default. The
+    /// default declaration keeps its range: frontends compiled the config
+    /// chain with that shift and do not recompile it.
+    pub fn resetSession(self: *Registry) void {
+        const had = self.chains.items.len != 0 or self.active_kind != .default;
+        for (self.chains.items) |*c| self.freeChain(c);
+        self.chains.clearRetainingCapacity();
+        self.clearActiveName();
+        self.active_kind = .default;
+        if (had) self.rev +%= 1;
+    }
+
     pub fn count(self: *const Registry) usize {
         return self.chains.items.len;
     }
@@ -267,7 +283,7 @@ pub const Registry = struct {
         return &self.chains.items[index];
     }
 
-    /// +1 on every define/undefine/setDefaultDecl/setActive/recordResult/clear that changed something.
+    /// +1 on every define/undefine/setDefaultDecl/setActive/recordResult/clear/resetSession that changed something.
     pub fn revision(self: *const Registry) u32 {
         return self.rev;
     }
@@ -281,6 +297,13 @@ pub const Registry = struct {
         self.default_shift = 0;
         self.clearActiveName();
         self.active_kind = .default;
+    }
+
+    // Generation 0 means "rejected" to Neovim, so it is skipped on wrap.
+    fn nextGeneration(self: *Registry) u32 {
+        self.last_generation +%= 1;
+        if (self.last_generation == 0) self.last_generation = 1;
+        return self.last_generation;
     }
 
     fn clearActiveName(self: *Registry) void {
@@ -500,7 +523,8 @@ test "shader_registry: a redefinition with an unchanged declaration keeps its ra
     try std.testing.expectEqual(DefineOutcome.changed, try r.define("b", &.{"// @zonvie-hl-groups: b0 b1\nvoid mainImage(){ /* v2 */ }"}, .from_config));
     const b = r.find("b").?;
     try std.testing.expectEqual(@as(u8, 2), b.hl_shift);
-    try std.testing.expectEqual(@as(u32, 2), b.generation);
+    // Generations are registry-wide: a took 1, b 2, this redefine 3.
+    try std.testing.expectEqual(@as(u32, 3), b.generation);
 }
 
 test "shader_registry: limits" {
@@ -641,4 +665,59 @@ test "shader_registry: clear empties everything and makes default active" {
     const rev2 = r.revision();
     r.clear();
     try std.testing.expectEqual(rev2, r.revision());
+}
+
+test "shader_registry: a name defined again after undefine gets a generation never used before" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("x", &.{"one"}, .on);
+    _ = try r.define("x", &.{"two"}, .on);
+    _ = try r.define("y", &.{"y"}, .on);
+    const y_gen = r.find("y").?.generation;
+    try std.testing.expect(r.undefine("x"));
+    _ = try r.define("x", &.{"three"}, .on);
+    const g = r.find("x").?.generation;
+    try std.testing.expect(g != 1 and g != 2 and g != y_gen);
+}
+
+test "shader_registry: generations keep growing across resetSession" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("x", &.{"one"}, .on);
+    const before = r.find("x").?.generation;
+    r.resetSession();
+    _ = try r.define("x", &.{"two"}, .on);
+    try std.testing.expect(r.find("x").?.generation > before);
+}
+
+test "shader_registry: resetSession drops chains and the selection but keeps the default range" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try defineDecl(&r, "a", "a", 3);
+    const d = try declSrc("d", 2);
+    defer std.testing.allocator.free(d);
+    _ = try r.setDefaultDecl(d);
+    try std.testing.expectEqual(@as(u8, 3), r.defaultHlShift());
+    try std.testing.expect(r.setActive(.{ .named = "a" }));
+    r.resetSession();
+    try std.testing.expectEqual(@as(usize, 0), r.count());
+    try std.testing.expect(r.activeNow() == .default);
+    try std.testing.expectEqual(@as(u8, 3), r.defaultHlShift());
+    try std.testing.expectEqual(@as(u8, 2), r.defaultHlCount());
+}
+
+test "shader_registry: only the first report for a generation is recorded" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"S1"}, .on);
+    try std.testing.expect(r.recordResult("a", 1, true));
+    const rev = r.revision();
+    try std.testing.expect(!r.recordResult("a", 1, false));
+    try std.testing.expect(!r.recordResult("a", 1, true));
+    const c = r.find("a").?;
+    try std.testing.expectEqual(CompileState.ok, c.state);
+    try std.testing.expectEqual(rev, r.revision());
+    // A redefine then keeps S1 as the good sources.
+    _ = try r.define("a", &.{"S2"}, .on);
+    try std.testing.expectEqualStrings("S1", r.find("a").?.good_sources.?[0]);
 }

@@ -5932,28 +5932,34 @@ pub const Core = struct {
     /// while init.lua runs; safe to run again in the same Neovim.
     pub const shader_api_lua = @embedFile("shader_api.lua");
 
-    /// Run with (name, generation, ok, message) as `...`.
-    pub const shader_result_lua = "local n, g, ok, msg = ...; if _G.zonvie and zonvie.shader and zonvie.shader._result then zonvie.shader._result(n, g, ok, msg) end";
+    /// Run with (name, generation, ok, message, repeat) as `...`. `repeat`
+    /// is true when the result was already reported once (an identical define).
+    pub const shader_result_lua = "local n, g, ok, msg, rep = ...; if _G.zonvie and zonvie.shader and zonvie.shader._result then zonvie.shader._result(n, g, ok, msg, rep) end";
 
     /// The nvim_exec_lua notification carrying one result to shader_result_lua.
     /// A null `msg` is sent as nil.
-    pub fn packShaderResult(buf: *rpc.Buf, alloc: std.mem.Allocator, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8) !void {
+    pub fn packShaderResult(buf: *rpc.Buf, alloc: std.mem.Allocator, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8, repeat: bool) !void {
         try rpc.packArray(buf, alloc, 3);
         try rpc.packInt(buf, alloc, 2);
         try rpc.packStr(buf, alloc, "nvim_exec_lua");
         try rpc.packArray(buf, alloc, 2);
         try rpc.packStr(buf, alloc, shader_result_lua);
-        try rpc.packArray(buf, alloc, 4);
+        try rpc.packArray(buf, alloc, 5);
         try rpc.packStr(buf, alloc, name);
         try rpc.packInt(buf, alloc, generation);
         try rpc.packBool(buf, alloc, ok);
         if (msg) |m| try rpc.packStr(buf, alloc, m) else try rpc.packNil(buf, alloc);
+        try rpc.packBool(buf, alloc, repeat);
     }
 
     /// shader_registry_mu held. Queue one result; sendShaderResults sends it.
     fn queueShaderResultLocked(self: *Core, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8) void {
+        self.queueShaderResultExLocked(name, generation, ok, msg, false);
+    }
+
+    fn queueShaderResultExLocked(self: *Core, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8, repeat: bool) void {
         const queued_len = self.shader_nvim_out.items.len;
-        packShaderResult(&self.shader_nvim_out, self.alloc, name, generation, ok, msg) catch {
+        packShaderResult(&self.shader_nvim_out, self.alloc, name, generation, ok, msg, repeat) catch {
             self.shader_nvim_out.shrinkRetainingCapacity(queued_len);
             self.log.write("shader result for '{s}' dropped: out of memory\n", .{name});
         };
@@ -5995,16 +6001,29 @@ pub const Core = struct {
         };
     }
 
-    /// `zonvie_shader_define`. An identical definition does nothing at all;
-    /// a rejected one is reported to Neovim with generation 0.
+    /// `zonvie_shader_define`. A rejected definition is reported to Neovim
+    /// with generation 0. An identical one changes nothing and fires no
+    /// callback; Lua has already stored its on_result, so a settled chain's
+    /// result is sent again as a repeat (a pending one's own result follows).
     pub fn shaderDefine(self: *Core, name: []const u8, sources: []const []const u8, preserve_alpha: shader_registry.PreserveAlpha) void {
         self.grid_mu.lockUncancelable(clock.io());
         self.shader_registry_mu.lockUncancelable(clock.io());
+        var rejected = false;
         const outcome = self.shader_registry.define(name, sources, preserve_alpha) catch |e| blk: {
             self.log.write("shader define '{s}' rejected: {any}\n", .{ name, e });
             self.queueShaderResultLocked(name, 0, false, shaderDefineErrorText(e));
+            rejected = true;
             break :blk shader_registry.DefineOutcome.unchanged;
         };
+        if (outcome == .unchanged and !rejected) {
+            const c = self.shader_registry.find(name).?;
+            switch (c.state) {
+                .pending => {},
+                .ok => self.queueShaderResultExLocked(name, c.generation, true, null, true),
+                // The compiler's text is not kept; the first report carried it.
+                .failed => self.queueShaderResultExLocked(name, c.generation, false, "shader chain failed to compile", true),
+            }
+        }
         self.shader_registry_mu.unlock(clock.io());
         if (outcome == .changed) self.syncShaderHlFromRegistryLocked();
         self.grid_mu.unlock(clock.io());
@@ -6029,12 +6048,20 @@ pub const Core = struct {
     }
 
     /// `zonvie_shader_use`. Bit ranges do not move, so grid_mu is not taken.
-    /// An unknown name changes nothing and is reported to Neovim.
+    /// An unknown name changes nothing and is reported to Neovim. A chain
+    /// that failed with no good generation behind it is still selected (the
+    /// frontends keep drawing the current chain) and Neovim is warned; no
+    /// other use sends anything to Neovim.
     pub fn shaderUse(self: *Core, active: shader_registry.Active) void {
         self.shader_registry_mu.lockUncancelable(clock.io());
         const rev = self.shader_registry.revision();
         if (!self.shader_registry.setActive(active)) {
             self.queueShaderResultLocked(active.named, 0, false, "shader chain is not defined");
+        } else if (active == .named) {
+            const c = self.shader_registry.find(active.named).?;
+            if (c.state == .failed and c.good_generation == 0) {
+                self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; keeping the current chain");
+            }
         }
         const changed = self.shader_registry.revision() != rev;
         self.shader_registry_mu.unlock(clock.io());
@@ -6063,22 +6090,25 @@ pub const Core = struct {
     }
 
     /// At session end: the chains Neovim defined belong to that session.
-    /// Clears the registry and the unsent results, puts the config chain's
-    /// declaration back, and fires the callback when anything was defined
-    /// or selected. Takes grid_mu then shader_registry_mu.
+    /// Removes them, the selection and the unsent results; the config
+    /// chain's range stays where the frontends compiled it. Fires the
+    /// callback when anything was defined or selected. Takes grid_mu then
+    /// shader_registry_mu.
     pub fn resetShaderChainsForSession(self: *Core) void {
         self.grid_mu.lockUncancelable(clock.io());
         self.shader_registry_mu.lockUncancelable(clock.io());
         self.shader_nvim_out.clearRetainingCapacity();
         const had = self.shader_registry.count() != 0 or self.shader_registry.activeNow() != .default;
         if (had) {
-            self.shader_registry.clear();
-            // clear() also drops the default declaration, which the
-            // frontend will not send again.
-            if (self.shader_registry.setDefaultDecl(self.shader_default_decl.items)) |_| {
-                self.shader_default_hl_overflow = false;
-            } else |e| {
-                self.log.write("shader hl groups: declaration not restored after session reset: {any}\n", .{e});
+            self.shader_registry.resetSession();
+            // A declaration that found no room has none to keep; the
+            // frontend will not send it again, so it gets another try.
+            if (self.shader_default_hl_overflow) {
+                if (self.shader_registry.setDefaultDecl(self.shader_default_decl.items)) |_| {
+                    self.shader_default_hl_overflow = false;
+                } else |e| {
+                    self.log.write("shader hl groups: declaration not restored after session reset: {any}\n", .{e});
+                }
             }
         }
         self.shader_registry_mu.unlock(clock.io());
@@ -11425,17 +11455,65 @@ test "shader rpc: define stores the chain and fires the callback once" {
     try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
 }
 
-test "shader rpc: an identical define fires nothing" {
+test "shader rpc: an identical define fires no callback, keeps the generation, and repeats only a settled result" {
     var core = Core.initForTest(std.testing.allocator);
     defer core.deinitForTest();
     var probe: ShaderRpcProbe = .{};
     probe.install(&core);
     shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
     const rev = core.shader_registry.revision();
+    // Pending: the compile's own result will reach the new on_result.
     shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
     try std.testing.expectEqual(@as(usize, 1), probe.fires);
     try std.testing.expectEqual(rev, core.shader_registry.revision());
     try std.testing.expectEqual(@as(u32, 1), core.shader_registry.find("a").?.generation);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+
+    // Settled ok: one repeat, (name "a", generation 1, true, nil, true).
+    core.shaderChainResult("a", 1, true, null);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expectEqual(@as(u32, 1), core.shader_registry.find("a").?.generation);
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc3\xc0\xc3"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "nvim_exec_lua"));
+
+    // Settled failed: one repeat with the fixed message.
+    shaderNotifyDefine(&core, "b", &.{"void mainImage(){ /* b */ }"});
+    core.shaderChainResult("b", 2, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    const fires = probe.fires;
+    shaderNotifyDefine(&core, "b", &.{"void mainImage(){ /* b */ }"});
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(@as(u32, 2), core.shader_registry.find("b").?.generation);
+    try std.testing.expect(sentContains(&core, "\xa1b\x02\xc2\xbeshader chain failed to compile\xc3"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "nvim_exec_lua"));
+}
+
+test "shader rpc: use of a chain whose only compile failed selects it and warns" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    core.shaderChainResult("a", 1, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    // name "a", generation 1, ok false, the fixed warning
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
+    try std.testing.expect(sentContains(&core, "shader chain failed to compile; keeping the current chain"));
+
+    // A chain with a good generation behind its failed one draws that one: no warning.
+    shaderNotifyDefine(&core, "g", &.{"void mainImage(){ /* g1 */ }"});
+    core.shaderChainResult("g", 2, true, null);
+    shaderNotifyDefine(&core, "g", &.{"void mainImage(){ /* g2 */ }"});
+    core.shaderChainResult("g", 3, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "g" });
+    try std.testing.expectEqualStrings("g", core.shader_registry.activeNow().named);
     try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
 }
 
@@ -11527,19 +11605,25 @@ test "shader rpc: session cleanup empties the registry, keeps the default declar
     defer core.deinitForTest();
     var probe: ShaderRpcProbe = .{};
     probe.install(&core);
-    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: D\n");
+    // A Lua define ahead of the config chain's declaration (the startup
+    // order on macOS) puts the default range at a non-zero shift.
     shaderNotifyDefine(&core, "a", &.{"// @zonvie-hl-groups: A0 A1\nvoid mainImage(){}"});
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: D\n");
     shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
     try std.testing.expectEqual(@as(usize, 2), probe.fires);
     try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try std.testing.expectEqual(@as(u8, 2), core.shader_registry.defaultHlShift());
 
     core.resetShaderChainsForSession();
     try std.testing.expectEqual(@as(usize, 3), probe.fires);
     try std.testing.expectEqual(@as(usize, 0), core.shader_registry.count());
     try std.testing.expect(core.shader_registry.activeNow() == .default);
     try std.testing.expectEqual(@as(u8, 1), core.shader_registry.defaultHlCount());
-    try std.testing.expectEqual(@as(usize, 1), core.shader_hl_groups.items.len);
-    try std.testing.expectEqualStrings("D", core.shader_hl_groups.items[0]);
+    // The frontends compiled the config chain with this shift.
+    try std.testing.expectEqual(@as(u8, 2), core.shader_registry.defaultHlShift());
+    try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try std.testing.expectEqualStrings("", core.shader_hl_groups.items[0]);
+    try std.testing.expectEqualStrings("D", core.shader_hl_groups.items[2]);
 
     // An empty registry has nothing to reset.
     core.resetShaderChainsForSession();

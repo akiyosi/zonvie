@@ -1449,10 +1449,11 @@ ZONVIE_API const char *zonvie_shader_sources_get(const zonvie_shader_sources *s,
 ZONVIE_API uint8_t zonvie_shader_sources_preserve_alpha(const zonvie_shader_sources *s); /* 0, 1 or 2, of that generation */
 ZONVIE_API void zonvie_shader_sources_destroy(zonvie_shader_sources *s);
 
-/* Report the compile of (name, generation). The first report for a
-   generation is forwarded to Neovim; later ones (another window, a device
-   rebuild) are not. A report for a generation that is no longer the latest
-   is ignored. msg may be NULL when ok. Not from inside a core callback.
+/* Report the compile of (name, generation). Only the first report for a
+   generation is recorded and forwarded to Neovim; later ones (another
+   window, a device rebuild) are ignored, whatever their result. A report
+   for a generation that is no longer the latest is ignored. Generations are
+   never reused within a core, even for a name undefined and defined again. msg may be NULL when ok. Not from inside a core callback.
    The first report fires on_shader_chains_changed on the calling thread,
    after the core's locks are released. */
 ZONVIE_API void zonvie_core_shader_chain_result(zonvie_core *core, const char *name, size_t name_len, uint32_t generation, bool ok, const char *msg, size_t msg_len);
