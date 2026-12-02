@@ -6,6 +6,7 @@ const build_options = @import("build_options");
 const core = @import("nvim_core.zig");
 pub const config = @import("config.zig");
 const shader_compiler = @import("shader_compiler.zig");
+const shader_registry = @import("shader_registry.zig");
 const rpc_transport = @import("rpc_transport.zig");
 
 threadlocal var current_mode_snapshot: [16]u8 = [_]u8{0} ** 16;
@@ -648,6 +649,11 @@ pub const Callbacks = extern struct {
     // frontend opts in via zonvie_core_set_shader_inputs_enabled.
     on_cell_text_row: ?*const fn (ctx: ?*anyopaque, row: *const zonvie_cell_text_row) callconv(.c) void = null,
 
+    // The shader chain registry or the active chain changed; read
+    // zonvie_core_shader_state. No core lock is held. Appended at the end
+    // for ABI compat.
+    on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
+
     // Field layout is checked against include/zonvie_core.h in
     // abi_header_test.zig; the version must stay readable at offset 0.
     comptime {
@@ -791,6 +797,7 @@ pub export fn zonvie_core_create(cb: ?*const Callbacks, callbacks_size: usize, c
         // Cell-age stamps for the iCellAge shader input
         .on_cell_age_stamps = box.cb.on_cell_age_stamps,
         .on_cell_text_row = box.cb.on_cell_text_row,
+        .on_shader_chains_changed = box.cb.on_shader_chains_changed,
 
         // Grid scroll notification
         .on_grid_scroll = box.cb.on_grid_scroll,
@@ -1676,6 +1683,167 @@ pub export fn zonvie_core_set_shader_hl_groups(p: ?*zonvie_core, source: ?[*]con
     box.core.setShaderHlGroupsLocked(src);
     box.core.grid_mu.unlock(clock.io());
     box.core.sendShaderHlUnlink();
+    box.core.sendShaderResults();
+}
+
+pub const SHADER_NAME_MAX: u32 = 63;
+pub const SHADER_ACTIVE_DEFAULT: u32 = 0;
+pub const SHADER_ACTIVE_NONE: u32 = 1;
+pub const SHADER_ACTIVE_NAMED: u32 = 2;
+
+comptime {
+    std.debug.assert(SHADER_NAME_MAX == shader_registry.max_name_bytes);
+}
+
+pub const zonvie_shader_state = extern struct {
+    revision: u32,
+    active_kind: u32,
+    active_name: [SHADER_NAME_MAX + 1]u8,
+    chain_count: u32,
+    registry_input_flags: u32,
+    default_hl_shift: u8,
+    default_hl_count: u8,
+};
+
+pub const zonvie_shader_chain_info = extern struct {
+    name: [SHADER_NAME_MAX + 1]u8,
+    generation: u32,
+    state: u32,
+    good_generation: u32,
+    pass_count: u32,
+    preserve_alpha: u8,
+    hl_shift: u8,
+    hl_count: u8,
+};
+
+fn copyShaderName(dst: *[SHADER_NAME_MAX + 1]u8, name: []const u8) void {
+    @memset(dst, 0);
+    @memcpy(dst[0..name.len], name);
+}
+
+/// Copies out under shader_registry_mu; see include/zonvie_frontend.h.
+pub export fn zonvie_core_shader_state(p: ?*zonvie_core, out: ?*zonvie_shader_state) callconv(.c) void {
+    const o = out orelse return;
+    o.* = std.mem.zeroes(zonvie_shader_state);
+    if (p == null) return;
+    const c = &asBox(p.?).core;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const r = &c.shader_registry;
+    o.revision = r.revision();
+    switch (r.activeNow()) {
+        .default => o.active_kind = SHADER_ACTIVE_DEFAULT,
+        .none => o.active_kind = SHADER_ACTIVE_NONE,
+        .named => |n| {
+            o.active_kind = SHADER_ACTIVE_NAMED;
+            copyShaderName(&o.active_name, n);
+        },
+    }
+    o.chain_count = @intCast(r.count());
+    o.registry_input_flags = r.inputFlags();
+    o.default_hl_shift = r.defaultHlShift();
+    o.default_hl_count = r.defaultHlCount();
+}
+
+/// False (out zeroed) when `index` is past the last chain.
+pub export fn zonvie_core_shader_chain_info(p: ?*zonvie_core, index: u32, out: ?*zonvie_shader_chain_info) callconv(.c) bool {
+    const o = out orelse return false;
+    o.* = std.mem.zeroes(zonvie_shader_chain_info);
+    if (p == null) return false;
+    const c = &asBox(p.?).core;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const chain = c.shader_registry.at(index) orelse return false;
+    copyShaderName(&o.name, chain.name);
+    o.generation = chain.generation;
+    o.state = @intFromEnum(chain.state);
+    o.good_generation = chain.good_generation;
+    o.pass_count = @intCast(chain.sources.len);
+    o.preserve_alpha = @intFromEnum(chain.preserve_alpha);
+    o.hl_shift = chain.hl_shift;
+    o.hl_count = @intCast(chain.hl_names.len);
+    return true;
+}
+
+pub const zonvie_shader_sources = opaque {};
+
+const ShaderSources = struct {
+    passes: [][]u8,
+    preserve_alpha: u8,
+
+    fn destroy(self: *ShaderSources) void {
+        const a = std.heap.c_allocator;
+        for (self.passes) |s| a.free(s);
+        a.free(self.passes);
+        a.destroy(self);
+    }
+};
+
+/// An owned copy of one generation's sources: the latest, or the last good
+/// one while it is still held. NULL otherwise or out of memory.
+pub export fn zonvie_core_shader_chain_sources(p: ?*zonvie_core, name: ?[*]const u8, name_len: usize, generation: u32) callconv(.c) ?*zonvie_shader_sources {
+    if (p == null or name == null) return null;
+    const c = &asBox(p.?).core;
+    const a = std.heap.c_allocator;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const chain = c.shader_registry.find(name.?[0..name_len]) orelse return null;
+    const src: []const []u8, const pa = if (generation == chain.generation)
+        .{ chain.sources, chain.preserve_alpha }
+    else if (generation != 0 and generation == chain.good_generation and chain.good_sources != null)
+        .{ chain.good_sources.?, chain.good_preserve_alpha }
+    else
+        return null;
+    const out = a.create(ShaderSources) catch return null;
+    out.* = .{ .passes = a.alloc([]u8, src.len) catch {
+        a.destroy(out);
+        return null;
+    }, .preserve_alpha = @intFromEnum(pa) };
+    for (out.passes) |*s| s.* = &.{};
+    for (out.passes, src) |*d, s| {
+        d.* = a.dupe(u8, s) catch {
+            out.destroy();
+            return null;
+        };
+    }
+    return @ptrCast(out);
+}
+
+fn asSources(s: *const zonvie_shader_sources) *const ShaderSources {
+    return @ptrCast(@alignCast(s));
+}
+
+pub export fn zonvie_shader_sources_count(s: ?*const zonvie_shader_sources) callconv(.c) u32 {
+    const h = s orelse return 0;
+    return @intCast(asSources(h).passes.len);
+}
+
+/// NULL (len 0) for a pass past the last.
+pub export fn zonvie_shader_sources_get(s: ?*const zonvie_shader_sources, pass: u32, len: ?*usize) callconv(.c) ?[*]const u8 {
+    if (len) |l| l.* = 0;
+    const h = s orelse return null;
+    const passes = asSources(h).passes;
+    if (pass >= passes.len) return null;
+    if (len) |l| l.* = passes[pass].len;
+    return passes[pass].ptr;
+}
+
+pub export fn zonvie_shader_sources_preserve_alpha(s: ?*const zonvie_shader_sources) callconv(.c) u8 {
+    const h = s orelse return 0;
+    return asSources(h).preserve_alpha;
+}
+
+pub export fn zonvie_shader_sources_destroy(s: ?*zonvie_shader_sources) callconv(.c) void {
+    const h = s orelse return;
+    const self: *ShaderSources = @ptrCast(@alignCast(h));
+    self.destroy();
+}
+
+/// See include/zonvie_frontend.h. Not from inside a core callback.
+pub export fn zonvie_core_shader_chain_result(p: ?*zonvie_core, name: ?[*]const u8, name_len: usize, generation: u32, ok: bool, msg: ?[*]const u8, msg_len: usize) callconv(.c) void {
+    if (p == null or name == null) return;
+    const m: ?[]const u8 = if (msg) |s| s[0..msg_len] else null;
+    asBox(p.?).core.shaderChainResult(name.?[0..name_len], generation, ok, m);
 }
 
 /// One iCellText texel (zonvie_cell_text_row.texels): x codepoint, y fg rgb24
@@ -4478,8 +4646,23 @@ pub export fn zonvie_shader_compile_glsl(
     glsl_len: usize,
     target: zonvie_shader_target,
 ) callconv(.c) zonvie_shader_result {
+    return zonvie_shader_compile_glsl_ex(glsl_source, glsl_len, target, 0, 32);
+}
+
+/// zonvie_shader_compile_glsl for a chain owning bits
+/// [hl_shift, hl_shift + hl_count) of the cell group mask.
+pub export fn zonvie_shader_compile_glsl_ex(
+    glsl_source: ?[*]const u8,
+    glsl_len: usize,
+    target: zonvie_shader_target,
+    hl_shift: u8,
+    hl_count: u8,
+) callconv(.c) zonvie_shader_result {
     if (glsl_source == null or glsl_len == 0) {
         return buildShaderError("empty shader source");
+    }
+    if (hl_shift >= 32 or @as(u32, hl_shift) + hl_count > 32) {
+        return buildShaderError("highlight bit range out of 32 bits");
     }
     const src: []const u8 = glsl_source.?[0..glsl_len];
     const gpa = std.heap.page_allocator;
@@ -4489,7 +4672,7 @@ pub export fn zonvie_shader_compile_glsl(
         .glsl => .glsl,
         _ => return buildShaderError("unknown shader target"),
     };
-    const compiled = shader_compiler.compileGlslToTarget(gpa, src, t) catch |err| {
+    const compiled = shader_compiler.compileGlslToTargetEx(gpa, src, t, hl_shift, hl_count) catch |err| {
         return switch (err) {
             error.EmptySource => buildShaderError("empty shader source"),
             error.ParseFailed => buildShaderError("GLSL parse failed"),

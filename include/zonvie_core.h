@@ -1236,6 +1236,15 @@ typedef struct zonvie_callbacks {
        previous codepoints, as with on_vertices_row. Runs on the core thread
        with grid_mu held. Appended at the end for ABI compat. */
     void (*on_cell_text_row)(void* ctx, const zonvie_cell_text_row* row);
+
+    /* The shader chain registry or the active chain changed (a Lua define /
+       undefine / use, a recorded compile result that changes what should be
+       shown, or a session reset). Carries no data: read zonvie_core_shader_state.
+       Runs on the core's RPC thread with no core lock held; the frontend must
+       only hand off to its UI thread. A compile result fires it on the thread
+       that called zonvie_core_shader_chain_result, after that call released
+       the core's locks. Appended at the end for ABI compat. */
+    void (*on_shader_chains_changed)(void* ctx);
 } zonvie_callbacks;
 
 ZONVIE_API void zonvie_core_set_log_enabled(zonvie_core *core, int enabled);

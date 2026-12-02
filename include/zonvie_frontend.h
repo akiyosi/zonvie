@@ -1397,6 +1397,72 @@ ZONVIE_API zonvie_shader_result zonvie_shader_compile_glsl(
    zero-initialized or already-destroyed result. */
 ZONVIE_API void zonvie_shader_result_destroy(zonvie_shader_result *result);
 
+/* ---- Shader chains defined from Neovim ----
+   The core keeps a registry of named chains (GLSL sources per pass) that
+   Neovim defines at runtime, and which chain is active: a named one, the
+   [shaders] chain (DEFAULT) or none. on_shader_chains_changed tells the
+   frontend to read it again. Each chain owns a contiguous range of the
+   32-bit cell group mask; compile its passes with
+   zonvie_shader_compile_glsl_ex and that range. */
+
+#define ZONVIE_SHADER_NAME_MAX 63
+#define ZONVIE_SHADER_ACTIVE_DEFAULT 0u
+#define ZONVIE_SHADER_ACTIVE_NONE    1u
+#define ZONVIE_SHADER_ACTIVE_NAMED   2u
+
+typedef struct zonvie_shader_state {
+    uint32_t revision;          /* changes whenever anything below or any chain changes */
+    uint32_t active_kind;       /* ZONVIE_SHADER_ACTIVE_* */
+    char     active_name[ZONVIE_SHADER_NAME_MAX + 1]; /* NUL-terminated; "" unless NAMED */
+    uint32_t chain_count;
+    uint32_t registry_input_flags; /* OR of ZONVIE_SHADER_INPUT_* over defined chains */
+    uint8_t  default_hl_shift;  /* the [shaders] chain's bit range */
+    uint8_t  default_hl_count;
+} zonvie_shader_state;
+
+typedef struct zonvie_shader_chain_info {
+    char     name[ZONVIE_SHADER_NAME_MAX + 1];
+    uint32_t generation;        /* latest definition */
+    uint32_t state;             /* 0 pending, 1 ok, 2 failed -- of `generation` */
+    uint32_t good_generation;   /* newest generation that compiled; 0 = none */
+    uint32_t pass_count;        /* of `generation` */
+    uint8_t  preserve_alpha;    /* 0 off, 1 on, 2 = use [shaders] preserve_alpha */
+    uint8_t  hl_shift;
+    uint8_t  hl_count;
+} zonvie_shader_chain_info;
+
+/* Any thread, not from inside a core callback. Copies out under the registry lock.
+   zonvie_core_shader_chain_info returns false (out zeroed) for an index at
+   or past chain_count. */
+ZONVIE_API void zonvie_core_shader_state(zonvie_core *core, zonvie_shader_state *out);
+ZONVIE_API bool zonvie_core_shader_chain_info(zonvie_core *core, uint32_t index, zonvie_shader_chain_info *out);
+
+/* An owned copy of one generation's sources (the latest or the last good
+   one); NULL when that generation is no longer held. Same thread rule as
+   zonvie_core_shader_state. The handle is the caller's until
+   zonvie_shader_sources_destroy; zonvie_shader_sources_get's pointer lives
+   as long as the handle and is not NUL-terminated. */
+typedef struct zonvie_shader_sources zonvie_shader_sources;
+ZONVIE_API zonvie_shader_sources *zonvie_core_shader_chain_sources(zonvie_core *core, const char *name, size_t name_len, uint32_t generation);
+ZONVIE_API uint32_t zonvie_shader_sources_count(const zonvie_shader_sources *s);
+ZONVIE_API const char *zonvie_shader_sources_get(const zonvie_shader_sources *s, uint32_t pass, size_t *len);
+ZONVIE_API uint8_t zonvie_shader_sources_preserve_alpha(const zonvie_shader_sources *s); /* 0, 1 or 2, of that generation */
+ZONVIE_API void zonvie_shader_sources_destroy(zonvie_shader_sources *s);
+
+/* Report the compile of (name, generation). The first report for a
+   generation is forwarded to Neovim; later ones (another window, a device
+   rebuild) are not. A report for a generation that is no longer the latest
+   is ignored. msg may be NULL when ok. Not from inside a core callback.
+   The first report fires on_shader_chains_changed on the calling thread,
+   after the core's locks are released. */
+ZONVIE_API void zonvie_core_shader_chain_result(zonvie_core *core, const char *name, size_t name_len, uint32_t generation, bool ok, const char *msg, size_t msg_len);
+
+/* zonvie_shader_compile_glsl with the chain's highlight bit range: the
+   preamble's cell readers return (w >> hl_shift) masked to hl_count bits.
+   hl_shift 0 and hl_count 32 is zonvie_shader_compile_glsl. A range past
+   bit 31 fails with an error result. */
+ZONVIE_API zonvie_shader_result zonvie_shader_compile_glsl_ex(const char *glsl_source, size_t glsl_len, zonvie_shader_target target, uint8_t hl_shift, uint8_t hl_count);
+
 #ifdef __cplusplus
 }
 #endif

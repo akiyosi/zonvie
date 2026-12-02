@@ -312,7 +312,7 @@ const shadertoy_preamble =
     \\
     \\// The whole texel of the cell at grid index `cell`, 0 outside the
     \\// texture: x codepoint, y fg rgb24 | attr bits << 24, z bg rgb24,
-    \\// w hl-group mask (bit i = the i-th name in @zonvie-hl-groups).
+    \\// w hl-group mask (bit i = the i-th name in this shader's @zonvie-hl-groups).
     \\// All-zero means no row has been delivered for that cell.
     \\#define ZONVIE_ATTR_BOLD 1u
     \\#define ZONVIE_ATTR_ITALIC 2u
@@ -325,7 +325,10 @@ const shadertoy_preamble =
     \\uvec4 zonvieCellAt4(ivec2 cell) {
     \\    ivec2 dim = textureSize(iCellText, 0);
     \\    if (cell.x < 0 || cell.y < 0 || cell.x >= dim.x || cell.y >= dim.y) return uvec4(0u);
-    \\    return texelFetch(iCellText, cell, 0);
+    \\    // The chain's own group bits, moved down to bit 0.
+    \\    uvec4 t = texelFetch(iCellText, cell, 0);
+    \\    t.w = (t.w >> ZONVIE_HL_SHIFT) & ZONVIE_HL_MASK;
+    \\    return t;
     \\}
     \\vec3 zonvieRgb24(uint c) {
     \\    return vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0;
@@ -399,13 +402,23 @@ fn isShadertoyStyle(src: []const u8) bool {
     return std.mem.indexOf(u8, src, "mainImage") != null;
 }
 
-fn wrapShadertoy(alloc: std.mem.Allocator, user_src: []const u8) ![]u8 {
-    const total_len = shadertoy_preamble.len + user_src.len + shadertoy_epilogue.len;
-    var buf = try alloc.alloc(u8, total_len);
-    @memcpy(buf[0..shadertoy_preamble.len], shadertoy_preamble);
-    @memcpy(buf[shadertoy_preamble.len..][0..user_src.len], user_src);
-    @memcpy(buf[shadertoy_preamble.len + user_src.len ..][0..shadertoy_epilogue.len], shadertoy_epilogue);
-    return buf;
+// The preamble's #version line must stay the first line, so the range
+// defines go right after it.
+const preamble_version_line = "#version 450\n";
+comptime {
+    std.debug.assert(std.mem.startsWith(u8, shadertoy_preamble, preamble_version_line));
+}
+
+/// Pre: hl_shift + hl_count <= 32 and hl_shift < 32.
+fn wrapShadertoyEx(alloc: std.mem.Allocator, user_src: []const u8, hl_shift: u8, hl_count: u8) ![]u8 {
+    std.debug.assert(hl_shift < 32 and @as(u32, hl_shift) + hl_count <= 32);
+    var defines_buf: [96]u8 = undefined;
+    const defines = if (hl_count >= 32)
+        std.fmt.bufPrint(&defines_buf, "#define ZONVIE_HL_SHIFT {d}u\n#define ZONVIE_HL_MASK 0xFFFFFFFFu\n", .{hl_shift}) catch unreachable
+    else
+        std.fmt.bufPrint(&defines_buf, "#define ZONVIE_HL_SHIFT {d}u\n#define ZONVIE_HL_MASK {d}u\n", .{ hl_shift, (@as(u32, 1) << @intCast(hl_count)) - 1 }) catch unreachable;
+    const rest = shadertoy_preamble[preamble_version_line.len..];
+    return std.mem.concat(alloc, u8, &.{ preamble_version_line, defines, rest, user_src, shadertoy_epilogue });
 }
 
 /// Compile a GLSL fragment shader to the target shading language.
@@ -428,13 +441,27 @@ pub fn compileGlslToTarget(
     glsl_source: []const u8,
     target: Target,
 ) CompileError![]u8 {
+    return compileGlslToTargetEx(alloc, glsl_source, target, 0, 32);
+}
+
+/// compileGlslToTarget for a chain owning bits [hl_shift, hl_shift+hl_count)
+/// of the cell group mask: the preamble's cell readers return those bits
+/// moved down to bit 0. A raw source (no mainImage, no preamble) is compiled
+/// as is. Pre: hl_shift < 32 and hl_shift + hl_count <= 32.
+pub fn compileGlslToTargetEx(
+    alloc: std.mem.Allocator,
+    glsl_source: []const u8,
+    target: Target,
+    hl_shift: u8,
+    hl_count: u8,
+) CompileError![]u8 {
     if (glsl_source.len == 0) return CompileError.EmptySource;
 
     ensureGlslangInit();
 
     // Auto-wrap Shadertoy-style sources.
     const wrapped: []u8 = if (isShadertoyStyle(glsl_source))
-        wrapShadertoy(alloc, glsl_source) catch return CompileError.OutOfMemory
+        wrapShadertoyEx(alloc, glsl_source, hl_shift, hl_count) catch return CompileError.OutOfMemory
     else
         alloc.dupe(u8, glsl_source) catch return CompileError.OutOfMemory;
     defer alloc.free(wrapped);
@@ -1042,6 +1069,49 @@ test "ZONVIE_SHADER_ALPHA hands the alpha to the shader under preserve_alpha" {
     const pinned = try compileGlslToTarget(std.testing.allocator, "#define ZONVIE_PRESERVE_ALPHA 1\n" ++ body, .msl);
     defer std.testing.allocator.free(pinned);
     try std.testing.expect(std.mem.indexOf(u8, pinned, "out.zonvie_fragColor = color;") == null);
+}
+
+const groups_body =
+    \\void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    \\    fragColor = vec4(float(zonvieCellGroups(fragCoord)), 0.0, 0.0, 1.0);
+    \\}
+;
+
+test "compile ex: the cell readers see the chain's range from bit 0" {
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 5, 3);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.startsWith(u8, wrapped, "#version 450\n"));
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_SHIFT 5u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 7u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "(t.w >> ZONVIE_HL_SHIFT) & ZONVIE_HL_MASK") != null);
+    const out = try compileGlslToTargetEx(alloc, groups_body, .glsl, 5, 3);
+    defer alloc.free(out);
+    try std.testing.expect(out.len > 0);
+}
+
+test "compile ex: shift 0 count 32 produces the same text as the plain compile" {
+    const alloc = std.testing.allocator;
+    for ([_]Target{ .msl, .hlsl, .glsl }) |t| {
+        const plain = try compileGlslToTarget(alloc, groups_body, t);
+        defer alloc.free(plain);
+        const ex = try compileGlslToTargetEx(alloc, groups_body, t, 0, 32);
+        defer alloc.free(ex);
+        try std.testing.expectEqualStrings(plain, ex);
+    }
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 0, 32);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 0xFFFFFFFFu") != null);
+}
+
+test "compile ex: count 0 masks every bit" {
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 0, 0);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 0u") != null);
+    const out = try compileGlslToTargetEx(alloc, groups_body, .msl, 0, 0);
+    defer alloc.free(out);
+    try std.testing.expect(out.len > 0);
 }
 
 test "the sample shaders in contrib/shaders compile on all targets" {
