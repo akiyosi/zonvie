@@ -3215,6 +3215,18 @@ final class ZonvieCore {
         }
     }
 
+    /// Main thread, after the shader input union gained a bit. Every row of
+    /// every surface is resent so the new input fills now, not at the next
+    /// change on screen. One main-queue turn later for the same reason as
+    /// activeShaderChainChanged's resend.
+    func shaderInputsGrew() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let corePtr = self.core else { return }
+            zonvie_core_force_resend(corePtr)
+            self.scheduleFlushRetry()
+        }
+    }
+
     /// Neovim changed the main grid size itself (`:set columns=` / `:set lines=`).
     /// Resize the main window so the terminal area becomes cols x rows cells.
     /// Runs on the core thread with grid_mu held, so the window work is
