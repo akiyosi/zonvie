@@ -1305,6 +1305,55 @@ pub const max_hl_groups = 32;
 pub const SHADER_INPUT_CELL_AGE: u32 = 1 << 0;
 pub const SHADER_INPUT_CELL_TEXT: u32 = 1 << 1;
 
+/// zonvie_shader_state.active_kind values (ZONVIE_SHADER_ACTIVE_*). C ABI
+/// values, re-exported by c_api.zig; they must not change.
+pub const SHADER_ACTIVE_DEFAULT: u32 = 0;
+pub const SHADER_ACTIVE_NONE: u32 = 1;
+pub const SHADER_ACTIVE_NAMED: u32 = 2;
+
+/// Which compiled chain a frontend draws for the core's active selection.
+pub const ShaderActiveChoice = union(enum) {
+    /// The named chain is not compiled (pending or failed): keep drawing
+    /// whatever is drawn now.
+    keep_current,
+    none,
+    /// The [shaders] chain.
+    default,
+    /// Index into `cached_names`.
+    named: usize,
+};
+
+/// `cached_names` are the named chains the frontend holds compiled;
+/// `has_default` whether the [shaders] chain compiled at least one pass.
+pub fn shaderActiveChoice(active_kind: u32, active_name: []const u8, cached_names: []const []const u8, has_default: bool) ShaderActiveChoice {
+    return switch (active_kind) {
+        SHADER_ACTIVE_NAMED => for (cached_names, 0..) |name, i| {
+            if (std.mem.eql(u8, name, active_name)) break .{ .named = i };
+        } else .keep_current,
+        SHADER_ACTIVE_NONE => .none,
+        else => if (has_default) .default else .none,
+    };
+}
+
+test "shader active: a named chain not compiled yet keeps the current one" {
+    const cached = [_][]const u8{"blue"};
+    try std.testing.expectEqual(ShaderActiveChoice.keep_current, shaderActiveChoice(SHADER_ACTIVE_NAMED, "green", &cached, true));
+}
+
+test "shader active: none wins over a loaded default" {
+    try std.testing.expectEqual(ShaderActiveChoice.none, shaderActiveChoice(SHADER_ACTIVE_NONE, "", &.{}, true));
+}
+
+test "shader active: default with no [shaders] chain is none" {
+    try std.testing.expectEqual(ShaderActiveChoice.none, shaderActiveChoice(SHADER_ACTIVE_DEFAULT, "", &.{}, false));
+    try std.testing.expectEqual(ShaderActiveChoice.default, shaderActiveChoice(SHADER_ACTIVE_DEFAULT, "", &.{}, true));
+}
+
+test "shader active: a named chain present in the cache is chosen by index" {
+    const cached = [_][]const u8{ "blue", "green" };
+    try std.testing.expectEqual(ShaderActiveChoice{ .named = 1 }, shaderActiveChoice(SHADER_ACTIVE_NAMED, "green", &cached, false));
+}
+
 /// The highlight-group names a shader declares with
 /// `@zonvie-hl-groups: name name ...` (a comment line; the colon must follow
 /// the token directly). Names are whitespace-separated up to the end of the

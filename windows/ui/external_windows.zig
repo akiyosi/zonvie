@@ -2225,6 +2225,8 @@ fn takeParkedExternalWindow(app: *App, grid_id: i64) ?app_mod.ParkedExternalWind
         parked.renderer.cell_age_cache = .{};
         parked.renderer.cell_text_cache = .{};
         parked.renderer.feedback_primed = false;
+        // The active chain may have switched while it was parked.
+        if (app.renderer) |*main_r| _ = parked.renderer.adoptShadersFrom(main_r);
         return parked;
     }
     return null;
@@ -3513,11 +3515,17 @@ pub fn newExternalRenderer(app: *App, hwnd: c.HWND, grid_id: i64) ?d3d11.Rendere
         if (applog.isEnabled()) applog.appLog("[win] d3d11.Renderer.initWithDevice failed for external window: {any}\n", .{e});
         return null;
     };
-    // The main renderer already compiled this config's shaders on this device;
-    // compiling them again kept a cmdline that opens on every `:` blank for
-    // the whole compile.
+    // The main renderer already compiled the chains on this device and
+    // installed the active one (named or [shaders]); take that. Compiling
+    // again kept a cmdline that opens on every `:` blank for the whole
+    // compile. Only a renderer on another device, or none yet, compiles its
+    // own: the [shaders] chain with the range the main renderer declared,
+    // then the core's chains and its active selection.
     const adopted = if (app.renderer) |*main_r| renderer.adoptShadersFrom(main_r) else false;
-    if (!adopted) renderer.loadCustomShaderPipelines(&app.config);
+    if (!adopted) {
+        renderer.loadCustomShaderPipelines(&app.config, app.corep, false);
+        _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+    }
     // The core stamps an external window under its own grid id.
     renderer.cell_age = &app.cell_age;
     renderer.cell_age_grid = grid_id;

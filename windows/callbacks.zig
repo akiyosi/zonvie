@@ -1505,7 +1505,9 @@ pub fn onFlushBegin(ctx: ?*anyopaque) callconv(.c) void {
     app.log_flush_row_callbacks = 0;
     app.log_flush_vertex_count = 0;
     app.core_flush_active.store(true, .release);
-    app.flush_wants_cell_text = if (app.renderer) |*r| r.shader_wants_cell_text else false;
+    // The union, not the active chain's flag: rows are stored while any
+    // defined chain reads them, so a switch finds them filled.
+    app.flush_wants_cell_text = app.shader_input_union & core.SHADER_INPUT_CELL_TEXT != 0;
     app.mu.unlock(core.clock.io());
 }
 
@@ -2301,6 +2303,15 @@ pub fn onCellTextRow(ctx: ?*anyopaque, row: *const core.zonvie_cell_text_row) ca
     const app: *App = @ptrCast(@alignCast(ctx.?));
     if (!app.flush_wants_cell_text) return;
     app.cell_text.applyRow(row.*);
+}
+
+/// The shader chain registry or the active chain changed. Core RPC thread
+/// with no core lock held, or the UI thread from inside
+/// zonvie_core_shader_chain_result. Only hands off: the handler compiles
+/// and calls back into the core.
+pub fn onShaderChainsChanged(ctx: ?*anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    postCoalesced(app, &app.shader_chains_posted, app_mod.WM_APP_SHADER_CHAINS);
 }
 
 pub fn onLineSpace(ctx: ?*anyopaque, linespace_px: i32) callconv(.c) void {

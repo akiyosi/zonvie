@@ -276,6 +276,66 @@ const StripTexture = struct {
     }
 };
 
+/// One compiled shader chain: the [shaders] chain (empty name, generation 0)
+/// or a chain defined from Neovim. Owns its pipelines; installPipelines
+/// copies them (sharing the COM references), so a switch compiles nothing.
+pub const CompiledChain = struct {
+    name: []u8 = &.{},
+    generation: u32 = 0,
+    pipelines: std.ArrayListUnmanaged(CustomShaderPipeline) = .empty,
+    needs_animation: bool = false,
+    uses_edit_inputs: bool = false,
+    uses_cell_text: bool = false,
+    uses_prev_frame: bool = false,
+    uses_below_floats: bool = false,
+    owns_cursor: bool = false,
+
+    fn append(self: *CompiledChain, alloc: std.mem.Allocator, p: CustomShaderPipeline) error{OutOfMemory}!void {
+        try self.pipelines.append(alloc, p);
+        self.needs_animation = self.needs_animation or p.needs_animation;
+        self.uses_edit_inputs = self.uses_edit_inputs or p.uses_edit_inputs;
+        self.uses_cell_text = self.uses_cell_text or p.uses_cell_text;
+        self.uses_prev_frame = self.uses_prev_frame or p.uses_prev_frame;
+        self.uses_below_floats = self.uses_below_floats or p.uses_below_floats;
+        self.owns_cursor = self.owns_cursor or p.owns_cursor;
+    }
+
+    fn deinit(self: *CompiledChain, alloc: std.mem.Allocator) void {
+        for (self.pipelines.items) |*p| p.deinit();
+        self.pipelines.deinit(alloc);
+        alloc.free(self.name);
+        self.* = .{};
+    }
+};
+
+/// The selection custom_shader_pipelines was last installed from.
+const AppliedChain = struct {
+    kind: enum { none, default, named },
+    name_buf: [core.SHADER_NAME_MAX + 1]u8 = undefined,
+    name_len: usize = 0,
+    generation: u32 = 0,
+
+    fn name(self: *const AppliedChain) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// A compile failure's message, for zonvie_core_shader_chain_result.
+/// Truncated to the buffer; no allocation.
+const ShaderErrorText = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ShaderErrorText, comptime fmt: []const u8, args: anytype) void {
+        const out = std.fmt.bufPrint(&self.buf, fmt, args) catch self.buf[0..];
+        self.len = out.len;
+    }
+
+    fn text(self: *const ShaderErrorText) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const Renderer = struct {
     alloc: std.mem.Allocator,
     hwnd: c.HWND,
@@ -417,10 +477,22 @@ pub const Renderer = struct {
     // User-supplied custom post-process shaders (Phase 2 macOS parity).
     // Loaded from config `[shaders].paths` after renderer init. Empty when
     // `shaders.enabled = false` or no paths configured.
+    // The ACTIVE chain: what drawCustomShaderPass runs. It holds its own
+    // copies (COM references shared) of one of the compiled chains below and
+    // is replaced whole by installPipelines, never edited in place.
     custom_shader_pipelines: std.ArrayListUnmanaged(CustomShaderPipeline) = .empty,
-    /// The loaded shaders' GLSL joined in load order, for
+    /// The readable [shaders] sources joined in load order, for
     /// zonvie_core_set_shader_hl_groups. Filled by loadCustomShaderPipelines.
     shader_hl_groups_source: std.ArrayListUnmanaged(u8) = .empty,
+    /// Every chain a switch can install without compiling: the [shaders]
+    /// chain and the chains defined from Neovim. The main renderer keeps
+    /// them; an external one only when it could not adopt the main one's.
+    /// UI thread only.
+    default_chain: CompiledChain = .{},
+    named_chains: std.ArrayListUnmanaged(CompiledChain) = .empty,
+    /// The selection custom_shader_pipelines was last set from; null until
+    /// the first apply after a load.
+    applied_chain: ?AppliedChain = null,
     // Scratch copy of back_tex used as the pixel-shader input when running
     // the custom shader pass (reading and writing the same texture is
     // undefined in D3D11). Lazily sized and recreated on resize.
@@ -842,6 +914,8 @@ pub const Renderer = struct {
         // Custom shader resources
         for (self.custom_shader_pipelines.items) |*p| p.deinit();
         self.custom_shader_pipelines.deinit(self.alloc);
+        self.dropCompiledChains();
+        self.named_chains.deinit(self.alloc);
         self.shader_hl_groups_source.deinit(self.alloc);
         safeRelease(&self.custom_shader_scratch_srv);
         safeRelease(&self.custom_shader_scratch_tex);
@@ -3360,24 +3434,59 @@ pub const Renderer = struct {
         applog.appLog("[d3d] VSCustomPost compiled ok\n", .{});
     }
 
-    /// Load user-supplied custom post-process shaders: read each GLSL file
-    /// listed in config, cross-compile to HLSL via the core C ABI, then
-    /// D3DCompile to a pixel shader. Called once after renderer init.
-    /// Failures are logged and skipped — a missing custom shader falls
-    /// back to the normal back->swapchain copy path.
-    pub fn loadCustomShaderPipelines(self: *Renderer, cfg: *const core.config.Config) void {
-        for (self.custom_shader_pipelines.items) |*p| p.deinit();
-        self.custom_shader_pipelines.clearRetainingCapacity();
+    /// Compile the [shaders] chain into `default_chain`: read each GLSL file
+    /// listed in config, declare their highlight groups to the core (the
+    /// main renderer: `declare_hl_groups`) so the chain's bit range is known,
+    /// then cross-compile with that range and D3DCompile each pass. A pass
+    /// that fails is logged and skipped; the rest of the chain runs.
+    /// Every compiled chain is dropped first; the caller follows with
+    /// syncShaderChainsFromCore, which compiles the named chains again and
+    /// installs the active one. custom_shader_pipelines is not touched here,
+    /// so a frame drawn while D3DCompile pumps messages runs the previous
+    /// chain whole.
+    pub fn loadCustomShaderPipelines(self: *Renderer, cfg: *const core.config.Config, corep: ?*core.zonvie_core, declare_hl_groups: bool) void {
+        self.dropCompiledChains();
         self.shader_hl_groups_source.clearRetainingCapacity();
-        self.any_custom_shader_needs_animation = false;
-        self.shader_wants_edit_inputs = false;
-        self.shader_wants_cell_text = false;
-        self.shader_wants_prev_frame = false;
-        self.shader_wants_below_floats = false;
-        self.shader_owns_cursor = false;
-        defer if (!self.shader_wants_below_floats) self.releaseBelowFloats();
 
-        if (!cfg.shaders.enabled or cfg.shaders.paths.len == 0) return;
+        const enabled = cfg.shaders.enabled and cfg.shaders.paths.len != 0;
+        // Read before anything compiles: the declaration the sources make
+        // decides the bit range every pass is compiled with.
+        var sources: std.ArrayListUnmanaged(?[]u8) = .empty;
+        defer {
+            for (sources.items) |s| if (s) |text| self.alloc.free(text);
+            sources.deinit(self.alloc);
+        }
+        if (enabled) {
+            sources.ensureTotalCapacity(self.alloc, cfg.shaders.paths.len) catch return;
+            for (cfg.shaders.paths) |path| {
+                const glsl = self.readCustomShaderSource(path) catch |e| blk: {
+                    applog.appLog("[CustomShader] skipped {s}: {any}\n", .{ path, e });
+                    break :blk null;
+                };
+                sources.appendAssumeCapacity(glsl);
+                const text = glsl orelse continue;
+                // A shader whose text cannot be kept still loads; it just
+                // declares no hl groups.
+                if (self.shader_hl_groups_source.ensureUnusedCapacity(self.alloc, text.len + 1)) |_| {
+                    self.shader_hl_groups_source.appendSliceAssumeCapacity(text);
+                    self.shader_hl_groups_source.appendAssumeCapacity('\n');
+                } else |_| {}
+            }
+        }
+        var hl_shift: u8 = 0;
+        var hl_count: u8 = core.frontend_rules.max_hl_groups;
+        if (corep) |cp| {
+            if (declare_hl_groups) {
+                const hl_src = self.shader_hl_groups_source.items;
+                core.zonvie_core_set_shader_hl_groups(cp, hl_src.ptr, hl_src.len);
+            }
+            var state = std.mem.zeroes(core.zonvie_shader_state);
+            core.zonvie_core_shader_state(cp, &state);
+            hl_shift = state.default_hl_shift;
+            hl_count = state.default_hl_count;
+        }
+
+        if (!enabled) return;
         const dev = self.device orelse return;
 
         // Compile the custom-post VS lazily — only when at least one
@@ -3385,64 +3494,308 @@ pub const Renderer = struct {
         // shaders-disabled startups saves ~20 ms.
         self.ensureVsCustomPost(dev);
 
-        for (cfg.shaders.paths) |path| {
-            const pipeline = self.compileCustomShader(dev, path, cfg.shaders.preserve_alpha) catch |e| {
+        for (cfg.shaders.paths, sources.items) |path, src| {
+            const glsl = src orelse continue;
+            const pipeline = self.compileCustomShader(dev, path, glsl, cfg.shaders.preserve_alpha, hl_shift, hl_count, null) catch |e| {
                 applog.appLog("[CustomShader] skipped {s}: {any}\n", .{ path, e });
                 continue;
             };
-            self.custom_shader_pipelines.append(self.alloc, pipeline) catch {
+            self.default_chain.append(self.alloc, pipeline) catch {
                 var dead = pipeline;
                 dead.deinit();
                 continue;
             };
-            if (pipeline.needs_animation) self.any_custom_shader_needs_animation = true;
-            if (pipeline.uses_edit_inputs) self.shader_wants_edit_inputs = true;
-            if (pipeline.uses_cell_text) self.shader_wants_cell_text = true;
-            if (pipeline.uses_prev_frame) self.shader_wants_prev_frame = true;
-            if (pipeline.uses_below_floats) self.shader_wants_below_floats = true;
-            if (pipeline.owns_cursor) self.shader_owns_cursor = true;
         }
         applog.appLog(
             "[CustomShader] loaded {d}/{d} custom shaders, anyNeedsAnimation={}\n",
-            .{ self.custom_shader_pipelines.items.len, cfg.shaders.paths.len, self.any_custom_shader_needs_animation },
+            .{ self.default_chain.pipelines.items.len, cfg.shaders.paths.len, self.default_chain.needs_animation },
         );
     }
 
-    /// Take `src`'s compiled custom and bloom shaders instead of compiling
-    /// them again; each renderer holds its own COM reference. Shader objects
-    /// belong to the device, so this refuses (returns false) unless both
-    /// renderers are on the same one.
+    fn dropCompiledChains(self: *Renderer) void {
+        self.default_chain.deinit(self.alloc);
+        for (self.named_chains.items) |*chain| chain.deinit(self.alloc);
+        self.named_chains.clearRetainingCapacity();
+        self.applied_chain = null;
+    }
+
+    /// The core's registry limit (shader_registry.max_chains); the cache
+    /// never holds more chains than the core lists.
+    const max_named_chains = 16;
+
+    fn findNamedChain(self: *const Renderer, name: []const u8) ?usize {
+        for (self.named_chains.items, 0..) |chain, i| {
+            if (std.mem.eql(u8, chain.name, name)) return i;
+        }
+        return null;
+    }
+
+    /// UI thread, outside any core callback. Compile every (name, generation)
+    /// the core lists that is not cached, report each first compile of a
+    /// generation, drop chains the core no longer lists, then apply the
+    /// active chain. Each chain is built aside and enters the cache only
+    /// once whole; custom_shader_pipelines changes only in the apply, so a
+    /// nested tick or paint during a compile sees the previous chain.
+    /// `mu` is the lock the core thread's readers of this renderer's shader
+    /// flags hold (app.mu for the published main renderer); null for a
+    /// renderer no other thread can reach yet. Returns whether the installed
+    /// chain changed.
+    pub fn syncShaderChainsFromCore(self: *Renderer, corep: ?*core.zonvie_core, cfg: *const core.config.Config, mu: ?*std.Io.Mutex) bool {
+        const cp = corep orelse return self.applyActiveShaderChain(null, mu);
+        var state = std.mem.zeroes(core.zonvie_shader_state);
+        core.zonvie_core_shader_state(cp, &state);
+
+        // The names listed this time; a cached chain not among them is dropped.
+        var listed: [max_named_chains][core.SHADER_NAME_MAX + 1]u8 = undefined;
+        var listed_len: [max_named_chains]usize = undefined;
+        var listed_count: usize = 0;
+        var listed_complete = true;
+
+        var index: u32 = 0;
+        while (index < state.chain_count) : (index += 1) {
+            var info = std.mem.zeroes(core.zonvie_shader_chain_info);
+            if (!core.zonvie_core_shader_chain_info(cp, index, &info)) break;
+            const name = std.mem.sliceTo(&info.name, 0);
+            if (listed_count < max_named_chains) {
+                listed[listed_count] = info.name;
+                listed_len[listed_count] = name.len;
+                listed_count += 1;
+            } else listed_complete = false;
+
+            const cached_index = self.findNamedChain(name);
+            const cached_gen: ?u32 = if (cached_index) |i| self.named_chains.items[i].generation else null;
+            // The latest definition is compiled once and reported; a failure
+            // leaves the cached generation in place. A good generation the
+            // cache lost (a reload or device rebuild) is compiled again,
+            // unreported.
+            var target: u32 = undefined;
+            var report: bool = undefined;
+            if (info.state == 0 and cached_gen != info.generation) {
+                target = info.generation;
+                report = true;
+            } else if (info.good_generation != 0 and cached_gen != info.good_generation and cached_gen != info.generation) {
+                target = info.good_generation;
+                report = false;
+            } else continue;
+            if (cached_index == null and self.named_chains.items.len >= max_named_chains) continue;
+            const dev = self.device orelse continue;
+
+            var err: ShaderErrorText = .{};
+            const compiled = self.compileNamedChain(dev, cp, name, target, info.hl_shift, info.hl_count, cfg, &err) catch {
+                applog.appLog("[CustomShader] chain '{s}' gen {d} failed: {s}\n", .{ name, target, err.text() });
+                if (report) {
+                    const msg = err.text();
+                    core.zonvie_core_shader_chain_result(cp, name.ptr, name.len, target, false, msg.ptr, msg.len);
+                }
+                continue;
+            };
+            // That generation is gone; the next notification names the new one.
+            var chain = compiled orelse continue;
+            const pass_count = chain.pipelines.items.len;
+            if (cached_index) |i| {
+                var old = self.named_chains.items[i];
+                self.named_chains.items[i] = chain;
+                old.deinit(self.alloc);
+            } else {
+                self.named_chains.append(self.alloc, chain) catch {
+                    chain.deinit(self.alloc);
+                    continue;
+                };
+            }
+            applog.appLog("[CustomShader] chain '{s}' gen {d} compiled ({d} passes)\n", .{ name, target, pass_count });
+            if (report) core.zonvie_core_shader_chain_result(cp, name.ptr, name.len, target, true, null, 0);
+        }
+
+        // A name the core no longer lists (undefine, session reset) is not
+        // drawn again; with it active the core has already fallen back.
+        if (listed_complete) {
+            var i: usize = 0;
+            while (i < self.named_chains.items.len) {
+                const cached = self.named_chains.items[i].name;
+                const still_listed = for (listed[0..listed_count], listed_len[0..listed_count]) |*n, len| {
+                    if (std.mem.eql(u8, n[0..len], cached)) break true;
+                } else false;
+                if (still_listed) {
+                    i += 1;
+                    continue;
+                }
+                applog.appLog("[CustomShader] chain '{s}' dropped\n", .{cached});
+                // An installed copy of it keeps drawing until the apply below
+                // installs what the core now selects.
+                var dead = self.named_chains.orderedRemove(i);
+                dead.deinit(self.alloc);
+            }
+        }
+
+        return self.applyActiveShaderChain(cp, mu);
+    }
+
+    /// One generation of a named chain, all or nothing: one failed pass fails
+    /// the chain (unlike config.toml's chain, which skips the pass), with the
+    /// reason in `err`. Null when the core no longer holds that generation.
+    fn compileNamedChain(
+        self: *Renderer,
+        dev: *c.ID3D11Device,
+        corep: *core.zonvie_core,
+        name: []const u8,
+        generation: u32,
+        hl_shift: u8,
+        hl_count: u8,
+        cfg: *const core.config.Config,
+        err: *ShaderErrorText,
+    ) error{CompileFailed}!?CompiledChain {
+        const handle = core.zonvie_core_shader_chain_sources(corep, name.ptr, name.len, generation) orelse return null;
+        defer core.zonvie_shader_sources_destroy(handle);
+        const preserve_alpha = switch (core.zonvie_shader_sources_preserve_alpha(handle)) {
+            0 => false,
+            1 => true,
+            else => cfg.shaders.preserve_alpha,
+        };
+        var chain: CompiledChain = .{ .generation = generation };
+        errdefer chain.deinit(self.alloc);
+        chain.name = self.alloc.dupe(u8, name) catch {
+            err.set("out of memory", .{});
+            return error.CompileFailed;
+        };
+        self.ensureVsCustomPost(dev);
+        const pass_count = core.zonvie_shader_sources_count(handle);
+        var pass: u32 = 0;
+        while (pass < pass_count) : (pass += 1) {
+            var len: usize = 0;
+            const ptr = core.zonvie_shader_sources_get(handle, pass, &len);
+            const glsl: []const u8 = if (ptr) |p| p[0..len] else "";
+            var label_buf: [128]u8 = undefined;
+            const label = std.fmt.bufPrint(&label_buf, "chain '{s}' gen {d} pass {d}", .{ name, generation, pass + 1 }) catch name;
+            var pass_err: ShaderErrorText = .{};
+            const pipeline = self.compileCustomShader(dev, label, glsl, preserve_alpha, hl_shift, hl_count, &pass_err) catch |e| {
+                if (pass_err.len == 0) pass_err.set("{s}", .{@errorName(e)});
+                err.set("pass {d}: {s}", .{ pass + 1, pass_err.text() });
+                return error.CompileFailed;
+            };
+            chain.append(self.alloc, pipeline) catch {
+                var dead = pipeline;
+                dead.deinit();
+                err.set("out of memory", .{});
+                return error.CompileFailed;
+            };
+        }
+        return chain;
+    }
+
+    /// UI thread. Point custom_shader_pipelines and the flags derived from it
+    /// at the core's active chain. Compiles nothing and calls the core only
+    /// to read its state. A named chain not compiled (pending or failed)
+    /// keeps the current chain; before the first install the [shaders]
+    /// chain stands in for it. Returns whether the installed chain changed.
+    /// `mu` as for syncShaderChainsFromCore.
+    pub fn applyActiveShaderChain(self: *Renderer, corep: ?*core.zonvie_core, mu: ?*std.Io.Mutex) bool {
+        var state = std.mem.zeroes(core.zonvie_shader_state);
+        if (corep) |cp| core.zonvie_core_shader_state(cp, &state);
+
+        var names: [max_named_chains][]const u8 = undefined;
+        const name_count = @min(self.named_chains.items.len, max_named_chains);
+        for (self.named_chains.items[0..name_count], 0..) |chain, i| names[i] = chain.name;
+        const has_default = self.default_chain.pipelines.items.len != 0;
+        var choice = core.frontend_rules.shaderActiveChoice(state.active_kind, std.mem.sliceTo(&state.active_name, 0), names[0..name_count], has_default);
+        if (choice == .keep_current) {
+            if (self.applied_chain != null) return false;
+            choice = if (has_default) .default else .none;
+        }
+
+        var next: AppliedChain = .{ .kind = .none };
+        var src: []const CustomShaderPipeline = &.{};
+        switch (choice) {
+            .keep_current => unreachable,
+            .none => {},
+            .default => {
+                next.kind = .default;
+                src = self.default_chain.pipelines.items;
+            },
+            .named => |i| {
+                const chain = &self.named_chains.items[i];
+                next.kind = .named;
+                @memcpy(next.name_buf[0..chain.name.len], chain.name);
+                next.name_len = chain.name.len;
+                next.generation = chain.generation;
+                src = chain.pipelines.items;
+            },
+        }
+        if (self.applied_chain) |applied| {
+            if (applied.kind == next.kind and applied.generation == next.generation and
+                std.mem.eql(u8, applied.name(), next.name())) return false;
+        }
+        if (!self.installPipelines(src, mu)) return false;
+        self.applied_chain = next;
+        switch (next.kind) {
+            .none => applog.appLog("[CustomShader] active chain -> none\n", .{}),
+            .default => applog.appLog("[CustomShader] active chain -> default\n", .{}),
+            .named => applog.appLog("[CustomShader] active chain -> '{s}'\n", .{next.name()}),
+        }
+        return true;
+    }
+
+    /// Replace custom_shader_pipelines with copies of `src` (COM references
+    /// shared) and re-derive the flags. The copies are built first and
+    /// swapped in whole, under `mu` when given, so neither a frame nor the
+    /// core thread ever sees a partial list. The feedback history and the
+    /// below-floats target belong to the previous chain: the next frame must
+    /// not read the old chain's output as iPrevFrame. False (nothing changed)
+    /// on OOM. A `src` that is already installed is a no-op.
+    fn installPipelines(self: *Renderer, src: []const CustomShaderPipeline, mu: ?*std.Io.Mutex) bool {
+        if (src.len == self.custom_shader_pipelines.items.len) {
+            const same = for (src, self.custom_shader_pipelines.items) |a, b| {
+                if (a.pixel_shader != b.pixel_shader) break false;
+            } else true;
+            if (same) return true;
+        }
+        var next: std.ArrayListUnmanaged(CustomShaderPipeline) = .empty;
+        next.ensureTotalCapacity(self.alloc, src.len) catch return false;
+        var flags: CompiledChain = .{};
+        for (src) |sp| {
+            const path = self.alloc.dupe(u8, sp.source_path) catch {
+                for (next.items) |*p| p.deinit();
+                next.deinit(self.alloc);
+                return false;
+            };
+            var copy = sp;
+            copy.alloc = self.alloc;
+            copy.source_path = path;
+            if (sp.pixel_shader) |ps| addRef(ps);
+            next.appendAssumeCapacity(copy);
+            flags.needs_animation = flags.needs_animation or sp.needs_animation;
+            flags.uses_edit_inputs = flags.uses_edit_inputs or sp.uses_edit_inputs;
+            flags.uses_cell_text = flags.uses_cell_text or sp.uses_cell_text;
+            flags.uses_prev_frame = flags.uses_prev_frame or sp.uses_prev_frame;
+            flags.uses_below_floats = flags.uses_below_floats or sp.uses_below_floats;
+            flags.owns_cursor = flags.owns_cursor or sp.owns_cursor;
+        }
+
+        if (mu) |m| m.lockUncancelable(core.clock.io());
+        std.mem.swap(std.ArrayListUnmanaged(CustomShaderPipeline), &self.custom_shader_pipelines, &next);
+        self.any_custom_shader_needs_animation = flags.needs_animation;
+        self.shader_wants_edit_inputs = flags.uses_edit_inputs;
+        self.shader_wants_cell_text = flags.uses_cell_text;
+        self.shader_wants_prev_frame = flags.uses_prev_frame;
+        self.shader_wants_below_floats = flags.uses_below_floats;
+        self.shader_owns_cursor = flags.owns_cursor;
+        if (mu) |m| m.unlock(core.clock.io());
+
+        for (next.items) |*p| p.deinit();
+        next.deinit(self.alloc);
+        self.feedback_primed = false;
+        if (!self.shader_wants_below_floats) self.releaseBelowFloats();
+        return true;
+    }
+
+    /// Take `src`'s installed custom chain and compiled bloom shaders instead
+    /// of compiling them again; each renderer holds its own COM reference.
+    /// Shader objects belong to the device, so this refuses (returns false)
+    /// unless both renderers are on the same one.
     pub fn adoptShadersFrom(self: *Renderer, src: *const Renderer) bool {
         const dev = self.device orelse return false;
         if (src.device != dev) return false;
 
-        for (self.custom_shader_pipelines.items) |*p| p.deinit();
-        self.custom_shader_pipelines.clearRetainingCapacity();
-        self.any_custom_shader_needs_animation = src.any_custom_shader_needs_animation;
-        self.shader_wants_edit_inputs = src.shader_wants_edit_inputs;
-        self.shader_wants_cell_text = src.shader_wants_cell_text;
-        self.shader_wants_prev_frame = src.shader_wants_prev_frame;
-        self.shader_wants_below_floats = src.shader_wants_below_floats;
-        if (!self.shader_wants_below_floats) self.releaseBelowFloats();
-        self.shader_owns_cursor = src.shader_owns_cursor;
-        for (src.custom_shader_pipelines.items) |sp| {
-            const path = self.alloc.dupe(u8, sp.source_path) catch return false;
-            self.custom_shader_pipelines.append(self.alloc, .{
-                .alloc = self.alloc,
-                .source_path = path,
-                .pixel_shader = sp.pixel_shader,
-                .needs_animation = sp.needs_animation,
-                .uses_edit_inputs = sp.uses_edit_inputs,
-                .uses_cell_text = sp.uses_cell_text,
-                .uses_prev_frame = sp.uses_prev_frame,
-                .uses_below_floats = sp.uses_below_floats,
-                .owns_cursor = sp.owns_cursor,
-            }) catch {
-                self.alloc.free(path);
-                return false;
-            };
-            if (sp.pixel_shader) |ps| addRef(ps);
-        }
+        if (!self.installPipelines(src.custom_shader_pipelines.items, null)) return false;
 
         inline for (.{ "vs_custom_post", "vs_fullscreen", "ps_glow_extract", "ps_glow_occlude", "ps_kawase_down", "ps_kawase_up", "ps_glow_composite" }) |name| {
             if (@field(self, name) == null) {
@@ -3552,12 +3905,8 @@ pub const Renderer = struct {
         return out.toOwnedSlice(alloc);
     }
 
-    fn compileCustomShader(
-        self: *Renderer,
-        dev: *c.ID3D11Device,
-        source_path: []const u8,
-        preserve_alpha: bool,
-    ) CustomShaderCompileError!CustomShaderPipeline {
+    /// One [shaders] source file's text, owned by the caller.
+    fn readCustomShaderSource(self: *Renderer, source_path: []const u8) CustomShaderCompileError![]u8 {
         const file = std.Io.Dir.cwd().openFile(core.clock.io(), source_path, .{}) catch |e| {
             applog.appLog("[CustomShader] open failed {s}: {any}\n", .{ source_path, e });
             return CustomShaderCompileError.FileOpenFailed;
@@ -3568,7 +3917,26 @@ pub const Renderer = struct {
         const glsl = fr.interface.allocRemaining(self.alloc, .limited(1024 * 1024)) catch {
             return CustomShaderCompileError.FileReadFailed;
         };
-        defer self.alloc.free(glsl);
+        if (glsl.len == 0) {
+            self.alloc.free(glsl);
+            return CustomShaderCompileError.EmptySource;
+        }
+        return glsl;
+    }
+
+    /// Compile one pass. `source_path` is its label in logs and in the
+    /// pipeline; `hl_shift`/`hl_count` the chain's highlight bit range. On
+    /// a failure with a compiler message, `err` (when given) receives it.
+    fn compileCustomShader(
+        self: *Renderer,
+        dev: *c.ID3D11Device,
+        source_path: []const u8,
+        glsl: []const u8,
+        preserve_alpha: bool,
+        hl_shift: u8,
+        hl_count: u8,
+        err: ?*ShaderErrorText,
+    ) CustomShaderCompileError!CustomShaderPipeline {
         if (glsl.len == 0) return CustomShaderCompileError.EmptySource;
 
         // Opt-in alpha preservation: define a macro the core's Shadertoy bridge
@@ -3587,15 +3955,18 @@ pub const Renderer = struct {
             break :blk buf;
         } else glsl;
 
-        var result = core.zonvie_shader_compile_glsl(
+        var result = core.zonvie_shader_compile_glsl_ex(
             @ptrCast(src_for_compile.ptr),
             src_for_compile.len,
             .hlsl,
+            hl_shift,
+            hl_count,
         );
         defer core.zonvie_shader_result_destroy(&result);
         if (result.error_msg) |err_ptr| {
             const err_span = std.mem.span(err_ptr);
             applog.appLog("[CustomShader] GLSL->HLSL failed for {s}: {s}\n", .{ source_path, err_span });
+            if (err) |e| e.set("{s}", .{err_span});
             return CustomShaderCompileError.GlslCompileFailed;
         }
         const hlsl_ptr = result.data orelse return CustomShaderCompileError.GlslCompileFailed;
@@ -3644,6 +4015,12 @@ pub const Renderer = struct {
         if (c.FAILED(hr)) {
             dumpBlobAsText("[CustomShader] D3DCompile error: ", err_blob);
             applog.appLog("[CustomShader] D3DCompile hr=0x{x} for {s}\n", .{ @as(u32, @bitCast(hr)), source_path });
+            if (err) |e| {
+                if (blobPtr(err_blob)) |p| {
+                    const bytes = @as([*]const u8, @ptrCast(p))[0..blobSize(err_blob)];
+                    e.set("{s}", .{std.mem.trimEnd(u8, bytes, "\x00\r\n")});
+                } else e.set("D3DCompile hr=0x{x}", .{@as(u32, @bitCast(hr))});
+            }
             return CustomShaderCompileError.HlslCompileFailed;
         }
         // Even on success, D3DCompile may emit warnings via err_blob.
@@ -3662,6 +4039,7 @@ pub const Renderer = struct {
         const create_ps = dev_vtbl.*.CreatePixelShader orelse return CustomShaderCompileError.PixelShaderCreateFailed;
         const hr2 = create_ps(dev, ps_ptr, ps_size, null, &ps_out);
         if (c.FAILED(hr2) or ps_out == null) {
+            if (err) |e| e.set("CreatePixelShader hr=0x{x}", .{@as(u32, @bitCast(hr2))});
             return CustomShaderCompileError.PixelShaderCreateFailed;
         }
 
@@ -3672,12 +4050,6 @@ pub const Renderer = struct {
             }
             return CustomShaderCompileError.OutOfMemory;
         };
-        // A shader whose text cannot be kept still loads; it just declares
-        // no hl groups.
-        if (self.shader_hl_groups_source.ensureUnusedCapacity(self.alloc, glsl.len + 1)) |_| {
-            self.shader_hl_groups_source.appendSliceAssumeCapacity(glsl);
-            self.shader_hl_groups_source.appendAssumeCapacity('\n');
-        } else |_| {}
         return .{
             .alloc = self.alloc,
             .source_path = path_copy,
