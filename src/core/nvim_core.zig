@@ -6055,15 +6055,18 @@ pub const Core = struct {
     pub fn shaderUse(self: *Core, active: shader_registry.Active) void {
         self.shader_registry_mu.lockUncancelable(clock.io());
         const rev = self.shader_registry.revision();
-        if (!self.shader_registry.setActive(active)) {
+        const known = self.shader_registry.setActive(active);
+        const changed = self.shader_registry.revision() != rev;
+        if (!known) {
             self.queueShaderResultLocked(active.named, 0, false, "shader chain is not defined");
-        } else if (active == .named) {
+        } else if (changed and active == .named) {
+            // Only when it becomes the selection: a use() from an autocmd
+            // repeats on every event.
             const c = self.shader_registry.find(active.named).?;
             if (c.state == .failed and c.good_generation == 0) {
                 self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; keeping the current chain");
             }
         }
-        const changed = self.shader_registry.revision() != rev;
         self.shader_registry_mu.unlock(clock.io());
         self.sendShaderResults();
         if (changed) self.notifyShaderChainsChanged();
@@ -11505,6 +11508,15 @@ test "shader rpc: use of a chain whose only compile failed selects it and warns"
     // name "a", generation 1, ok false, the fixed warning
     try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
     try std.testing.expect(sentContains(&core, "shader chain failed to compile; keeping the current chain"));
+    // Selecting it again changes nothing and sends nothing.
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+    // Away and back: one more warning.
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "keeping the current chain"));
+    core.shader_nvim_out.clearRetainingCapacity();
 
     // A chain with a good generation behind its failed one draws that one: no warning.
     shaderNotifyDefine(&core, "g", &.{"void mainImage(){ /* g1 */ }"});

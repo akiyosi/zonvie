@@ -523,9 +523,9 @@ compile, the old one stays. When the new definition declares different
 `@zonvie-hl-groups` and fails to compile, the old version keeps drawing but
 may read the new declaration's bits until a definition succeeds. `use` raises
 an error for a name that was not defined, and `use(name, { win = ... })` is
-not supported yet (the chain is global to the Zonvie window). `use` of a chain
+not supported yet (the chain is global to the Zonvie window). Selecting a chain
 that failed to compile (with no earlier version that compiled) keeps the
-current chain and warns. Using the chain already in use does nothing.
+current chain and warns once, when it becomes the selection. Using the chain already in use does nothing.
 `undefine` of the chain in use falls back to the `[shaders]` chain.
 
 The `[shaders]` section of `config.toml` stays the default chain: it is what
