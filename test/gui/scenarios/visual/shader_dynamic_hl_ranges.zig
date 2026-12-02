@@ -134,7 +134,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const mark = try app_log.lineMark(alloc, log_path);
     try g.exec("execute('lua zonvie.shader.define(\"first\", { paths = { \"contrib/shaders/ts_spotlight.glsl\" } })')");
     try g.exec("execute('lua zonvie.shader.define(\"second\", { paths = { \"contrib/shaders/ts_faultline.glsl\" } })')");
-    try app_log.waitAfter(alloc, log_path, "[CustomShader] chain 'second' gen 1 compiled", mark, 15_000);
+    // Generations are registry-wide: "first" took 1.
+    try app_log.waitAfter(alloc, log_path, "[CustomShader] chain 'second' gen 2 compiled", mark, 15_000);
 
     var second = try useAndCapture(g, alloc, "execute('lua zonvie.shader.use(\"second\")')", "[CustomShader] active chain -> 'second'");
     defer second.deinit(alloc);
