@@ -424,12 +424,12 @@ struct SurfaceEditInputs {
         cellText: () -> MTLTexture?,
         rowOffset: () -> MTLTexture?
     ) -> SurfaceEditInputs? {
-        guard shared.shaderWantsEditInputs || shared.shaderWantsPrevFrame else { return nil }
+        guard shared.activeChainUsesEditInputs || shared.shaderWantsPrevFrame else { return nil }
         return SurfaceEditInputs(
             feedback: shared.shaderWantsPrevFrame ? feedback : nil,
-            cellAge: shared.shaderWantsEditInputs ? cellAge() : nil,
-            cellText: shared.shaderWantsCellText ? cellText() : nil,
-            rowOffset: shared.shaderWantsEditInputs ? rowOffset() : nil)
+            cellAge: shared.activeChainUsesEditInputs ? cellAge() : nil,
+            cellText: shared.activeChainUsesCellText ? cellText() : nil,
+            rowOffset: shared.activeChainUsesEditInputs ? rowOffset() : nil)
     }
 }
 
@@ -2629,6 +2629,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// iPrevFrame for this surface; allocated only while a loaded shader
     /// reads the edit inputs.
     private let customShaderFeedback = SurfaceFeedbackTextures()
+    /// Main thread, between frames, when the active chain changed: the new
+    /// chain's first frame must not read the old chain's output as iPrevFrame,
+    /// and a frame with no dirty row must still present through the new chain.
+    func activeShaderChainChanged() {
+        customShaderFeedback.invalidate()
+        lock.lock()
+        invalidatePresentedLocked()
+        lock.unlock()
+    }
     private let customShaderRowOffset = SurfaceRowOffsetTexture()
     /// iBelowFloats for this surface, at the back buffer's extent, and its
     /// copy at the grid inset when the drawable is padded. Nil while no

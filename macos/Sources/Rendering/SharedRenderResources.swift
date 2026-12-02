@@ -291,25 +291,53 @@ final class SharedRenderResources {
     /// the loaded chain, so they belong with it.
     var customShaderPostProcess: ZonvieConfig.ShaderPostProcess = .afterBloom
     var anyCustomShaderNeedsAnimation: Bool = false
-    /// True when a loaded shader reads the cell-age inputs. Gates every
-    /// cell-age allocation and upload, on every surface.
+    /// True when the config.toml chain or any chain defined from Neovim reads
+    /// the cell-age inputs: the union, because the core stamps for that union
+    /// and a switch must find the stores already filled. Gates the cell-age
+    /// stores on every surface.
     private(set) var shaderWantsEditInputs: Bool = false
-    /// True when a loaded shader reads the cell text. Gates the cell-text
-    /// stores, their row writes and the texture, on every surface.
+    /// The same union for the cell text. Gates the cell-text stores and
+    /// their row writes, on every surface.
     private(set) var shaderWantsCellText: Bool = false
     /// `shaderWantsCellText` published for the core thread, which latches it
     /// once per flush (ZonvieCore on_flush_begin).
     let cellTextOptIn = OSAllocatedUnfairLock(initialState: false)
-    /// True when a loaded shader reads iPrevFrame. Gates the feedback pair
+    /// True when the active chain reads the cell-age inputs / the cell text:
+    /// what a surface binds for the chain it draws.
+    private(set) var activeChainUsesEditInputs: Bool = false
+    private(set) var activeChainUsesCellText: Bool = false
+    /// True when the active chain reads iPrevFrame. Gates the feedback pair
     /// and its copy pass, on every surface.
     private(set) var shaderWantsPrevFrame: Bool = false
-    /// True when a loaded shader declared `@zonvie-owns-cursor`.
+    /// True when the active chain declared `@zonvie-owns-cursor`.
     private(set) var shaderOwnsCursor: Bool = false
-    /// Fired when the loaded chain starts or stops reading the edit inputs.
-    /// The main view forwards it to the core, so stamp lists are built only
-    /// while something reads them.
-    /// `hlGroupsSource` is the loaded sources joined in load order.
-    var onShaderEditInputsChanged: ((_ editInputs: Bool, _ cellText: Bool, _ hlGroupsSource: String) -> Void)?
+
+    /// The core the chains are declared to and read from. Main thread only,
+    /// never from inside a core callback.
+    var shaderCorePointer: () -> OpaquePointer? = { nil }
+    /// Fired on the main thread after the active chain changed, with whether
+    /// "no chain" and "a chain" traded places. The owner of the surfaces
+    /// invalidates each one's iPrevFrame history, redraws them, and on a
+    /// presence change redoes the decorated surfaces' background, which
+    /// depends on whether a chain is active.
+    var onActiveShaderChainChanged: ((_ presenceChanged: Bool) -> Void)?
+
+    /// The config.toml chain, compiled once per pipeline build.
+    private(set) var defaultShaderChain = CompiledShaderChain.empty
+    /// Chains defined from Neovim, by name, at the generation compiled.
+    private var namedShaderChains: [String: CompiledShaderChain] = [:]
+    /// What chain compiles need; nil until the pipelines are built.
+    private var shaderCompileContext: ShaderCompileContext?
+    /// Set by buildCustomShaderPipelines: before it a chain notification
+    /// has nothing to compile against and is ignored.
+    private var shaderPipelinesBuilt = false
+    /// The core's active selection as of the last sync.
+    private var activeShaderSelection: ActiveShaderSelection = .defaultChain
+    /// Which chain the arrays point at (label and generation); nil before
+    /// the first apply after a pipeline build.
+    private var appliedShaderChain: (label: String, generation: UInt32)?
+    /// The input union as of the last zonvie_core_set_shader_inputs_enabled.
+    private var shaderInputUnionSent: UInt32 = 0
     /// The iCellAge state of every surface, keyed the way the core stamps it.
     let cellAge = SurfaceCellAgeStores()
     /// The iCellText state of every surface, keyed the same way.
@@ -609,7 +637,7 @@ final class SharedRenderResources {
             cursorFont.map { Float($0.cellWidthPx) } ?? rootCell.0,
             cursorFont.map { Float($0.cellHeightPx) } ?? rootCell.1,
             Float(gridOrigin.x), Float(gridOrigin.y),
-            cellAge.lastEdit(grid: cellAgeGrid), visible, shaderWantsEditInputs)
+            cellAge.lastEdit(grid: cellAgeGrid), visible, activeChainUsesEditInputs)
         // Shadertoy iDate: (year, month [1..12], day, seconds-in-day).
         // Shadertoy's howto lists the fields as "Year, month, day,
         // time in seconds" without specifying month indexing. Forward
@@ -1196,6 +1224,48 @@ final class SurfaceCellTextStores {
     }
 }
 
+/// One compiled shader chain and the flags its passes aggregate to. The
+/// arrays are what a switch repoints the surfaces at, so a switch costs no
+/// compile.
+struct CompiledShaderChain {
+    let generation: UInt32
+    let pipelines: [CustomShaderPipeline]
+    let decorated: [CustomShaderPipeline]   // always-opaque variant; aliases `pipelines` when already opaque
+    let needsAnimation: Bool
+    let usesEditInputs: Bool
+    let usesCellText: Bool
+    let usesPrevFrame: Bool
+    let ownsCursor: Bool
+
+    init(generation: UInt32, pipelines: [CustomShaderPipeline], decorated: [CustomShaderPipeline]) {
+        self.generation = generation
+        self.pipelines = pipelines
+        self.decorated = decorated
+        needsAnimation = pipelines.contains(where: \.needsAnimation)
+        usesEditInputs = pipelines.contains(where: \.usesEditInputs)
+        usesCellText = pipelines.contains(where: \.usesCellText)
+        usesPrevFrame = pipelines.contains(where: \.usesPrevFrame)
+        ownsCursor = pipelines.contains(where: \.ownsCursor)
+    }
+
+    static let empty = CompiledShaderChain(generation: 0, pipelines: [], decorated: [])
+}
+
+/// What compiling a chain pass needs from the pipeline build.
+struct ShaderCompileContext {
+    let library: MTLLibrary
+    let vsCustomPost: MTLFunction
+    let copyVertexDesc: MTLVertexDescriptor
+    let pixelFormat: MTLPixelFormat
+}
+
+/// The core's active chain, as the frontend last read it.
+enum ActiveShaderSelection {
+    case defaultChain
+    case noChain
+    case named(String)
+}
+
 // MARK: - Pipeline construction
 
 /// Building the shared pipelines. This was `GridSurfaceRenderer`'s, which
@@ -1207,32 +1277,229 @@ final class SurfaceCellTextStores {
 /// with it. The stored state is the one piece of mutable state here that a
 /// surface's draw writes, and it is written from the drawing thread only.
 extension SharedRenderResources {
-    /// Compile the configured custom shaders. Run twice — once for the surface
-    /// set and once for the decorated variant, which is always opaque — and
-    /// only `preserveAlpha` differs between them.
-    private func loadCustomShaders(
-        _ paths: [String],
-        lib: MTLLibrary,
-        vsCustomPost: MTLFunction,
-        copyVertexDesc: MTLVertexDescriptor,
-        pixelFormat: MTLPixelFormat,
-        preserveAlpha: Bool
-    ) -> [CustomShaderPipeline] {
-        var out: [CustomShaderPipeline] = []
-        for path in paths {
-            if let loaded = CustomShaderPipeline.load(
-                device: device,
-                library: lib,
-                vsCustomPost: vsCustomPost,
-                copyVertexDescriptor: copyVertexDesc,
-                sourcePath: (path as NSString).expandingTildeInPath,
-                pixelFormat: pixelFormat,
-                preserveAlpha: preserveAlpha
-            ) {
-                out.append(loaded)
+    /// Compile one pass. Run twice per pass when the surface set keeps alpha:
+    /// the decorated variant is always opaque, and only `preserveAlpha`
+    /// differs between them.
+    private func compileShaderPass(
+        _ source: String,
+        label: String,
+        context ctx: ShaderCompileContext,
+        preserveAlpha: Bool,
+        hlShift: UInt8,
+        hlCount: UInt8
+    ) -> Result<CustomShaderPipeline, CustomShaderPipeline.CompileError> {
+        CustomShaderPipeline.make(
+            device: device,
+            library: ctx.library,
+            vsCustomPost: ctx.vsCustomPost,
+            copyVertexDescriptor: ctx.copyVertexDesc,
+            glslSource: source,
+            label: label,
+            pixelFormat: ctx.pixelFormat,
+            preserveAlpha: preserveAlpha,
+            hlShift: hlShift,
+            hlCount: hlCount
+        )
+    }
+
+    /// Main thread. Compiles every (name, generation) not cached yet, reports
+    /// each result to the core, then applies the active chain.
+    func syncShaderChainsFromCore() {
+        guard shaderPipelinesBuilt, let core = shaderCorePointer() else { return }
+        var state = zonvie_shader_state()
+        zonvie_core_shader_state(core, &state)
+
+        var listed = Set<String>()
+        for index in 0..<state.chain_count {
+            var info = zonvie_shader_chain_info()
+            guard zonvie_core_shader_chain_info(core, index, &info) else { break }
+            let name = withUnsafePointer(to: &info.name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(ZONVIE_SHADER_NAME_MAX) + 1) { String(cString: $0) }
+            }
+            listed.insert(name)
+            guard let ctx = shaderCompileContext else { continue }
+            let cached = namedShaderChains[name]?.generation
+            // The latest definition is compiled once and reported; a failure
+            // leaves the cached generation in place. A good generation the
+            // cache lost (a pipeline rebuild) is compiled again, unreported.
+            let target: UInt32
+            let report: Bool
+            if info.state == 0, cached != info.generation {
+                target = info.generation
+                report = true
+            } else if info.good_generation != 0, cached != info.good_generation, cached != info.generation {
+                target = info.good_generation
+                report = false
+            } else {
+                continue
+            }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let result = compileNamedShaderChain(
+                core: core, name: name, generation: target, context: ctx,
+                hlShift: info.hl_shift, hlCount: info.hl_count)
+            let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+            ZonvieCore.appLog(String(format: "[CustomShader] chain '%@' gen %u compile took %.1f ms", name, target, ms))
+            switch result {
+            case .none:
+                // That generation is gone; the next notification names the new one.
+                continue
+            case .success(let chain):
+                namedShaderChains[name] = chain
+                ZonvieCore.appLog("[CustomShader] chain '\(name)' gen \(target) compiled (\(chain.pipelines.count) passes)")
+                if report {
+                    name.withCString { zonvie_core_shader_chain_result(core, $0, strlen($0), target, true, nil, 0) }
+                }
+            case .failure(let error):
+                ZonvieCore.appLog("[CustomShader] chain '\(name)' gen \(target) failed: \(error.message)")
+                if report {
+                    var msg = error.message
+                    name.withCString { namePtr in
+                        msg.withUTF8 { m in
+                            m.withMemoryRebound(to: CChar.self) {
+                                zonvie_core_shader_chain_result(core, namePtr, strlen(namePtr), target, false, $0.baseAddress, $0.count)
+                            }
+                        }
+                    }
+                }
             }
         }
-        return out
+        // A name the core no longer lists (undefine, session reset) is not
+        // drawn again; with it active the core has already fallen back.
+        for name in namedShaderChains.keys where !listed.contains(name) {
+            namedShaderChains.removeValue(forKey: name)
+            ZonvieCore.appLog("[CustomShader] chain '\(name)' dropped")
+        }
+
+        updateShaderInputStores(registryFlags: state.registry_input_flags)
+        switch state.active_kind {
+        case UInt32(ZONVIE_SHADER_ACTIVE_NONE):
+            activeShaderSelection = .noChain
+        case UInt32(ZONVIE_SHADER_ACTIVE_NAMED):
+            let name = withUnsafePointer(to: &state.active_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(ZONVIE_SHADER_NAME_MAX) + 1) { String(cString: $0) }
+            }
+            activeShaderSelection = .named(name)
+        default:
+            activeShaderSelection = .defaultChain
+        }
+        applyActiveShaderChain()
+    }
+
+    /// Nil when the core no longer holds that generation.
+    private func compileNamedShaderChain(
+        core: OpaquePointer,
+        name: String,
+        generation: UInt32,
+        context ctx: ShaderCompileContext,
+        hlShift: UInt8,
+        hlCount: UInt8
+    ) -> Result<CompiledShaderChain, CustomShaderPipeline.CompileError>? {
+        let handle = name.withCString { zonvie_core_shader_chain_sources(core, $0, strlen($0), generation) }
+        guard let handle else { return nil }
+        defer { zonvie_shader_sources_destroy(handle) }
+        let preserveAlpha: Bool
+        switch zonvie_shader_sources_preserve_alpha(handle) {
+        case 0: preserveAlpha = false
+        case 1: preserveAlpha = true
+        default: preserveAlpha = ZonvieConfig.shared.shaders.preserveAlpha
+        }
+        var pipelines: [CustomShaderPipeline] = []
+        var decorated: [CustomShaderPipeline] = []
+        for pass in 0..<zonvie_shader_sources_count(handle) {
+            var len = 0
+            let ptr = zonvie_shader_sources_get(handle, pass, &len)
+            let source = ptr.map { String(decoding: UnsafeRawBufferPointer(start: $0, count: len), as: UTF8.self) } ?? ""
+            let label = "chain '\(name)' gen \(generation) pass \(pass + 1)"
+            // A chain defined from Neovim is all or nothing: one failed pass
+            // fails the chain, unlike config.toml's, which skips the pass.
+            switch compileShaderPass(source, label: label, context: ctx, preserveAlpha: preserveAlpha, hlShift: hlShift, hlCount: hlCount) {
+            case .success(let p): pipelines.append(p)
+            case .failure(let e): return .failure(.init(message: "pass \(pass + 1): \(e.message)"))
+            }
+            if preserveAlpha {
+                switch compileShaderPass(source, label: label, context: ctx, preserveAlpha: false, hlShift: hlShift, hlCount: hlCount) {
+                case .success(let p): decorated.append(p)
+                case .failure(let e): return .failure(.init(message: "pass \(pass + 1): \(e.message)"))
+                }
+            }
+        }
+        return .success(CompiledShaderChain(
+            generation: generation, pipelines: pipelines,
+            decorated: preserveAlpha ? decorated : pipelines))
+    }
+
+    /// Main thread. Points customShaderPipelines / customShaderPipelinesDecorated
+    /// and the aggregate flags at the active chain. No compile, no core call.
+    func applyActiveShaderChain() {
+        let chain: CompiledShaderChain
+        let label: String
+        switch activeShaderSelection {
+        case .defaultChain:
+            chain = defaultShaderChain
+            label = "default"
+        case .noChain:
+            chain = .empty
+            label = "none"
+        case .named(let name):
+            if let named = namedShaderChains[name] {
+                chain = named
+                label = "'\(name)'"
+            } else if appliedShaderChain == nil {
+                // Nothing drawn yet: draw the default chain until this one compiles.
+                chain = defaultShaderChain
+                label = "default"
+            } else {
+                // Not compiled yet, or it failed: keep drawing the current chain.
+                return
+            }
+        }
+        if let applied = appliedShaderChain, applied.label == label, applied.generation == chain.generation {
+            return
+        }
+        let hadChain = !customShaderPipelines.isEmpty
+        let isFirstApply = appliedShaderChain == nil
+        appliedShaderChain = (label, chain.generation)
+        customShaderPipelines = chain.pipelines
+        customShaderPipelinesDecorated = chain.decorated
+        anyCustomShaderNeedsAnimation = chain.needsAnimation
+        shaderWantsPrevFrame = chain.usesPrevFrame
+        shaderOwnsCursor = chain.ownsCursor
+        activeChainUsesEditInputs = chain.usesEditInputs
+        activeChainUsesCellText = chain.usesCellText
+        ZonvieCore.appLog("[CustomShader] active chain -> \(label)")
+        // The pipeline build that ran first already set every surface up for
+        // its chain; only a later switch has surfaces to bring along.
+        if !isFirstApply {
+            onActiveShaderChainChanged?(hadChain != !chain.pipelines.isEmpty)
+        }
+    }
+
+    /// The config chain's own ZONVIE_SHADER_INPUT_* flags.
+    private var defaultShaderInputFlags: UInt32 {
+        var flags: UInt32 = 0
+        if defaultShaderChain.usesEditInputs { flags |= UInt32(ZONVIE_SHADER_INPUT_CELL_AGE) }
+        if defaultShaderChain.usesCellText { flags |= UInt32(ZONVIE_SHADER_INPUT_CELL_TEXT) }
+        return flags
+    }
+
+    /// Keep the cell-age / cell-text stores for the union of the config
+    /// chain's inputs and the registry's, which is what the core produces.
+    /// The core is told the config chain's flags and ORs in the registry's
+    /// itself; telling it again makes it resend every row's inputs, which a
+    /// grown union needs to fill its stores. So it is told only when the
+    /// union changed, never on a switch.
+    private func updateShaderInputStores(registryFlags: UInt32) {
+        let union = defaultShaderInputFlags | registryFlags
+        shaderWantsEditInputs = union & UInt32(ZONVIE_SHADER_INPUT_CELL_AGE) != 0
+        shaderWantsCellText = union & UInt32(ZONVIE_SHADER_INPUT_CELL_TEXT) != 0
+        if !shaderWantsEditInputs { cellAge.removeAll() }
+        if !shaderWantsCellText { cellText.removeAll() }
+        let wantsCellText = shaderWantsCellText
+        cellTextOptIn.withLock { $0 = wantsCellText }
+        if union != shaderInputUnionSent, let core = shaderCorePointer() {
+            shaderInputUnionSent = union
+            zonvie_core_set_shader_inputs_enabled(core, Int32(defaultShaderInputFlags))
+        }
     }
 
     /// The blend every glyph-drawing pipeline uses: straight `over`, leaving
@@ -1682,56 +1949,77 @@ extension SharedRenderResources {
     ) {
         let config = ZonvieConfig.shared.shaders
         customShaderPostProcess = config.postProcess
-        customShaderPipelines.removeAll()
-        customShaderPipelinesDecorated.removeAll()
-        anyCustomShaderNeedsAnimation = false
-        shaderWantsEditInputs = false
-        shaderWantsCellText = false
-        shaderWantsPrevFrame = false
-        shaderOwnsCursor = false
-        // Only ask the core to build stamp lists when a shader reads them,
-        // and drop the stores when none does, so an unused input costs no
-        // memory.
+        let core = shaderCorePointer()
+        // Pipelines from an earlier build are not reused: every chain is
+        // compiled again against this one, the named ones by the sync below.
+        defaultShaderChain = .empty
+        namedShaderChains.removeAll()
+        shaderCompileContext = nil
+        appliedShaderChain = nil
+        shaderPipelinesBuilt = true
         defer {
-            if !shaderWantsEditInputs { cellAge.removeAll() }
-            if !shaderWantsCellText { cellText.removeAll() }
-            let wantsCellText = shaderWantsCellText
-            cellTextOptIn.withLock { $0 = wantsCellText }
-            let hlGroupsSource = customShaderPipelines.map(\.glslSource).joined(separator: "\n")
-            onShaderEditInputsChanged?(shaderWantsEditInputs, shaderWantsCellText, hlGroupsSource)
+            // Only ask the core to build stamp lists for the config chain when
+            // it reads them; the core adds what the registry's chains read.
+            if let core {
+                zonvie_core_set_shader_inputs_enabled(core, Int32(defaultShaderInputFlags))
+                shaderInputUnionSent = defaultShaderInputFlags
+            }
+            // Compiles what init.lua defined, so it reaches the first frame,
+            // and applies the active chain (the config chain by default).
+            syncShaderChainsFromCore()
+            if core == nil {
+                updateShaderInputStores(registryFlags: 0)
+                applyActiveShaderChain()
+            }
         }
-        if !config.enabled || config.paths.isEmpty {
-            return
+
+        // Read before compiling: the highlight declaration decides the bit
+        // range the config chain is compiled with.
+        var sources: [(path: String, text: String)] = []
+        if config.enabled {
+            for path in config.paths {
+                let expanded = (path as NSString).expandingTildeInPath
+                if let text = CustomShaderPipeline.readSource(path: expanded) { sources.append((expanded, text)) }
+            }
         }
+        var hlShift: UInt8 = 0
+        var hlCount: UInt8 = 32
+        if let core {
+            var declaration = sources.map(\.text).joined(separator: "\n")
+            declaration.withUTF8 { zonvie_core_set_shader_hl_groups(core, $0.baseAddress, $0.count) }
+            var state = zonvie_shader_state()
+            zonvie_core_shader_state(core, &state)
+            hlShift = state.default_hl_shift
+            hlCount = state.default_hl_count
+        }
+
         guard let vsCustomPost = lib.makeFunction(name: "vs_custom_post") else {
             ZonvieCore.appLog("[Renderer] WARNING: Missing vs_custom_post shader (custom shaders disabled)")
             return
         }
-        for loaded in loadCustomShaders(
-            config.paths, lib: lib, vsCustomPost: vsCustomPost,
-            copyVertexDesc: copyVertexDesc, pixelFormat: pixelFormat,
-            preserveAlpha: config.preserveAlpha
-        ) {
-            customShaderPipelines.append(loaded)
-            if loaded.needsAnimation { anyCustomShaderNeedsAnimation = true }
-            if loaded.usesEditInputs { shaderWantsEditInputs = true }
-            if loaded.usesCellText { shaderWantsCellText = true }
-            if loaded.usesPrevFrame { shaderWantsPrevFrame = true }
-            if loaded.ownsCursor { shaderOwnsCursor = true }
+        let ctx = ShaderCompileContext(library: lib, vsCustomPost: vsCustomPost, copyVertexDesc: copyVertexDesc, pixelFormat: pixelFormat)
+        shaderCompileContext = ctx
+        if !config.enabled || config.paths.isEmpty {
+            return
         }
-        // Decorated variant: always opaque (preserve_alpha OFF). Only a
-        // separate compile is needed when the main set is NOT already opaque;
-        // otherwise alias it to avoid a redundant compile.
-        if config.preserveAlpha {
-            customShaderPipelinesDecorated = loadCustomShaders(
-                config.paths, lib: lib, vsCustomPost: vsCustomPost,
-                copyVertexDesc: copyVertexDesc, pixelFormat: pixelFormat,
-                preserveAlpha: false
-            )
-        } else {
-            customShaderPipelinesDecorated = customShaderPipelines
+        // A pass that fails is skipped; the rest of the config chain runs.
+        var pipelines: [CustomShaderPipeline] = []
+        var decorated: [CustomShaderPipeline] = []
+        for source in sources {
+            if case .success(let p) = compileShaderPass(source.text, label: source.path, context: ctx, preserveAlpha: config.preserveAlpha, hlShift: hlShift, hlCount: hlCount) {
+                pipelines.append(p)
+            }
+            // Decorated variant: always opaque (preserve_alpha OFF). Only a
+            // separate compile is needed when the main set is NOT already
+            // opaque; otherwise it aliases the main set.
+            if config.preserveAlpha,
+               case .success(let p) = compileShaderPass(source.text, label: source.path, context: ctx, preserveAlpha: false, hlShift: hlShift, hlCount: hlCount) {
+                decorated.append(p)
+            }
         }
-        ZonvieCore.appLog("[Renderer] Loaded \(customShaderPipelines.count)/\(config.paths.count) custom shaders (decorated=\(customShaderPipelinesDecorated.count)), anyNeedsAnimation=\(anyCustomShaderNeedsAnimation), editInputs=\(shaderWantsEditInputs), ownsCursor=\(shaderOwnsCursor)")
+        let chain = CompiledShaderChain(generation: 0, pipelines: pipelines, decorated: config.preserveAlpha ? decorated : pipelines)
+        defaultShaderChain = chain
+        ZonvieCore.appLog("[Renderer] Loaded \(chain.pipelines.count)/\(config.paths.count) custom shaders (decorated=\(chain.decorated.count)), anyNeedsAnimation=\(chain.needsAnimation), editInputs=\(chain.usesEditInputs), ownsCursor=\(chain.ownsCursor)")
     }
 
     private func loadPipelineFromArchive(lib: MTLLibrary, vs: MTLFunction, fs: MTLFunction, vsCopy: MTLFunction, fsCopy: MTLFunction, vertexDesc: MTLVertexDescriptor, copyVertexDesc: MTLVertexDescriptor, pixelFormat: MTLPixelFormat) -> Bool {
