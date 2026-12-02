@@ -22,6 +22,7 @@ const font_slots = @import("font_slots.zig");
 const glyph_fit = @import("glyph_fit.zig");
 const clock = @import("clock.zig");
 const frontend_rules = @import("frontend_rules.zig");
+const shader_registry = @import("shader_registry.zig");
 
 /// Re-exported here so callers in this file can spell `Stream` without
 /// reaching into `rpc_transport`.
@@ -1027,9 +1028,19 @@ pub const Core = struct {
     last_surface_layout: std.AutoHashMapUnmanaged(i64, flush.SurfaceLayoutSig) = .{},
     /// Last iCellText plane layout per surface (flush.noteCellTextPlaneChanges).
     cell_text_plane_sig: std.AutoHashMapUnmanaged(i64, u64) = .{},
-    /// Highlight-group names the loaded shaders declare (`@zonvie-hl-groups`),
-    /// owned copies, at most frontend_rules.max_hl_groups: name i is bit i of
-    /// a cell texel's w.
+    /// Every defined shader chain and the config chain's declaration; the
+    /// bit ranges of shader_hl_groups come from it. Guarded by grid_mu.
+    shader_registry: shader_registry.Registry,
+    /// The input flags the frontend last passed to set_shader_inputs_enabled
+    /// (the config chain's); the registry's chains add theirs on top.
+    shader_default_input_flags: u32 = 0,
+    /// grid_mu held. The config chain's declaration did not fit the 32 bits
+    /// the chains share; it owns no range until a later one fits.
+    shader_default_hl_overflow: bool = false,
+    /// Bit i of a cell texel's w -> the group name that owns it, owned copies
+    /// (`@zonvie-hl-groups`, ranges assigned by shader_registry). A free bit
+    /// is a zero-length name and two bits may share a name; trailing free
+    /// bits are cut. At most frontend_rules.max_hl_groups entries.
     shader_hl_groups: std.ArrayListUnmanaged([]u8) = .empty,
     /// Per attr id, the shader_hl_groups bits that id was composed from.
     /// Empty whenever no group is declared, so the flush skips the lookup.
@@ -1471,6 +1482,7 @@ pub const Core = struct {
             .grid = grid,
             .hl = Highlights.init(alloc),
             .glow_miss_seen = std.AutoHashMap(u32, void).init(alloc),
+            .shader_registry = shader_registry.Registry.init(alloc),
         };
     }
 
@@ -1484,6 +1496,7 @@ pub const Core = struct {
             .grid = Grid.init(alloc),
             .hl = Highlights.init(alloc),
             .glow_miss_seen = std.AutoHashMap(u32, void).init(alloc),
+            .shader_registry = shader_registry.Registry.init(alloc),
         };
     }
 
@@ -1579,6 +1592,8 @@ pub const Core = struct {
         self.cell_text_plane_sig = .{};
         self.freeShaderHlGroups();
         self.shader_hl_groups.deinit(self.alloc);
+        self.shader_registry.deinit();
+        self.shader_registry = shader_registry.Registry.init(self.alloc);
         self.shader_hl_masks.deinit(self.alloc);
         self.cell_texel_scratch.deinit(self.alloc);
         self.layout_scratch.deinit();
@@ -5665,24 +5680,24 @@ pub const Core = struct {
         self.shader_hl_groups.clearRetainingCapacity();
     }
 
-    /// Declare the shader's groups from its source (`@zonvie-hl-groups:`).
-    /// grid_mu held. An unchanged declaration does nothing; otherwise the
-    /// mask table follows at once.
-    pub fn setShaderHlGroupsLocked(self: *Core, source: []const u8) void {
-        var parsed: [frontend_rules.max_hl_groups][]const u8 = undefined;
-        const n = frontend_rules.parseHlGroups(source, &parsed);
-        if (n == frontend_rules.max_hl_groups) {
-            self.log.write("shader hl groups: at most {d} names are used\n", .{frontend_rules.max_hl_groups});
-        }
+    /// grid_mu held. Rebuild shader_hl_groups (bit i -> name, "" for a free
+    /// bit) from the registry. Only when the table differs do the mask table,
+    /// the dirty marks and the unlink mark follow, so a chain without
+    /// declared groups costs nothing.
+    pub fn syncShaderHlFromRegistryLocked(self: *Core) void {
+        var bits: [frontend_rules.max_hl_groups][]const u8 = undefined;
+        self.shader_registry.hlBitNames(&bits);
+        var n: usize = bits.len;
+        while (n > 0 and bits[n - 1].len == 0) n -= 1;
         same: {
             if (n != self.shader_hl_groups.items.len) break :same;
-            for (parsed[0..n], self.shader_hl_groups.items) |a, b| {
+            for (bits[0..n], self.shader_hl_groups.items) |a, b| {
                 if (!std.mem.eql(u8, a, b)) break :same;
             }
             return;
         }
         self.freeShaderHlGroups();
-        for (parsed[0..n]) |name| {
+        for (bits[0..n]) |name| {
             // Out of memory keeps the names declared so far: their bits stay right.
             const owned = self.alloc.dupe(u8, name) catch break;
             self.shader_hl_groups.append(self.alloc, owned) catch {
@@ -5695,6 +5710,40 @@ pub const Core = struct {
         // whatever the old table held (empty on a first declaration).
         if (self.grid.cell_text_enabled) self.grid.markEverySurfaceDirty();
         self.markShaderHlUnlinkPendingLocked();
+    }
+
+    /// Declare the config chain's groups from its source (`@zonvie-hl-groups:`).
+    /// grid_mu held. An unchanged declaration does nothing; otherwise the
+    /// mask table follows at once.
+    pub fn setShaderHlGroupsLocked(self: *Core, source: []const u8) void {
+        if (self.shader_registry.setDefaultDecl(source)) |_| {
+            self.shader_default_hl_overflow = false;
+        } else |e| switch (e) {
+            error.HlGroupsFull => {
+                self.shader_default_hl_overflow = true;
+                self.log.write("shader hl groups: no free bit range for the config shader's declaration\n", .{});
+            },
+            else => self.log.write("shader hl groups: declaration not applied: {any}\n", .{e}),
+        }
+        if (self.shader_registry.defaultHlCount() == frontend_rules.max_hl_groups) {
+            self.log.write("shader hl groups: at most {d} names are used\n", .{frontend_rules.max_hl_groups});
+        }
+        self.syncShaderHlFromRegistryLocked();
+    }
+
+    /// The names in shader_hl_groups without free bits and repeats, in bit
+    /// order: what Neovim is told about, which has no use for a name twice.
+    fn uniqueShaderHlNames(self: *const Core, out: *[frontend_rules.max_hl_groups][]const u8) []const []const u8 {
+        var n: usize = 0;
+        next: for (self.shader_hl_groups.items) |name| {
+            if (name.len == 0) continue;
+            for (out[0..n]) |seen| {
+                if (std.mem.eql(u8, seen, name)) continue :next;
+            }
+            out[n] = name;
+            n += 1;
+        }
+        return out[0..n];
     }
 
     /// Run with the declared names as `...`. hl_attr_define's ext_hlstate
@@ -5789,13 +5838,15 @@ pub const Core = struct {
     /// a marker is declared, and once more to tear down after the last.
     pub fn takeShaderHlUnlinkLocked(self: *Core, buf: *rpc.Buf) bool {
         if (!self.shader_hl_unlink_pending or !self.ui_attached.load(.seq_cst)) return false;
-        packShaderHlUnlink(buf, self.alloc, self.shader_hl_groups.items) catch {
+        var name_buf: [frontend_rules.max_hl_groups][]const u8 = undefined;
+        const names = self.uniqueShaderHlNames(&name_buf);
+        packShaderHlUnlink(buf, self.alloc, names) catch {
             buf.clearRetainingCapacity();
             return false;
         };
-        const wants_ts_layer = shaderTsMarkerCount(self.shader_hl_groups.items) != 0;
+        const wants_ts_layer = shaderTsMarkerCount(names) != 0;
         if (wants_ts_layer or self.shader_ts_layer_sent) {
-            packShaderTsLayer(buf, self.alloc, self.shader_hl_groups.items) catch {
+            packShaderTsLayer(buf, self.alloc, names) catch {
                 buf.clearRetainingCapacity();
                 return false;
             };
@@ -5842,6 +5893,8 @@ pub const Core = struct {
         std.debug.assert(wanted.len <= frontend_rules.max_hl_groups);
         var mask: u32 = 0;
         for (wanted, 0..) |w, i| {
+            // A free bit has an empty name, which every dotted name would match.
+            if (w.len == 0) continue;
             for (names) |n| {
                 if (hlNameFallsBackTo(n, w)) {
                     mask |= @as(u32, 1) << @intCast(i);
@@ -5890,6 +5943,7 @@ pub const Core = struct {
         while (it.next()) |e| fresh[e.key_ptr.*] = hlGroupMask(e.value_ptr.*, wanted);
         // hl_group_set ids, as resolveGlowGroups honours them.
         for (wanted, 0..) |name, i| {
+            if (name.len == 0) continue;
             if (self.hl.groups.get(name)) |id| fresh[id] |= @as(u32, 1) << @intCast(i);
         }
 
@@ -6460,11 +6514,15 @@ pub const Core = struct {
     /// stamps recorded for the flush in flight; either way the next flush
     /// finds every text plane new and resends it all, since a frontend that
     /// turns them on starts its texture empty.
+    /// `flags` are the frontend's (the config chain's); the inputs defined
+    /// chains read are enabled on top of them.
     pub fn setShaderInputsEnabledLocked(self: *Core, flags: u32) void {
         std.debug.assert(flags & ~(c_api.SHADER_INPUT_CELL_AGE | c_api.SHADER_INPUT_CELL_TEXT) == 0);
-        const age = flags & c_api.SHADER_INPUT_CELL_AGE != 0;
+        self.shader_default_input_flags = flags;
+        const effective = flags | self.shader_registry.inputFlags();
+        const age = effective & c_api.SHADER_INPUT_CELL_AGE != 0;
         self.grid.shader_inputs_enabled = age;
-        self.grid.cell_text_enabled = flags & c_api.SHADER_INPUT_CELL_TEXT != 0;
+        self.grid.cell_text_enabled = effective & c_api.SHADER_INPUT_CELL_TEXT != 0;
         if (!age) self.grid.resetCellStamps();
         self.cell_text_plane_sig.clearRetainingCapacity();
     }
@@ -10982,4 +11040,121 @@ test "a shader colour read never returns a mix of two snapshots" {
     }
     stop.store(true, .release);
     t.join();
+}
+
+fn testHlDecl(alloc: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer list.deinit(alloc);
+    try list.appendSlice(alloc, "// @zonvie-hl-groups:");
+    for (0..n) |i| {
+        const piece = try std.fmt.allocPrint(alloc, " {s}{d}", .{ prefix, i });
+        defer alloc.free(piece);
+        try list.appendSlice(alloc, piece);
+    }
+    try list.appendSlice(alloc, "\n");
+    return list.toOwnedSlice(alloc);
+}
+
+test "shader hl: a chain defined after the default declaration reads its own bits shifted" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: Comment\n");
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: String Comment\n"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try core.hl.defineWithNames(1, .{}, &.{"Comment"});
+    try core.hl.defineWithNames(2, .{}, &.{"String"});
+    core.rebuildShaderHlMasks();
+    try std.testing.expectEqual(@as(u32, 0b101), core.shaderHlMask(1));
+    try std.testing.expectEqual(@as(u32, 0b010), core.shaderHlMask(2));
+}
+
+test "shader hl: a free bit matches no attr, not even a dotted name" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: X\n"}, .from_config);
+    _ = try core.shader_registry.define("b", &.{"// @zonvie-hl-groups: Y\n"}, .from_config);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expectEqual(@as(usize, 2), core.shader_hl_groups.items.len);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_hl_groups.items[0].len);
+    try core.hl.defineWithNames(1, .{}, &.{".foo"});
+    try core.hl.defineWithNames(2, .{}, &.{"X"});
+    try core.hl.defineWithNames(3, .{}, &.{"Y"});
+    core.rebuildShaderHlMasks();
+    try std.testing.expectEqual(@as(u32, 0), core.shaderHlMask(1));
+    try std.testing.expectEqual(@as(u32, 0), core.shaderHlMask(2));
+    try std.testing.expectEqual(@as(u32, 0b10), core.shaderHlMask(3));
+    try std.testing.expectEqual(@as(u32, 0), Core.hlGroupMask(&.{".foo"}, &.{""}));
+}
+
+test "shader hl: the unlink call names each group once and skips free bits" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var buf: rpc.Buf = .empty;
+    defer buf.deinit(std.testing.allocator);
+    core.ui_attached.store(true, .seq_cst);
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: X Y\n"}, .from_config);
+    _ = try core.shader_registry.define("b", &.{"// @zonvie-hl-groups: Y Z\n"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(core.takeShaderHlUnlinkLocked(&buf));
+    try std.testing.expectEqualSlices(u8, "\x93\xa1X\xa1Y\xa1Z", buf.items[buf.items.len - 7 ..]);
+    buf.clearRetainingCapacity();
+
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(core.takeShaderHlUnlinkLocked(&buf));
+    try std.testing.expectEqualSlices(u8, "\x92\xa1Y\xa1Z", buf.items[buf.items.len - 5 ..]);
+}
+
+test "shader hl: an unchanged table marks nothing dirty and schedules no unlink" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(1, 2, 4);
+    core.setShaderInputsEnabledLocked(c_api.SHADER_INPUT_CELL_TEXT);
+    core.grid.clearDirty();
+    _ = try core.shader_registry.define("a", &.{"void mainImage(){}"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(!core.shader_hl_unlink_pending);
+    try std.testing.expect(!core.grid.main_buf.anyDirty());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_hl_groups.items.len);
+}
+
+test "shader inputs: the effective flags are the frontend's ORed with the registry's" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(1, 2, 4);
+    _ = try core.shader_registry.define("a", &.{"void mainImage(){ uint t = zonvieCellText; }"}, .from_config);
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(core.grid.cell_text_enabled);
+    // A shader that reads cell text also reads cell ages.
+    try std.testing.expect(core.grid.shader_inputs_enabled);
+    try std.testing.expectEqual(@as(u32, 0), core.shader_default_input_flags);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(!core.grid.shader_inputs_enabled);
+    core.setShaderInputsEnabledLocked(c_api.SHADER_INPUT_CELL_AGE);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(core.grid.shader_inputs_enabled);
+    try std.testing.expectEqual(c_api.SHADER_INPUT_CELL_AGE, core.shader_default_input_flags);
+}
+
+test "shader hl: a default declaration that does not fit sets the overflow mark" {
+    const alloc = std.testing.allocator;
+    var core = Core.initForTest(alloc);
+    defer core.deinitForTest();
+    const thirty = try testHlDecl(alloc, "a", 30);
+    defer alloc.free(thirty);
+    _ = try core.shader_registry.define("a", &.{thirty}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    const five = try testHlDecl(alloc, "d", 5);
+    defer alloc.free(five);
+    core.setShaderHlGroupsLocked(five);
+    try std.testing.expect(core.shader_default_hl_overflow);
+    try std.testing.expectEqual(@as(usize, 30), core.shader_hl_groups.items.len);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: d0 d1\n");
+    try std.testing.expect(!core.shader_default_hl_overflow);
+    try std.testing.expectEqual(@as(usize, 2), core.shader_hl_groups.items.len);
 }
