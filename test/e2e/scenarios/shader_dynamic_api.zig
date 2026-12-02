@@ -260,6 +260,59 @@ pub fn runTwoChainsDifferentGroups(alloc: std.mem.Allocator) !void {
     try waitMask(h, g, 0, 2, 0);
 }
 
+/// `// @zonvie-hl-groups:` line naming `n` groups, G01 G02 ...
+/// Define `name` with a declaration of `n` groups, G01 G02 ...; `tail` is
+/// extra spec fields.
+fn defineGroups(h: *Harness, alloc: std.mem.Allocator, name: []const u8, n: usize, tail: []const u8) !void {
+    var groups: std.ArrayListUnmanaged(u8) = .empty;
+    defer groups.deinit(alloc);
+    for (1..n + 1) |i| try groups.print(alloc, " G{d:0>2}", .{i});
+    const cmd = try std.fmt.allocPrint(
+        alloc,
+        "lua zonvie.shader.define('{s}', {{ sources = {{ '// @zonvie-hl-groups:{s}\\n{s}' }}{s} }})",
+        .{ name, groups.items, trivial_src, tail },
+    );
+    defer alloc.free(cmd);
+    try h.command(cmd);
+}
+
+const record_rejection = ", on_result = function(ok, err) vim.g.rej = ok and 'ok' or 'rejected' end";
+
+// A redefine the core rejects leaves the old chain in the registry, so the
+// name must stay usable.
+pub fn runRejectedRedefineKeepsName(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    try defineGroups(h, alloc, "a", 1, "");
+    try waitChain(h, "a", 1);
+    // big takes 30 bits; with a's one, one bit is left.
+    try defineGroups(h, alloc, "big", 30, "");
+    try waitChain(h, "big", 1);
+
+    try defineGroups(h, alloc, "a", 4, record_rejection);
+    try h.waitLua("tostring(vim.g.rej)", "rejected", h.opts.timeout_ms);
+
+    try h.waitLua("tostring(pcall(zonvie.shader.use, 'a'))", "true", h.opts.timeout_ms);
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    // The core still holds a's first definition.
+    try waitChain(h, "a", 1);
+}
+
+// A first define that is rejected leaves nothing in the registry, so Lua
+// forgets the name.
+pub fn runRejectedFirstDefineForgetsName(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    try defineGroups(h, alloc, "big", 30, "");
+    try waitChain(h, "big", 1);
+    try defineGroups(h, alloc, "c", 4, record_rejection);
+    try h.waitLua("tostring(vim.g.rej)", "rejected", h.opts.timeout_ms);
+    try expectLuaError(h, alloc, "zonvie.shader.use('c')", "zonvie.shader.use: 'c' is not defined");
+    try std.testing.expectEqual(@as(usize, 1), registryCount(h));
+}
+
 pub fn runRestartEmptiesRegistry(alloc: std.mem.Allocator) !void {
     var h = try Harness.init(alloc, .{});
     defer h.deinit();
@@ -283,4 +336,49 @@ pub fn runRestartEmptiesRegistry(alloc: std.mem.Allocator) !void {
     try waitActive(h, .{ .kind = .default });
     // The restarted Neovim got the API again, and it knows no names.
     try h.waitLua("type(zonvie.shader.define) .. '/' .. tostring(pcall(zonvie.shader.use, 'a'))", "function/false", h.opts.timeout_ms);
+}
+
+fn switchCounters(h: *Harness) struct { unlink_sends: u32, input_resets: u32 } {
+    h.core.grid_mu.lockUncancelable(zc.clock.io());
+    defer h.core.grid_mu.unlock(zc.clock.io());
+    return .{ .unlink_sends = h.core.shader_hl_unlink_sends.load(.monotonic), .input_resets = h.core.shader_input_resets };
+}
+
+// use() switches between defined chains without a hl-unlink send to Neovim
+// and without the full cell-text resend that setShaderInputsEnabledLocked
+// causes.
+pub fn runUseSwitchSendsNothing(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    h.core.grid_mu.lockUncancelable(zc.clock.io());
+    h.core.setShaderInputsEnabledLocked(zc.SHADER_INPUT_CELL_TEXT);
+    h.core.grid_mu.unlock(zc.clock.io());
+
+    try h.command("lua zonvie.shader.define('a', { sources = { '// @zonvie-hl-groups: Comment\\nuint t = zonvieCellText;\\n" ++ trivial_src ++ "' } })");
+    try h.command("lua zonvie.shader.define('b', { sources = { '// @zonvie-hl-groups: String\\n" ++ trivial_src ++ "' } })");
+    try waitChain(h, "a", 1);
+    try waitChain(h, "b", 1);
+    // Each define of a group-declaring chain sends one unlink call; both are out before the baseline.
+    try h.waitUntil({}, struct {
+        fn check(_: void, hh: *Harness) bool {
+            hh.core.grid_mu.lockUncancelable(zc.clock.io());
+            defer hh.core.grid_mu.unlock(zc.clock.io());
+            return !hh.core.shader_hl_unlink_pending and hh.core.shader_hl_unlink_sends.load(.monotonic) >= 2;
+        }
+    }.check, h.opts.timeout_ms);
+
+    const base = switchCounters(h);
+    for (0..20) |_| {
+        try h.command("lua zonvie.shader.use('a')");
+        try h.command("lua zonvie.shader.use('b')");
+    }
+    try waitActive(h, .{ .kind = .named, .name = "b" });
+    // use() runs on the RPC thread after the command returns; a round trip
+    // through Neovim orders this read after the last one was sent.
+    try h.waitLua("1", "1", h.opts.timeout_ms);
+
+    const after = switchCounters(h);
+    try std.testing.expectEqual(base.unlink_sends, after.unlink_sends);
+    try std.testing.expectEqual(base.input_resets, after.input_resets);
 }

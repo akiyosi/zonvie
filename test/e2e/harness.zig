@@ -232,7 +232,7 @@ pub const Harness = struct {
         };
         // The command line is split on spaces, so the init path has none.
         h.nvim_cmd = if (h.init_path) |p|
-            try std.fmt.allocPrint(alloc, "{s} -u {s} --noplugin -n", .{ nvim_path, p })
+            try std.fmt.allocPrint(alloc, "{s} -u {s} --noplugin -i NONE -n", .{ nvim_path, p })
         else if (opts.clean)
             try std.fmt.allocPrint(alloc, "{s} --clean -n", .{nvim_path})
         else

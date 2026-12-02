@@ -630,3 +630,18 @@ test "e2e:shader_dynamic_api_restart_empties_registry" {
     try requireNvim();
     try @import("scenarios/shader_dynamic_api.zig").runRestartEmptiesRegistry(testing.allocator);
 }
+
+test "e2e:shader_dynamic_api_rejected_redefine_keeps_name" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runRejectedRedefineKeepsName(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_rejected_first_define_forgets_name" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runRejectedFirstDefineForgetsName(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_use_switch_sends_nothing" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runUseSwitchSendsNothing(testing.allocator);
+}
