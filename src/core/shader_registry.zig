@@ -1,6 +1,5 @@
 const std = @import("std");
 const frontend_rules = @import("frontend_rules.zig");
-const c_api = @import("c_api.zig");
 
 pub const max_chains = 16;
 pub const max_passes = 8;
@@ -93,8 +92,8 @@ pub const Registry = struct {
 
         var flags: u32 = 0;
         for (sources) |s| {
-            if (frontend_rules.shaderUsesEditInputs(s)) flags |= c_api.SHADER_INPUT_CELL_AGE;
-            if (frontend_rules.shaderUsesCellText(s)) flags |= c_api.SHADER_INPUT_CELL_TEXT;
+            if (frontend_rules.shaderUsesEditInputs(s)) flags |= frontend_rules.SHADER_INPUT_CELL_AGE;
+            if (frontend_rules.shaderUsesCellText(s)) flags |= frontend_rules.SHADER_INPUT_CELL_TEXT;
         }
 
         if (existing) |c| {
@@ -490,6 +489,20 @@ test "shader_registry: a fragmented space refuses a range larger than any gap" {
     try std.testing.expectEqual(@as(u8, 20), r.find("d").?.hl_shift);
 }
 
+test "shader_registry: a redefinition with an unchanged declaration keeps its range" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try defineDecl(&r, "a", "a", 2);
+    _ = try defineDecl(&r, "b", "b", 2);
+    try std.testing.expect(r.undefine("a"));
+    try std.testing.expectEqual(@as(u8, 2), r.find("b").?.hl_shift);
+    // Same declaration, different source text: first fit would give 0.
+    try std.testing.expectEqual(DefineOutcome.changed, try r.define("b", &.{"// @zonvie-hl-groups: b0 b1\nvoid mainImage(){ /* v2 */ }"}, .from_config));
+    const b = r.find("b").?;
+    try std.testing.expectEqual(@as(u8, 2), b.hl_shift);
+    try std.testing.expectEqual(@as(u32, 2), b.generation);
+}
+
 test "shader_registry: limits" {
     var r = Registry.init(std.testing.allocator);
     defer r.deinit();
@@ -578,11 +591,11 @@ test "shader_registry: inputFlags is the union over defined chains" {
     defer r.deinit();
     try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
     _ = try r.define("a", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
-    try std.testing.expectEqual(c_api.SHADER_INPUT_CELL_AGE, r.inputFlags());
+    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE, r.inputFlags());
     _ = try r.define("b", &.{"void mainImage(){ uint t = zonvieCellText; }"}, .on);
-    try std.testing.expectEqual(c_api.SHADER_INPUT_CELL_AGE | c_api.SHADER_INPUT_CELL_TEXT, r.inputFlags());
+    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE | frontend_rules.SHADER_INPUT_CELL_TEXT, r.inputFlags());
     try std.testing.expect(r.undefine("b"));
-    try std.testing.expectEqual(c_api.SHADER_INPUT_CELL_AGE, r.inputFlags());
+    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE, r.inputFlags());
 }
 
 test "shader_registry: the default declaration takes a range like any chain and fails when none fits" {

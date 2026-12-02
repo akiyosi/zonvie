@@ -1300,6 +1300,11 @@ pub fn shaderOwnsCursor(source: []const u8) bool {
 /// Highest number of groups a shader can declare: one bit each in a texel's w.
 pub const max_hl_groups = 32;
 
+/// Shader input classes a frontend must serve. C ABI values: they cross
+/// zonvie_core.h, so they must not change.
+pub const SHADER_INPUT_CELL_AGE: u32 = 1 << 0;
+pub const SHADER_INPUT_CELL_TEXT: u32 = 1 << 1;
+
 /// The highlight-group names a shader declares with
 /// `@zonvie-hl-groups: name name ...` (a comment line; the colon must follow
 /// the token directly). Names are whitespace-separated up to the end of the

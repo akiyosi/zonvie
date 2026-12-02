@@ -3997,8 +3997,8 @@ pub const SHADER_LAYER_FLOAT: u32 = 1 << 0;
 pub const SHADER_LAYER_FONT_GRID: u32 = 1 << 1;
 pub const SHADER_LAYER_FOCUSABLE: u32 = 1 << 2;
 pub const SHADER_LAYER_BORDER: u32 = 1 << 3;
-pub const SHADER_INPUT_CELL_AGE: u32 = 1 << 0;
-pub const SHADER_INPUT_CELL_TEXT: u32 = 1 << 1;
+pub const SHADER_INPUT_CELL_AGE = frontend_rules.SHADER_INPUT_CELL_AGE;
+pub const SHADER_INPUT_CELL_TEXT = frontend_rules.SHADER_INPUT_CELL_TEXT;
 
 comptime {
     std.debug.assert(@sizeOf(zonvie_shader_uniforms) == 1040);
