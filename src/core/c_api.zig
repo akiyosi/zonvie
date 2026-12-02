@@ -49,6 +49,7 @@ test {
     _ = scroll_ease;
     _ = cell_age_store;
     _ = cell_text_store;
+    _ = @import("shader_registry.zig");
 }
 
 // Decoration flags (must match ZONVIE_DECO_* in zonvie_core.h)
