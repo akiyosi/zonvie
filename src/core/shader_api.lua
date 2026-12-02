@@ -17,6 +17,10 @@ S._defined = S._defined or {}
 S._on_result = S._on_result or {}
 local defined = S._defined
 local on_result = S._on_result
+-- name -> whether the name was already defined when its latest define() ran.
+-- A rejected redefine leaves the core's old chain in place.
+S._redefine = S._redefine or {}
+local redefine = S._redefine
 
 -- zonvie's own channel: set_client_info was sent just before this chunk, on
 -- the same pipe.
@@ -65,6 +69,7 @@ function S.define(name, spec)
   if spec.on_result ~= nil and type(spec.on_result) ~= 'function' then
     fail('define', "'on_result' must be a function")
   end
+  redefine[name] = defined[name] or false
   defined[name] = true
   on_result[name] = spec.on_result
   local payload = { name = name, sources = sources }
@@ -92,15 +97,17 @@ function S.undefine(name)
   if type(name) ~= 'string' then fail('undefine', 'name must be a string') end
   defined[name] = nil
   on_result[name] = nil
+  redefine[name] = nil
   notify('zonvie_shader_undefine', name)
 end
 
 -- Called by the core. An empty name is a message about the config-file chain.
 -- Generation 0 is a define the core rejected, or a use of a name it does not
--- know; only the first can name a chain this side thinks is defined.
+-- know; only the first can name a chain this side thinks is defined, and it
+-- leaves no chain behind only when the name was new to the core.
 function S._result(name, generation, ok, msg)
   local cb = on_result[name]
-  if generation == 0 and not ok then
+  if generation == 0 and not ok and not redefine[name] then
     defined[name] = nil
     on_result[name] = nil
   end

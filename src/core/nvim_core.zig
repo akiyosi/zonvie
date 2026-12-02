@@ -1066,6 +1066,12 @@ pub const Core = struct {
     /// declaration clears the ColorScheme augroup only where it exists.
     shader_hl_unlink_pending: bool = false,
     shader_hl_unlink_sent: bool = false,
+    /// Counters the e2e tests read to show that switching chains sends
+    /// nothing: unlink calls written to Neovim (sender thread), and calls to
+    /// setShaderInputsEnabledLocked, each of which resends all cell text
+    /// (grid_mu held).
+    shader_hl_unlink_sends: std.atomic.Value(u32) = .init(0),
+    shader_input_resets: u32 = 0,
     /// grid_mu held. Whether the last unlink call carried the Tree-sitter
     /// layer with a marker name, so a declaration without any tears it down.
     shader_ts_layer_sent: bool = false,
@@ -5905,6 +5911,7 @@ pub const Core = struct {
             self.log.write("shader hl unlink send failed: {any}\n", .{e});
             return;
         };
+        _ = self.shader_hl_unlink_sends.fetchAdd(1, .monotonic);
         self.log.write("rpc send: shader hl unlink ({d} bytes)\n", .{buf.items.len});
     }
 
@@ -6720,6 +6727,7 @@ pub const Core = struct {
     pub fn setShaderInputsEnabledLocked(self: *Core, flags: u32) void {
         std.debug.assert(flags & ~(c_api.SHADER_INPUT_CELL_AGE | c_api.SHADER_INPUT_CELL_TEXT) == 0);
         self.shader_default_input_flags = flags;
+        self.shader_input_resets += 1;
         self.shader_registry_mu.lockUncancelable(clock.io());
         const registry_flags = self.shader_registry.inputFlags();
         self.shader_registry_mu.unlock(clock.io());
