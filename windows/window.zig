@@ -993,14 +993,17 @@ fn syncShaderChainsOnUiThread(hwnd: c.HWND, app: *App) void {
     // Cleared before the core's state is read: a change landing during
     // this sync posts another.
     app.shader_chains_posted.store(false, .release);
-    // No renderer yet: its creation compiles from the core's state itself.
-    if (app.renderer == null) return;
     if (d3dOperationBlocked(app)) {
-        // Reached only through a nested message pump; the operation that
-        // pumped posts this again from finishActiveOperation.
+        // Reached only through a nested message pump (device-loss recovery
+        // included, while app.renderer is null); the operation that pumped
+        // posts this again from finishActiveOperation.
         app.shader_sync_deferred = true;
         return;
     }
+    // No renderer and nothing in flight: only before the first renderer
+    // exists. WM_APP_DEFERRED_INIT's load + sync reads the core's state
+    // after publishing it, so everything defined so far is picked up there.
+    if (app.renderer == null) return;
 
     app.shader_sync_in_progress = true;
     defer {
@@ -1030,9 +1033,15 @@ fn applyShaderChainToSurfaces(hwnd: c.HWND, app: *App) void {
     if (pinLiveExternalWindows(app, &grids, &renderers)) {
         for (renderers.items, grids.items) |renderer, grid_id| {
             if (app.renderer) |*main_r| {
-                // Refused only across devices or on OOM: that window keeps
-                // drawing its current chain.
-                if (!renderer.adoptShadersFrom(main_r)) applog.appLog("[CustomShader] external grid {d} kept its chain\n", .{grid_id});
+                // Refused across devices (or on OOM): that window holds its
+                // own compiled chains, so it follows the core's selection
+                // itself. Still under shader_sync_in_progress; it reports
+                // only a generation still pending, which the main sync
+                // above has already reported. No core-thread reader sees an
+                // external renderer's shader state: no lock.
+                if (!renderer.adoptShadersFrom(main_r)) {
+                    _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+                }
             }
             app.mu.lockUncancelable(core.clock.io());
             const ext_win = app.external_windows.get(grid_id);
