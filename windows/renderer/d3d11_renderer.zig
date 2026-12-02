@@ -3554,7 +3554,12 @@ pub const Renderer = struct {
         var index: u32 = 0;
         while (index < state.chain_count) : (index += 1) {
             var info = std.mem.zeroes(core.zonvie_shader_chain_info);
-            if (!core.zonvie_core_shader_chain_info(cp, index, &info)) break;
+            if (!core.zonvie_core_shader_chain_info(cp, index, &info)) {
+                // The registry shrank under us: the list is partial, so
+                // nothing may be pruned against it.
+                listed_complete = false;
+                break;
+            }
             const name = std.mem.sliceTo(&info.name, 0);
             if (listed_count < max_named_chains) {
                 listed[listed_count] = info.name;
