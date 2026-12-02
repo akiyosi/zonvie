@@ -37,6 +37,12 @@ a sample placed second in `paths` would read the first one's bits. To
 combine two, merge their `@zonvie-hl-groups:` lines into one file and
 renumber the bit constants at the top.
 
+This applies to the passes of one chain. Chains defined separately with
+`zonvie.shader.define` (see the main README) are different: each gets its own
+range of the 32 mask bits, sized by its own declaration, and its shaders still
+read their groups from bit 0. Two Tree-sitter samples (13 to 14 groups each)
+fit at once, as two chains.
+
 Every sample has its tuning constants at the top of the file: amounts,
 colours for dark and light themes, durations.
 
