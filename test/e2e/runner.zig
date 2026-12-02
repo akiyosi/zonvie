@@ -580,3 +580,53 @@ test "e2e:shader_ts_layer" {
     try requireNvim();
     try @import("scenarios/shader_ts_layer.zig").run(testing.allocator);
 }
+
+test "e2e:shader_dynamic_api_exists_in_init" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runApiExistsInInit(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_define_and_use_from_init" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runDefineAndUseFromInit(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_define_paths" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runDefinePaths(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_use_nil_and_false" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runUseNilAndFalse(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_undefine" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runUndefine(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_compile_failure_reaches_on_result" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runCompileFailureReachesOnResult(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_compile_failure_warns" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runCompileFailureWarns(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_lua_errors" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runLuaErrors(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_two_chains_different_groups" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runTwoChainsDifferentGroups(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_restart_empties_registry" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runRestartEmptiesRegistry(testing.allocator);
+}

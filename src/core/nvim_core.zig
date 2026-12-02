@@ -5921,6 +5921,10 @@ pub const Core = struct {
     // highlight table rebuild. on_shader_chains_changed and every send run
     // after both are released.
 
+    /// The zonvie.shader Lua API. Sent before nvim_ui_attach so it exists
+    /// while init.lua runs; safe to run again in the same Neovim.
+    pub const shader_api_lua = @embedFile("shader_api.lua");
+
     /// Run with (name, generation, ok, message) as `...`.
     pub const shader_result_lua = "local n, g, ok, msg = ...; if _G.zonvie and zonvie.shader and zonvie.shader._result then zonvie.shader._result(n, g, ok, msg) end";
 

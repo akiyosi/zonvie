@@ -75,6 +75,10 @@ pub const Options = struct {
     cols: u32 = 80,
     /// Pass --clean so user config cannot break determinism.
     clean: bool = true,
+    /// Lua text written under tmp/ and loaded as the init file (`-u`) in place
+    /// of --clean, so it runs where a user's init.lua would. Borrowed for the
+    /// init call.
+    init_lua: ?[]const u8 = null,
     /// Attach with ext_messages and record the message callbacks. Off by
     /// default so existing scenarios keep seeing messages in the grid.
     ext_messages: bool = false,
@@ -123,6 +127,8 @@ pub const Harness = struct {
     core: *Core,
     opts: Options,
     nvim_cmd: []u8,
+    /// The init file written for Options.init_lua; removed in deinit.
+    init_path: ?[]u8 = null,
 
     // Flush synchronization (independent of grid_mu).
     sync_mu: std.Io.Mutex = .init,
@@ -212,7 +218,22 @@ pub const Harness = struct {
         // files" / E325 "swap file exists" and blocks on a |hit-enter| prompt,
         // which freezes the window grid and makes content-bearing tests time
         // out non-deterministically. A test harness never needs swap files.
-        h.nvim_cmd = if (opts.clean)
+        if (opts.init_lua) |text| {
+            try std.Io.Dir.cwd().createDirPath(zc.clock.io(), "tmp");
+            const cwd = try std.process.currentPathAlloc(zc.clock.io(), alloc);
+            defer alloc.free(cwd);
+            // Absolute: Neovim starts in the home directory, not this one.
+            h.init_path = try std.fmt.allocPrint(alloc, "{s}/tmp/e2e_init_{d}.lua", .{ cwd, zc.clock.nowNs() });
+            try std.Io.Dir.cwd().writeFile(zc.clock.io(), .{ .sub_path = h.init_path.?, .data = text });
+        }
+        errdefer if (h.init_path) |p| {
+            std.Io.Dir.cwd().deleteFile(zc.clock.io(), p) catch {};
+            alloc.free(p);
+        };
+        // The command line is split on spaces, so the init path has none.
+        h.nvim_cmd = if (h.init_path) |p|
+            try std.fmt.allocPrint(alloc, "{s} -u {s} --noplugin -n", .{ nvim_path, p })
+        else if (opts.clean)
             try std.fmt.allocPrint(alloc, "{s} --clean -n", .{nvim_path})
         else
             try std.fmt.allocPrint(alloc, "{s} -n", .{nvim_path});
@@ -281,6 +302,10 @@ pub const Harness = struct {
         h.core.stop();
         h.alloc.destroy(h.core);
         h.alloc.free(h.nvim_cmd);
+        if (h.init_path) |p| {
+            std.Io.Dir.cwd().deleteFile(zc.clock.io(), p) catch {};
+            h.alloc.free(p);
+        }
         for (h.agent_events.items) |e| h.alloc.free(e.title);
         h.agent_events.deinit(h.alloc);
         for (h.msg_shows.items) |e| {
@@ -880,6 +905,32 @@ pub const Harness = struct {
     /// Run an ex command via nvim_command (no cmdline echo round trip).
     pub fn command(h: *Harness, cmd: []const u8) !void {
         try h.core.requestCommand(cmd);
+    }
+
+    /// Wait until the Lua expression `expr` evaluates (via tostring) to
+    /// `expected` in Neovim. There is no RPC readback here, so each poll puts
+    /// "R:<value>" on the first row of the current window and reads it from
+    /// the screen; this replaces that buffer's text.
+    pub fn waitLua(h: *Harness, expr: []const u8, expected: []const u8, timeout_ms: u64) !void {
+        const cmd = try std.fmt.allocPrint(h.alloc, "lua vim.api.nvim_buf_set_lines(0, 0, -1, false, {{ 'R:' .. tostring({s}) }})", .{expr});
+        defer h.alloc.free(cmd);
+        // Screen rows come back without trailing blanks.
+        const want = try std.fmt.allocPrint(h.alloc, "R:{s}", .{std.mem.trimEnd(u8, expected, " ")});
+        defer h.alloc.free(want);
+        const t0 = zc.clock.nowNs();
+        while (true) {
+            try h.command(cmd);
+            // Let the redraw of this poll land before looking.
+            std.Io.sleep(zc.clock.io(), .{ .nanoseconds = 60 * std.time.ns_per_ms }, .awake) catch {};
+            const row = try h.rowTextAlloc(h.alloc, h.winGrid(), 0);
+            defer h.alloc.free(row);
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, row, " "), want)) return;
+            if (h.exited.load(.seq_cst)) return WaitError.NvimExited;
+            if (@as(u64, @intCast(zc.clock.nowNs() - t0)) / std.time.ns_per_ms >= timeout_ms) {
+                std.debug.print("[e2e] waitLua {s}: row 0 is '{s}', waited for '{s}'\n", .{ expr, row, want });
+                return WaitError.Timeout;
+            }
+        }
     }
 
     /// Send one mouse wheel event, the way the frontends do.

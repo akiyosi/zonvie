@@ -1,0 +1,286 @@
+// shader_dynamic_api — zonvie.shader.* defined from Neovim Lua reaches the
+// core's registry through a real Neovim.
+//
+// The API is sent before nvim_ui_attach, so it exists while init.lua runs;
+// the scenarios that need that give the harness an init file, the others
+// call the API from a command. The registry is read directly, and values
+// Neovim holds are read back through Harness.waitLua.
+// Exercises: shader_api.lua, handleRpcNotification (zonvie_shader_*),
+// shaderChainResult, resetShaderChainsForSession, rebuildShaderHlMasks.
+
+const std = @import("std");
+const zc = @import("zonvie_core");
+const harness = @import("../harness.zig");
+const Harness = harness.Harness;
+const Event = harness.MsgShowEvent;
+
+const trivial_src = "void mainImage(out vec4 c, in vec2 p){ c = vec4(1.0); }";
+const define_a = "lua zonvie.shader.define('a', { sources = { '" ++ trivial_src ++ "' } })";
+
+// ---- registry readers ----
+
+const Named = struct { name: []const u8, generation: u32 };
+
+fn waitChain(h: *Harness, name: []const u8, generation: u32) !void {
+    h.waitUntil(Named{ .name = name, .generation = generation }, struct {
+        fn check(n: Named, hh: *Harness) bool {
+            hh.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+            defer hh.core.shader_registry_mu.unlock(zc.clock.io());
+            const c = hh.core.shader_registry.find(n.name) orelse return false;
+            return c.generation == n.generation;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] chain '{s}' generation {d} never reached the registry\n", .{ name, generation });
+        return e;
+    };
+}
+
+const Kind = enum { default, none, named };
+const Want = struct { kind: Kind, name: []const u8 = "" };
+
+fn waitActive(h: *Harness, want: Want) !void {
+    h.waitUntil(want, struct {
+        fn check(w: Want, hh: *Harness) bool {
+            hh.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+            defer hh.core.shader_registry_mu.unlock(zc.clock.io());
+            const a = hh.core.shader_registry.activeNow();
+            return switch (w.kind) {
+                .default => a == .default,
+                .none => a == .none,
+                .named => a == .named and std.mem.eql(u8, a.named, w.name),
+            };
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] active chain never became {s} '{s}'\n", .{ @tagName(want.kind), want.name });
+        return e;
+    };
+}
+
+fn waitCount(h: *Harness, want: usize) !void {
+    h.waitUntil(want, struct {
+        fn check(n: usize, hh: *Harness) bool {
+            hh.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+            defer hh.core.shader_registry_mu.unlock(zc.clock.io());
+            return hh.core.shader_registry.count() == n;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] registry count never became {d}\n", .{want});
+        return e;
+    };
+}
+
+fn registryCount(h: *Harness) usize {
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    return h.core.shader_registry.count();
+}
+
+// ---- scenarios ----
+
+pub fn runApiExistsInInit(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{
+        .init_lua = "vim.g.zonvie_shader_seen = (type(_G.zonvie) == 'table' and type(zonvie.shader) == 'table') and 1 or 0",
+    });
+    defer h.deinit();
+    try h.waitLua("vim.g.zonvie_shader_seen", "1", h.opts.timeout_ms);
+}
+
+pub fn runDefineAndUseFromInit(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{
+        .init_lua = "zonvie.shader.define('a', { sources = { '" ++ trivial_src ++ "' } })\n" ++
+            "zonvie.shader.use('a')",
+    });
+    defer h.deinit();
+    try waitChain(h, "a", 1);
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+}
+
+pub fn runDefinePaths(alloc: std.mem.Allocator) !void {
+    const cwd = try std.process.currentPathAlloc(zc.clock.io(), alloc);
+    defer alloc.free(cwd);
+
+    // CRLF and a non-ASCII byte: the file must arrive unchanged ('rb').
+    const bytes = trivial_src ++ "\r\n// \xc3\xa9\n";
+    try std.Io.Dir.cwd().createDirPath(zc.clock.io(), "tmp");
+    try std.Io.Dir.cwd().writeFile(zc.clock.io(), .{ .sub_path = "tmp/e2e_shader_a.glsl", .data = bytes });
+    defer std.Io.Dir.cwd().deleteFile(zc.clock.io(), "tmp/e2e_shader_a.glsl") catch {};
+
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    // Neovim starts in the home directory: a relative path only resolves
+    // through its own current directory.
+    const cd = try std.fmt.allocPrint(alloc, "cd {s}", .{cwd});
+    defer alloc.free(cd);
+    try h.command(cd);
+    try h.command("lua zonvie.shader.define('p', { paths = { 'tmp/e2e_shader_a.glsl' } })");
+    try waitChain(h, "p", 1);
+
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    const c = h.core.shader_registry.find("p").?;
+    try std.testing.expectEqual(@as(usize, 1), c.sources.len);
+    try std.testing.expectEqualStrings(bytes, c.sources[0]);
+}
+
+pub fn runUseNilAndFalse(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try h.command("lua zonvie.shader.use('a')");
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.command("lua zonvie.shader.use(false)");
+    try waitActive(h, .{ .kind = .none });
+    try h.command("lua zonvie.shader.use('a')");
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.command("lua zonvie.shader.use(nil)");
+    try waitActive(h, .{ .kind = .default });
+}
+
+pub fn runUndefine(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try h.command("lua zonvie.shader.use('a')");
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.command("lua zonvie.shader.undefine('a')");
+    try waitCount(h, 0);
+    try waitActive(h, .{ .kind = .default });
+    // Lua forgot the name too.
+    try h.waitLua("pcall(zonvie.shader.use, 'a')", "false", h.opts.timeout_ms);
+}
+
+pub fn runCompileFailureReachesOnResult(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command("lua zonvie.shader.define('a', { sources = { '" ++ trivial_src ++ "' }, " ++
+        "on_result = function(ok, err) vim.g.r_ok = ok and 1 or 0; vim.g.r_err = err end })");
+    try waitChain(h, "a", 1);
+    h.core.shaderChainResult("a", 1, false, "boom");
+    try h.waitLua("tostring(vim.g.r_ok) .. '/' .. tostring(vim.g.r_err)", "0/boom", h.opts.timeout_ms);
+}
+
+// The default routes decide per message kind; one catch-all keeps this
+// scenario independent of the kind vim.notify happens to produce.
+var all_to_mini = [_]zc.config.MsgRoute{
+    .{ .filter = .{ .event = .msg_show }, .view = .mini },
+};
+
+fn isShaderWarning(e: Event) bool {
+    return std.mem.indexOf(u8, e.content, "zonvie: shader 'a': boom") != null;
+}
+
+pub fn runCompileFailureWarns(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{ .ext_messages = true, .msg_routes = &all_to_mini });
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    h.core.shaderChainResult("a", 1, false, "boom");
+    h.waitMsgShow(isShaderWarning, h.opts.timeout_ms) catch |e| {
+        h.dumpMsgShows();
+        return e;
+    };
+}
+
+/// `false <prefix>` when `code` raises an error whose text starts with `prefix`.
+fn expectLuaError(h: *Harness, alloc: std.mem.Allocator, code: []const u8, prefix: []const u8) !void {
+    const expr = try std.fmt.allocPrint(
+        alloc,
+        "(function() local ok, e = pcall(function() {s} end) return tostring(ok) .. ' ' .. tostring(e):sub(1, {d}) end)()",
+        .{ code, prefix.len },
+    );
+    defer alloc.free(expr);
+    const want = try std.fmt.allocPrint(alloc, "false {s}", .{prefix});
+    defer alloc.free(want);
+    try h.waitLua(expr, want, h.opts.timeout_ms);
+}
+
+pub fn runLuaErrors(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    const define_prefix = "zonvie.shader.define: ";
+    try expectLuaError(h, alloc, "zonvie.shader.define(1, {})", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', {})", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = {}, sources = {} })", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { sources = { 1 } })", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { '/nonexistent/none.glsl' } })", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.use('never-defined')", "zonvie.shader.use: 'never-defined' is not defined");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 0 })", "zonvie.shader.use: per-window shaders are not supported yet");
+    // None of those reached the core.
+    try std.testing.expectEqual(@as(usize, 0), registryCount(h));
+}
+
+fn maskAt(h: *Harness, grid: i64, row: u32, col: u32) u32 {
+    const cell = h.cellAt(grid, row, col);
+    h.core.grid_mu.lockUncancelable(zc.clock.io());
+    defer h.core.grid_mu.unlock(zc.clock.io());
+    const masks = h.core.shader_hl_masks.items;
+    return if (cell.hl < masks.len) masks[cell.hl] else 0;
+}
+
+const Probe = struct { grid: i64, row: u32, col: u32, want: u32 };
+
+fn waitMask(h: *Harness, grid: i64, row: u32, col: u32, want: u32) !void {
+    h.waitUntil(Probe{ .grid = grid, .row = row, .col = col, .want = want }, struct {
+        fn check(p: Probe, hh: *Harness) bool {
+            return maskAt(hh, p.grid, p.row, p.col) == p.want;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] row {d} col {d}: mask {b}, waited for {b}\n", .{ row, col, maskAt(h, grid, row, col), want });
+        return e;
+    };
+}
+
+pub fn runTwoChainsDifferentGroups(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    // Masks exist only while cell text is on.
+    h.core.grid_mu.lockUncancelable(zc.clock.io());
+    h.core.setShaderInputsEnabledLocked(zc.SHADER_INPUT_CELL_TEXT);
+    h.core.grid_mu.unlock(zc.clock.io());
+
+    // a owns bit 0; b follows with String at bit 1 and Comment at bit 2.
+    try h.command("lua zonvie.shader.define('a', { sources = { '// @zonvie-hl-groups: Comment\\n" ++ trivial_src ++ "' } })");
+    try h.command("lua zonvie.shader.define('b', { sources = { '// @zonvie-hl-groups: String Comment\\n" ++ trivial_src ++ "' } })");
+    try waitChain(h, "a", 1);
+    try waitChain(h, "b", 1);
+
+    // Extmark highlights name the groups directly, whatever the syntax or
+    // Tree-sitter setup is.
+    try h.command(
+        \\lua vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'cc ss' }) local ns = vim.api.nvim_create_namespace('e2e') vim.api.nvim_buf_set_extmark(0, ns, 0, 0, { end_col = 2, hl_group = 'Comment' }) vim.api.nvim_buf_set_extmark(0, ns, 0, 3, { end_col = 5, hl_group = 'String' })
+    );
+    const g = h.winGrid();
+    try waitMask(h, g, 0, 0, 0b101);
+    try waitMask(h, g, 0, 1, 0b101);
+    try waitMask(h, g, 0, 3, 0b010);
+    try waitMask(h, g, 0, 4, 0b010);
+    // Neither group: no bit.
+    try waitMask(h, g, 0, 2, 0);
+}
+
+pub fn runRestartEmptiesRegistry(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    try h.command(define_a);
+    try h.command("lua zonvie.shader.use('a')");
+    try waitChain(h, "a", 1);
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+
+    // :restart quits with :qall, which a modified buffer would refuse.
+    try h.command("set nomodified");
+    const flush_before = h.flush_seq.load(.seq_cst);
+    try h.command("restart");
+    try h.waitUntil(flush_before, struct {
+        fn check(before: u64, hh: *Harness) bool {
+            return hh.core.transport_kind == .socket and hh.flush_seq.load(.seq_cst) > before;
+        }
+    }.check, h.opts.timeout_ms);
+
+    try waitCount(h, 0);
+    try waitActive(h, .{ .kind = .default });
+    // The restarted Neovim got the API again, and it knows no names.
+    try h.waitLua("type(zonvie.shader.define) .. '/' .. tostring(pcall(zonvie.shader.use, 'a'))", "function/false", h.opts.timeout_ms);
+}

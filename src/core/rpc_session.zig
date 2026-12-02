@@ -2995,6 +2995,11 @@ pub fn runLoop(self: *Core) void {
         self.log.write("[rpc] layout ready: rows={d} cols={d}, sending ui_attach\n", .{ self.ui_attach_rows, self.ui_attach_cols });
         self.requestSetClientInfo() catch |e| self.log.write("send set_client_info failed: {any}\n", .{e});
 
+        // The API finds its channel through the client name set just above,
+        // on the same pipe. Neovim's embed startup serves requests while it
+        // waits for a UI, so this runs before init.lua.
+        self.requestExecLua(Core.shader_api_lua) catch |e| self.log.write("send shader api failed: {any}\n", .{e});
+
         // If config.toml [font] family is set, push it to nvim's `guifont`
         // BEFORE ui_attach. Setting it afterwards lands mid-redraw: nvim emits
         // an option_set carrying its default guifont during its initial paint,
