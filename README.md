@@ -516,12 +516,16 @@ zonvie.shader.undefine(name)       -- remove a chain
 | `paths` | List of GLSL files. Neovim reads them (`~` and relative paths follow Neovim's rules) and sends the text, so the files only need to be visible to Neovim. |
 | `sources` | List of GLSL source strings. Exactly one of `paths` and `sources` is required. |
 | `preserve_alpha` | Boolean. Defaults to the `[shaders] preserve_alpha` value. |
-| `on_result` | `function(ok, err)`, called once the chain has been compiled. Without it, a failure is shown with `vim.notify` as a warning. |
+| `on_result` | `function(ok, err)`. Called with the compile result; with `false` and a reason when the definition is rejected; and, when a `define` repeats the current definition exactly, again with the result already known (nothing is recompiled). Without it, a failure is shown with `vim.notify` as a warning (a repeated definition then stays silent). An error raised inside it is shown as an error. |
 
 `define` with an existing name rebuilds that chain; if the new one fails to
-compile, the old one stays. `use` raises an error for a name that was not
-defined, and `use(name, { win = ... })` is not supported yet (the chain is
-global to the Zonvie window). Using the chain already in use does nothing.
+compile, the old one stays. When the new definition declares different
+`@zonvie-hl-groups` and fails to compile, the old version keeps drawing but
+may read the new declaration's bits until a definition succeeds. `use` raises
+an error for a name that was not defined, and `use(name, { win = ... })` is
+not supported yet (the chain is global to the Zonvie window). `use` of a chain
+that failed to compile (with no earlier version that compiled) keeps the
+current chain and warns. Using the chain already in use does nothing.
 `undefine` of the chain in use falls back to the `[shaders]` chain.
 
 The `[shaders]` section of `config.toml` stays the default chain: it is what
@@ -570,7 +574,8 @@ Limits:
   across all defined chains, including the `[shaders]` chain. Each chain gets
   a contiguous range as long as its own declaration, and a group named by two
   chains uses a bit in each. The Tree-sitter samples in `contrib/shaders/`
-  declare 13 to 14 groups each, so two of them fit at once. A shader reads its
+  declare between 3 and 14 groups each; how many fit at once depends on which
+  ones, since the 32 bits are shared. A shader reads its
   own groups from bit 0 exactly as before, so existing shaders need no change.
   A chain that does not fit is rejected. `undefine` frees its range.
 - When a definition is rejected or fails to compile, the chain shown before

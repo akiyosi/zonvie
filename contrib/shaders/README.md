@@ -40,8 +40,9 @@ renumber the bit constants at the top.
 This applies to the passes of one chain. Chains defined separately with
 `zonvie.shader.define` (see the main README) are different: each gets its own
 range of the 32 mask bits, sized by its own declaration, and its shaders still
-read their groups from bit 0. Two Tree-sitter samples (13 to 14 groups each)
-fit at once, as two chains.
+read their groups from bit 0. The Tree-sitter samples declare between 3 and
+14 groups each; how many fit at once, as separate chains, depends on which
+ones, since all chains share the 32 bits.
 
 Every sample has its tuning constants at the top of the file: amounts,
 colours for dark and light themes, durations.
