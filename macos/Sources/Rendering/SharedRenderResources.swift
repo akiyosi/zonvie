@@ -326,6 +326,10 @@ final class SharedRenderResources {
     /// presence change redoes the decorated surfaces' background, which
     /// depends on whether a chain is active.
     var onActiveShaderChainChanged: ((_ presenceChanged: Bool) -> Void)?
+    /// Fired on the main thread after the input union gained a bit. The
+    /// core fills a newly enabled input on its next flush, and with nothing
+    /// changing on screen Neovim sends none: the owner drives one.
+    var onShaderInputsGrew: (() -> Void)?
 
     /// The config.toml chain, compiled once per pipeline build.
     private(set) var defaultShaderChain = CompiledShaderChain.empty
@@ -1315,9 +1319,15 @@ extension SharedRenderResources {
         zonvie_core_shader_state(core, &state)
 
         var listed = Set<String>()
+        var listedComplete = true
         for index in 0..<state.chain_count {
             var info = zonvie_shader_chain_info()
-            guard zonvie_core_shader_chain_info(core, index, &info) else { break }
+            guard zonvie_core_shader_chain_info(core, index, &info) else {
+                // The registry shrank under us: the list is partial, so
+                // nothing may be pruned against it.
+                listedComplete = false
+                break
+            }
             let name = withUnsafePointer(to: &info.name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(ZONVIE_SHADER_NAME_MAX) + 1) { String(cString: $0) }
             }
@@ -1370,7 +1380,7 @@ extension SharedRenderResources {
         }
         // A name the core no longer lists (undefine, session reset) is not
         // drawn again; with it active the core has already fallen back.
-        for name in namedShaderChains.keys where !listed.contains(name) {
+        for name in namedShaderChains.keys where listedComplete && !listed.contains(name) {
             namedShaderChains.removeValue(forKey: name)
             ZonvieCore.appLog("[CustomShader] chain '\(name)' dropped")
         }
@@ -1504,8 +1514,10 @@ extension SharedRenderResources {
         let wantsCellText = shaderWantsCellText
         cellTextOptIn.withLock { $0 = wantsCellText }
         if union != shaderInputUnionSent, let core = shaderCorePointer() {
+            let grew = union & ~shaderInputUnionSent != 0
             shaderInputUnionSent = union
             zonvie_core_set_shader_inputs_enabled(core, Int32(defaultShaderInputFlags))
+            if grew { onShaderInputsGrew?() }
         }
     }
 
