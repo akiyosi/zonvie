@@ -288,7 +288,7 @@ const up_src =
     \\}
 ;
 
-fn compileStage(kind: gl.GLenum, src: []const u8, what: []const u8) ?u32 {
+fn compileStage(kind: gl.GLenum, src: []const u8, what: []const u8, err: ?*ErrText) ?u32 {
     const sh = gl.glCreateShader(kind);
     const srcs = [_][*c]const u8{src.ptr};
     const lens = [_]gl.GLint{@intCast(src.len)};
@@ -301,14 +301,15 @@ fn compileStage(kind: gl.GLenum, src: []const u8, what: []const u8) ?u32 {
     var n: gl.GLsizei = 0;
     gl.glGetShaderInfoLog(sh, buf.len, &n, &buf);
     applog.appLog("[postfx] {s} compile failed: {s}\n", .{ what, buf[0..@intCast(n)] });
+    if (err) |e| e.set("{s}", .{buf[0..@intCast(n)]});
     gl.glDeleteShader(sh);
     return null;
 }
 
-fn link(fs_src: []const u8, what: []const u8) ?Pass {
-    const vs = compileStage(gl.GL_VERTEX_SHADER, vertex_src, "fullscreen vertex") orelse return null;
+fn link(fs_src: []const u8, what: []const u8, err: ?*ErrText) ?Pass {
+    const vs = compileStage(gl.GL_VERTEX_SHADER, vertex_src, "fullscreen vertex", err) orelse return null;
     defer gl.glDeleteShader(vs);
-    const fs = compileStage(gl.GL_FRAGMENT_SHADER, fs_src, what) orelse return null;
+    const fs = compileStage(gl.GL_FRAGMENT_SHADER, fs_src, what, err) orelse return null;
     defer gl.glDeleteShader(fs);
     const prog = gl.glCreateProgram();
     gl.glAttachShader(prog, vs);
@@ -321,6 +322,7 @@ fn link(fs_src: []const u8, what: []const u8) ?Pass {
         var n: gl.GLsizei = 0;
         gl.glGetProgramInfoLog(prog, buf.len, &n, &buf);
         applog.appLog("[postfx] {s} link failed: {s}\n", .{ what, buf[0..@intCast(n)] });
+        if (err) |e| e.set("{s}", .{buf[0..@intCast(n)]});
         gl.glDeleteProgram(prog);
         return null;
     }
@@ -360,9 +362,9 @@ fn setup(app: *App, p: *PostFx) bool {
     if (p.failed) return false;
     p.failed = true;
     gl.glGenVertexArrays(1, &p.vao);
-    p.copy = link(copy_src, "copy") orelse return false;
-    p.down = link(down_src, "kawase down") orelse return false;
-    p.up = link(up_src, "kawase up") orelse return false;
+    p.copy = link(copy_src, "copy", null) orelse return false;
+    p.down = link(down_src, "kawase down", null) orelse return false;
+    p.up = link(up_src, "kawase up", null) orelse return false;
     gl.glGenBuffers(1, &p.ubo);
     gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
     gl.glBufferData(gl.GL_UNIFORM_BUFFER, @sizeOf(Uniforms), null, gl.GL_DYNAMIC_DRAW);
@@ -709,9 +711,10 @@ fn loadCustom(app: *App, path: []const u8, src: []const u8, preserve_alpha: bool
         if (err) |e| e.set("{s}", .{msg});
         return null;
     };
-    const pass = link(data[0..result.data_len], path) orelse {
-        // link() logged the GL driver's message under `path`.
-        if (err) |e| e.set("GL compile or link failed (see the app log)", .{});
+    const pass = link(data[0..result.data_len], path, err) orelse {
+        // link() put the GL info log in `err`; the generic text covers a
+        // driver that returned none.
+        if (err) |e| if (e.len == 0) e.set("GL compile or link failed (see the app log)", .{});
         return null;
     };
     const block = gl.glGetUniformBlockIndex(pass.prog, "ZonvieShaderUniforms");
