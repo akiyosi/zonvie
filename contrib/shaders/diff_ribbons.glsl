@@ -365,7 +365,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float sep_r = sep_l + cs.x;
     bool left = fragCoord.x < sep_l;
     int last_l = s - 1;
-    int last_r = int((iResolution.x - org.x) / cs.x) - 1;
+    // The grid can end before the frame does (a scrollbar strip beside it).
+    int last_r = min(int((iResolution.x - org.x) / cs.x), textureSize(iCellText, 0).x) - 1;
     vec3 paper = iBackgroundColor;
     if (STYLE == 0 && !left && fragCoord.x < sep_r) return; // the divider keeps its place
 
