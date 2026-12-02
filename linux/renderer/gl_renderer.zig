@@ -598,6 +598,7 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     t.oy_px = app.view_y_px;
     t.fb_w_px = if (app.win_w_px != 0) app.win_w_px else t.w_px;
     t.fb_h_px = if (app.win_h_px != 0) app.win_h_px else t.h_px;
+    postfx.prepare(app, &app.postfx);
     const fx = postfx.active(app, &app.postfx);
     var out: Swap = .{};
     switch (planFrame(app, t, fx, buffer_age)) {
@@ -870,6 +871,7 @@ fn drawScrollbar(app: *App, t: *Target, st: *const scrollbar.State, surface_id: 
 /// True when a grid of it eases or its shader animates: the window draws
 /// the frame after this one too.
 pub fn renderExternal(app: *App, t: *Target, p: *postfx.PostFx, surface_id: i64) bool {
+    postfx.prepare(app, p);
     const f = if (postfx.active(app, p))
         postfx.renderFrame(app, t, p, surface_id)
     else

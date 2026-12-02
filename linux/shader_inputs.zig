@@ -131,6 +131,51 @@ pub const RowOffsets = struct {
     }
 };
 
+/// Which generation of a Neovim-defined chain a PostFx compiles, given the
+/// core's chain_info and what it has cached; null when the cache is current.
+/// The latest definition (still pending) is compiled and reported; a good
+/// generation this cache lacks (another window reported it, or the context
+/// was rebuilt) is compiled unreported; a failed latest keeps the cache.
+pub const CompileTarget = struct { generation: u32, report: bool };
+pub fn chainCompileTarget(state: u32, generation: u32, good_generation: u32, cached: ?u32) ?CompileTarget {
+    if (state == 0 and cached != generation) return .{ .generation = generation, .report = true };
+    if (good_generation != 0 and cached != good_generation and cached != generation)
+        return .{ .generation = good_generation, .report = false };
+    return null;
+}
+
+/// Shader inputs the core must produce: the [shaders] chain's and every
+/// Neovim-defined chain's, active or not, so a switch finds them filled.
+pub fn inputUnion(config_flags: u32, registry_flags: u32) u32 {
+    return config_flags | registry_flags;
+}
+
+test "chain compile: a pending generation not cached is compiled and reported" {
+    try std.testing.expectEqual(CompileTarget{ .generation = 2, .report = true }, chainCompileTarget(0, 2, 1, 1).?);
+    try std.testing.expectEqual(CompileTarget{ .generation = 1, .report = true }, chainCompileTarget(0, 1, 0, null).?);
+}
+
+test "chain compile: another window's good generation is compiled unreported" {
+    try std.testing.expectEqual(CompileTarget{ .generation = 3, .report = false }, chainCompileTarget(1, 3, 3, null).?);
+}
+
+test "chain compile: a failed latest keeps the cached good generation" {
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(2, 4, 3, 3));
+    try std.testing.expectEqual(CompileTarget{ .generation = 3, .report = false }, chainCompileTarget(2, 4, 3, null).?);
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(2, 1, 0, null));
+}
+
+test "chain compile: a cached current generation compiles nothing" {
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(1, 5, 5, 5));
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(0, 5, 4, 5));
+}
+
+test "input union: a registry chain's cell text outlives the config chain's absence" {
+    const text = core.frontend_rules.SHADER_INPUT_CELL_TEXT;
+    try std.testing.expect(inputUnion(0, text) & text != 0);
+    try std.testing.expectEqual(@as(u32, 0), inputUnion(0, 0));
+}
+
 test "cell text: no shader uses it -> store absent and callback is a no-op" {
     var stores = Stores.init(std.testing.allocator);
     defer stores.deinit();

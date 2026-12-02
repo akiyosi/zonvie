@@ -84,6 +84,63 @@ const Custom = struct {
 
 const max_custom = 8;
 
+/// One compiled chain: the [shaders] chain or a Neovim-defined one. Owns its
+/// programs; `PostFx.custom` holds copies of the applied chain's passes.
+pub const Chain = struct {
+    generation: u32 = 0,
+    passes: [max_custom]Custom = @splat(.{}),
+    len: usize = 0,
+    animating: bool = false,
+    uses_prev: bool = false,
+    uses_edit: bool = false,
+    uses_cell_text: bool = false,
+    owns_cursor: bool = false,
+    uses_below: bool = false,
+
+    fn add(self: *Chain, c: Custom) void {
+        self.passes[self.len] = c;
+        self.len += 1;
+        if (c.needs_animation) self.animating = true;
+        if (c.uses_prev) self.uses_prev = true;
+        if (c.uses_edit) self.uses_edit = true;
+        if (c.uses_cell_text) self.uses_cell_text = true;
+        if (c.owns_cursor) self.owns_cursor = true;
+        if (c.uses_below) self.uses_below = true;
+    }
+
+    /// Context current.
+    fn deinit(self: *Chain) void {
+        for (self.passes[0..self.len]) |c| gl.glDeleteProgram(c.pass.prog);
+        self.* = .{};
+    }
+};
+
+/// The core's registry limit (shader_registry.max_chains): the cache never
+/// holds more chains than the core lists.
+const max_named = 16;
+
+const Named = struct {
+    name_buf: [core.SHADER_NAME_MAX + 1]u8 = undefined,
+    name_len: usize = 0,
+    chain: Chain = .{},
+
+    fn name(self: *const Named) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+/// Which chain `PostFx.custom` holds; `unset` until the first apply.
+const Applied = struct {
+    kind: enum { unset, none, default, named } = .unset,
+    name_buf: [core.SHADER_NAME_MAX + 1]u8 = undefined,
+    name_len: usize = 0,
+    generation: u32 = 0,
+
+    fn name(self: *const Applied) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
 pub const PostFx = struct {
     ready: bool = false,
     failed: bool = false,
@@ -95,8 +152,16 @@ pub const PostFx = struct {
     extract: Rt = .{},
     mips: [glow_chain.mip_count]Rt = @splat(.{}),
     ping: [2]Rt = @splat(.{}),
+    /// The applied chain's passes, copied from `default_chain` or a `named`
+    /// entry (which own the programs); the flags below are that chain's.
     custom: [max_custom]Custom = @splat(.{}),
     custom_len: usize = 0,
+    default_chain: Chain = .{},
+    named: [max_named]Named = @splat(.{}),
+    named_len: usize = 0,
+    applied: Applied = .{},
+    /// App.shader_chains_rev as of this PostFx's last syncChains.
+    chains_seen: u32 = 0,
     ubo: u32 = 0,
     /// 1x1 black: what iPrevFrame and iCellAge read when no shader uses them.
     black: u32 = 0,
@@ -155,7 +220,7 @@ pub const PostFx = struct {
 /// Whether a surface drawn with `p` needs the offscreen path this frame.
 pub fn active(app: *App, p: *const PostFx) bool {
     if (p.failed) return false;
-    if (app.shader_paths.len != 0) return true;
+    if (p.custom_len != 0) return true;
     const cp = app.corep orelse return false;
     return core.zonvie_core_get_glow_enabled(cp);
 }
@@ -268,8 +333,28 @@ fn link(fs_src: []const u8, what: []const u8) ?Pass {
     };
 }
 
-/// Builds the passes and compiles the configured shaders. Once per context;
-/// a failure turns post-processing off rather than drawing nothing.
+/// Main thread, `p`'s context current, before `active`: builds `p` when a
+/// shader chain may need it, and follows the core's chains when they changed
+/// since this PostFx last looked. Every notification bumps
+/// App.shader_chains_rev, so one that came before this PostFx existed, or
+/// while it was unrealized, is still unseen here and is handled now. With no
+/// [shaders] chain and no chain ever defined from Neovim this is one atomic
+/// load: the frame costs what it did.
+pub fn prepare(app: *App, p: *PostFx) void {
+    const rev = app.shader_chains_rev.load(.acquire);
+    if (p.ready) {
+        if (rev != p.chains_seen) syncChains(app, p);
+        return;
+    }
+    if (p.failed) return;
+    if (app.shader_paths.len != 0 or rev != 0) _ = setup(app, p);
+}
+
+/// Builds the basic passes (copy, Kawase, the uniform buffer, the fallback
+/// textures), then the [shaders] chain and the Neovim-defined ones. Once per
+/// context. Only a basic pass failing sets `failed`, which turns
+/// post-processing off for good rather than drawing nothing; a shader that
+/// fails is skipped ([shaders]) or leaves the cached chain (Neovim).
 fn setup(app: *App, p: *PostFx) bool {
     if (p.ready) return true;
     if (p.failed) return false;
@@ -285,24 +370,286 @@ fn setup(app: *App, p: *PostFx) bool {
     gl.glBindTexture(gl.GL_TEXTURE_2D, p.black);
     const zero = [_]u8{ 0, 0, 0, 0 };
     gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 1, 1, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &zero);
-    // The loaded shaders' sources joined in load order, for the core's
+    p.ready = true;
+    p.failed = false;
+    compileConfigChain(app, p);
+    syncChains(app, p);
+    return true;
+}
+
+/// The [shaders] chain into `p.default_chain`. Its `@zonvie-hl-groups:`
+/// declaration reaches the core before any pass compiles: the bit range the
+/// core gives it decides how every pass reads the cell mask. Every window
+/// compiles the same config, so App.shader_config_input_flags is the same
+/// for all.
+fn compileConfigChain(app: *App, p: *PostFx) void {
+    var sources: std.ArrayListUnmanaged(?[]u8) = .empty;
+    defer {
+        for (sources.items) |s| if (s) |b| app.alloc.free(b);
+        sources.deinit(app.alloc);
+    }
+    // The shaders' sources joined in load order, for the core's
     // `@zonvie-hl-groups:` declaration.
     var hl_src: std.ArrayListUnmanaged(u8) = .empty;
     defer hl_src.deinit(app.alloc);
-    for (app.shader_paths) |path| {
-        if (p.custom_len == max_custom) break;
-        if (loadCustom(app, path, &hl_src)) |c| {
-            p.custom[p.custom_len] = c;
-            p.custom_len += 1;
-            if (c.needs_animation) p.animating = true;
-            if (c.uses_prev) p.uses_prev = true;
-            if (c.uses_edit) p.uses_edit = true;
-            if (c.uses_cell_text) p.uses_cell_text = true;
-            if (c.owns_cursor) p.owns_cursor = true;
-            if (c.uses_below) p.uses_below = true;
+    if (sources.ensureTotalCapacity(app.alloc, app.shader_paths.len)) |_| {
+        for (app.shader_paths) |path| {
+            const src = std.Io.Dir.cwd().readFileAlloc(clock.io(), path, app.alloc, .limited(4 * 1024 * 1024)) catch blk: {
+                applog.appLog("[postfx] cannot read shader {s}\n", .{path});
+                break :blk null;
+            };
+            sources.appendAssumeCapacity(src);
+            const text = src orelse continue;
+            // A shader whose text cannot be kept still loads; it declares no groups.
+            if (hl_src.ensureUnusedCapacity(app.alloc, text.len + 1)) |_| {
+                hl_src.appendSliceAssumeCapacity(text);
+                hl_src.appendAssumeCapacity('\n');
+            } else |_| {}
+        }
+    } else |_| {}
+    var hl_shift: u8 = 0;
+    var hl_count: u8 = core.frontend_rules.max_hl_groups;
+    if (app.corep) |cp| {
+        core.zonvie_core_set_shader_hl_groups(cp, hl_src.items.ptr, hl_src.items.len);
+        var state = std.mem.zeroes(core.zonvie_shader_state);
+        core.zonvie_core_shader_state(cp, &state);
+        hl_shift = state.default_hl_shift;
+        hl_count = state.default_hl_count;
+    }
+    for (app.shader_paths[0..sources.items.len], sources.items) |path, src| {
+        if (p.default_chain.len == max_custom) break;
+        const text = src orelse continue;
+        if (loadCustom(app, path, text, app.shader_preserve_alpha, hl_shift, hl_count, null)) |c| p.default_chain.add(c);
+    }
+    var flags: u32 = 0;
+    if (p.default_chain.uses_edit or p.default_chain.uses_cell_text) flags |= core.SHADER_INPUT_CELL_AGE;
+    if (p.default_chain.uses_cell_text) flags |= core.SHADER_INPUT_CELL_TEXT;
+    app.shader_config_input_flags = flags;
+}
+
+/// Why a Neovim-defined chain failed, for zonvie_core_shader_chain_result.
+const ErrText = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *ErrText, comptime fmt: []const u8, args: anytype) void {
+        // A message too long for the buffer is cut at the buffer's end.
+        const written: []u8 = std.fmt.bufPrint(&self.buf, fmt, args) catch &self.buf;
+        self.len = written.len;
+    }
+
+    fn text(self: *const ErrText) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Main thread, context current. Compile every (name, generation) the core
+/// lists that this PostFx has not cached, report each first compile of a
+/// generation, drop chains the core no longer lists, then apply the active
+/// chain. Each chain is built aside and enters the cache only once whole;
+/// `p.custom` changes only in applyActive. Also republishes the input union.
+pub fn syncChains(app: *App, p: *PostFx) void {
+    // Taken first: a notification during the sync (our own report fires one)
+    // leaves this PostFx unsynced, and the next frame looks again.
+    p.chains_seen = app.shader_chains_rev.load(.acquire);
+    const cp = app.corep orelse return applyActive(app, p);
+    var state = std.mem.zeroes(core.zonvie_shader_state);
+    core.zonvie_core_shader_state(cp, &state);
+    syncInputs(app, cp, state.registry_input_flags);
+
+    var listed: [max_named][core.SHADER_NAME_MAX + 1]u8 = undefined;
+    var listed_count: usize = 0;
+    var listed_complete = true;
+    var index: u32 = 0;
+    while (index < state.chain_count) : (index += 1) {
+        var info = std.mem.zeroes(core.zonvie_shader_chain_info);
+        if (!core.zonvie_core_shader_chain_info(cp, index, &info)) {
+            // The registry shrank under us: the list is partial, so nothing
+            // may be pruned against it.
+            listed_complete = false;
+            break;
+        }
+        const name = std.mem.sliceTo(&info.name, 0);
+        if (listed_count < max_named) {
+            listed[listed_count] = info.name;
+            listed_count += 1;
+        } else listed_complete = false;
+
+        const cached_index = findNamed(p, name);
+        const cached_gen: ?u32 = if (cached_index) |i| p.named[i].chain.generation else null;
+        const target = shader_inputs.chainCompileTarget(info.state, info.generation, info.good_generation, cached_gen) orelse continue;
+        if (cached_index == null and p.named_len == max_named) continue;
+
+        var err: ErrText = .{};
+        const compiled = compileNamedChain(app, cp, name, target.generation, info.hl_shift, info.hl_count, &err) catch {
+            applog.appLog("[CustomShader] chain '{s}' gen {d} failed: {s}\n", .{ name, target.generation, err.text() });
+            if (target.report) {
+                const msg = err.text();
+                core.zonvie_core_shader_chain_result(cp, name.ptr, name.len, target.generation, false, msg.ptr, msg.len);
+            }
+            continue;
+        };
+        // That generation is gone; the next notification names the new one.
+        const chain = compiled orelse continue;
+        if (cached_index) |i| {
+            const was_applied = p.applied.kind == .named and std.mem.eql(u8, p.applied.name(), name);
+            p.named[i].chain.deinit();
+            p.named[i].chain = chain;
+            if (was_applied) {
+                // `p.custom` held the deleted programs. The redefinition
+                // takes their place even when the apply below keeps the
+                // current chain (another name is active but not compiled).
+                // `applied` keeps the old generation, so with this name
+                // still active the apply below logs the switch as the other
+                // frontends do.
+                install(p, &p.named[i].chain);
+            }
+        } else {
+            const n = &p.named[p.named_len];
+            n.* = .{ .name_len = name.len, .chain = chain };
+            @memcpy(n.name_buf[0..name.len], name);
+            p.named_len += 1;
+        }
+        applog.appLog("[CustomShader] chain '{s}' gen {d} compiled ({d} passes)\n", .{ name, target.generation, chain.len });
+        if (target.report) core.zonvie_core_shader_chain_result(cp, name.ptr, name.len, target.generation, true, null, 0);
+    }
+
+    // A name the core no longer lists (undefine, session reset) is not drawn
+    // again; with it active the core has already fallen back.
+    var dropped_applied = false;
+    if (listed_complete) {
+        var i: usize = 0;
+        while (i < p.named_len) {
+            const cached = p.named[i].name();
+            const still_listed = for (listed[0..listed_count]) |*n| {
+                if (std.mem.eql(u8, std.mem.sliceTo(n, 0), cached)) break true;
+            } else false;
+            if (still_listed) {
+                i += 1;
+                continue;
+            }
+            applog.appLog("[CustomShader] chain '{s}' dropped\n", .{cached});
+            if (p.applied.kind == .named and std.mem.eql(u8, p.applied.name(), cached)) dropped_applied = true;
+            p.named[i].chain.deinit();
+            p.named_len -= 1;
+            std.mem.copyForwards(Named, p.named[i..p.named_len], p.named[i + 1 .. p.named_len + 1]);
         }
     }
-    if (p.uses_cell_text) {
+    // `p.custom` must not keep pointing at deleted programs.
+    if (dropped_applied) uninstall(p);
+    applyActive(app, p);
+}
+
+fn findNamed(p: *const PostFx, name: []const u8) ?usize {
+    for (p.named[0..p.named_len], 0..) |*n, i| {
+        if (std.mem.eql(u8, n.name(), name)) return i;
+    }
+    return null;
+}
+
+/// One generation of a named chain, all or nothing: one failed pass fails
+/// the chain (unlike the [shaders] chain, which skips the pass), with the
+/// reason in `err`. Null when the core no longer holds that generation.
+fn compileNamedChain(app: *App, cp: *core.zonvie_core, name: []const u8, generation: u32, hl_shift: u8, hl_count: u8, err: *ErrText) error{CompileFailed}!?Chain {
+    const handle = core.zonvie_core_shader_chain_sources(cp, name.ptr, name.len, generation) orelse return null;
+    defer core.zonvie_shader_sources_destroy(handle);
+    const preserve_alpha = switch (core.zonvie_shader_sources_preserve_alpha(handle)) {
+        0 => false,
+        1 => true,
+        else => app.shader_preserve_alpha,
+    };
+    var chain: Chain = .{ .generation = generation };
+    errdefer chain.deinit();
+    const pass_count = core.zonvie_shader_sources_count(handle);
+    if (pass_count > max_custom) {
+        err.set("{d} passes, at most {d}", .{ pass_count, max_custom });
+        return error.CompileFailed;
+    }
+    var pass: u32 = 0;
+    while (pass < pass_count) : (pass += 1) {
+        var len: usize = 0;
+        const ptr = core.zonvie_shader_sources_get(handle, pass, &len);
+        const src: []const u8 = if (ptr) |s| s[0..len] else "";
+        var label_buf: [128]u8 = undefined;
+        const label = std.fmt.bufPrint(&label_buf, "chain '{s}' gen {d} pass {d}", .{ name, generation, pass + 1 }) catch name;
+        var pass_err: ErrText = .{};
+        const c = loadCustom(app, label, src, preserve_alpha, hl_shift, hl_count, &pass_err) orelse {
+            err.set("pass {d}: {s}", .{ pass + 1, pass_err.text() });
+            return error.CompileFailed;
+        };
+        chain.add(c);
+    }
+    return chain;
+}
+
+/// Main thread. Point `p.custom` and the flags derived from it at the core's
+/// active chain. Compiles nothing and calls the core only to read its state.
+/// A named chain not compiled here (pending or failed) keeps the current
+/// chain; before the first apply the [shaders] chain stands in for it.
+pub fn applyActive(app: *App, p: *PostFx) void {
+    var state = std.mem.zeroes(core.zonvie_shader_state);
+    if (app.corep) |cp| core.zonvie_core_shader_state(cp, &state);
+
+    var names: [max_named][]const u8 = undefined;
+    for (p.named[0..p.named_len], 0..) |*n, i| names[i] = n.name();
+    const has_default = p.default_chain.len != 0;
+    var choice = core.frontend_rules.shaderActiveChoice(state.active_kind, std.mem.sliceTo(&state.active_name, 0), names[0..p.named_len], has_default);
+    if (choice == .keep_current) {
+        if (p.applied.kind != .unset) return;
+        choice = if (has_default) .default else .none;
+    }
+    var next: Applied = .{};
+    var chain: ?*const Chain = null;
+    switch (choice) {
+        .keep_current => unreachable,
+        .none => next.kind = .none,
+        .default => {
+            next.kind = .default;
+            chain = &p.default_chain;
+        },
+        .named => |i| {
+            const n = &p.named[i];
+            next.kind = .named;
+            @memcpy(next.name_buf[0..n.name_len], n.name());
+            next.name_len = n.name_len;
+            next.generation = n.chain.generation;
+            chain = &n.chain;
+        },
+    }
+    if (p.applied.kind == next.kind and p.applied.generation == next.generation and
+        std.mem.eql(u8, p.applied.name(), next.name())) return;
+    install(p, chain);
+    p.applied = next;
+    switch (next.kind) {
+        .unset => unreachable,
+        .none => applog.appLog("[CustomShader] active chain -> none\n", .{}),
+        .default => applog.appLog("[CustomShader] active chain -> default\n", .{}),
+        .named => applog.appLog("[CustomShader] active chain -> '{s}'\n", .{next.name()}),
+    }
+}
+
+/// `chain`'s passes and flags into `p` (null: no chain), replacing the
+/// previous chain's rather than adding to them. Main thread only: no other
+/// thread reads these fields.
+fn install(p: *PostFx, chain: ?*const Chain) void {
+    const c: Chain = if (chain) |ch| ch.* else .{};
+    @memcpy(p.custom[0..c.len], c.passes[0..c.len]);
+    p.custom_len = c.len;
+    p.animating = c.animating;
+    p.uses_prev = c.uses_prev;
+    p.uses_edit = c.uses_edit;
+    p.uses_cell_text = c.uses_cell_text;
+    p.owns_cursor = c.owns_cursor;
+    p.uses_below = c.uses_below;
+    // The new chain's first frame must not read the old chain's output as
+    // iPrevFrame: freed, renderFrame's Rt.ensure makes them again cleared,
+    // with no framebuffer binding changed here.
+    p.prev.deinit();
+    p.out.deinit();
+    // The cell text may have been left unstaged while the old chain did not
+    // read it: the next frame takes the whole store.
+    p.text_lost = true;
+    if (p.uses_cell_text and p.zero_text == 0) {
         // An unsigned sampler must not read the RGBA8 `black`.
         gl.glGenTextures(1, &p.zero_text);
         gl.glBindTexture(gl.GL_TEXTURE_2D, p.zero_text);
@@ -310,37 +657,43 @@ fn setup(app: *App, p: *PostFx) bool {
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
         gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA32UI, 1, 1, 0, gl.GL_RGBA_INTEGER, gl.GL_UNSIGNED_INT, &zero_u);
         nearest();
-        app.shader_wants_cell_text.store(true, .release);
     }
-    if (app.corep) |cp| core.zonvie_core_set_shader_hl_groups(cp, hl_src.items.ptr, hl_src.items.len);
-    // The core records no stamps until a shader wants them. Every window
-    // compiles the same config, so the answer is the same for all.
-    if (p.uses_edit or p.uses_cell_text) {
-        var flags: i32 = @intCast(core.SHADER_INPUT_CELL_AGE);
-        if (p.uses_cell_text) flags |= @intCast(core.SHADER_INPUT_CELL_TEXT);
-        if (app.corep) |cp| core.zonvie_core_set_shader_inputs_enabled(cp, flags);
-    }
-    p.ready = true;
-    p.failed = false;
-    return true;
 }
 
-/// One configured shader file: GLSL cross-compiled by the core to GLSL 330
-/// (zonvie_shader_compile_glsl), linked against our vertex stage, its
-/// samplers and uniform block bound by name.
-fn loadCustom(app: *App, path: []const u8, hl_src: *std.ArrayListUnmanaged(u8)) ?Custom {
-    const src = std.Io.Dir.cwd().readFileAlloc(clock.io(), path, app.alloc, .limited(4 * 1024 * 1024)) catch {
-        applog.appLog("[postfx] cannot read shader {s}\n", .{path});
-        return null;
-    };
-    defer app.alloc.free(src);
+/// No chain applied, before the programs `p.custom` points at are deleted.
+fn uninstall(p: *PostFx) void {
+    install(p, null);
+    p.applied = .{};
+}
+
+/// Publish the shader inputs the core produces: the [shaders] chain's and
+/// every defined chain's (`registry_flags`). shader_wants_cell_text keeps the
+/// cell-text store filled while ANY chain reads it, so a switch finds it
+/// filled, and drops back when none does. The core is told the [shaders]
+/// chain's flags only when the union changed: every call makes it resend
+/// every row's cell text. Main thread, outside any core callback; never
+/// from the switch path.
+fn syncInputs(app: *App, cp: *core.zonvie_core, registry_flags: u32) void {
+    const union_flags = shader_inputs.inputUnion(app.shader_config_input_flags, registry_flags);
+    app.shader_wants_cell_text.store(union_flags & core.SHADER_INPUT_CELL_TEXT != 0, .release);
+    if (union_flags == app.shader_input_union_sent) return;
+    app.shader_input_union_sent = union_flags;
+    core.zonvie_core_set_shader_inputs_enabled(cp, @intCast(app.shader_config_input_flags));
+}
+
+/// One shader's GLSL cross-compiled by the core to GLSL 330
+/// (zonvie_shader_compile_glsl_ex, with its chain's highlight bit range),
+/// linked against our vertex stage, its samplers and uniform block bound by
+/// name. `path` names it in the log (a file, or a chain's pass); `err` takes
+/// the reason it failed.
+fn loadCustom(app: *App, path: []const u8, src: []const u8, preserve_alpha: bool, hl_shift: u8, hl_count: u8, err: ?*ErrText) ?Custom {
     // [shaders] preserve_alpha: the core's Shadertoy bridge keeps the
     // terminal's alpha under this define, as Windows compiles it. Only for
     // Shadertoy-style sources; a raw shader must start with #version.
     var with_define: ?[]u8 = null;
     defer if (with_define) |b| app.alloc.free(b);
     const define = "#define ZONVIE_PRESERVE_ALPHA 1\n";
-    if (app.shader_preserve_alpha and std.mem.indexOf(u8, src, "mainImage") != null) {
+    if (preserve_alpha and std.mem.indexOf(u8, src, "mainImage") != null) {
         if (app.alloc.alloc(u8, define.len + src.len)) |b| {
             @memcpy(b[0..define.len], define);
             @memcpy(b[define.len..], src);
@@ -348,13 +701,19 @@ fn loadCustom(app: *App, path: []const u8, hl_src: *std.ArrayListUnmanaged(u8)) 
         } else |_| {}
     }
     const compile_src = with_define orelse src;
-    var result = core.zonvie_shader_compile_glsl(compile_src.ptr, compile_src.len, .glsl);
+    var result = core.zonvie_shader_compile_glsl_ex(compile_src.ptr, compile_src.len, .glsl, hl_shift, hl_count);
     defer core.zonvie_shader_result_destroy(&result);
     const data = result.data orelse {
-        applog.appLog("[postfx] {s}: {s}\n", .{ path, if (result.error_msg) |m| std.mem.span(m) else "compile failed" });
+        const msg = if (result.error_msg) |m| std.mem.span(m) else "compile failed";
+        applog.appLog("[postfx] {s}: {s}\n", .{ path, msg });
+        if (err) |e| e.set("{s}", .{msg});
         return null;
     };
-    const pass = link(data[0..result.data_len], path) orelse return null;
+    const pass = link(data[0..result.data_len], path) orelse {
+        // link() logged the GL driver's message under `path`.
+        if (err) |e| e.set("GL compile or link failed (see the app log)", .{});
+        return null;
+    };
     const block = gl.glGetUniformBlockIndex(pass.prog, "ZonvieShaderUniforms");
     if (block != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(pass.prog, block, 1);
     gl.glUseProgram(pass.prog);
@@ -370,11 +729,6 @@ fn loadCustom(app: *App, path: []const u8, hl_src: *std.ArrayListUnmanaged(u8)) 
     const u_below = gl.glGetUniformLocation(pass.prog, "zonvie_iBelowFloatsTex");
     if (u_below >= 0) gl.glUniform1i(u_below, 6);
     applog.appLog("[postfx] loaded shader {s}\n", .{path});
-    // A shader whose text cannot be kept still loads; it declares no groups.
-    if (hl_src.ensureUnusedCapacity(app.alloc, src.len + 1)) |_| {
-        hl_src.appendSliceAssumeCapacity(src);
-        hl_src.appendAssumeCapacity('\n');
-    } else |_| {}
     return .{
         .pass = pass,
         .u_prev = u_prev,
@@ -828,7 +1182,9 @@ pub fn unrealize(p: *PostFx) void {
     if (p.text_tex != 0) gl.glDeleteTextures(1, &p.text_tex);
     if (p.zero_text != 0) gl.glDeleteTextures(1, &p.zero_text);
     if (p.row_tex != 0) gl.glDeleteTextures(1, &p.row_tex);
-    for (p.custom[0..p.custom_len]) |c| gl.glDeleteProgram(c.pass.prog);
+    // `p.custom` only copies these chains' passes.
+    p.default_chain.deinit();
+    for (p.named[0..p.named_len]) |*n| n.chain.deinit();
     for ([_]Pass{ p.copy, p.down, p.up }) |pass| if (pass.prog != 0) gl.glDeleteProgram(pass.prog);
     if (p.ubo != 0) gl.glDeleteBuffers(1, &p.ubo);
     if (p.black != 0) gl.glDeleteTextures(1, &p.black);
