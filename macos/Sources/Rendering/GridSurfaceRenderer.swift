@@ -5422,7 +5422,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // Only cursor vertices that belong to this grid are drawn here.
             if cursorInside, !surfaceChainDrawsCursor, chainDrawsCursor || f.cursorOwnerGridId == layer.gridId {
                 // The native cursor is part of what this chain reads, drawn
-                // once, here.
+                // once, here. It is part of the window's picture, so a layer
+                // redrawn above the window covers it.
                 if !chainDrawsCursor, f.cursorBlink, f.cursorCount > 0, let cvb = committedCursor.vertexBuffer {
                     guard encodeSurfaceCursorOverlay(
                         cmd: cmd,
