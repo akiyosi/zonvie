@@ -629,7 +629,10 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
         const any = for (layers) |l| {
             if (l.has_shader_chain) break true;
         } else false;
-        if (!any) return;
+        if (!any) {
+            app.window_chain_unnamed_key = 0;
+            return;
+        }
     }
     const cell_w_px: i32 = @intCast(@max(1, app.cell_w_px));
     const row_h_px: i32 = @intCast(app.rowHeightPx());
@@ -661,6 +664,21 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
     g.reconcileWindowChains(wants[0..k]);
+    // A flagged window the names do not list got its grid after they were
+    // read. The read takes the core's grid lock, which this paint must not,
+    // so WM_APP_SHADER_CHAINS makes it; once per set of such windows, so a
+    // window the core still lists no name for does not post every paint.
+    const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], names);
+    if (unnamed != app.window_chain_unnamed_key) {
+        app.window_chain_unnamed_key = unnamed;
+        if (unnamed != 0) if (app.hwnd) |hwnd| {
+            if (app.shader_chains_posted.cmpxchgStrong(false, true, .release, .monotonic) == null and
+                c.PostMessageW(hwnd, WM_APP_SHADER_CHAINS, 0, 0) == 0)
+            {
+                app.shader_chains_posted.store(false, .release);
+            }
+        };
+    }
 }
 
 /// Read the (grid, chain name) list from the core; when it changed, keep
@@ -6706,6 +6724,9 @@ pub const App = struct {
     // them. The paint's reconcileWindowChains points into this buffer.
     window_chain_names: [core.SHADER_WINDOW_CHAINS_MAX]core.zonvie_shader_window_chain = undefined,
     window_chain_name_count: usize = 0,
+    // windowChainUnnamedKey of the last main paint: a re-read of the names
+    // is posted when it changes to non-zero. UI thread only.
+    window_chain_unnamed_key: u64 = 0,
     // Set by the tray menu's "Quit" so the next WM_CLOSE runs the real
     // graceful-quit path instead of hiding back to the tray (close_to_tray).
     tray_quit_requested: bool = false,

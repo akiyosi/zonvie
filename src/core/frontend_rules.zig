@@ -1435,7 +1435,8 @@ pub const WindowChainWant = struct { grid_id: i64, w: u32, h: u32, name: []const
 /// carries ZONVIE_LAYER_SHADER_CHAIN (`flagged`), `names` (what
 /// zonvie_core_shader_window_chains returned) lists its grid, and its draw
 /// size is not empty. A flagged layer without a name is one whose names are
-/// older than the layout; it gets none until they are read again. When more
+/// older than the layout; it gets none until they are read again
+/// (windowChainUnnamedKey tells the caller to). When more
 /// qualify than `out` holds, the lowest z are kept. Written in ascending z.
 /// Returns how many of `out` were written. Pure; no allocation.
 pub fn windowChainWants(layers: []const WindowChainCandidate, names: []const ShaderWindowChain, out: []WindowChainWant) usize {
@@ -1462,6 +1463,47 @@ pub fn windowChainWants(layers: []const WindowChainCandidate, names: []const Sha
         n += 1;
     }
     return n;
+}
+
+/// The flagged layers of `layers` whose grid `names` does not list: 0 when
+/// there is none, otherwise a key that identifies that set of grids. Such a
+/// layer belongs to a window that got its grid after the names were read, so
+/// the caller must read the names again (zonvie_core_shader_window_chains).
+/// A caller re-reads only when the key differs from the one it last re-read
+/// for: a window the core still lists no name for after that read does not
+/// cause a read on every frame. Pure; no allocation.
+pub fn windowChainUnnamedKey(layers: []const WindowChainCandidate, names: []const ShaderWindowChain) u64 {
+    var key: u64 = 0;
+    for (layers) |l| {
+        if (!l.flagged) continue;
+        const named = for (names) |nm| {
+            if (nm.grid_id == l.grid_id) break true;
+        } else false;
+        if (named) continue;
+        // Order-independent; `| 1` keeps a non-empty set off 0.
+        key +%= (@as(u64, @bitCast(l.grid_id)) *% 0x9E3779B97F4A7C15) | 1;
+    }
+    return key;
+}
+
+test "window chain unnamed key: 0 when every flagged layer is named, stable per set" {
+    const layers = [_]WindowChainCandidate{
+        .{ .grid_id = 1, .z = 0, .w_px = 800, .h_px = 600, .flagged = false },
+        .{ .grid_id = 2, .z = 1, .w_px = 400, .h_px = 600, .flagged = true },
+        .{ .grid_id = 3, .z = 2, .w_px = 400, .h_px = 600, .flagged = true },
+    };
+    const both = [_]ShaderWindowChain{ wname(2, "tint"), wname(3, "wave") };
+    try std.testing.expectEqual(@as(u64, 0), windowChainUnnamedKey(&layers, &both));
+    try std.testing.expectEqual(@as(u64, 0), windowChainUnnamedKey(layers[0..1], &.{}));
+    // Grid 3 got its grid after the names were read.
+    const old = [_]ShaderWindowChain{wname(2, "tint")};
+    const k3 = windowChainUnnamedKey(&layers, &old);
+    try std.testing.expect(k3 != 0);
+    // Same set, same key: a caller that re-read for it does not again.
+    try std.testing.expectEqual(k3, windowChainUnnamedKey(&layers, &old));
+    // Another set, another key.
+    const k23 = windowChainUnnamedKey(&layers, &.{});
+    try std.testing.expect(k23 != 0 and k23 != k3);
 }
 
 test "shader active: a named chain not compiled yet keeps the current one" {

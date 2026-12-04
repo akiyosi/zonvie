@@ -1515,8 +1515,12 @@ typedef struct zonvie_shader_window_chain {
 /* The windows that have a chain and a grid right now, in no particular
    order. Writes at most `cap` entries and returns how many it wrote. A
    window with no grid yet is left out; it shows up in a later layout with
-   ZONVIE_LAYER_SHADER_CHAIN. Takes the core's grid lock: any thread, never
-   from inside a core callback. */
+   ZONVIE_LAYER_SHADER_CHAIN, and no on_shader_chains_changed comes with it.
+   A frontend that sees a layer with ZONVIE_LAYER_SHADER_CHAIN whose grid
+   the list it last read does not contain must call this again, and must
+   not repeat that call for the same set of such layers
+   (frontend_rules.windowChainUnnamedKey). Takes the core's grid lock: any
+   thread, never from inside a core callback. */
 ZONVIE_API uint32_t zonvie_core_shader_window_chains(zonvie_core *core, zonvie_shader_window_chain *out, uint32_t cap);
 
 /* zonvie_shader_compile_glsl with the chain's highlight bit range: the

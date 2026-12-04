@@ -310,6 +310,10 @@ pub const CompiledChain = struct {
 
 pub const WindowChainWant = core.frontend_rules.WindowChainWant;
 pub const max_window_chains = 16;
+comptime {
+    // One state per window the core can assign a chain to.
+    std.debug.assert(max_window_chains == core.SHADER_WINDOW_CHAINS_MAX);
+}
 
 /// One window of the surface that draws through a shader chain of its own:
 /// the textures the chain runs between and the chain it runs (macOS
