@@ -223,7 +223,7 @@ pub const PostFx = struct {
     /// windowChainUnnamedKey of the last reconcileWindows: the names are
     /// read again there when it changes to non-zero.
     win_unnamed_key: u64 = 0,
-    /// The main surface's window chains (reconcileWindows), in no order (the
+    /// This surface's window chains (reconcileWindows), in no order (the
     /// stage walks the plan); entries past `win_len` hold only their CPU row-offset buffers for reuse.
     win: [max_win]WinChain = @splat(.{}),
     win_len: usize = 0,
@@ -247,10 +247,11 @@ comptime {
     std.debug.assert(max_win == core.SHADER_WINDOW_CHAINS_MAX);
 }
 
-/// One main-surface window that draws through a shader chain of its own
-/// (macOS SurfaceWindowChainState, windows d3d11 WindowChain). Every colour
-/// target is exactly `w` x `h`, the layer's draw size, top-down like every
-/// offscreen target here. Main thread, the main context current.
+/// One window that draws through a shader chain of its own: a window of the
+/// main surface, or an external window's root (macOS
+/// SurfaceWindowChainState, windows d3d11 WindowChain). Every colour target
+/// is exactly `w` x `h`, the layer's draw size, top-down like every
+/// offscreen target here. Main thread, its surface's context current.
 pub const WinChain = struct {
     grid_id: i64 = 0,
     w: u32 = 0,
@@ -284,6 +285,10 @@ pub const WinChain = struct {
     /// The texture holding this frame's result; 0 until the chain ran in
     /// this frame's window stage.
     result: u32 = 0,
+    /// The window is its surface's root (an external window): its iCellAge
+    /// is the surface's own texture (`PostFx.age_tex`), as a store has one
+    /// texture, and `age_tex` stays 0.
+    root: bool = false,
     /// iCellAge (this grid's store) and iRowOffset (this window's own
     /// cells, origin zero), held while the chain reads the edit inputs.
     age_tex: u32 = 0,
@@ -686,7 +691,7 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 }
 
 /// Main thread, `p`'s context current, after prepare and before `active`
-/// (gl_renderer.render; the main surface only): make `p.win` match the
+/// (gl_renderer.render, renderExternal): make `p.win` match surface `surface_id`'s
 /// committed layout and the names last read. Takes App.mu to read the
 /// layout, and creates, resizes or deletes GL objects outside it, only for
 /// an entry that is new, changed size or changed chain. A window this
@@ -698,18 +703,18 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// thread, outside App.mu and any core callback), once per set of such
 /// windows (frontend_rules.windowChainUnnamedKey), and the layout scanned
 /// again with them.
-pub fn reconcileWindows(app: *App, p: *PostFx) void {
-    if (p.win_names_len == 0 and p.win_len == 0 and !app.surface.main_has_shader_chain.load(.acquire)) return;
+pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
+    if (p.win_names_len == 0 and p.win_len == 0 and !(surface_id == 1 and app.surface.main_has_shader_chain.load(.acquire))) return;
     if (!p.ready) return;
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
     var flags: [max_win * 2]u32 = undefined;
-    var n = scanWindows(app, &cands, &flags);
+    var n = scanWindows(app, surface_id, &cands, &flags);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, &cands, &flags);
+            n = scanWindows(app, surface_id, &cands, &flags);
         };
     }
     const names = p.win_names[0..p.win_names_len];
@@ -721,20 +726,24 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
             if (c.grid_id == w.grid_id) break c_flags;
         } else 0;
     }
-    reconcileEntries(app, p, wants[0..k], want_flags[0..k]);
+    if (k == 0 and p.win_len == 0) return;
+    reconcileEntries(app, p, surface_id, wants[0..k], want_flags[0..k]);
 }
 
-/// The main surface's flagged layers as window-chain candidates, and each
-/// one's layer flags, under App.mu. Returns how many of `cands` were
-/// written.
-fn scanWindows(app: *App, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
+/// The flagged layers of surface `surface_id` that can have a window chain,
+/// as candidates, and each one's layer flags, under App.mu: the main
+/// surface's windows above its root, or an external window's root (a layer
+/// hosted on an external window gets no chain of its own). Returns how many
+/// of `cands` were written.
+fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
-        const layers = app.surface.committedLayers();
+        const layers = gl_renderer.surfaceLayers(app, surface_id);
         const opacity = app.window_cfg.opacity;
-        if (layers.len > 1) for (layers[1..]) |l| {
+        const windows = if (surface_id != 1) layers[0..@min(1, layers.len)] else if (layers.len > 1) layers[1..] else layers[0..0];
+        for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
             if (n == cands.len) break;
             const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
@@ -749,14 +758,14 @@ fn scanWindows(app: *App, cands: *[max_win * 2]core.frontend_rules.WindowChainCa
             };
             flags[n] = l.flags;
             n += 1;
-        };
+        }
     }
     return n;
 }
 
 /// Creates, resizes or deletes `p.win` entries to match `wants`;
 /// `layer_flags[i]` are the flags of `wants[i]`'s layer.
-fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32) void {
+fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -776,7 +785,8 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
             continue;
         }
         applog.appLog("[WindowChain] grid={d} detached\n", .{e.grid_id});
-        app.cell_age.drop(e.grid_id);
+        // A root's store is its surface's, dropped with the window.
+        if (!e.root) app.cell_age.drop(e.grid_id);
         e.releaseGl();
         p.win_len -= 1;
         std.mem.swap(WinChain, e, &p.win[p.win_len]);
@@ -794,6 +804,7 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
             const x = &p.win[p.win_len];
             p.win_len += 1;
             x.grid_id = w.grid_id;
+            x.root = surface_id != 1;
             break :blk x;
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
@@ -861,8 +872,9 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
     if (needsUnder(e, chain)) e.below.ensure(w.w, w.h) else e.below.deinit();
     const edit = chain.uses_edit or chain.uses_cell_text;
     const cells_changed = e.cols != w.cols or e.rows != w.rows;
-    if (edit and (cells_changed or e.age_tex == 0)) {
+    if (edit and (cells_changed or e.row_tex == 0)) {
         for ([_]*u32{ &e.age_tex, &e.row_tex }) |tex| {
+            if (e.root and tex == &e.age_tex) continue;
             if (tex.* == 0) gl.glGenTextures(1, tex);
             gl.glBindTexture(gl.GL_TEXTURE_2D, tex.*);
             nearest();
@@ -1374,7 +1386,7 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     var composed = false;
     if (p.win_len != 0) {
         fillUniforms(app, t, p, &snap);
-        composed = windowStage(app, t, p, &snap, below_ok);
+        composed = windowStage(app, t, p, surface_id, &snap, below_ok);
     }
     t.flip_y = screen_top_down;
 
@@ -1473,7 +1485,7 @@ const stage_max_steps = 256;
 /// and overlays drawn into `p.scene` instead, so it is the frame as without
 /// window chains. One App.mu hold, after the bloom's: this frame's eases are
 /// reused, not planned again. Leaves the scissor test and blending off.
-fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snapshot, below_ok: bool) bool {
+fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, snap: *const Snapshot, below_ok: bool) bool {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
     const saved = .{ t.w_px, t.h_px, t.flip_y, t.skip_cursor };
@@ -1490,8 +1502,10 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
     const surface_owns_cursor = shaderDrawsCursor(p);
     t.skip_cursor = surface_owns_cursor;
 
-    const layers = app.surface.committedLayers();
-    const placed = if (layers.len > 1) layers[1..] else layers[0..0];
+    const layers = gl_renderer.surfaceLayers(app, surface_id);
+    // The main surface's root has no chain and lies under every layer; an
+    // external window's root is a window.
+    const placed = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
     var plan_layers: [stage_max_layers]core.zonvie_window_chain_layer = undefined;
     var entry_of: [stage_max_layers]?usize = undefined;
     var any = false;
@@ -1517,7 +1531,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         // chain not compiled at the entry's generation: the next frame's
         // reconcile follows it.
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.scene.fbo);
-        gl_renderer.drawMainChromeLocked(app, t);
+        gl_renderer.drawChromeLocked(app, t, surface_id);
         return false;
     }
 
@@ -1548,7 +1562,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
             t.skip_cursor = surface_owns_cursor;
-            gl_renderer.redrawLayerClippedLocked(app, t, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px }, .{ 0, 0 });
+            gl_renderer.redrawLayerClippedLocked(app, t, surface_id, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px }, .{ 0, 0 });
             continue;
         }
         const e = &p.win[entry_of[step.layer].?];
@@ -1560,7 +1574,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         if (needsUnder(e, chain)) {
             t.w_px = e.w;
             t.h_px = e.h;
-            const under = drawUnder(app, t, p, e, r, steps[0..step_index], placed, &plan_layers, &entry_of);
+            const under = drawUnder(app, t, p, surface_id, e, r, steps[0..step_index], placed, &plan_layers, &entry_of);
             t.w_px = saved[0];
             t.h_px = saved[1];
             if (!under) continue;
@@ -1575,7 +1589,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         t.w_px = e.w;
         t.h_px = e.h;
         t.skip_cursor = surface_owns_cursor or chain.owns_cursor;
-        const drawn = gl_renderer.renderLayerAloneLocked(app, t, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
+        const drawn = gl_renderer.renderLayerAloneLocked(app, t, surface_id, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
         t.w_px = saved[0];
         t.h_px = saved[1];
         // Nothing to run on: the frame keeps the window as the scene drew it.
@@ -1590,7 +1604,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
     }
     t.skip_cursor = surface_owns_cursor;
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
-    gl_renderer.drawMainChromeLocked(app, t);
+    gl_renderer.drawChromeLocked(app, t, surface_id);
     return true;
 }
 
@@ -1622,6 +1636,7 @@ fn drawUnder(
     app: *App,
     t: *gl_renderer.Target,
     p: *PostFx,
+    surface_id: i64,
     e: *WinChain,
     r: core.zonvie_window_chain_layer,
     before: []const core.zonvie_window_chain_step,
@@ -1634,7 +1649,7 @@ fn drawUnder(
     t.skip_cursor = true;
     const origin = [2]i32{ r.x_px, r.y_px };
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.below.fbo);
-    if (!gl_renderer.renderUnderLocked(app, t, r.z, origin)) return false;
+    if (!gl_renderer.renderUnderLocked(app, t, surface_id, r.z, origin)) return false;
     for (before) |step| {
         const lower = plan_layers[step.layer];
         if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
@@ -1645,7 +1660,7 @@ fn drawUnder(
             const y1 = @min(@as(i32, @intCast(e.h)), step.clip_y_px + step.clip_h_px - r.y_px);
             if (x1 <= x0 or y1 <= y0) continue;
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.below.fbo);
-            gl_renderer.redrawLayerClippedLocked(app, t, placed[step.layer].grid_id, .{ x0, y0, x1 - x0, y1 - y0 }, origin);
+            gl_renderer.redrawLayerClippedLocked(app, t, surface_id, placed[step.layer].grid_id, .{ x0, y0, x1 - x0, y1 - y0 }, origin);
             continue;
         }
         const le = &p.win[entry_of[step.layer].?];
@@ -1715,10 +1730,13 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
     var age: u32 = 0;
     var rows: u32 = 0;
     u.iTimeLastEdit = 0;
-    if ((chain.uses_edit or chain.uses_cell_text) and e.age_tex != 0) {
+    if ((chain.uses_edit or chain.uses_cell_text) and e.row_tex != 0) {
         if (!core.fillWindowLayer(&u, rects, root_rows, l.grid_id)) u.iRootRows = @intCast(l.rows);
         var values: []const f32 = &.{};
-        switch (app.cell_age.sync(e.grid_id, e.cols, e.rows, e.age_fresh, &e.age_cache, &values)) {
+        if (e.root) {
+            age = syncCellAge(app, p, e.grid_id, l);
+            e.age_cache = p.age_cache;
+        } else switch (app.cell_age.sync(e.grid_id, e.cols, e.rows, e.age_fresh, &e.age_cache, &values)) {
             .unavailable => {},
             .clean => age = e.age_tex,
             .dirty => {

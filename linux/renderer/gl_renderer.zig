@@ -77,8 +77,8 @@ pub const Target = struct {
     /// layers below this z are drawn, `origin_px` up and left, with this
     /// frame's eases reused.
     below_z: ?i32 = null,
-    /// The main scene leaves out its scrollbar and ext UI overlays: the
-    /// window-chain stage draws them over its result (drawMainChromeLocked).
+    /// The scene leaves out its scrollbar and ext UI overlays: the
+    /// window-chain stage draws them over its result (drawChromeLocked).
     defer_chrome: bool = false,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
@@ -566,10 +566,7 @@ pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
     const layers = app.surface.committedLayers();
     const d = drawSurface(app, t, layers, @intCast(t0));
     var overlay_verts: usize = 0;
-    if (!t.defer_chrome) {
-        drawScrollbar(app, t, &app.scrollbar, 1);
-        overlay_verts = drawOverlays(app, t, 1);
-    }
+    if (!t.defer_chrome) overlay_verts = drawChrome(app, t, 1);
 
     if (applog.isEnabled()) {
         const us = @divTrunc(clock.nowNs() - t0, 1000);
@@ -628,9 +625,8 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     t.fb_w_px = if (app.win_w_px != 0) app.win_w_px else t.w_px;
     t.fb_h_px = if (app.win_h_px != 0) app.win_h_px else t.h_px;
     postfx.prepare(app, &app.postfx);
-    // Window chains are run on the main surface only; before `active`,
-    // which a window chain alone turns on.
-    postfx.reconcileWindows(app, &app.postfx);
+    // Before `active`, which a window chain alone turns on.
+    postfx.reconcileWindows(app, &app.postfx, 1);
     const fx = postfx.active(app, &app.postfx);
     var out: Swap = .{};
     switch (planFrame(app, t, fx, buffer_age)) {
@@ -867,8 +863,7 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
     syncAtlas(app);
     if (!begin(app, t)) return .{};
     const d = drawSurface(app, t, app.surface.committedSurfaceLayers(surface_id), @intCast(t0));
-    if (app.ext_windows.get(surface_id)) |w| drawScrollbar(app, t, &w.scrollbar, surface_id);
-    _ = drawOverlays(app, t, surface_id);
+    if (!t.defer_chrome) _ = drawChrome(app, t, surface_id);
     return .{ .moving = d.moving };
 }
 
@@ -879,9 +874,14 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
 /// when nothing could be drawn.
 pub fn renderBelowFloatsLocked(app: *App, t: *Target, surface_id: i64) bool {
     if (t.program == 0 or !begin(app, t)) return false;
-    const layers = if (surface_id == 1) app.surface.committedLayers() else app.surface.committedSurfaceLayers(surface_id);
-    _ = drawSurface(app, t, layers, 0);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
+}
+
+/// The committed layers of the main surface (1) or of an external window's.
+/// Caller holds App.mu.
+pub fn surfaceLayers(app: *App, surface_id: i64) []const core.Layer {
+    return if (surface_id == 1) app.surface.committedLayers() else app.surface.committedSurfaceLayers(surface_id);
 }
 
 /// The glyph atlas on unit 0, where the row pipeline samples it; the
@@ -891,8 +891,8 @@ fn bindAtlas(app: *const App) void {
     gl.glBindTexture(gl.GL_TEXTURE_2D, app.glyph_tex.tex);
 }
 
-/// A window chain's input (postfx windowStage RUN): the main surface's layer
-/// of `grid_id` alone into the bound framebuffer, which is `t.w_px` x
+/// A window chain's input (postfx windowStage RUN): surface `surface_id`'s
+/// layer of `grid_id` alone into the bound framebuffer, which is `t.w_px` x
 /// `t.h_px` (the layer's draw size) and top-down (`t.flip_y`), with
 /// `origin_px` (where the frame draws the layer, surface px) at its corner,
 /// over the editor's background, or over nothing (`transparent`: a
@@ -900,7 +900,7 @@ fn bindAtlas(app: *const App) void {
 /// when it is on that layer and `t.skip_cursor` is not set. This frame's
 /// eases, as the scene pass planned them. False when nothing could be drawn.
 /// Caller holds App.mu.
-pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2]i32, transparent: bool) bool {
+pub fn renderLayerAloneLocked(app: *App, t: *Target, surface_id: i64, grid_id: i64, origin_px: [2]i32, transparent: bool) bool {
     if (t.program == 0) return false;
     if (transparent) {
         viewport(t);
@@ -916,17 +916,17 @@ pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2
         t.only_grid = null;
         t.origin_px = .{ 0, 0 };
     }
-    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
 }
 
-/// A window-chain REDRAW (postfx windowStage): the main surface's layer of
+/// A window-chain REDRAW (postfx windowStage): surface `surface_id`'s layer of
 /// `grid_id` where this frame drew it, over the bound framebuffer (`t.w_px`
 /// x `t.h_px`, whose corner is `origin_px` of the surface: 0 for the frame),
 /// clipped to `clip` (framebuffer px: x, y, w, h), and the cursor when it is
 /// on that layer and `t.skip_cursor` is not set: the paste under it covered
 /// both. Leaves the scissor test off. Caller holds App.mu.
-pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i32, origin_px: [2]i32) void {
+pub fn redrawLayerClippedLocked(app: *App, t: *Target, surface_id: i64, grid_id: i64, clip: [4]i32, origin_px: [2]i32) void {
     if (t.program == 0) return;
     viewport(t);
     bindAtlas(app);
@@ -943,16 +943,16 @@ pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i3
     // Every draw below stays inside the clip, those that set no scissor of
     // their own included.
     endScissor(t);
-    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
 }
 
-/// The frame under a window (postfx windowStage): the main surface's layers
+/// The frame under a window (postfx windowStage): surface `surface_id`'s layers
 /// below `z`, whole, into the bound framebuffer, which is `t.w_px` x
 /// `t.h_px` and top-down (`t.flip_y`), with `origin_px` (surface px) at its
 /// corner, over the editor's background. No cursor (`t.skip_cursor`, set by
 /// the caller). This frame's eases, as the scene pass planned them. False
 /// when nothing could be drawn. Caller holds App.mu.
-pub fn renderUnderLocked(app: *App, t: *Target, z: i32, origin_px: [2]i32) bool {
+pub fn renderUnderLocked(app: *App, t: *Target, surface_id: i64, z: i32, origin_px: [2]i32) bool {
     if (t.program == 0 or !begin(app, t)) return false;
     bindAtlas(app);
     t.below_z = z;
@@ -961,21 +961,29 @@ pub fn renderUnderLocked(app: *App, t: *Target, z: i32, origin_px: [2]i32) bool 
         t.below_z = null;
         t.origin_px = .{ 0, 0 };
     }
-    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
 }
 
-/// The main surface's scrollbar and ext UI overlays over the bound
-/// framebuffer, as renderMainLocked draws them after the layers unless
-/// `t.defer_chrome`: the window-chain stage draws them over its result, so
-/// they are over the windows it pasted. Caller holds App.mu.
-pub fn drawMainChromeLocked(app: *App, t: *Target) void {
+/// A surface's scrollbar and ext UI overlays over the bound framebuffer, as
+/// its scene pass draws them after the layers unless `t.defer_chrome`: the
+/// window-chain stage draws them over its result, so they are over the
+/// windows it pasted. Caller holds App.mu.
+pub fn drawChromeLocked(app: *App, t: *Target, surface_id: i64) void {
     if (t.program == 0) return;
     viewport(t);
     bindAtlas(app);
     if (!bind(app, t)) return;
-    drawScrollbar(app, t, &app.scrollbar, 1);
-    _ = drawOverlays(app, t, 1);
+    _ = drawChrome(app, t, surface_id);
+}
+
+/// The scrollbar of surface `surface_id`, then its ext UI overlays; returns
+/// the overlays' vertex count. The pipeline bound; caller holds App.mu.
+fn drawChrome(app: *App, t: *Target, surface_id: i64) usize {
+    if (surface_id == 1) {
+        drawScrollbar(app, t, &app.scrollbar, 1);
+    } else if (app.ext_windows.get(surface_id)) |w| drawScrollbar(app, t, &w.scrollbar, surface_id);
+    return drawOverlays(app, t, surface_id);
 }
 
 /// The surface's scrollbar over its grids, under the ext UI overlays.
@@ -998,6 +1006,7 @@ fn drawScrollbar(app: *App, t: *Target, st: *const scrollbar.State, surface_id: 
 /// the frame after this one too.
 pub fn renderExternal(app: *App, t: *Target, p: *postfx.PostFx, surface_id: i64) bool {
     postfx.prepare(app, p);
+    postfx.reconcileWindows(app, p, surface_id);
     const f = if (postfx.active(app, p))
         postfx.renderFrame(app, t, p, surface_id)
     else
