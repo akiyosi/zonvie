@@ -10,10 +10,22 @@ final class SurfaceWindowChainState {
     /// The window's draw size, which every texture here has exactly, so the
     /// chain samples with a UV scale of 1.
     private(set) var sizePx: (width: Int, height: Int) = (0, 0)
-    /// The layer alone, over the surface's clear colour.
+    /// The layer alone: over the surface's clear colour, or over nothing
+    /// when the layer is translucent.
     private(set) var input: MTLTexture?
     /// The chain's last pass, unless the chain reads iPrevFrame (`result`).
     private(set) var output: MTLTexture?
+    /// The frame under this window, cut to its rect: iBelowFloats of a
+    /// float's chain, and what a translucent window's result is laid over.
+    /// Held only by a state that needs one of the two.
+    private(set) var below: MTLTexture?
+    /// The texture this frame's chain run wrote, which is what a paste
+    /// reads: `output`, or the feedback slot the run filled. Set by the run;
+    /// nil until the first one at this size.
+    var result: MTLTexture?
+    /// The root of an external surface: drawn from the surface's own rows,
+    /// and its iCellAge store is the surface's, not this state's to drop.
+    fileprivate(set) var isSurfaceRoot = false
     let pong = SurfacePingPongTextures()
     /// iPrevFrame: the chain's last pass writes the write slot, which is
     /// pasted and then becomes the next frame's read slot. Holds textures
@@ -35,20 +47,18 @@ final class SurfaceWindowChainState {
         self.gridId = gridId
     }
 
-    /// What this frame's chain run left for the frame: valid after the run.
-    var result: MTLTexture? { chain.usesPrevFrame ? feedback.read : output }
-
     /// True when every texture `chain` needs exists.
-    fileprivate func texturesReady(for chain: CompiledShaderChain) -> Bool {
+    fileprivate func texturesReady(for chain: CompiledShaderChain, needsBelow: Bool) -> Bool {
         input != nil && output != nil && (chain.pipelines.count < 2 || pong.ready)
-            && (!chain.usesPrevFrame || feedback.ready)
+            && (!chain.usesPrevFrame || feedback.ready) && (!needsBelow || below != nil)
     }
 
     /// Makes the textures for a new size, the ping-pong pair once the chain
-    /// has a second pass, and the feedback pair while it reads iPrevFrame.
-    /// Returns whether it created any.
+    /// has a second pass, the feedback pair while it reads iPrevFrame, and
+    /// `below` while `needsBelow`. Returns whether it created any.
     fileprivate func ensureTextures(
-        device: MTLDevice, width: Int, height: Int, pixelFormat: MTLPixelFormat, for chain: CompiledShaderChain
+        device: MTLDevice, width: Int, height: Int, pixelFormat: MTLPixelFormat,
+        for chain: CompiledShaderChain, needsBelow: Bool
     ) -> Bool {
         var created = false
         let size = CGSize(width: width, height: height)
@@ -63,6 +73,16 @@ final class SurfaceWindowChainState {
             sizePx = (width, height)
             pong.invalidate()
             feedback.invalidate()
+            below = nil
+            result = nil
+            created = true
+        }
+        if !needsBelow {
+            below = nil
+        } else if below == nil {
+            below = device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
+                size: size, pixelFormat: pixelFormat, usage: [.renderTarget, .shaderRead]))
+            below?.label = "WindowChain.below"
             created = true
         }
         if chain.pipelines.count > 1, !pong.ready || pong.size != size {
@@ -77,6 +97,50 @@ final class SurfaceWindowChainState {
         }
         return created
     }
+}
+
+/// The result of `state`'s chain run of this frame, laid on `target` with the
+/// window's corner at (`xPx`, `yPx`). Without `blend` it overwrites the
+/// window's rect, alpha included. With it (a translucent window) the rect
+/// becomes the frame under the window (`state.below`) with the result over
+/// it, the window's own alpha deciding how much shows through. Encodes
+/// nothing when the state has not run. Returns false when the pass could not
+/// be made.
+func encodeWindowChainPaste(
+    cmd: MTLCommandBuffer, target: MTLTexture, state: SurfaceWindowChainState,
+    blend: (cover: MTLRenderPipelineState, add: MTLRenderPipelineState)?,
+    xPx: Int, yPx: Int, shared: SharedRenderResources
+) -> Bool {
+    guard let copyPipe = shared.copyPipeline, let copyVB = shared.copyVertexBuffer,
+          let samp = shared.sampler else { return false }
+    guard let result = state.result else { return true }
+    let rpd = MTLRenderPassDescriptor()
+    rpd.colorAttachments[0].texture = target
+    rpd.colorAttachments[0].loadAction = .load
+    rpd.colorAttachments[0].storeAction = .store
+    guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+    enc.label = "WindowChain.paste"
+    enc.setViewport(MTLViewport(
+        originX: Double(xPx), originY: Double(yPx),
+        width: Double(state.sizePx.width), height: Double(state.sizePx.height), znear: 0, zfar: 1))
+    enc.setVertexBuffer(copyVB, offset: 0, index: 0)
+    var scale = SIMD2<Float>(1, 1)
+    enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
+    enc.setFragmentSamplerState(samp, index: 0)
+    func draw(_ texture: MTLTexture, _ pipeline: MTLRenderPipelineState) {
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentTexture(texture, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+    }
+    if let blend, let below = state.below, let input = state.input {
+        draw(below, copyPipe)
+        draw(input, blend.cover)
+        draw(result, blend.add)
+    } else {
+        draw(result, copyPipe)
+    }
+    enc.endEncoding()
+    return true
 }
 
 /// The window chains of one surface. Draw thread only.
@@ -110,22 +174,27 @@ final class SurfaceWindowChains {
     /// that has hasShaderChain and a compiled chain. Creates textures only
     /// for a new state, a changed size, or a chain that gained a second pass
     /// or began to read iPrevFrame.
+    ///
+    /// `root` is the root layer of an external surface (which is a Neovim
+    /// window and can have a chain) with the size its rows are drawn at; the
+    /// main surface's root is the container grid and passes none.
     /// Returns whether the set, a size or a chain changed.
     func reconcile(
+        root: (layer: SurfaceLayer, widthPx: Int, heightPx: Int)? = nil,
         layers: [SurfaceLayerFrame], cellWidthPx: Int, cellHeightPx: Int,
         shared: SharedRenderResources, pixelFormat: MTLPixelFormat
     ) -> Bool {
         hasUnnamedLayer = false
         // A surface with no assignment, before and now, does no more than
         // look at its layers' flags.
-        if states.isEmpty, waiting.isEmpty, !layers.contains(where: { $0.layer.hasShaderChain }) {
+        if states.isEmpty, waiting.isEmpty, root?.layer.hasShaderChain != true,
+           !layers.contains(where: { $0.layer.hasShaderChain }) {
             return false
         }
         var changed = false
         for state in states.values { state.live = false }
         var stillWaiting: [Int64] = []
-        for entry in layers where entry.layer.hasShaderChain {
-            let layer = entry.layer
+        func visit(_ layer: SurfaceLayer, width: Int, height: Int, isSurfaceRoot: Bool) {
             let gridId = layer.gridId
             guard let assigned = shared.windowChain(forGrid: gridId) else {
                 if let name = shared.windowChainNames[gridId] {
@@ -137,22 +206,26 @@ final class SurfaceWindowChains {
                 } else {
                     hasUnnamedLayer = true
                 }
-                continue
+                return
             }
-            let width = layer.drawWidthPx(surfaceCellWidthPx: cellWidthPx)
-            let height = layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: cellHeightPx)
-            guard width > 0, height > 0 else { continue }
+            guard width > 0, height > 0 else { return }
+            // A float's chain that reads iBelowFloats gets the frame under
+            // the float; a translucent window's result is laid over it.
+            let needsBelow = !isSurfaceRoot
+                && (layer.isTranslucent || (layer.isFloat && !layer.isMsg && assigned.chain.usesBelowFloats))
             let state = states[gridId] ?? SurfaceWindowChainState(gridId: gridId)
             if state.ensureTextures(
                 device: shared.device, width: width, height: height,
-                pixelFormat: pixelFormat, for: assigned.chain
+                pixelFormat: pixelFormat, for: assigned.chain, needsBelow: needsBelow
             ) {
                 changed = true
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) textures \(width)x\(height)")
             }
+            if layer.isTranslucent { shared.ensureWindowChainBlendPipelines() }
             // Without its textures the window is drawn as it is without a chain.
-            guard state.texturesReady(for: assigned.chain) else { continue }
+            guard state.texturesReady(for: assigned.chain, needsBelow: needsBelow) else { return }
             state.live = true
+            state.isSurfaceRoot = isSurfaceRoot
             states[gridId] = state
             state.chain = assigned.chain
             if state.chainKey?.name != assigned.name || state.chainKey?.generation != assigned.chain.generation {
@@ -163,10 +236,22 @@ final class SurfaceWindowChains {
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) chain='\(assigned.name)' gen=\(assigned.chain.generation) attached")
             }
         }
+        if let root, root.layer.hasShaderChain {
+            visit(root.layer, width: root.widthPx, height: root.heightPx, isSurfaceRoot: true)
+        }
+        for entry in layers where entry.layer.hasShaderChain {
+            let layer = entry.layer
+            visit(
+                layer,
+                width: layer.drawWidthPx(surfaceCellWidthPx: cellWidthPx),
+                height: layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: cellHeightPx),
+                isSurfaceRoot: false)
+        }
         for (gridId, state) in states where !state.live {
             states.removeValue(forKey: gridId)
-            // The window's iCellAge store goes with its chain.
-            shared.cellAge.drop(grid: gridId)
+            // The window's iCellAge store goes with its chain, unless the
+            // window is a surface of its own, which keeps one regardless.
+            if !state.isSurfaceRoot { shared.cellAge.drop(grid: gridId) }
             changed = true
             ZonvieCore.appLog("[WindowChain] grid=\(gridId) detached")
         }

@@ -371,6 +371,48 @@ final class SharedRenderResources {
         return texture
     }
 
+    /// The two draws that lay a translucent window's chain result over the
+    /// frame under it: `cover` scales the destination by one minus the
+    /// alpha of what it draws (the window's own picture) and raises the
+    /// destination's alpha by it; `add` then adds the colour of what it draws
+    /// (the chain's result, premultiplied like its input) and leaves alpha.
+    /// Together: result + below * (1 - window alpha). The window's coverage
+    /// is its own, whatever alpha the chain wrote, so a chain that does not
+    /// keep alpha still leaves the window translucent.
+    /// Made at the first translucent window with a chain, from a reconcile.
+    private(set) var windowChainBlendPipelines: (cover: MTLRenderPipelineState, add: MTLRenderPipelineState)?
+
+    func ensureWindowChainBlendPipelines() {
+        guard windowChainBlendPipelines == nil, let ctx = shaderCompileContext,
+              let vs = ctx.library.makeFunction(name: "vs_copy"),
+              let fs = ctx.library.makeFunction(name: "ps_copy") else { return }
+        func make(_ configure: (MTLRenderPipelineColorAttachmentDescriptor) -> Void) -> MTLRenderPipelineState? {
+            let d = Self.makeCopyPipelineDescriptor(
+                vsCopy: vs, fsCopy: fs, vertexDescriptor: ctx.copyVertexDesc, pixelFormat: ctx.pixelFormat)
+            let a = d.colorAttachments[0]!
+            a.isBlendingEnabled = true
+            a.rgbBlendOperation = .add
+            a.alphaBlendOperation = .add
+            configure(a)
+            return try? device.makeRenderPipelineState(descriptor: d)
+        }
+        guard let cover = make({
+            $0.sourceRGBBlendFactor = .zero
+            $0.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            $0.sourceAlphaBlendFactor = .one
+            $0.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }), let add = make({
+            $0.sourceRGBBlendFactor = .one
+            $0.destinationRGBBlendFactor = .one
+            $0.sourceAlphaBlendFactor = .zero
+            $0.destinationAlphaBlendFactor = .one
+        }) else {
+            ZonvieCore.appLog("[WindowChain] ERROR: blend pipelines could not be made; a translucent window's chain result overwrites")
+            return
+        }
+        windowChainBlendPipelines = (cover, add)
+    }
+
     /// The compiled chain a window draws with; nil while it has none compiled.
     func windowChain(forGrid gridId: Int64) -> (name: String, chain: CompiledShaderChain)? {
         guard let name = windowChainNames[gridId], let chain = namedShaderChains[name],
@@ -2103,6 +2145,8 @@ extension SharedRenderResources {
         }
         let ctx = ShaderCompileContext(library: lib, vsCustomPost: vsCustomPost, copyVertexDesc: copyVertexDesc, pixelFormat: pixelFormat)
         shaderCompileContext = ctx
+        // Made for the context's pixel format.
+        windowChainBlendPipelines = nil
         if !config.enabled || config.paths.isEmpty {
             return
         }

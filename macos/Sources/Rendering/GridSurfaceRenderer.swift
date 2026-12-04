@@ -4752,8 +4752,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         loadActionIsClear: Bool,
         /// Which layers, and how; see SurfaceLayerSelection.
         select: SurfaceLayerSelection = .frame,
-        /// `.redraw` only: the target's logical extent, and where the
-        /// surface's origin sits in it.
+        /// `.redraw` and `.under`: the target's logical extent, and where
+        /// the surface's origin sits in it.
         redrawTarget: (originPx: simd_float2, extentPx: simd_float2)? = nil
     ) {
         // iBelowFloats: leave out FLOAT layers and draw the rest whole,
@@ -4762,6 +4762,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // A window-chain pass: this one layer, whole, draw state untouched.
         var single: Int64? = nil
         var redrawClip: MTLScissorRect? = nil
+        // A window-chain pass: the layers under this z, the same way.
+        var zCut: Int? = nil
         switch select {
         case .frame: break
         case .belowFloats: belowFloats = true
@@ -4769,8 +4771,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         case .redraw(let gridId, let clip):
             single = gridId
             redrawClip = clip
+        case .under(let z): zCut = z
         }
-        let whole = belowFloats || single != nil
+        let alone = single != nil || zCut != nil
+        let whole = belowFloats || alone
         let surfaceCellHi = Int(f.cellHi)
         let use2Pass = f.use2Pass
         enc.setRenderPipelineState(shared.pipeline!)
@@ -4778,6 +4782,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             let layer = entry.layer
             if belowFloats && layer.isFloat && !layer.isMsg { continue }
             if let single, layer.gridId != single { continue }
+            if let zCut, layer.z >= zCut { continue }
             let cellHi = layer.rowHeightPx(surfaceCellHeightPx: surfaceCellHi)
             guard let set = entry.set else { continue }
             let rowCount = f.layerResolvableRowCount(entry)
@@ -4790,13 +4795,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // layer would reach into the neighbouring float — they
             // stack edge to edge, an ease runs to more than two cells,
             // and a layer's background pass overwrites under blur.
-            guard let placed = single == nil
+            guard let placed = !alone
                 ? f.placeLayer(
                     enc, layer, rows: rowCount,
                     scale: 1, targetWidth: backTex.width, targetHeight: backTex.height)
                 : f.placeLayerAlone(
                     enc, layer, clip: redrawClip,
-                    targetOriginPx: redrawTarget?.originPx ?? simd_float2(0, 0),
+                    targetOriginPx: redrawTarget?.originPx,
                     targetExtentPx: redrawTarget?.extentPx
                         ?? simd_float2(Float(backTex.width), Float(backTex.height)))
             else { continue }
@@ -5278,8 +5283,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         committedCursor: SurfaceCursorSlot,
         surfaceChainDrawsCursor: Bool
     ) -> Bool {
-        guard let copyPipe = shared.copyPipeline, let copyVB = shared.copyVertexBuffer,
-              let samp = shared.sampler, let bilinSamp = shared.bilinearSampler else { return false }
+        guard let copyVB = shared.copyVertexBuffer, let bilinSamp = shared.bilinearSampler else { return false }
         let surfaceCellWi = Int(f.cellWi)
         let surfaceCellHi = Int(f.cellHi)
         let padOriginPx = simd_float2(Float(inset.left), Float(inset.top))
@@ -5374,12 +5378,27 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             let widthPx = state.sizePx.width
             let heightPx = state.sizePx.height
             let sizePx = CGSize(width: widthPx, height: heightPx)
+            let chain = state.chain
+            let isFloat = layer.isFloat && !layer.isMsg
+            // A translucent window is drawn over nothing and its result is
+            // laid over the frame under it; without the pipelines for that
+            // it is treated as opaque.
+            let blend = layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+
+            // 0) The frame under the window, for a float's chain that reads
+            // it and for a translucent window's paste.
+            if let under = state.below, blend != nil || (isFloat && chain.usesBelowFloats) {
+                guard encodeWindowChainBelow(
+                    &f, cmd: cmd, target: under, stepsBefore: i, planned: planned, layer: layer,
+                    padOriginPx: padOriginPx, clearColor: clearColor, view: view
+                ) else { return false }
+            }
 
             // 1) The layer alone, at the texture's origin.
             let inputRPD = MTLRenderPassDescriptor()
             inputRPD.colorAttachments[0].texture = input
             inputRPD.colorAttachments[0].loadAction = .clear
-            inputRPD.colorAttachments[0].clearColor = clearColor
+            inputRPD.colorAttachments[0].clearColor = blend != nil ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0) : clearColor
             inputRPD.colorAttachments[0].storeAction = .store
             guard let inputEnc = cmd.makeRenderCommandEncoder(descriptor: inputRPD) else { return false }
             inputEnc.label = "WindowChain.input"
@@ -5390,7 +5409,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             encodeLayerPass(&f, enc: inputEnc, backTex: input, loadActionIsClear: true, select: .only(gridId: layer.gridId))
             inputEnc.endEncoding()
 
-            let chain = state.chain
             let cellWidthPx = Float(layer.cellWidthPx > 0 ? layer.cellWidthPx : surfaceCellWi)
             let cellHeightPx = Float(layer.rowHeightPx(surfaceCellHeightPx: surfaceCellHi))
             // The offset the layer's rows were just drawn with, which the
@@ -5487,8 +5505,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
             // A float's iBelowFloats is the frame under it; any other
             // window's is the default background.
-            let chainBelow = chain.usesBelowFloats && !(layer.isFloat && !layer.isMsg)
-                ? shared.windowChainBackgroundTexture(clearColor: clearColor) : nil
+            let chainBelow = !chain.usesBelowFloats ? nil
+                : isFloat ? state.below : shared.windowChainBackgroundTexture(clearColor: clearColor)
             // The last pass writes the feedback slot when the chain reads
             // iPrevFrame; that slot is the result and the next frame's
             // previous frame. Its first frame reads its own input.
@@ -5506,29 +5524,108 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 belowFloats: chainBelow
             ) else { return false }
             feedback?.rotate()
+            state.result = result
 
             // 3) The result over the window's rect: an overwrite, alpha
-            // included, so nothing of the unshaded window shows through.
+            // included, so nothing of the unshaded window shows through; a
+            // translucent window's over the frame under it.
             for targetIndex in 0..<2 {
                 guard let target = targetIndex == 0 ? pad : below else { continue }
-                let rpd = MTLRenderPassDescriptor()
-                rpd.colorAttachments[0].texture = target
-                rpd.colorAttachments[0].loadAction = .load
-                rpd.colorAttachments[0].storeAction = .store
-                guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
-                enc.label = "WindowChain.paste"
-                enc.setViewport(MTLViewport(
-                    originX: Double(planned.x_px), originY: Double(planned.y_px),
-                    width: Double(widthPx), height: Double(heightPx), znear: 0, zfar: 1))
-                enc.setRenderPipelineState(copyPipe)
-                enc.setVertexBuffer(copyVB, offset: 0, index: 0)
-                var scale = SIMD2<Float>(1, 1)
-                enc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
-                enc.setFragmentTexture(result, index: 0)
-                enc.setFragmentSamplerState(samp, index: 0)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
-                enc.endEncoding()
+                guard encodeWindowChainPaste(
+                    cmd: cmd, target: target, state: state, blend: blend,
+                    xPx: Int(planned.x_px), yPx: Int(planned.y_px), shared: shared
+                ) else { return false }
             }
+        }
+        return true
+    }
+
+    /// The frame under `layer` into `target`, which has the layer's size and
+    /// lies where `planned` puts the layer: the root's rows and every layer
+    /// of lower z, redrawn whole over the default background, then the plan
+    /// steps that precede the layer's own (`stepsBefore`: the plan walks by
+    /// ascending z, so they are the plan of the layers under it), with each
+    /// lower window chain's result of this frame pasted instead of run again.
+    /// No cursor, as in the whole-surface iBelowFloats.
+    /// Returns false when an encoder could not be made.
+    private func encodeWindowChainBelow(
+        _ f: inout MainSurfaceFrame,
+        cmd: MTLCommandBuffer, target: MTLTexture, stepsBefore: Int,
+        planned: zonvie_window_chain_layer, layer: SurfaceLayer,
+        padOriginPx: simd_float2, clearColor: MTLClearColor, view: MTKView
+    ) -> Bool {
+        let extentPx = simd_float2(Float(target.width), Float(target.height))
+        // Where the surface's origin lies in the target.
+        let surfaceOriginPx = padOriginPx - simd_float2(Float(planned.x_px), Float(planned.y_px))
+        // The fade is measured from the surface's top row.
+        let fadePx = max(0, separatorFadePx + surfaceOriginPx.y)
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = clearColor
+        rpd.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.label = "WindowChain.below"
+        let rootOffset = surfaceScrollOffset(gridId: Self.rootGridId, offsets: f.scrollOffsets).map {
+            f.carriedScrollOffset($0, shiftYPx: surfaceOriginPx.y, targetHeightPx: extentPx.y)
+        }
+        beginSurfaceRowPass(
+            encoder: enc,
+            viewportMetrics: SurfaceViewportMetrics(
+                viewportWidth: Double(extentPx.x), viewportHeight: Double(extentPx.y),
+                drawableSize: CGSize(width: Double(extentPx.x), height: Double(extentPx.y)),
+                layerOriginPx: surfaceOriginPx),
+            pipeline: shared.pipeline!,
+            atlasTexture: f.atlasTex,
+            sampler: shared.sampler!,
+            backgroundAlpha: f.backgroundAlpha,
+            fixedFloatBands: [],
+            fixedFloatIntervals: [],
+            separatorFadePx: fadePx,
+            bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: rootOffset) }
+        )
+        if f.rowMode {
+            encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: target, view: view)
+        }
+        encodeLayerPass(
+            &f, enc: enc, backTex: target, loadActionIsClear: true,
+            select: .under(z: layer.z), redrawTarget: (originPx: surfaceOriginPx, extentPx: extentPx))
+        enc.endEncoding()
+
+        for j in 0..<stepsBefore {
+            let step = windowChains.planSteps[j]
+            let lowerPlanned = windowChains.planLayers[Int(step.layer)]
+            let lower = layerSnapshot[Int(step.layer) + 1].layer
+            if step.kind == UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) {
+                guard let clip = clampScissor(
+                    x: Int(step.clip_x_px) - Int(planned.x_px), y: Int(step.clip_y_px) - Int(planned.y_px),
+                    width: Int(step.clip_w_px), height: Int(step.clip_h_px),
+                    targetWidth: target.width, targetHeight: target.height
+                ) else { continue }
+                let redrawRPD = MTLRenderPassDescriptor()
+                redrawRPD.colorAttachments[0].texture = target
+                redrawRPD.colorAttachments[0].loadAction = .load
+                redrawRPD.colorAttachments[0].storeAction = .store
+                guard let redrawEnc = cmd.makeRenderCommandEncoder(descriptor: redrawRPD) else { return false }
+                redrawEnc.label = "WindowChain.below.redraw"
+                beginWindowChainLayerPass(f, enc: redrawEnc, extentPx: extentPx, separatorFadePx: fadePx)
+                encodeLayerPass(
+                    &f, enc: redrawEnc, backTex: target, loadActionIsClear: false,
+                    select: .redraw(gridId: lower.gridId, clip: clip),
+                    redrawTarget: (originPx: surfaceOriginPx, extentPx: extentPx))
+                redrawEnc.endEncoding()
+                continue
+            }
+            guard let lowerState = windowChains.state(gridId: lower.gridId) else { continue }
+            let xPx = Int(lowerPlanned.x_px) - Int(planned.x_px)
+            let yPx = Int(lowerPlanned.y_px) - Int(planned.y_px)
+            guard xPx < target.width, yPx < target.height,
+                  xPx + lowerState.sizePx.width > 0, yPx + lowerState.sizePx.height > 0 else { continue }
+            guard encodeWindowChainPaste(
+                cmd: cmd, target: target, state: lowerState,
+                blend: lower.isTranslucent && lowerState.below != nil ? shared.windowChainBlendPipelines : nil,
+                xPx: xPx, yPx: yPx, shared: shared
+            ) else { return false }
         }
         return true
     }
@@ -6494,15 +6591,17 @@ fileprivate struct MainSurfaceFrame {
 
     /// Place a layer on a target of `targetExtentPx` that is not the back
     /// buffer, for a pass whose viewport and fragment size are that extent.
-    /// With `clip` nil the layer goes to the target's origin without its
-    /// bodily displacement (a window chain's input); otherwise it goes where
-    /// this frame draws it, the surface's origin being at `targetOriginPx`,
-    /// clipped to `clip`. A per-row scroll offset is carried into the
-    /// target's space: the shader compares its content bounds against the
-    /// target's own NDC and pixel rows, which are not the surface's.
+    /// With `targetOriginPx` nil the layer goes to the target's origin
+    /// without its bodily displacement (a window chain's input); otherwise
+    /// it goes where this frame draws it, the surface's origin being at
+    /// `targetOriginPx`, clipped to `clip`, or to its own rect when `clip` is
+    /// nil. A per-row scroll offset is carried into the target's space: the
+    /// shader compares its content bounds against the target's own NDC and
+    /// pixel rows, which are not the surface's. nil when nothing of the
+    /// layer is on the target.
     func placeLayerAlone(
         _ enc: MTLRenderCommandEncoder, _ layer: SurfaceLayer,
-        clip: MTLScissorRect?, targetOriginPx: simd_float2, targetExtentPx: simd_float2
+        clip: MTLScissorRect?, targetOriginPx: simd_float2?, targetExtentPx: simd_float2
     ) -> (drawOriginPx: simd_float2, bodilyMoved: Bool)? {
         guard targetExtentPx.x >= 1, targetExtentPx.y >= 1 else { return nil }
         let layerOffset = surfaceScrollOffset(gridId: layer.gridId, offsets: scrollOffsets)
@@ -6510,7 +6609,7 @@ fileprivate struct MainSurfaceFrame {
         let originPx: simd_float2
         // Surface y to target y, for the rows the offset's bounds name.
         let shiftYPx: Float
-        if let clip {
+        if let targetOriginPx {
             let surfaceOriginPx = bodilyMoved
                 ? displacedLayerOriginPx(
                     originPx: layer.originPx,
@@ -6519,7 +6618,13 @@ fileprivate struct MainSurfaceFrame {
                 : layer.originPx
             originPx = surfaceOriginPx + targetOriginPx
             shiftYPx = targetOriginPx.y
-            enc.setScissorRect(clip)
+            guard let scissor = clip ?? makeSurfaceLayerScissor(
+                originPx: originPx,
+                widthPx: layer.drawWidthPx(surfaceCellWidthPx: Int(cellWi)),
+                heightPx: layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: Int(cellHi)),
+                targetWidth: Int(targetExtentPx.x), targetHeight: Int(targetExtentPx.y)
+            ) else { return nil }
+            enc.setScissorRect(scissor)
         } else {
             originPx = simd_float2(0, 0)
             shiftYPx = -layer.originPx.y
@@ -6572,4 +6677,7 @@ enum SurfaceLayerSelection {
     case only(gridId: Int64)
     /// That layer whole at its frame position, clipped; draw state untouched.
     case redraw(gridId: Int64, clip: MTLScissorRect)
+    /// Every layer under `z`, whole, at its frame position and clipped to
+    /// its own rect; draw state untouched.
+    case under(z: Int)
 }
