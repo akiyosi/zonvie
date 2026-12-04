@@ -73,6 +73,10 @@ pub const Target = struct {
     /// this frame's eases are reused rather than planned again.
     only_grid: ?i64 = null,
     origin_px: [2]i32 = .{ 0, 0 },
+    /// A window chain's frame-under pass (postfx windowStage): only the
+    /// layers below this z are drawn, `origin_px` up and left, with this
+    /// frame's eases reused.
+    below_z: ?i32 = null,
     /// The main scene leaves out its scrollbar and ext UI overlays: the
     /// window-chain stage draws them over its result (drawMainChromeLocked).
     defer_chrome: bool = false,
@@ -488,7 +492,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // Window chains run only on an opaque window (shader_inputs.windowChainEligible).
     if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        scissorRows(app, t, layers[0], 0, layers[0].rows);
+        scissorRows(app, t, shifted(t, layers[0]), 0, layers[0].rows);
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         endScissor(t);
@@ -497,9 +501,10 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
         if (t.only_grid) |g| if (layer.grid_id != g) continue;
+        if (t.below_z) |z| if (layer.z >= z) continue;
         const grid = app.surface.committedGrid(layer.grid_id) orelse continue;
         const ease = app.surface.gridEase(layer.grid_id).?;
-        if (!t.skip_floats and t.only_grid == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
+        if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
         out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
     }
@@ -890,11 +895,20 @@ fn bindAtlas(app: *const App) void {
 /// of `grid_id` alone into the bound framebuffer, which is `t.w_px` x
 /// `t.h_px` (the layer's draw size) and top-down (`t.flip_y`), with
 /// `origin_px` (where the frame draws the layer, surface px) at its corner,
-/// over the editor's background. The cursor too when it is on that layer
-/// and `t.skip_cursor` is not set. This frame's eases, as the scene pass
-/// planned them. False when nothing could be drawn. Caller holds App.mu.
-pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2]i32) bool {
-    if (t.program == 0 or !begin(app, t)) return false;
+/// over the editor's background, or over nothing (`transparent`: a
+/// translucent window, whose picture keeps its own alpha). The cursor too
+/// when it is on that layer and `t.skip_cursor` is not set. This frame's
+/// eases, as the scene pass planned them. False when nothing could be drawn.
+/// Caller holds App.mu.
+pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2]i32, transparent: bool) bool {
+    if (t.program == 0) return false;
+    if (transparent) {
+        viewport(t);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glClearColor(0, 0, 0, 0);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        if (!bind(app, t)) return false;
+    } else if (!begin(app, t)) return false;
     bindAtlas(app);
     t.only_grid = grid_id;
     t.origin_px = origin_px;
@@ -907,20 +921,22 @@ pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2
 }
 
 /// A window-chain REDRAW (postfx windowStage): the main surface's layer of
-/// `grid_id` where this frame drew it, over the bound framebuffer (the
-/// frame, `t.w_px` x `t.h_px`), clipped to `clip` (surface px: x, y, w, h),
-/// and the cursor when it is on that layer and `t.skip_cursor` is not set:
-/// the paste under it covered both. Leaves the scissor test off. Caller
-/// holds App.mu.
-pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i32) void {
+/// `grid_id` where this frame drew it, over the bound framebuffer (`t.w_px`
+/// x `t.h_px`, whose corner is `origin_px` of the surface: 0 for the frame),
+/// clipped to `clip` (framebuffer px: x, y, w, h), and the cursor when it is
+/// on that layer and `t.skip_cursor` is not set: the paste under it covered
+/// both. Leaves the scissor test off. Caller holds App.mu.
+pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i32, origin_px: [2]i32) void {
     if (t.program == 0) return;
     viewport(t);
     bindAtlas(app);
     if (!bind(app, t)) return;
     t.only_grid = grid_id;
+    t.origin_px = origin_px;
     t.clip = .{ t.ox_px + clip[0], t.oy_px + clip[1], t.ox_px + clip[0] + clip[2], t.oy_px + clip[1] + clip[3] };
     defer {
         t.only_grid = null;
+        t.origin_px = .{ 0, 0 };
         t.clip = null;
         gl.glDisable(gl.GL_SCISSOR_TEST);
     }
@@ -928,6 +944,25 @@ pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i3
     // their own included.
     endScissor(t);
     _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+}
+
+/// The frame under a window (postfx windowStage): the main surface's layers
+/// below `z`, whole, into the bound framebuffer, which is `t.w_px` x
+/// `t.h_px` and top-down (`t.flip_y`), with `origin_px` (surface px) at its
+/// corner, over the editor's background. No cursor (`t.skip_cursor`, set by
+/// the caller). This frame's eases, as the scene pass planned them. False
+/// when nothing could be drawn. Caller holds App.mu.
+pub fn renderUnderLocked(app: *App, t: *Target, z: i32, origin_px: [2]i32) bool {
+    if (t.program == 0 or !begin(app, t)) return false;
+    bindAtlas(app);
+    t.below_z = z;
+    t.origin_px = origin_px;
+    defer {
+        t.below_z = null;
+        t.origin_px = .{ 0, 0 };
+    }
+    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+    return true;
 }
 
 /// The main surface's scrollbar and ext UI overlays over the bound
