@@ -489,7 +489,6 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // drawn over the clear the two would compound, so the clear goes from
     // under that layer. Not under blur, where the core drops those cells
     // and the clear is their background.
-    // Window chains run only on an opaque window (shader_inputs.windowChainEligible).
     if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
         scissorRows(app, t, shifted(t, layers[0]), 0, layers[0].rows);

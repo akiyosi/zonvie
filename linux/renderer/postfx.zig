@@ -239,6 +239,7 @@ pub const PostFx = struct {
     /// (`win_bg_rgb`), held while some window chain reads it.
     win_bg: u32 = 0,
     win_bg_rgb: u32 = 0,
+    win_bg_opacity: f32 = 1,
 };
 
 /// The core's limit on window assignments (SHADER_WINDOW_CHAINS_MAX).
@@ -694,9 +695,9 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// (gl_renderer.render, renderExternal): make `p.win` match surface `surface_id`'s
 /// committed layout and the names last read. Takes App.mu to read the
 /// layout, and creates, resizes or deletes GL objects outside it, only for
-/// an entry that is new, changed size or changed chain. A window this
-/// frontend does not run a chain for (shader_inputs.windowChainEligible), or
-/// whose chain is not compiled here, gets no entry and draws as without one.
+/// an entry that is new, changed size, chain or kind (translucent, float).
+/// A window whose chain is not compiled here gets no entry and draws as
+/// without one.
 /// With no name listed, no entry and no flagged layer this returns at the
 /// first test. A flagged layer the names do not list belongs to a window
 /// that got its grid after they were read: they are read again here (main
@@ -708,13 +709,14 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
     if (!p.ready) return;
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
     var flags: [max_win * 2]u32 = undefined;
-    var n = scanWindows(app, surface_id, &cands, &flags);
+    var opacity: f32 = 1;
+    var n = scanWindows(app, surface_id, &cands, &flags, &opacity);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, surface_id, &cands, &flags);
+            n = scanWindows(app, surface_id, &cands, &flags, &opacity);
         };
     }
     const names = p.win_names[0..p.win_names_len];
@@ -727,21 +729,22 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
         } else 0;
     }
     if (k == 0 and p.win_len == 0) return;
-    reconcileEntries(app, p, surface_id, wants[0..k], want_flags[0..k]);
+    reconcileEntries(app, p, surface_id, wants[0..k], want_flags[0..k], opacity);
 }
 
 /// The flagged layers of surface `surface_id` that can have a window chain,
 /// as candidates, and each one's layer flags, under App.mu: the main
 /// surface's windows above its root, or an external window's root (a layer
-/// hosted on an external window gets no chain of its own). Returns how many
-/// of `cands` were written.
-fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
+/// hosted on an external window gets no chain of its own). `opacity` gets
+/// the window's, read in the same hold. Returns how many of `cands` were
+/// written.
+fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32, opacity: *f32) usize {
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
         const layers = gl_renderer.surfaceLayers(app, surface_id);
-        const opacity = app.window_cfg.opacity;
+        opacity.* = app.window_cfg.opacity;
         const windows = if (surface_id != 1) layers[0..@min(1, layers.len)] else if (layers.len > 1) layers[1..] else layers[0..0];
         for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
@@ -752,7 +755,7 @@ fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_ru
                 .z = l.z,
                 .w_px = g.widthPx(),
                 .h_px = g.heightPx(),
-                .flagged = shader_inputs.windowChainEligible(l.flags, opacity),
+                .flagged = true,
                 .cols = l.cols,
                 .rows = l.rows,
             };
@@ -764,8 +767,9 @@ fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_ru
 }
 
 /// Creates, resizes or deletes `p.win` entries to match `wants`;
-/// `layer_flags[i]` are the flags of `wants[i]`'s layer.
-fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32) void {
+/// `layer_flags[i]` are the flags of `wants[i]`'s layer and `opacity` the
+/// window's.
+fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32, opacity: f32) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -793,7 +797,7 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
     }
     // New entries, and those whose size or chain changed.
     for (wants, layer_flags) |w, w_flags| {
-        const w_translucent = w_flags & core.LAYER_TRANSLUCENT != 0;
+        const w_translucent = shader_inputs.layerIsTranslucent(w_flags, opacity);
         const w_float = shader_inputs.layerIsFloat(w_flags);
         const ni = findNamed(p, w.name) orelse continue;
         const chain = &p.named[ni].chain;
@@ -1512,7 +1516,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
         const at = gl_renderer.followed(app, l, layers);
         const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
+        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags, app.window_cfg.opacity);
         if (entry_of[i] != null) any = true;
         plan_layers[i] = .{
             .grid_id = l.grid_id,
@@ -1545,14 +1549,21 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     var rects: [256]core.zonvie_shader_layer = undefined;
     const rect_count = shader_inputs.layerRects(layers, &app.surface, app.cell_w_px, app.cell_h_px, &rects);
     const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
-    if (p.win_bg != 0 and p.win_bg_rgb != app.default_bg) {
+    const opacity = std.math.clamp(app.window_cfg.opacity, 0, 1);
+    if (p.win_bg != 0 and (p.win_bg_rgb != app.default_bg or p.win_bg_opacity != opacity)) {
         const bg = app.default_bg;
-        // Window chains run only on an opaque window: alpha 1.
-        const texel = [_]u8{ @truncate(bg >> 16), @truncate(bg >> 8), @truncate(bg), 255 };
+        // Premultiplied by the window's opacity, as the frame is cleared.
+        const ch = struct {
+            fn of(v: u32, a: f32) u8 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(v & 0xff)) * a));
+            }
+        }.of;
+        const texel = [_]u8{ ch(bg >> 16, opacity), ch(bg >> 8, opacity), ch(bg, opacity), ch(255, opacity) };
         gl.glBindTexture(gl.GL_TEXTURE_2D, p.win_bg);
         gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
         gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &texel);
         p.win_bg_rgb = bg;
+        p.win_bg_opacity = opacity;
     }
     const text = if (p.win_text) uploadCellText(p) else 0;
     for (p.win[0..p.win_len]) |*e| e.result = 0;
@@ -1612,11 +1623,11 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
 /// layer's size and for its kind (translucent, float) now (a layout newer than the last
 /// reconcile is drawn plain until the next one), and its chain is compiled
 /// here at its generation.
-fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32) ?usize {
+fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32, opacity: f32) ?usize {
     for (p.win[0..p.win_len], 0..) |*e, i| {
         if (e.grid_id != grid_id) continue;
         if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
-        if (e.translucent != (layer_flags & core.LAYER_TRANSLUCENT != 0) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
+        if (e.translucent != shader_inputs.layerIsTranslucent(layer_flags, opacity) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
         const ni = findNamed(p, e.name()) orelse return null;
         const chain = &p.named[ni].chain;
         if (chain.generation != e.generation or chain.len == 0) return null;
