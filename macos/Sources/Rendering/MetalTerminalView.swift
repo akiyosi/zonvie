@@ -455,6 +455,9 @@ final class MetalTerminalView: GridInputView {
         renderer.shared.onShaderInputsGrew = { [weak self] in
             self?.core?.shaderInputsGrew()
         }
+        renderer.shared.onWindowShaderChainsChanged = { [weak self] in
+            self?.core?.windowShaderChainsChanged()
+        }
 
         renderer.onCommitPublished = { [weak self] in
             self?.scrollModel?.publishStagedScrollClears()

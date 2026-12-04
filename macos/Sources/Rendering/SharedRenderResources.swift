@@ -330,6 +330,24 @@ final class SharedRenderResources {
     /// core fills a newly enabled input on its next flush, and with nothing
     /// changing on screen Neovim sends none: the owner drives one.
     var onShaderInputsGrew: (() -> Void)?
+    /// Fired on the main thread after `windowChainRevision` advanced. The
+    /// owner redraws every surface and drives one flush, which is what
+    /// carries a changed assignment into the surface layout.
+    var onWindowShaderChainsChanged: (() -> Void)?
+
+    /// Main thread. grid id -> chain name, as of the last syncShaderChainsFromCore.
+    private(set) var windowChainNames: [Int64: String] = [:]
+    /// Advances when `windowChainNames` changed, or when a chain was compiled
+    /// or dropped while a window has one. A surface reconciles its window
+    /// chains when this differs from the value it last saw.
+    private(set) var windowChainRevision: UInt64 = 0
+
+    /// The compiled chain a window draws with; nil while it has none compiled.
+    func windowChain(forGrid gridId: Int64) -> (name: String, chain: CompiledShaderChain)? {
+        guard let name = windowChainNames[gridId], let chain = namedShaderChains[name],
+              !chain.pipelines.isEmpty else { return nil }
+        return (name, chain)
+    }
 
     /// The config.toml chain, compiled once per pipeline build.
     private(set) var defaultShaderChain = CompiledShaderChain.empty
@@ -1245,6 +1263,7 @@ struct CompiledShaderChain {
     let usesCellText: Bool
     let usesPrevFrame: Bool
     let ownsCursor: Bool
+    let usesBelowFloats: Bool
 
     init(generation: UInt32, pipelines: [CustomShaderPipeline], decorated: [CustomShaderPipeline]) {
         self.generation = generation
@@ -1255,6 +1274,7 @@ struct CompiledShaderChain {
         usesCellText = pipelines.contains(where: \.usesCellText)
         usesPrevFrame = pipelines.contains(where: \.usesPrevFrame)
         ownsCursor = pipelines.contains(where: \.ownsCursor)
+        usesBelowFloats = pipelines.contains(where: \.usesBelowFloats)
     }
 
     static let empty = CompiledShaderChain(generation: 0, pipelines: [], decorated: [])
@@ -1320,6 +1340,7 @@ extension SharedRenderResources {
 
         var listed = Set<String>()
         var listedComplete = true
+        var compiledOrDropped = false
         for index in 0..<state.chain_count {
             var info = zonvie_shader_chain_info()
             guard zonvie_core_shader_chain_info(core, index, &info) else {
@@ -1360,6 +1381,7 @@ extension SharedRenderResources {
                 continue
             case .success(let chain):
                 namedShaderChains[name] = chain
+                compiledOrDropped = true
                 ZonvieCore.appLog("[CustomShader] chain '\(name)' gen \(target) compiled (\(chain.pipelines.count) passes)")
                 if report {
                     name.withCString { zonvie_core_shader_chain_result(core, $0, strlen($0), target, true, nil, 0) }
@@ -1382,7 +1404,15 @@ extension SharedRenderResources {
         // drawn again; with it active the core has already fallen back.
         for name in namedShaderChains.keys where listedComplete && !listed.contains(name) {
             namedShaderChains.removeValue(forKey: name)
+            compiledOrDropped = true
             ZonvieCore.appLog("[CustomShader] chain '\(name)' dropped")
+        }
+        // Read after the compiles above, so a surface that reconciles on the
+        // new revision finds each window's chain already compiled.
+        let windowNamesChanged = readWindowChainNames(core: core)
+        if windowNamesChanged || (compiledOrDropped && !windowChainNames.isEmpty) {
+            windowChainRevision &+= 1
+            onWindowShaderChainsChanged?()
         }
 
         updateShaderInputStores(registryFlags: state.registry_input_flags)
@@ -1398,6 +1428,28 @@ extension SharedRenderResources {
             activeShaderSelection = .defaultChain
         }
         applyActiveShaderChain()
+    }
+
+    /// Main thread, never from inside a core callback: the read takes the
+    /// core's grid lock. Replaces `windowChainNames` with the core's window
+    /// assignments and returns whether they changed. With no assignment
+    /// before or after, it allocates nothing.
+    private func readWindowChainNames(core: OpaquePointer) -> Bool {
+        let cap = Int(ZONVIE_SHADER_WINDOW_CHAINS_MAX)
+        return withUnsafeTemporaryAllocation(of: zonvie_shader_window_chain.self, capacity: cap) { buf in
+            buf.initialize(repeating: zonvie_shader_window_chain())
+            let count = Int(zonvie_core_shader_window_chains(core, buf.baseAddress, UInt32(cap)))
+            if count == 0 && windowChainNames.isEmpty { return false }
+            var names: [Int64: String] = [:]
+            for i in 0..<min(count, cap) {
+                names[buf[i].grid_id] = withUnsafePointer(to: &buf[i].name) {
+                    $0.withMemoryRebound(to: CChar.self, capacity: Int(ZONVIE_SHADER_NAME_MAX) + 1) { String(cString: $0) }
+                }
+            }
+            if names == windowChainNames { return false }
+            windowChainNames = names
+            return true
+        }
     }
 
     /// Nil when the core no longer holds that generation.

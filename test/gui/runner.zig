@@ -401,6 +401,26 @@ test "gui:visual_shader_dynamic_init" {
     try gated(can_capture, @import("scenarios/visual/shader_dynamic_init.zig"));
 }
 
+test "gui:visual_shader_window_tint" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_tint.zig"));
+}
+
+test "gui:visual_shader_window_identity" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_identity.zig"));
+}
+
+test "gui:visual_shader_window_coords" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_coords.zig"));
+}
+
+test "gui:visual_shader_window_float_over" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_float_over.zig"));
+}
+
+test "gui:visual_shader_window_none" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_none.zig"));
+}
+
 test "gui:shader_dynamic_animation_stops" {
     // macOS only: counts the macOS renderer's draw(in:) log lines.
     try gated(is_macos, @import("scenarios/macos/shader_dynamic_animation_stops.zig"));
