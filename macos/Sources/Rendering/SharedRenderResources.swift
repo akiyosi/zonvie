@@ -136,7 +136,8 @@ final class SharedRenderResources {
     /// origin, which is relative to the root. Layers are placed in global
     /// cells (`cellWidthPx`/`cellHeightPx`) whatever the root's font; under a
     /// root in its own font every layer has a band of its own, as the core
-    /// writes it. `scratch` is the surface's own, reused frame to frame.
+    /// writes it, and so has a layer whose window has a shader chain.
+    /// `scratch` is the surface's own, reused frame to frame.
     static func fillShaderLayers(
         _ u: inout zonvie_shader_uniforms,
         layers: [SurfaceLayerFrame],
@@ -152,14 +153,15 @@ final class SharedRenderResources {
         for entry in layers where entry.layer.gridId != rootGridId {
             let l = entry.layer
             let fontGrid = l.cellWidthPx > 0
+            let surfaceCellBand = rootHasFont || l.hasShaderChain
             scratch.append(zonvie_shader_layer(
                 grid_id: l.gridId,
                 x_px: Float(gridOrigin.x) + l.originPx.x,
                 y_px: Float(gridOrigin.y) + l.originPx.y,
                 w_px: fontGrid ? Float(l.extentWidthPx) : Float(l.cols) * cellWidthPx,
                 h_px: fontGrid ? Float(l.extentHeightPx) : Float(l.rows) * cellHeightPx,
-                cell_w_px: fontGrid ? Float(l.cellWidthPx) : (rootHasFont ? cellWidthPx : 0),
-                cell_h_px: fontGrid ? Float(l.cellHeightPx) : (rootHasFont ? cellHeightPx : 0),
+                cell_w_px: fontGrid ? Float(l.cellWidthPx) : (surfaceCellBand ? cellWidthPx : 0),
+                cell_h_px: fontGrid ? Float(l.cellHeightPx) : (surfaceCellBand ? cellHeightPx : 0),
                 rows: UInt32(clamping: l.rows),
                 cols: UInt32(clamping: l.cols),
                 z: UInt32(clamping: l.z),
@@ -341,6 +343,33 @@ final class SharedRenderResources {
     /// or dropped while a window has one. A surface reconciles its window
     /// chains when this differs from the value it last saw.
     private(set) var windowChainRevision: UInt64 = 0
+
+    /// iBelowFloats of a window chain whose window is not a float: one texel
+    /// of the default background. One texture for every surface, made at
+    /// first need and rewritten when the colour changes. Draw thread.
+    private var windowChainBackground: (texture: MTLTexture, rgba: UInt32)?
+
+    func windowChainBackgroundTexture(clearColor: MTLClearColor) -> MTLTexture? {
+        func byte(_ v: Double) -> UInt32 { UInt32((max(0, min(1, v)) * 255).rounded()) }
+        // rgba8Unorm in memory order: r, g, b, a.
+        var rgba = byte(clearColor.red) | byte(clearColor.green) << 8
+            | byte(clearColor.blue) << 16 | byte(clearColor.alpha) << 24
+        if let held = windowChainBackground, held.rgba == rgba { return held.texture }
+        let texture: MTLTexture
+        if let held = windowChainBackground {
+            texture = held.texture
+        } else {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+            desc.usage = .shaderRead
+            guard let made = device.makeTexture(descriptor: desc) else { return nil }
+            made.label = "WindowChain.background"
+            texture = made
+        }
+        texture.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &rgba, bytesPerRow: 4)
+        windowChainBackground = (texture, rgba)
+        return texture
+    }
 
     /// The compiled chain a window draws with; nil while it has none compiled.
     func windowChain(forGrid gridId: Int64) -> (name: String, chain: CompiledShaderChain)? {
@@ -586,6 +615,10 @@ final class SharedRenderResources {
         gridOrigin: CGPoint = .zero,
         rootCellPx: (Float, Float)? = nil,
         cellAgeGrid: Int64 = 1,
+        /// False for a surface whose own chain will not read these uniforms
+        /// (they are made for its window chains): the rect is then not
+        /// logged as handed to that surface's shader.
+        logCursor: Bool = true,
         lastLoggedCursor: inout (Float, Float, Float, Float)
     ) -> zonvie_shader_uniforms {
         let state = timing ?? shaderTimeBase
@@ -632,7 +665,7 @@ final class SharedRenderResources {
         // upstream stage computed — the two came apart once already, when a
         // re-projected rect stayed in the staging slot. Emitted only when it
         // changes, so this stays off the per-frame cost.
-        if ZonvieCore.appLogEnabled, cursorCur != lastLoggedCursor {
+        if logCursor, ZonvieCore.appLogEnabled, cursorCur != lastLoggedCursor {
             lastLoggedCursor = cursorCur
             // `scale` is this window's, because the rect is in ITS drawable
             // pixels whatever grid published it — an external surface converts

@@ -45,6 +45,56 @@ pub fn define(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8) !void 
     try g.exec(expr);
 }
 
+/// Define chain `name` from the shader at `path`, with extra fields of the
+/// definition table in `opts` (Lua, each ending in a comma; may be empty).
+pub fn defineFrom(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8, path: []const u8, opts: []const u8) !void {
+    const expr = try std.fmt.allocPrint(
+        alloc,
+        "execute('lua zonvie.shader.define(\"{s}\", {{ {s} paths = {{ \"{s}\" }} }})')",
+        .{ name, opts, path },
+    );
+    defer alloc.free(expr);
+    try g.exec(expr);
+}
+
+/// `zonvie.shader.use(name)`: the whole-surface chain, then wait until the
+/// app draws through it.
+pub fn useWhole(g: *driver.Gui, alloc: std.mem.Allocator, log_path: []const u8, name: []const u8) !void {
+    const mark = try app_log.lineMark(alloc, log_path);
+    const expr = try std.fmt.allocPrint(alloc, "execute('lua zonvie.shader.use(\"{s}\")')", .{name});
+    defer alloc.free(expr);
+    try g.exec(expr);
+    const line = try std.fmt.allocPrint(alloc, "[CustomShader] active chain -> '{s}'", .{name});
+    defer alloc.free(line);
+    try app_log.waitAfter(alloc, log_path, line, mark, 10_000);
+}
+
+/// `zonvie.shader.use(false)`: no whole-surface chain.
+pub fn useNone(g: *driver.Gui, alloc: std.mem.Allocator, log_path: []const u8) !void {
+    const mark = try app_log.lineMark(alloc, log_path);
+    try g.exec("execute('lua zonvie.shader.use(false)')");
+    try app_log.waitAfter(alloc, log_path, "[CustomShader] active chain -> none", mark, 10_000);
+}
+
+/// Wait for a `[WindowChain]` line holding both `a` and `b` past `after_line`.
+pub fn waitChain(alloc: std.mem.Allocator, log_path: []const u8, a: []const u8, b: []const u8, after_line: usize) !void {
+    return waitChainLines(alloc, log_path, a, b, after_line, 1);
+}
+
+/// Wait for `n` such lines: one per window when several change together.
+pub fn waitChainLines(alloc: std.mem.Allocator, log_path: []const u8, a: []const u8, b: []const u8, after_line: usize, n: usize) !void {
+    var timer = gui_io.Timer.start();
+    while (true) {
+        const have = chainLines(alloc, log_path, a, b, after_line) catch 0;
+        if (have >= n) return;
+        if (timer.read() / std.time.ns_per_ms >= 10_000) {
+            std.debug.print("[gui] app log held {d} of {d} {s} lines with \"{s}\" and \"{s}\" past line {d}\n", .{ have, n, chain_marker, a, b, after_line });
+            return error.Timeout;
+        }
+        gui_io.sleepNs(20 * std.time.ns_per_ms);
+    }
+}
+
 /// Lines both `a` and `b` occur on, among the `[WindowChain]` lines past
 /// `after_line`.
 fn chainLines(alloc: std.mem.Allocator, log_path: []const u8, a: []const u8, b: []const u8, after_line: usize) !usize {
@@ -250,6 +300,118 @@ pub fn redFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
 /// The share of [x0, x1) x [y0, y1) whose red channel is above 215.
 pub fn redChannelFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
     return fraction(img, x0, y0, x1, y1, isRedHeavy);
+}
+
+/// A rectangle of a capture, [x0, x1) x [y0, y1).
+pub const Rect = struct {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+
+    pub fn inset(self: Rect, px: usize) Rect {
+        return .{ .x0 = self.x0 + px, .y0 = self.y0 + px, .x1 = self.x1 -| px, .y1 = self.y1 -| px };
+    }
+};
+
+/// Where Neovim window `winnr` sits in a capture whose cells are `geo`'s,
+/// from `win_screenpos()`, `winwidth()` and `winheight()`.
+pub fn winRect(g: *driver.Gui, geo: Geometry, winnr: u32) !Rect {
+    var buf: [64]u8 = undefined;
+    const row = try g.evalInt(try std.fmt.bufPrint(&buf, "win_screenpos({d})[0]", .{winnr}));
+    const col = try g.evalInt(try std.fmt.bufPrint(&buf, "win_screenpos({d})[1]", .{winnr}));
+    const cols = try g.evalInt(try std.fmt.bufPrint(&buf, "winwidth({d})", .{winnr}));
+    const rows = try g.evalInt(try std.fmt.bufPrint(&buf, "winheight({d})", .{winnr}));
+    if (row < 1 or col < 1 or cols < 1 or rows < 1) return error.WindowNotOnScreen;
+    return .{
+        .x0 = geo.col(@floatFromInt(col - 1)),
+        .y0 = geo.row(@floatFromInt(row - 1)),
+        .x1 = geo.col(@floatFromInt(col - 1 + cols)),
+        .y1 = geo.row(@floatFromInt(row - 1 + rows)),
+    };
+}
+
+/// How many pixels of a rectangle satisfy a predicate, and the box they span.
+pub const Found = struct {
+    n: usize = 0,
+    x0: usize = std.math.maxInt(usize),
+    y0: usize = std.math.maxInt(usize),
+    x1: usize = 0,
+    y1: usize = 0,
+
+    pub fn width(self: Found) usize {
+        return if (self.n == 0) 0 else self.x1 - self.x0;
+    }
+
+    pub fn height(self: Found) usize {
+        return if (self.n == 0) 0 else self.y1 - self.y0;
+    }
+
+    fn add(self: *Found, x: usize, y: usize) void {
+        self.n += 1;
+        self.x0 = @min(self.x0, x);
+        self.y0 = @min(self.y0, y);
+        self.x1 = @max(self.x1, x + 1);
+        self.y1 = @max(self.y1, y + 1);
+    }
+};
+
+pub fn isRed(r: u8, g: u8, b: u8) bool {
+    return r > 200 and g < 60 and b < 60;
+}
+
+pub fn isGreen(r: u8, g: u8, b: u8) bool {
+    return g > 200 and r < 60 and b < 60;
+}
+
+pub fn isBlue(r: u8, g: u8, b: u8) bool {
+    return b > 200 and r < 60 and g < 60;
+}
+
+pub fn isMagenta(r: u8, g: u8, b: u8) bool {
+    return r > 200 and b > 200 and g < 60;
+}
+
+/// The pixels of `rect` with colour `pred`.
+pub fn find(img: Image, rect: Rect, comptime pred: fn (r: u8, g: u8, b: u8) bool) Found {
+    var out: Found = .{};
+    var y = rect.y0;
+    while (y < @min(rect.y1, img.h)) : (y += 1) {
+        var x = rect.x0;
+        while (x < @min(rect.x1, img.w)) : (x += 1) {
+            const i = (y * img.w + x) * 4;
+            if (pred(img.rgba[i], img.rgba[i + 1], img.rgba[i + 2])) out.add(x, y);
+        }
+    }
+    return out;
+}
+
+/// The pixels of `rect` whose channels differ between `a` and `b` by more
+/// than `threshold` in sum. Captures of different sizes differ everywhere.
+pub fn changed(a: Image, b: Image, rect: Rect, threshold: u32) Found {
+    var out: Found = .{};
+    const same_size = a.w == b.w and a.h == b.h;
+    var y = rect.y0;
+    while (y < @min(rect.y1, a.h)) : (y += 1) {
+        var x = rect.x0;
+        while (x < @min(rect.x1, a.w)) : (x += 1) {
+            if (!same_size) {
+                out.add(x, y);
+                continue;
+            }
+            const i = (y * a.w + x) * 4;
+            var sum: u32 = 0;
+            var c: usize = 0;
+            while (c < 3) : (c += 1) sum += @abs(@as(i32, a.rgba[i + c]) - @as(i32, b.rgba[i + c]));
+            if (sum > threshold) out.add(x, y);
+        }
+    }
+    return out;
+}
+
+/// The capture below the title bar, left of the scrollbar strip.
+pub fn frameRect(img: Image) Rect {
+    return .{ .x0 = 0, .y0 = img.h / 8, .x1 = frameRight(img), .y1 = img.h };
 }
 
 /// The right edge of what a whole-frame comparison covers. The strip past it

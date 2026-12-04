@@ -12,12 +12,22 @@ final class SurfaceWindowChainState {
     private(set) var sizePx: (width: Int, height: Int) = (0, 0)
     /// The layer alone, over the surface's clear colour.
     private(set) var input: MTLTexture?
-    /// The chain's last pass.
+    /// The chain's last pass, unless the chain reads iPrevFrame (`result`).
     private(set) var output: MTLTexture?
     let pong = SurfacePingPongTextures()
+    /// iPrevFrame: the chain's last pass writes the write slot, which is
+    /// pasted and then becomes the next frame's read slot. Holds textures
+    /// only while the chain reads iPrevFrame.
+    let feedback = SurfaceFeedbackTextures()
+    /// iRowOffset: this window's own cells, origin zero.
+    let rowOffset = SurfaceRowOffsetTexture()
+    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
+    /// the cursor was on this window in the last frame drawn. The rects keep
+    /// their last values while it is elsewhere.
+    var cursor: (current: SIMD4<Float>, previous: SIMD4<Float>, inside: Bool) = (.zero, .zero, false)
     var chainKey: (name: String, generation: UInt32)?
-    /// The passes of `chainKey`, held so a frame looks nothing up.
-    fileprivate(set) var pipelines: [CustomShaderPipeline] = []
+    /// The chain of `chainKey`, held so a frame looks nothing up.
+    fileprivate(set) var chain = CompiledShaderChain.empty
     /// Set for each state a reconcile pass keeps.
     fileprivate var live = false
 
@@ -25,15 +35,20 @@ final class SurfaceWindowChainState {
         self.gridId = gridId
     }
 
-    /// True when every texture a chain of `passCount` passes needs exists.
-    fileprivate func texturesReady(passCount: Int) -> Bool {
-        input != nil && output != nil && (passCount < 2 || pong.ready)
+    /// What this frame's chain run left for the frame: valid after the run.
+    var result: MTLTexture? { chain.usesPrevFrame ? feedback.read : output }
+
+    /// True when every texture `chain` needs exists.
+    fileprivate func texturesReady(for chain: CompiledShaderChain) -> Bool {
+        input != nil && output != nil && (chain.pipelines.count < 2 || pong.ready)
+            && (!chain.usesPrevFrame || feedback.ready)
     }
 
-    /// Makes the textures for a new size, and the ping-pong pair once the
-    /// chain has a second pass. Returns whether it created any.
+    /// Makes the textures for a new size, the ping-pong pair once the chain
+    /// has a second pass, and the feedback pair while it reads iPrevFrame.
+    /// Returns whether it created any.
     fileprivate func ensureTextures(
-        device: MTLDevice, width: Int, height: Int, pixelFormat: MTLPixelFormat, passCount: Int
+        device: MTLDevice, width: Int, height: Int, pixelFormat: MTLPixelFormat, for chain: CompiledShaderChain
     ) -> Bool {
         var created = false
         let size = CGSize(width: width, height: height)
@@ -47,10 +62,17 @@ final class SurfaceWindowChainState {
             output?.label = "WindowChain.output"
             sizePx = (width, height)
             pong.invalidate()
+            feedback.invalidate()
             created = true
         }
-        if passCount > 1, !pong.ready || pong.size != size {
+        if chain.pipelines.count > 1, !pong.ready || pong.size != size {
             pong.ensure(device: device, size: size, pixelFormat: pixelFormat)
+            created = true
+        }
+        if !chain.usesPrevFrame {
+            feedback.invalidate()
+        } else if !feedback.ready || feedback.size != size {
+            feedback.ensure(device: device, size: size, pixelFormat: pixelFormat)
             created = true
         }
         return created
@@ -59,8 +81,11 @@ final class SurfaceWindowChainState {
 
 /// The window chains of one surface. Draw thread only.
 ///
-/// `reconcile` is the only place a texture is made; a frame's encode reads
-/// the states and the scratch arrays and allocates nothing.
+/// `reconcile` is the only place a render texture is made; a frame's encode
+/// reads the states and the scratch arrays and allocates nothing. The cell
+/// textures of a chain that reads them (iRowOffset here, iCellAge in the
+/// shared stores) are made by their holders the first time a frame binds
+/// them at a size, and not again until the window's cell grid changes.
 final class SurfaceWindowChains {
     private var states: [Int64: SurfaceWindowChainState] = [:]
     /// Grids whose chain is assigned but not compiled, with the name the
@@ -76,9 +101,15 @@ final class SurfaceWindowChains {
 
     var isEmpty: Bool { states.isEmpty }
 
+    /// True while a window this surface draws has a chain that animates.
+    /// States exist only for layers of the committed layout, so a window in
+    /// a tab that is not shown does not count.
+    private(set) var needsAnimation = false
+
     /// Makes, resizes and drops states so that there is exactly one per layer
     /// that has hasShaderChain and a compiled chain. Creates textures only
-    /// for a new state, a changed size or a chain that gained a second pass.
+    /// for a new state, a changed size, or a chain that gained a second pass
+    /// or began to read iPrevFrame.
     /// Returns whether the set, a size or a chain changed.
     func reconcile(
         layers: [SurfaceLayerFrame], cellWidthPx: Int, cellHeightPx: Int,
@@ -112,33 +143,37 @@ final class SurfaceWindowChains {
             let height = layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: cellHeightPx)
             guard width > 0, height > 0 else { continue }
             let state = states[gridId] ?? SurfaceWindowChainState(gridId: gridId)
-            let passCount = assigned.chain.pipelines.count
             if state.ensureTextures(
                 device: shared.device, width: width, height: height,
-                pixelFormat: pixelFormat, passCount: passCount
+                pixelFormat: pixelFormat, for: assigned.chain
             ) {
                 changed = true
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) textures \(width)x\(height)")
             }
             // Without its textures the window is drawn as it is without a chain.
-            guard state.texturesReady(passCount: passCount) else { continue }
+            guard state.texturesReady(for: assigned.chain) else { continue }
             state.live = true
             states[gridId] = state
-            state.pipelines = assigned.chain.pipelines
+            state.chain = assigned.chain
             if state.chainKey?.name != assigned.name || state.chainKey?.generation != assigned.chain.generation {
                 state.chainKey = (assigned.name, assigned.chain.generation)
+                // Another chain's output is not this chain's previous frame.
+                state.feedback.resetHistory()
                 changed = true
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) chain='\(assigned.name)' gen=\(assigned.chain.generation) attached")
             }
         }
         for (gridId, state) in states where !state.live {
             states.removeValue(forKey: gridId)
+            // The window's iCellAge store goes with its chain.
+            shared.cellAge.drop(grid: gridId)
             changed = true
             ZonvieCore.appLog("[WindowChain] grid=\(gridId) detached")
         }
         for gridId in waiting.keys where !stillWaiting.contains(gridId) {
             waiting.removeValue(forKey: gridId)
         }
+        needsAnimation = states.values.contains { $0.chain.needsAnimation }
         return changed
     }
 
@@ -150,5 +185,6 @@ final class SurfaceWindowChains {
         states.removeAll()
         waiting.removeAll()
         hasUnnamedLayer = false
+        needsAnimation = false
     }
 }

@@ -421,6 +421,36 @@ test "gui:visual_shader_window_none" {
     try gated(can_capture, @import("scenarios/visual/shader_window_none.zig"));
 }
 
+test "gui:visual_shader_window_stack" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_stack.zig"));
+}
+
+test "gui:visual_shader_window_hl_cells" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_hl_cells.zig"));
+}
+
+test "gui:visual_shader_window_lifecycle" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_lifecycle.zig"));
+}
+
+test "gui:visual_shader_window_cursor_once" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_cursor_once.zig"));
+}
+
+test "gui:visual_shader_window_redefine" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_redefine.zig"));
+}
+
+test "gui:shader_window_animation_stops" {
+    // macOS only: counts the macOS renderer's draw(in:) log lines.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_animation_stops.zig"));
+}
+
+test "gui:shader_window_preserves_alpha" {
+    // macOS only: the two compiled variants of a chain are the macOS frontend's.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_preserves_alpha.zig"));
+}
+
 test "gui:shader_dynamic_animation_stops" {
     // macOS only: counts the macOS renderer's draw(in:) log lines.
     try gated(is_macos, @import("scenarios/macos/shader_dynamic_animation_stops.zig"));
