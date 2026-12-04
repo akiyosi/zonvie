@@ -1371,6 +1371,11 @@ pub const cell_stamp_capacity: usize = 64;
 /// Distinct cell-age textures one flush can invalidate before it escalates
 /// to a full clear.
 pub const max_stamp_clear_grids: usize = 8;
+/// Entries buildCellStampDelivery can write: every stamp, a clear marker per
+/// invalidated texture, and one more per grid with a shader chain (its own
+/// texture is cleared with its surface's).
+pub const cell_stamp_delivery_capacity: usize = cell_stamp_capacity + max_stamp_clear_grids + shader_registry.max_window_chains;
+const shader_registry = @import("shader_registry.zig");
 
 /// One contiguous run of just-edited cells. Layout matches
 /// `zonvie_cell_stamp` in `include/zonvie_core.h`; the C API hands the array
@@ -1462,7 +1467,7 @@ pub const Grid = struct {
 
     // The windows that have a shader chain, mirrored from the shader registry
     // (guarded by grid_mu) so the flush never takes shader_registry_mu.
-    shader_chain_wins: [16]i64 = undefined,
+    shader_chain_wins: [shader_registry.max_window_chains]i64 = undefined,
     shader_chain_win_count: u8 = 0,
 
     // Window handle -> whether that float follows the buffer (see
@@ -2104,6 +2109,25 @@ pub const Grid = struct {
         self.cell_stamp_count += 1;
     }
 
+    /// Record again, under `grid_id` and in that grid's own cells, a run
+    /// stampEditedCells just recorded for the surface `grid_id` is composited
+    /// on: a window with a shader chain has a cell-age texture of its own.
+    /// Takes no row of the bulk guard (the surface stamp passed it).
+    pub fn stampShaderChainGridCells(self: *Grid, grid_id: i64, row: u32, col: u32, count: u32) void {
+        if (self.cell_stamp_clear) return;
+        if (self.cell_stamp_count >= cell_stamp_capacity) {
+            self.markCellStampBulk();
+            return;
+        }
+        self.cell_stamps[self.cell_stamp_count] = .{
+            .row = std.math.cast(u16, row) orelse return,
+            .col = std.math.cast(u16, col) orelse return,
+            .count = std.math.cast(u16, count) orelse return,
+            .grid = std.math.cast(i16, grid_id) orelse return,
+        };
+        self.cell_stamp_count += 1;
+    }
+
     /// Switch this flush to "clear the whole cell-age texture". Used for bulk
     /// updates, where keeping in-flight ghosts would leave them at a screen
     /// position their text no longer occupies.
@@ -2162,17 +2186,32 @@ pub const Grid = struct {
 
     /// Assemble what on_cell_age_stamps delivers for this flush: one
     /// `count == 0` marker per invalidated texture (the frontend zeroes that
-    /// texture), then every stamp whose texture was NOT invalidated. Returns
-    /// the number of entries written. Not used when cell_stamp_clear is
-    /// set — that is the `clear` argument's job.
-    pub fn buildCellStampDelivery(self: *const Grid, out: *[cell_stamp_capacity + max_stamp_clear_grids]CellStamp) usize {
+    /// texture), then every stamp whose texture was NOT invalidated. A grid
+    /// with a shader chain shares its surface's fate: its texture is cleared
+    /// with the surface's and its stamps dropped with them. Returns the
+    /// number of entries written. Not used when cell_stamp_clear is set —
+    /// that is the `clear` argument's job.
+    pub fn buildCellStampDelivery(self: *const Grid, out: *[cell_stamp_delivery_capacity]CellStamp) usize {
         var n: usize = 0;
         for (self.cell_stamp_clear_grids[0..self.cell_stamp_clear_grid_count]) |g| {
             out[n] = .{ .row = 0, .col = 0, .count = 0, .grid = std.math.cast(i16, g) orelse continue };
             n += 1;
         }
+        if (self.shader_chain_win_count != 0 and self.cell_stamp_clear_grid_count != 0) {
+            // Capped at max_window_chains, the room out has for these.
+            const cap = n + shader_registry.max_window_chains;
+            var it = self.grid_win_ids.keyIterator();
+            while (it.next()) |id| {
+                if (n == cap) break;
+                if (self.isSurfaceRoot(id.*) or !self.hasShaderChain(id.*)) continue;
+                if (!self.cellStampGridCleared(self.stampTargetForGrid(id.*))) continue;
+                out[n] = .{ .row = 0, .col = 0, .count = 0, .grid = std.math.cast(i16, id.*) orelse continue };
+                n += 1;
+            }
+        }
         for (self.cell_stamps[0..self.cell_stamp_count]) |st| {
             if (self.cellStampGridCleared(st.grid)) continue;
+            if (self.shader_chain_win_count != 0 and self.cellStampGridCleared(self.stampTargetForGrid(st.grid))) continue;
             out[n] = st;
             n += 1;
         }
@@ -2450,11 +2489,12 @@ pub const Grid = struct {
     }
 
     /// A layer whose iCellText rows go to a band of their own (one in its
-    /// own font, or on a root in its own font; flush.isFontLayerOf). Its
-    /// band does not depend on where it is placed, and it covers nothing.
+    /// own font, on a root in its own font, or whose window has a shader
+    /// chain; flush.isFontLayerOf). Its band does not depend on where it is
+    /// placed, and it covers nothing.
     fn hasTextBand(self: *const Grid, grid_id: i64) bool {
-        if (self.grid_fonts.count() == 0) return false;
-        if (self.grid_fonts.contains(grid_id)) return true;
+        if (self.grid_fonts.count() == 0 and self.shader_chain_win_count == 0) return false;
+        if (self.grid_fonts.contains(grid_id) or self.hasShaderChain(grid_id)) return true;
         const surface = self.surfaceForGrid(grid_id) orelse return false;
         return self.grid_fonts.contains(surface);
     }

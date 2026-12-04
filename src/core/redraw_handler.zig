@@ -3059,12 +3059,22 @@ fn onGridLine(
                         // untouched glyphs in a resent tail get
                         // no halo — the demo shows none on
                         // standing text.
+                        const stamped_before = grid.cell_stamp_count;
                         grid.stampEditedCells(
                             stamp_grid,
                             screen_row,
                             changed_lo +| o.col,
                             changed,
                         );
+                        // A window with a shader chain has its own
+                        // cell-age texture, in its own cells.
+                        if (grid.shader_chain_win_count != 0 and
+                            grid.cell_stamp_count > stamped_before and
+                            !grid.isSurfaceRoot(grid_id) and
+                            grid.hasShaderChain(grid_id))
+                        {
+                            grid.stampShaderChainGridCells(grid_id, row, changed_lo, changed);
+                        }
                     }
                 }
             }
@@ -5370,7 +5380,7 @@ test "gate 1: a flush that also scrolled is not an edit and clears instead" {
     try runRedrawEvents(&grid, &hl, arena, &events);
 
     try std.testing.expect(grid.cellStampGridCleared(1));
-    var out: [grid_mod.cell_stamp_capacity + grid_mod.max_stamp_clear_grids]grid_mod.CellStamp = undefined;
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
     const n = grid.buildCellStampDelivery(&out);
     // One clear marker for the main texture, and the stamp is dropped.
     try std.testing.expectEqual(@as(usize, 1), n);
@@ -5405,7 +5415,7 @@ test "a non-edit on the main window does not clear an external grid's stamps" {
 
     try std.testing.expect(grid.cellStampGridCleared(1));
     try std.testing.expect(!grid.cellStampGridCleared(7));
-    var out: [grid_mod.cell_stamp_capacity + grid_mod.max_stamp_clear_grids]grid_mod.CellStamp = undefined;
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
     const n = grid.buildCellStampDelivery(&out);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqual(@as(u16, 0), out[0].count); // clear main
@@ -5413,6 +5423,124 @@ test "a non-edit on the main window does not clear an external grid's stamps" {
     try std.testing.expectEqual(@as(i16, 7), out[1].grid); // the float's stamp survives
     try std.testing.expectEqual(@as(u16, 1), out[1].count);
     try std.testing.expectEqual(@as(u16, 3), out[1].col);
+}
+
+/// Root 10 x 20; grid 3 (3 x 8, win 1003) a split at row 5 col 10 with the
+/// cursor on its row 1; stamping armed in insert mode.
+fn setUpShaderWinStamps(grid: *Grid, assigned: bool) !void {
+    try grid.resize(10, 20);
+    try grid.resizeGrid(3, 3, 8);
+    try grid.setWinPos(3, 1003, 5, 10);
+    armCellStamps(grid, "insert");
+    grid.cursor_grid = 3;
+    grid.cursor_row = 1;
+    grid.shader_chain_win_count = 0;
+    if (assigned) {
+        grid.shader_chain_wins[0] = 1003;
+        grid.shader_chain_win_count = 1;
+    }
+}
+
+test "shader win: an edit in an assigned split is stamped for the surface and for the grid" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try setUpShaderWinStamps(&grid, true);
+
+    const cells = [_]mp.Value{try testCell(arena, "x", 0, 2)};
+    var events = [_]mp.Value{try testGridLineEvent(arena, 3, 1, 2, &cells)};
+    try runRedrawEvents(&grid, &hl, arena, &events);
+
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
+    const n = grid.buildCellStampDelivery(&out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 1, .row = 6, .col = 12, .count = 2 }, out[0]);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 3, .row = 1, .col = 2, .count = 2 }, out[1]);
+}
+
+test "shader win: two edited rows in an assigned split still stamp" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try setUpShaderWinStamps(&grid, true);
+
+    // max_stamped_rows (2) surface rows; the grid copies take no row slot.
+    const a = [_]mp.Value{try testCell(arena, "x", 0, null)};
+    const b = [_]mp.Value{try testCell(arena, "y", 0, null)};
+    var events = [_]mp.Value{
+        try testGridLineEvent(arena, 3, 1, 2, &a),
+        try testGridLineEvent(arena, 3, 2, 3, &b),
+    };
+    try runRedrawEvents(&grid, &hl, arena, &events);
+
+    try std.testing.expect(!grid.cell_stamp_clear);
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
+    const n = grid.buildCellStampDelivery(&out);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 1, .row = 6, .col = 12, .count = 1 }, out[0]);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 3, .row = 1, .col = 2, .count = 1 }, out[1]);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 1, .row = 7, .col = 13, .count = 1 }, out[2]);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 3, .row = 2, .col = 3, .count = 1 }, out[3]);
+}
+
+test "shader win: a bulk clear of the surface also clears the assigned grid's texture" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try setUpShaderWinStamps(&grid, true);
+
+    // The edit in grid 3 shares its flush with a scroll of grid 1.
+    const cells = [_]mp.Value{try testCell(arena, "x", 0, null)};
+    var events = [_]mp.Value{
+        try testGridLineEvent(arena, 3, 1, 2, &cells),
+        (try testGridScrollEvent(arena, 0, 2, 0, 20, 1, 0))[0],
+    };
+    try runRedrawEvents(&grid, &hl, arena, &events);
+
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
+    const n = grid.buildCellStampDelivery(&out);
+    // A clear marker for the surface and one for grid 3; both stamps dropped.
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 1, .row = 0, .col = 0, .count = 0 }, out[0]);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 3, .row = 0, .col = 0, .count = 0 }, out[1]);
+}
+
+test "shader win: no grid stamp is recorded while nothing is assigned" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try setUpShaderWinStamps(&grid, false);
+
+    const cells = [_]mp.Value{try testCell(arena, "x", 0, 2)};
+    var events = [_]mp.Value{
+        try testGridLineEvent(arena, 3, 1, 2, &cells),
+    };
+    try runRedrawEvents(&grid, &hl, arena, &events);
+    try std.testing.expectEqual(@as(usize, 1), grid.cell_stamp_count);
+    try std.testing.expectEqual(grid_mod.CellStamp{ .grid = 1, .row = 6, .col = 12, .count = 2 }, grid.cell_stamps[0]);
+
+    // A surface clear gives one marker only: no grid has a chain.
+    grid.noteNonEditRedraw(1);
+    var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
+    const n = grid.buildCellStampDelivery(&out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(i16, 1), out[0].grid);
 }
 
 test "rows away from the cursor (showmode, ruler) neither stamp nor clear" {

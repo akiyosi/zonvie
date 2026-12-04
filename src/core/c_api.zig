@@ -4185,6 +4185,7 @@ pub const SHADER_LAYER_FLOAT: u32 = 1 << 0;
 pub const SHADER_LAYER_FONT_GRID: u32 = 1 << 1;
 pub const SHADER_LAYER_FOCUSABLE: u32 = 1 << 2;
 pub const SHADER_LAYER_BORDER: u32 = 1 << 3;
+pub const SHADER_LAYER_LOCAL_ROWS: u32 = 1 << 4;
 pub const SHADER_INPUT_CELL_AGE = frontend_rules.SHADER_INPUT_CELL_AGE;
 pub const SHADER_INPUT_CELL_TEXT = frontend_rules.SHADER_INPUT_CELL_TEXT;
 
@@ -4443,7 +4444,8 @@ pub export fn zonvie_shader_fill_edit_uniforms(
 /// holds every layer, topmost first, capped at the SHADER_LAYERS_MAX topmost,
 /// so a shader sees every float whether or not any grid has its own font.
 /// FLOAT and FOCUSABLE pass through from the caller (FOCUSABLE is the layer's
-/// MOUSE_ENABLED); BORDER is reserved and always cleared. Per entry:
+/// MOUSE_ENABLED); BORDER is reserved and LOCAL_ROWS belongs to
+/// fillWindowLayer, both always cleared. Per entry:
 /// [0] the rect; [1] cell w, h and the first iCellText row of the grid's
 /// band, or all zero for a layer on the surface lattice; [2] rows, cols, grid
 /// id, flags (FONT_GRID derived from the cell). Pure; |grid id| is below 1 << 24.
@@ -4476,12 +4478,69 @@ pub fn fillLayers(u: *zonvie_shader_uniforms, rects: []const zonvie_shader_layer
             }
             u.iLayers[n * 3 + 1] = .{ r.cell_w_px, r.cell_h_px, @floatFromInt(row0), 0 };
         }
-        const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER);
+        const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER | SHADER_LAYER_LOCAL_ROWS);
         const flags = if (r.cell_w_px > 0) passed | SHADER_LAYER_FONT_GRID else passed;
         u.iLayers[n * 3 + 2] = .{ @floatFromInt(r.rows), @floatFromInt(r.cols), @floatFromInt(r.grid_id), @floatFromInt(flags) };
         n += 1;
     }
     u.iLayerCount = @intCast(n);
+}
+
+/// A window chain's layer table: the one entry for `grid_id` from the
+/// surface's own layer list (what fillLayers gets). Its rect is the window's
+/// texture, (0, 0, w, h); its band row is the one fillLayers computes over
+/// all of `layers`; LOCAL_ROWS tells the preamble to read iRowOffset in the
+/// window's own cells. iRootRows is the window's rows. False, with an empty
+/// table, when `grid_id` is not listed or has no cell (no band). Pure.
+pub fn fillWindowLayer(u: *zonvie_shader_uniforms, layers: []const zonvie_shader_layer, root_rows: u32, grid_id: i64) bool {
+    u.iLayerCount = 0;
+    u.iRootRows = 0;
+    const r = for (layers) |l| {
+        if (l.grid_id == grid_id) break l;
+    } else return false;
+    if (r.cell_w_px <= 0) return false;
+    std.debug.assert(r.grid_id > -(1 << 24) and r.grid_id < (1 << 24));
+    var row0: u32 = root_rows;
+    for (layers) |o| {
+        if (o.cell_w_px > 0 and o.grid_id < r.grid_id) row0 += o.rows;
+    }
+    const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER | SHADER_LAYER_LOCAL_ROWS);
+    const flags = passed | SHADER_LAYER_FONT_GRID | SHADER_LAYER_LOCAL_ROWS;
+    u.iLayers[0] = .{ 0, 0, r.w_px, r.h_px };
+    u.iLayers[1] = .{ r.cell_w_px, r.cell_h_px, @floatFromInt(row0), 0 };
+    u.iLayers[2] = .{ @floatFromInt(r.rows), @floatFromInt(r.cols), @floatFromInt(r.grid_id), @floatFromInt(flags) };
+    u.iLayerCount = 1;
+    u.iRootRows = @intCast(r.rows);
+    return true;
+}
+
+pub export fn zonvie_shader_fill_window_layer(
+    u: *zonvie_shader_uniforms,
+    layers: ?[*]const zonvie_shader_layer,
+    n: usize,
+    root_rows: u32,
+    grid_id: i64,
+) callconv(.c) bool {
+    return fillWindowLayer(u, if (layers) |p| p[0..n] else &.{}, root_rows, grid_id);
+}
+
+pub const zonvie_window_chain_layer = frontend_rules.WindowChainLayer;
+pub const zonvie_window_chain_step = frontend_rules.WindowChainStep;
+pub const WINDOW_CHAIN_STEP_RUN = frontend_rules.WINDOW_CHAIN_STEP_RUN;
+pub const WINDOW_CHAIN_STEP_REDRAW = frontend_rules.WINDOW_CHAIN_STEP_REDRAW;
+
+pub export fn zonvie_shader_window_plan(
+    layers: ?[*]const zonvie_window_chain_layer,
+    n: usize,
+    z_limit: i32,
+    out: ?[*]zonvie_window_chain_step,
+    cap: usize,
+) callconv(.c) usize {
+    return frontend_rules.windowChainPlan(
+        if (layers) |p| p[0..n] else &.{},
+        z_limit,
+        if (out) |p| p[0..cap] else &.{},
+    );
 }
 
 /// The SHADER_LAYER_* a frontend passes for a zonvie_layer: FLOAT for a
@@ -4593,6 +4652,55 @@ test "fillLayers: font layers get bands in grid-id order, the table runs topmost
     fillLayers(&u, &many, 30);
     try std.testing.expectEqual(@as(i32, SHADER_LAYERS_MAX), u.iLayerCount);
     try std.testing.expectEqual(@as(f32, 30 + many.len - 1), u.iLayers[1][2]);
+}
+
+test "fillWindowLayer: one entry at the origin with the surface-wide band row" {
+    const layers = [_]zonvie_shader_layer{
+        .{ .grid_id = 5, .x_px = 90, .y_px = 40, .w_px = 90, .h_px = 60, .cell_w_px = 9, .cell_h_px = 20, .rows = 3, .cols = 10, .z = 2 },
+        .{ .grid_id = 7, .x_px = 0, .y_px = 0, .w_px = 180, .h_px = 80, .cell_w_px = 9, .cell_h_px = 20, .rows = 4, .cols = 20, .z = 1, .flags = SHADER_LAYER_FOCUSABLE },
+    };
+    var u: zonvie_shader_uniforms = .{};
+    try std.testing.expect(fillWindowLayer(&u, &layers, 30, 7));
+    try std.testing.expectEqual(@as(i32, 1), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 4), u.iRootRows);
+    try std.testing.expectEqual([4]f32{ 0, 0, 180, 80 }, u.iLayers[0]);
+    // 30 root rows, then grid 5's band of 3: grid 7's band starts at 33.
+    try std.testing.expectEqual([4]f32{ 9, 20, 33, 0 }, u.iLayers[1]);
+    try std.testing.expectEqual([3]f32{ 4, 20, 7 }, u.iLayers[2][0..3].*);
+    const flags: u32 = @intFromFloat(u.iLayers[2][3]);
+    try std.testing.expect(flags & SHADER_LAYER_FONT_GRID != 0);
+    try std.testing.expect(flags & SHADER_LAYER_LOCAL_ROWS != 0);
+    try std.testing.expect(flags & SHADER_LAYER_FOCUSABLE != 0);
+
+    // fillLayers never sets LOCAL_ROWS, even when a caller passes it.
+    var passed = layers;
+    passed[1].flags |= SHADER_LAYER_LOCAL_ROWS;
+    fillLayers(&u, &passed, 30);
+    for (0..@intCast(u.iLayerCount)) |i| {
+        const f: u32 = @intFromFloat(u.iLayers[i * 3 + 2][3]);
+        try std.testing.expectEqual(@as(u32, 0), f & SHADER_LAYER_LOCAL_ROWS);
+    }
+}
+
+test "fillWindowLayer: a grid that is absent or has no cell gives an empty table" {
+    const layers = [_]zonvie_shader_layer{
+        .{ .grid_id = 5, .x_px = 90, .y_px = 40, .w_px = 90, .h_px = 60, .cell_w_px = 0, .cell_h_px = 0, .rows = 3, .cols = 10, .z = 2 },
+        .{ .grid_id = 7, .x_px = 0, .y_px = 0, .w_px = 180, .h_px = 80, .cell_w_px = 9, .cell_h_px = 20, .rows = 4, .cols = 20, .z = 1 },
+    };
+    var u: zonvie_shader_uniforms = .{};
+    u.iLayerCount = 3;
+    u.iRootRows = 9;
+    // Grid 5 is listed but on the lattice (no cell).
+    try std.testing.expect(!fillWindowLayer(&u, &layers, 30, 5));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 0), u.iRootRows);
+    u.iLayerCount = 3;
+    u.iRootRows = 9;
+    try std.testing.expect(!fillWindowLayer(&u, &layers, 30, 11));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 0), u.iRootRows);
+    try std.testing.expect(!fillWindowLayer(&u, &.{}, 30, 7));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
 }
 
 /// Result of a shader compile. Owns an internal allocation; the caller must

@@ -1335,6 +1335,84 @@ pub fn shaderActiveChoice(active_kind: u32, active_name: []const u8, cached_name
     };
 }
 
+/// One layer of a surface for windowChainPlan (zonvie_window_chain_layer).
+pub const WindowChainLayer = extern struct {
+    grid_id: i64,
+    /// Where this frame draws the layer, surface px.
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+    /// zonvie_layer.z; the root is 0.
+    z: i32,
+    /// Non-zero: the layer's window has a shader chain to run.
+    chained: u32,
+};
+
+/// zonvie_window_chain_step.kind values. C ABI values; they must not change.
+pub const WINDOW_CHAIN_STEP_RUN: u32 = 0;
+pub const WINDOW_CHAIN_STEP_REDRAW: u32 = 1;
+
+/// One step of a surface's window-chain composition (zonvie_window_chain_step).
+pub const WindowChainStep = extern struct {
+    kind: u32,
+    /// Index into the layers the plan was made from.
+    layer: u32,
+    /// REDRAW only: the part of the layer to redraw, surface px.
+    clip_x_px: i32,
+    clip_y_px: i32,
+    clip_w_px: i32,
+    clip_h_px: i32,
+};
+
+/// The index of the layer with the lowest z above `above` and at most
+/// `z_limit`, or null. z is unique per surface.
+fn nextLayerByZ(layers: []const WindowChainLayer, above: ?i32, z_limit: i32) ?usize {
+    var pick: ?usize = null;
+    for (layers, 0..) |l, i| {
+        if (l.z > z_limit) continue;
+        if (above) |a| if (l.z <= a) continue;
+        if (pick == null or l.z < layers[pick.?].z) pick = i;
+    }
+    return pick;
+}
+
+/// The order a surface composes its window chains in, the same on every
+/// frontend. Walks `layers` by ascending z, leaving out those above
+/// `z_limit`. A chained layer gives one RUN step. A layer that is not chained
+/// gives one REDRAW step for each chained layer below it whose rect it
+/// intersects, clipped to that intersection (in ascending z of the chained
+/// layer). A chained layer over another needs no redraw: its own RUN pastes
+/// it. Returns the number of steps the plan has; writes the first
+/// `out.len`. Pure; no allocation (n is a surface's layer count).
+pub fn windowChainPlan(layers: []const WindowChainLayer, z_limit: i32, out: []WindowChainStep) usize {
+    var n: usize = 0;
+    var z: ?i32 = null;
+    while (nextLayerByZ(layers, z, z_limit)) |i| {
+        const l = layers[i];
+        z = l.z;
+        if (l.chained != 0) {
+            if (n < out.len) out[n] = .{ .kind = WINDOW_CHAIN_STEP_RUN, .layer = @intCast(i), .clip_x_px = 0, .clip_y_px = 0, .clip_w_px = 0, .clip_h_px = 0 };
+            n += 1;
+            continue;
+        }
+        var below: ?i32 = null;
+        while (nextLayerByZ(layers, below, l.z -| 1)) |j| {
+            const c = layers[j];
+            below = c.z;
+            if (c.chained == 0) continue;
+            const x0 = @max(l.x_px, c.x_px);
+            const y0 = @max(l.y_px, c.y_px);
+            const x1 = @min(l.x_px +| l.w_px, c.x_px +| c.w_px);
+            const y1 = @min(l.y_px +| l.h_px, c.y_px +| c.h_px);
+            if (x1 <= x0 or y1 <= y0) continue;
+            if (n < out.len) out[n] = .{ .kind = WINDOW_CHAIN_STEP_REDRAW, .layer = @intCast(i), .clip_x_px = x0, .clip_y_px = y0, .clip_w_px = x1 - x0, .clip_h_px = y1 - y0 };
+            n += 1;
+        }
+    }
+    return n;
+}
+
 test "shader active: a named chain not compiled yet keeps the current one" {
     const cached = [_][]const u8{"blue"};
     try std.testing.expectEqual(ShaderActiveChoice.keep_current, shaderActiveChoice(SHADER_ACTIVE_NAMED, "green", &cached, true));
@@ -1352,6 +1430,104 @@ test "shader active: default with no [shaders] chain is none" {
 test "shader active: a named chain present in the cache is chosen by index" {
     const cached = [_][]const u8{ "blue", "green" };
     try std.testing.expectEqual(ShaderActiveChoice{ .named = 1 }, shaderActiveChoice(SHADER_ACTIVE_NAMED, "green", &cached, false));
+}
+
+fn wcl(grid_id: i64, x: i32, y: i32, w: i32, h: i32, z: i32, chained: bool) WindowChainLayer {
+    return .{ .grid_id = grid_id, .x_px = x, .y_px = y, .w_px = w, .h_px = h, .z = z, .chained = @intFromBool(chained) };
+}
+
+fn runStep(layer: u32) WindowChainStep {
+    return .{ .kind = WINDOW_CHAIN_STEP_RUN, .layer = layer, .clip_x_px = 0, .clip_y_px = 0, .clip_w_px = 0, .clip_h_px = 0 };
+}
+
+fn redrawStep(layer: u32, x: i32, y: i32, w: i32, h: i32) WindowChainStep {
+    return .{ .kind = WINDOW_CHAIN_STEP_REDRAW, .layer = layer, .clip_x_px = x, .clip_y_px = y, .clip_w_px = w, .clip_h_px = h };
+}
+
+test "windowChainPlan: a chained split with a float over it runs, then redraws the float in the overlap" {
+    // Input out of z order on purpose: the plan walks by z, indices stay the input's.
+    const layers = [_]WindowChainLayer{
+        wcl(4, 50, 20, 100, 40, 3, false), // float F
+        wcl(1, 0, 0, 200, 100, 0, false), // root
+        wcl(3, 100, 0, 100, 100, 2, false), // split B
+        wcl(2, 0, 0, 100, 100, 1, true), // split A
+    };
+    var out: [8]WindowChainStep = undefined;
+    const n = windowChainPlan(&layers, std.math.maxInt(i32), &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(runStep(3), out[0]);
+    try std.testing.expectEqual(redrawStep(0, 50, 20, 50, 40), out[1]);
+}
+
+test "windowChainPlan: nothing chained gives no steps" {
+    const layers = [_]WindowChainLayer{
+        wcl(1, 0, 0, 200, 100, 0, false),
+        wcl(2, 0, 0, 100, 100, 1, false),
+        wcl(4, 50, 20, 100, 40, 3, false),
+    };
+    var out: [8]WindowChainStep = undefined;
+    try std.testing.expectEqual(@as(usize, 0), windowChainPlan(&layers, std.math.maxInt(i32), &out));
+    try std.testing.expectEqual(@as(usize, 0), windowChainPlan(&.{}, std.math.maxInt(i32), &out));
+}
+
+test "windowChainPlan: a chained float over a chained split gives two runs in z order and no redraw between them" {
+    const layers = [_]WindowChainLayer{
+        wcl(4, 50, 20, 100, 40, 3, true),
+        wcl(1, 0, 0, 200, 100, 0, false),
+        wcl(2, 0, 0, 100, 100, 1, true),
+    };
+    var out: [8]WindowChainStep = undefined;
+    const n = windowChainPlan(&layers, std.math.maxInt(i32), &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(runStep(2), out[0]);
+    try std.testing.expectEqual(runStep(0), out[1]);
+}
+
+test "windowChainPlan: z_limit leaves out the layers above it" {
+    const layers = [_]WindowChainLayer{
+        wcl(1, 0, 0, 200, 100, 0, false),
+        wcl(2, 0, 0, 100, 100, 1, true),
+        wcl(4, 50, 20, 100, 40, 3, false),
+        wcl(5, 0, 0, 20, 20, 4, true),
+    };
+    var out: [8]WindowChainStep = undefined;
+    // z 1 only: the chained split runs, the float (z 3) and the chained z 4 are out.
+    try std.testing.expectEqual(@as(usize, 1), windowChainPlan(&layers, 2, &out));
+    try std.testing.expectEqual(runStep(1), out[0]);
+    // z_limit is inclusive: at 3 the float's redraw is in, z 4 still out.
+    try std.testing.expectEqual(@as(usize, 2), windowChainPlan(&layers, 3, &out));
+    try std.testing.expectEqual(redrawStep(2, 50, 20, 50, 40), out[1]);
+    // Below every chained layer: nothing.
+    try std.testing.expectEqual(@as(usize, 0), windowChainPlan(&layers, 0, &out));
+}
+
+test "windowChainPlan: a chained root is run and every layer over it redrawn whole" {
+    const layers = [_]WindowChainLayer{
+        wcl(1, 0, 0, 200, 100, 0, true),
+        wcl(2, 0, 0, 100, 100, 1, false),
+        wcl(4, 50, 20, 100, 40, 3, false),
+    };
+    var out: [8]WindowChainStep = undefined;
+    const n = windowChainPlan(&layers, std.math.maxInt(i32), &out);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(runStep(0), out[0]);
+    try std.testing.expectEqual(redrawStep(1, 0, 0, 100, 100), out[1]);
+    try std.testing.expectEqual(redrawStep(2, 50, 20, 100, 40), out[2]);
+}
+
+test "windowChainPlan: the return value counts steps past cap" {
+    const layers = [_]WindowChainLayer{
+        wcl(1, 0, 0, 200, 100, 0, true),
+        wcl(2, 0, 0, 100, 100, 1, false),
+        wcl(4, 50, 20, 100, 40, 3, false),
+    };
+    var out: [2]WindowChainStep = undefined;
+    out[1] = redrawStep(99, 1, 1, 1, 1);
+    try std.testing.expectEqual(@as(usize, 3), windowChainPlan(&layers, std.math.maxInt(i32), out[0..1]));
+    try std.testing.expectEqual(runStep(0), out[0]);
+    // Nothing past cap is written.
+    try std.testing.expectEqual(redrawStep(99, 1, 1, 1, 1), out[1]);
+    try std.testing.expectEqual(@as(usize, 3), windowChainPlan(&layers, std.math.maxInt(i32), out[0..0]));
 }
 
 /// The highlight-group names a shader declares with

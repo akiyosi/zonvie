@@ -234,10 +234,25 @@ const shadertoy_preamble =
     \\#define ZONVIE_SHADER_LAYER_FONT_GRID 2u
     \\#define ZONVIE_SHADER_LAYER_FOCUSABLE 4u
     \\#define ZONVIE_SHADER_LAYER_BORDER 8u
+    \\#define ZONVIE_SHADER_LAYER_LOCAL_ROWS 16u
     \\int zonvieLayerCount() { return iLayerCount; }
     \\vec4 zonvieLayerRect(int i) { return iLayers[3 * i]; }
     \\int zonvieLayerGrid(int i) { return int(iLayers[3 * i + 2].z); }
     \\uint zonvieLayerFlags(int i) { return uint(iLayers[3 * i + 2].w); }
+    \\
+    \\// zonvieRowOffset for a LOCAL_ROWS layer, whose iRowOffset is that
+    \\// layer's own cells: `p` is the pixel relative to the layer's rect,
+    \\// `cs` its cell. Same search: the row under the pixel, re-checked once.
+    \\float zonvieLayerRowOffset(vec2 p, vec2 cs) {
+    \\    ivec2 dim = textureSize(iRowOffset, 0);
+    \\    int c = int(floor(p.x / cs.x));
+    \\    if (c < 0 || c >= dim.x) return 0.0;
+    \\    int r = int(floor(p.y / cs.y));
+    \\    float off = (r >= 0 && r < dim.y) ? texelFetch(iRowOffset, ivec2(c, r), 0).r : 0.0;
+    \\    int r2 = int(floor((p.y - off) / cs.y));
+    \\    if (r2 != r && r2 >= 0 && r2 < dim.y) off = texelFetch(iRowOffset, ivec2(c, r2), 0).r;
+    \\    return off;
+    \\}
     \\
     \\// The cell under a screen-space pixel: its iCellText index, and where it
     \\// is drawn (top-left and size, in fragCoord pixels; a smooth scroll in
@@ -255,12 +270,16 @@ const shadertoy_preamble =
     \\        vec4 g = iLayers[3 * i + 1];
     \\        if ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_FONT_GRID) == 0u) break;
     \\        vec4 rc = iLayers[3 * i + 2];
-    \\        vec2 local = floor((frag_px - r.xy) / g.xy);
+    \\        vec2 p = frag_px - r.xy;
+    \\        // A window chain's own layer follows a smooth scroll in progress;
+    \\        // any other band is off the surface's iRowOffset lattice.
+    \\        float off = ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_LOCAL_ROWS) != 0u) ? zonvieLayerRowOffset(p, g.xy) : 0.0;
+    \\        vec2 local = floor((p - vec2(0.0, off)) / g.xy);
     \\        // The bottom margin belongs to the last row, as it is drawn.
     \\        local.y = min(local.y, rc.x - 1.0);
-    \\        if (local.x >= rc.y) return false;
+    \\        if (local.x >= rc.y || local.y < 0.0) return false;
     \\        cell = ivec2(int(local.x), int(g.z + local.y));
-    \\        cellMin = r.xy + local * g.xy;
+    \\        cellMin = r.xy + vec2(0.0, off) + local * g.xy;
     \\        cellSize = g.xy;
     \\        return true;
     \\    }
@@ -812,6 +831,38 @@ test "a Phase 1 iCellText .r read and the per-cell accessors compile on all targ
         \\    bool g = zonvieCellHasGroup(fragCoord, 0) || zonvieCellHasGroupAt(ivec2(1), 31);
         \\    bool b = (a & (ZONVIE_ATTR_BOLD | ZONVIE_ATTR_UNDERDASHED)) != 0u;
         \\    fragColor = vec4(c, float(cp) + (g || b ? 1.0 : 0.0));
+        \\}
+    ;
+    inline for (.{ .msl, .hlsl, .glsl }) |t| {
+        const out = try compileGlslToTarget(std.testing.allocator, glsl, t);
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(out.len > 0);
+    }
+}
+
+test "the preamble's layer flags match ZONVIE_SHADER_LAYER_* and a LOCAL_ROWS band reads iRowOffset" {
+    // The header's values (abi_header_test pins c_api.SHADER_LAYER_* to
+    // them); this module is also built alone, without c_api.
+    const pairs = .{
+        .{ "FLOAT", 1 << 0 },     .{ "FONT_GRID", 1 << 1 }, .{ "FOCUSABLE", 1 << 2 },
+        .{ "BORDER", 1 << 3 },    .{ "LOCAL_ROWS", 1 << 4 },
+    };
+    inline for (pairs) |p| {
+        const line = std.fmt.comptimePrint("#define ZONVIE_SHADER_LAYER_{s} {d}u\n", .{ p[0], p[1] });
+        try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, line) != null);
+    }
+    // The band path subtracts the row offset only under the flag; the
+    // unflagged path adds a zero offset, which leaves its values exact.
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble,
+        \\        float off = ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_LOCAL_ROWS) != 0u) ? zonvieLayerRowOffset(p, g.xy) : 0.0;
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, "texelFetch(iRowOffset, ivec2(c, r), 0)") != null);
+    // Every cell helper that goes through zonvieCellGeom compiles on all targets.
+    const glsl =
+        \\void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+        \\    ivec2 cell = zonvieCellAt(fragCoord);
+        \\    uint cp = zonvieCellText(fragCoord);
+        \\    fragColor = vec4(float(cell.x), float(cell.y), float(cp), zonvieCellAge(fragCoord));
         \\}
     ;
     inline for (.{ .msl, .hlsl, .glsl }) |t| {
