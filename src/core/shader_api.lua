@@ -6,6 +6,8 @@
 --
 -- Running this again (a re-attach to the same server) keeps the tables that
 -- hold the defined names and the callbacks, and only re-resolves the channel.
+-- The window assignments (S._win) are reset: a re-attach meets a core whose
+-- table is empty.
 
 _G.zonvie = _G.zonvie or {}
 local z = _G.zonvie
@@ -21,6 +23,9 @@ local on_result = S._on_result
 -- A rejected redefine leaves the core's old chain in place.
 S._redefine = S._redefine or {}
 local redefine = S._redefine
+-- winid -> chain name, mirroring the core's table of window assignments.
+S._win = {}
+local win_chain = S._win
 
 -- zonvie's own channel: set_client_info was sent just before this chunk, on
 -- the same pipe.
@@ -83,9 +88,42 @@ function S.define(name, spec)
   notify('zonvie_shader_define', payload)
 end
 
+local function use_window(name, win)
+  if type(win) ~= 'number' or win % 1 ~= 0 then fail('use', 'win must be a window id') end
+  if win == 0 then win = vim.api.nvim_get_current_win() end
+  if not vim.api.nvim_win_is_valid(win) then fail('use', 'window ' .. win .. ' is not valid') end
+  if name ~= nil and name ~= false then
+    if type(name) ~= 'string' then fail('use', 'name must be a string, nil or false') end
+    if not defined[name] then fail('use', "'" .. name .. "' is not defined") end
+  end
+  -- A WinClosed that never fired (:noautocmd close, a window closed while the
+  -- GUI was detached) leaves a dead entry that would eat a slot.
+  for w in pairs(win_chain) do
+    if not vim.api.nvim_win_is_valid(w) then
+      win_chain[w] = nil
+      notify('zonvie_shader_use', vim.NIL, w)
+    end
+  end
+  if name == nil or name == false then
+    if win_chain[win] ~= nil then
+      win_chain[win] = nil
+      notify('zonvie_shader_use', vim.NIL, win)
+    end
+    return
+  end
+  if win_chain[win] == name then return end
+  if win_chain[win] == nil then
+    local n = 0
+    for _ in pairs(win_chain) do n = n + 1 end
+    if n >= 16 then fail('use', 'at most 16 windows can have a shader chain') end
+  end
+  win_chain[win] = name
+  notify('zonvie_shader_use', name, win)
+end
+
 function S.use(name, opts)
   if type(opts) == 'table' and opts.win ~= nil then
-    fail('use', 'per-window shaders are not supported yet')
+    return use_window(name, opts.win)
   end
   if name == nil then
     notify('zonvie_shader_use', vim.NIL)
@@ -104,8 +142,23 @@ function S.undefine(name)
   defined[name] = nil
   on_result[name] = nil
   redefine[name] = nil
+  -- The core drops these on its side too; no notification per window.
+  for w, n in pairs(win_chain) do
+    if n == name then win_chain[w] = nil end
+  end
   notify('zonvie_shader_undefine', name)
 end
+
+vim.api.nvim_create_autocmd('WinClosed', {
+  group = vim.api.nvim_create_augroup('ZonvieShaderWin', { clear = true }),
+  callback = function(ev)
+    local win = tonumber(ev.match)
+    if win and win_chain[win] ~= nil then
+      win_chain[win] = nil
+      notify('zonvie_shader_use', vim.NIL, win)
+    end
+  end,
+})
 
 -- Run a user's on_result; an error it raises is shown, not swallowed.
 function S._call(name, cb, ok, msg)

@@ -75,6 +75,40 @@ fn registryCount(h: *Harness) usize {
     return h.core.shader_registry.count();
 }
 
+fn waitWindows(h: *Harness, want: usize) !void {
+    h.waitUntil(want, struct {
+        fn check(n: usize, hh: *Harness) bool {
+            hh.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+            defer hh.core.shader_registry_mu.unlock(zc.clock.io());
+            return hh.core.shader_registry.windowChainCount() == n;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] window assignment count never became {d}\n", .{want});
+        return e;
+    };
+}
+
+fn windowCount(h: *Harness) usize {
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    return h.core.shader_registry.windowChainCount();
+}
+
+/// The window of the first table entry. Pre: the table is not empty.
+fn firstWindow(h: *Harness) i64 {
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    return h.core.shader_registry.windowChainAt(0).?.win;
+}
+
+fn windowChainIs(h: *Harness, win: i64, name: ?[]const u8) bool {
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    defer h.core.shader_registry_mu.unlock(zc.clock.io());
+    const have = h.core.shader_registry.windowChain(win);
+    if (name) |n| return have != null and std.mem.eql(u8, have.?, n);
+    return have == null;
+}
+
 // ---- scenarios ----
 
 pub fn runApiExistsInInit(alloc: std.mem.Allocator) !void {
@@ -266,7 +300,7 @@ pub fn runLuaErrors(alloc: std.mem.Allocator) !void {
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { a = 'x' } })", "zonvie.shader.define: paths must be a non-empty list of strings");
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { '/nonexistent/none.glsl' } })", define_prefix);
     try expectLuaError(h, alloc, "zonvie.shader.use('never-defined')", "zonvie.shader.use: 'never-defined' is not defined");
-    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 0 })", "zonvie.shader.use: per-window shaders are not supported yet");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 0 })", "zonvie.shader.use: 'a' is not defined");
     // None of those reached the core.
     try std.testing.expectEqual(@as(usize, 0), registryCount(h));
 }
@@ -444,4 +478,222 @@ pub fn runUseSwitchSendsNothing(alloc: std.mem.Allocator) !void {
     const after = switchCounters(h);
     try std.testing.expectEqual(base.unlink_sends, after.unlink_sends);
     try std.testing.expectEqual(base.input_resets, after.input_resets);
+}
+
+// ---- per-window assignments ----
+
+const open_float = "vim.api.nvim_open_win(0, false, { relative = 'editor', row = 0, col = 0, width = 1, height = 1 })";
+const assign_16_floats = "lua for _ = 1, 16 do zonvie.shader.use('a', { win = " ++ open_float ++ " }) end";
+
+fn winText(alloc: std.mem.Allocator, win: i64) ![]u8 {
+    return std.fmt.allocPrint(alloc, "{d}", .{win});
+}
+
+pub fn runWindowUseReachesCore(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 1);
+    const win = firstWindow(h);
+    try std.testing.expect(windowChainIs(h, win, "a"));
+    const text = try winText(alloc, win);
+    defer alloc.free(text);
+    try h.waitLua("vim.api.nvim_get_current_win()", text, h.opts.timeout_ms);
+    // A window use does not select the whole-surface chain.
+    try waitActive(h, .{ .kind = .default });
+}
+
+pub fn runWindowUseExplicitId(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("vsplit");
+    try h.command("lua vim.g.other = vim.fn.win_getid(vim.fn.winnr('#'))");
+    try h.command("lua zonvie.shader.use('a', { win = vim.g.other })");
+    try waitWindows(h, 1);
+    const win = firstWindow(h);
+    const text = try winText(alloc, win);
+    defer alloc.free(text);
+    try h.waitLua("vim.g.other", text, h.opts.timeout_ms);
+    // It is the window that is not current.
+    try h.waitLua("vim.api.nvim_get_current_win() ~= vim.g.other", "true", h.opts.timeout_ms);
+}
+
+pub fn runWindowLuaErrors(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    const p = "zonvie.shader.use: ";
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 99999 })", p ++ "window 99999 is not valid");
+    try expectLuaError(h, alloc, "zonvie.shader.use('never', { win = 0 })", p ++ "'never' is not defined");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 'x' })", p ++ "win must be a window id");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 1.5 })", p ++ "win must be a window id");
+    try expectLuaError(h, alloc, "zonvie.shader.use(1, { win = 0 })", p ++ "name must be a string, nil or false");
+    // Lua raised before sending: the core's table stays empty.
+    try std.testing.expectEqual(@as(usize, 0), windowCount(h));
+}
+
+pub fn runWindowLimit(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command(assign_16_floats);
+    try waitWindows(h, 16);
+    try expectLuaError(
+        h,
+        alloc,
+        "zonvie.shader.use('a', { win = " ++ open_float ++ " })",
+        "zonvie.shader.use: at most 16 windows can have a shader chain",
+    );
+    try std.testing.expectEqual(@as(usize, 16), windowCount(h));
+}
+
+pub fn runWindowLimitPrunesDeadWindows(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command(assign_16_floats);
+    try waitWindows(h, 16);
+
+    // A close the WinClosed autocmd never sees.
+    const dead = firstWindow(h);
+    const close_cmd = try std.fmt.allocPrint(alloc, "noautocmd call nvim_win_close({d}, v:true)", .{dead});
+    defer alloc.free(close_cmd);
+    try h.command(close_cmd);
+    try std.testing.expect(windowChainIs(h, dead, "a"));
+
+    try h.command("lua zonvie.shader.use('a', { win = " ++ open_float ++ " })");
+    // The dead entry leaves before the new one arrives, so a full table
+    // without it means the assignment went through.
+    h.waitUntil(dead, struct {
+        fn check(w: i64, hh: *Harness) bool {
+            return windowChainIs(hh, w, null) and windowCount(hh) == 16;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] dead window {d} stayed, count {d}\n", .{ dead, windowCount(h) });
+        return e;
+    };
+}
+
+pub fn runWindowCloseRemoves(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("vsplit");
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 1);
+    try h.command("close");
+    try waitWindows(h, 0);
+}
+
+pub fn runWindowRepeatSendsNothing(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 1);
+    const win = firstWindow(h);
+
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    const rev = h.core.shader_registry.revision();
+    h.core.shader_registry_mu.unlock(zc.clock.io());
+    const base = switchCounters(h);
+
+    // The Lua mirror swallows repeats; raw notifications put the same
+    // assignment to the core itself.
+    const raw = try std.fmt.allocPrint(
+        alloc,
+        "lua for _ = 1, 20 do zonvie.shader.use('a', {{ win = 0 }}) vim.rpcnotify(vim.g.zonvie_channel, 'zonvie_shader_use', 'a', {d}) end vim.g.done = 1",
+        .{win},
+    );
+    defer alloc.free(raw);
+    try h.command(raw);
+    try h.waitLua("vim.g.done", "1", h.opts.timeout_ms);
+    // A round trip orders the reads after the last notification.
+    try h.waitLua("1", "1", h.opts.timeout_ms);
+
+    h.core.shader_registry_mu.lockUncancelable(zc.clock.io());
+    const rev_after = h.core.shader_registry.revision();
+    h.core.shader_registry_mu.unlock(zc.clock.io());
+    try std.testing.expectEqual(rev, rev_after);
+    const after = switchCounters(h);
+    try std.testing.expectEqual(base.unlink_sends, after.unlink_sends);
+    try std.testing.expectEqual(base.input_resets, after.input_resets);
+}
+
+pub fn runWindowUndefineClears(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("vsplit");
+    try h.command("lua zonvie.shader.use('a', { win = 0 }) vim.cmd('wincmd w') zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 2);
+    try h.command("lua zonvie.shader.undefine('a')");
+    try waitWindows(h, 0);
+    try waitCount(h, 0);
+    try h.waitLua("next(zonvie.shader._win)", "nil", h.opts.timeout_ms);
+    try h.waitLua("pcall(zonvie.shader.use, nil, { win = 0 })", "true", h.opts.timeout_ms);
+}
+
+pub fn runWindowRestartClears(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 1);
+
+    try h.command("set nomodified");
+    const flush_before = h.flush_seq.load(.seq_cst);
+    try h.command("restart");
+    try h.waitUntil(flush_before, struct {
+        fn check(before: u64, hh: *Harness) bool {
+            return hh.core.transport_kind == .socket and hh.flush_seq.load(.seq_cst) > before;
+        }
+    }.check, h.opts.timeout_ms);
+
+    try waitWindows(h, 0);
+    // The restarted Neovim's mirror is empty too.
+    try h.waitLua("next(zonvie.shader._win)", "nil", h.opts.timeout_ms);
+}
+
+fn isFailedWindowWarning(e: Event) bool {
+    return std.mem.indexOf(u8, e.content, "zonvie: shader 'a': shader chain failed to compile; the window is drawn without it") != null;
+}
+
+pub fn runWindowFailedChainWarns(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{ .ext_messages = true, .msg_routes = &all_to_mini });
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    h.core.shaderChainResult("a", 1, false, "boom");
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    h.waitMsgShow(isFailedWindowWarning, h.opts.timeout_ms) catch |e| {
+        h.dumpMsgShows();
+        return e;
+    };
+}
+
+pub fn runGlobalUseUnchanged(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("lua zonvie.shader.use('a')");
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    try waitWindows(h, 1);
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.command("lua zonvie.shader.use(nil)");
+    try waitActive(h, .{ .kind = .default });
+    try std.testing.expectEqual(@as(usize, 1), windowCount(h));
 }

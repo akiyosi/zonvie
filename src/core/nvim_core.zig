@@ -6072,6 +6072,35 @@ pub const Core = struct {
         if (changed) self.notifyShaderChainsChanged();
     }
 
+    /// `zonvie_shader_use` with a window. Takes grid_mu then shader_registry_mu
+    /// (grid-side state of the assignment is kept in the same critical
+    /// section); the callback and the send run after both are released.
+    /// `name == null` removes. An unchanged assignment sends and fires nothing.
+    pub fn shaderUseWindow(self: *Core, win: i64, name: ?[]const u8) void {
+        if (win <= 0) {
+            self.log.write("zonvie_shader_use: window {d} ignored\n", .{win});
+            return;
+        }
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const outcome = self.shader_registry.setWindowChain(win, name);
+        switch (outcome) {
+            .unknown_name => self.queueShaderResultLocked(name.?, 0, false, "shader chain is not defined"),
+            .full => self.log.write("shader use: window table full, assignment for window {d} dropped\n", .{win}),
+            .changed => if (name) |n| {
+                const c = self.shader_registry.find(n).?;
+                if (c.state == .failed and c.good_generation == 0) {
+                    self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; the window is drawn without it");
+                }
+            },
+            .unchanged => {},
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        self.grid_mu.unlock(clock.io());
+        self.sendShaderResults();
+        if (outcome == .changed) self.notifyShaderChainsChanged();
+    }
+
     /// zonvie_core_shader_chain_result. Only the first report for the
     /// latest generation is forwarded to Neovim and fires the callback;
     /// a report for an older generation changes nothing.
@@ -6101,7 +6130,8 @@ pub const Core = struct {
         self.grid_mu.lockUncancelable(clock.io());
         self.shader_registry_mu.lockUncancelable(clock.io());
         self.shader_nvim_out.clearRetainingCapacity();
-        const had = self.shader_registry.count() != 0 or self.shader_registry.activeNow() != .default;
+        const had = self.shader_registry.count() != 0 or self.shader_registry.activeNow() != .default or
+            self.shader_registry.windowChainCount() != 0;
         if (had) {
             self.shader_registry.resetSession();
             // A declaration that found no room has none to keep; the
@@ -11427,6 +11457,12 @@ fn shaderNotify(core: *Core, method: []const u8, arg: mp.Value) void {
     rpc_session.handleRpcNotification(core, std.testing.allocator, &top);
 }
 
+fn shaderNotifyWin(core: *Core, name_value: mp.Value, win: i64) void {
+    var params = [_]mp.Value{ name_value, .{ .int = win } };
+    var top = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_shader_use" }, .{ .arr = &params } };
+    rpc_session.handleRpcNotification(core, std.testing.allocator, &top);
+}
+
 fn shaderNotifyDefine(core: *Core, name: []const u8, sources: []const []const u8) void {
     var srcs: [16]mp.Value = undefined;
     for (sources, 0..) |s, i| srcs[i] = .{ .str = s };
@@ -11570,6 +11606,177 @@ test "shader rpc: use(nil) is default, use(false) is none, a repeat fires nothin
     shaderNotify(&core, "zonvie_shader_use", .nil);
     try std.testing.expectEqual(@as(usize, 4), probe.fires);
     try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: use with a window assigns it and fires the callback once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1000).?);
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expect(core.shader_registry.activeNow() == .default);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a repeated window use fires nothing and sends nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    const fires = probe.fires;
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: use(nil, win) and use(false, win) remove the assignment" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expect(core.shader_registry.windowChain(1000) == null);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1001).?);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+
+    shaderNotifyWin(&core, .{ .bool = false }, 1001);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 5), probe.fires);
+
+    // Removing from a window that has nothing changes nothing.
+    shaderNotifyWin(&core, .nil, 1001);
+    shaderNotifyWin(&core, .{ .bool = false }, 1001);
+    try std.testing.expectEqual(@as(usize, 5), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a one-argument use still selects the whole-surface chain" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    // A window use leaves the whole-surface selection alone.
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .nil, 1001);
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+}
+
+test "shader rpc: a window use of an unknown name reports to Neovim and changes nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "nope" }, 1000);
+    try std.testing.expectEqual(@as(usize, 0), probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expect(sentContains(&core, "shader chain is not defined"));
+    try std.testing.expect(sentContains(&core, "zonvie.shader._result"));
+    try std.testing.expect(sentContains(&core, "\xa4nope"));
+}
+
+test "shader rpc: a window use of a chain that never compiled warns once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    core.shaderChainResult("a", 1, false, "boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1000).?);
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
+    try std.testing.expect(sentContains(&core, "shader chain failed to compile; the window is drawn without it"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "the window is drawn without it"));
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: window 0 and negative windows are ignored" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    const fires = probe.fires;
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "a" }, 0);
+    shaderNotifyWin(&core, .{ .str = "a" }, -5);
+    shaderNotifyWin(&core, .nil, 0);
+    shaderNotifyWin(&core, .{ .str = "nope" }, 0);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a window use past the limit is dropped without a callback or a message" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    var w: i64 = 1;
+    while (w <= shader_registry.max_window_chains) : (w += 1) shaderNotifyWin(&core, .{ .str = "a" }, w);
+    const fires = probe.fires;
+    shaderNotifyWin(&core, .{ .str = "a" }, 100);
+    try std.testing.expect(core.shader_registry.windowChain(100) == null);
+    try std.testing.expectEqual(shader_registry.max_window_chains, core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: session reset with only window assignments fires the callback" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+}
+
+test "shader rpc: undefine clears the windows using the chain and fires once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    const fires = probe.fires;
+    shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires + 1, probe.fires);
 }
 
 test "shader rpc: a stale compile result is ignored" {
