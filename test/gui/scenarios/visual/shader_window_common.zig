@@ -9,6 +9,7 @@
 // window's pixel size from the last one.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fixture = @import("fixture.zig");
 const driver = @import("../../driver.zig");
 const app_log = @import("../../app_log.zig");
@@ -199,21 +200,30 @@ pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_
     const textures = try lastLine(alloc, log_path, " textures ");
     defer alloc.free(textures);
     const tex = pairAfter(textures, " textures ", "x") orelse return error.TexturesLineUnparsable;
-    const fetch = try lastLine(alloc, log_path, "drawableSize=(");
-    defer alloc.free(fetch);
-    const drawable = pairAfter(fetch, "drawableSize=(", ", ") orelse return error.DrawableSizeUnparsable;
-    const drawable_h: usize = @intFromFloat(drawable[1]);
-    if (drawable_h > img.h or win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
+    const view_top: usize = if (builtin.os.tag == .linux) blk: {
+        // The Linux app logs the view's place in the window instead of a
+        // drawable size; viewInsets returns logical px.
+        const v = try app_log.viewInsets(alloc, log_path);
+        break :blk @intFromFloat(@round(v.top * v.scale));
+    } else blk: {
+        const fetch = try lastLine(alloc, log_path, "drawableSize=(");
+        defer alloc.free(fetch);
+        const drawable = pairAfter(fetch, "drawableSize=(", ", ") orelse return error.DrawableSizeUnparsable;
+        const drawable_h: usize = @intFromFloat(drawable[1]);
+        if (drawable_h > img.h) return error.GeometryUnusable;
+        break :blk img.h - drawable_h;
+    };
+    if (view_top > img.h or win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
     const geo: Geometry = .{
-        .top = img.h - drawable_h,
+        .top = view_top,
         .win_w = @intFromFloat(tex[0]),
         .win_h = @intFromFloat(tex[1]),
         .cell_w = tex[0] / @as(f64, @floatFromInt(win_cols)),
         .cell_h = tex[1] / @as(f64, @floatFromInt(win_rows)),
     };
     std.debug.print(
-        "[gui] window chain geometry: capture {d}x{d}, drawable {d:.0}x{d:.0}, window {d}x{d} px, cell {d:.1}x{d:.1}\n",
-        .{ img.w, img.h, drawable[0], drawable[1], geo.win_w, geo.win_h, geo.cell_w, geo.cell_h },
+        "[gui] window chain geometry: capture {d}x{d}, view top {d}, window {d}x{d} px, cell {d:.1}x{d:.1}\n",
+        .{ img.w, img.h, geo.top, geo.win_w, geo.win_h, geo.cell_w, geo.cell_h },
     );
     return geo;
 }
