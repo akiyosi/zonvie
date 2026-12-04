@@ -10,9 +10,10 @@
 // The second part moves a window that has a chain from the main window to an
 // external one: the main surface drops its state, the new surface makes one.
 //
-// macOS-only: captures the external window by its window number.
+// macOS and Linux: captures the external window by its window number.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const driver = @import("../../driver.zig");
 const app_log = @import("../../app_log.zig");
 const common = @import("../visual/shader_window_common.zig");
@@ -41,13 +42,21 @@ fn whole(img: common.Image) common.Rect {
     return .{ .x0 = 0, .y0 = 0, .x1 = img.w, .y1 = img.h };
 }
 
+/// The rows of an external window's capture that hold its grid of `grid_h`
+/// px. macOS: the grid's view is at the bottom of the OS window, under a
+/// title bar that holds red of its own. Linux: the window has no title bar
+/// and the grid starts at its top; rows the grid does not fill are below it.
+fn gridRows(img: common.Image, grid_h: usize) [2]usize {
+    if (builtin.os.tag == .linux) return .{ 0, grid_h };
+    return .{ img.h - grid_h, img.h };
+}
+
 /// The red block a `win_left_half_red` chain paints must be the left half of
 /// a `tex[0]` x `tex[1]` grid, and no red may lie right of it.
 fn expectLeftHalfRed(label: []const u8, img: common.Image, tex: [2]usize) !common.Found {
-    // The capture is the whole OS window with the grid's view at its bottom,
-    // under a title bar that holds red of its own.
     if (tex[1] > img.h) return error.CaptureSmallerThanGrid;
-    const view: common.Rect = .{ .x0 = 0, .y0 = img.h - tex[1], .x1 = img.w, .y1 = img.h };
+    const rows = gridRows(img, tex[1]);
+    const view: common.Rect = .{ .x0 = 0, .y0 = rows[0], .x1 = img.w, .y1 = rows[1] };
     const red = common.find(img, view, common.isRed);
     std.debug.print(
         "[gui] {s}: capture {d}x{d}, chain textures {d}x{d}; red {d} px in {d}x{d} at ({d},{d})\n",
@@ -121,8 +130,9 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.unassign(g, alloc, log_path, ext_win);
     var cleared = try driver.captureWindowStable(alloc, win.number, 8000);
     defer cleared.deinit(alloc);
-    // Below the title bar, whose close button is red.
-    const left = common.find(cleared, .{ .x0 = 0, .y0 = cleared.h - tex[1], .x1 = cleared.w, .y1 = cleared.h }, common.isRed);
+    // Not the title bar, whose close button is red.
+    const grid_rows = gridRows(cleared, tex[1]);
+    const left = common.find(cleared, .{ .x0 = 0, .y0 = grid_rows[0], .x1 = cleared.w, .y1 = grid_rows[1] }, common.isRed);
     const back = try common.regionDiff(hosted, cleared, 0, 0, cleared.w, cleared.h);
     std.debug.print("[gui] chain removed from the external window: {d} red px; {d} px differ from before the chain\n", .{ left.n, back });
     if (left.n != 0) return error.ExternalWindowStillShaded;

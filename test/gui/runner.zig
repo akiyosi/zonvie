@@ -454,8 +454,7 @@ test "gui:visual_shader_window_translucent" {
 }
 
 test "gui:shader_window_extwin" {
-    // macOS only: captures the external window by its window number.
-    try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_extwin.zig"));
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_window_extwin.zig"));
 }
 
 test "gui:shader_window_animation_stops" {
