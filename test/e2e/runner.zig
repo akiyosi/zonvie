@@ -691,6 +691,11 @@ test "e2e:shader_dynamic_api_window_close_removes" {
     try @import("scenarios/shader_dynamic_api.zig").runWindowCloseRemoves(testing.allocator);
 }
 
+test "e2e:shader_dynamic_api_window_chain_listed" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowChainListed(testing.allocator);
+}
+
 test "e2e:shader_dynamic_api_window_repeat_sends_nothing" {
     try requireNvim();
     try @import("scenarios/shader_dynamic_api.zig").runWindowRepeatSendsNothing(testing.allocator);

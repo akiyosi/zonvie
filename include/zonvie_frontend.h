@@ -1458,6 +1458,20 @@ ZONVIE_API void zonvie_shader_sources_destroy(zonvie_shader_sources *s);
    after the core's locks are released. */
 ZONVIE_API void zonvie_core_shader_chain_result(zonvie_core *core, const char *name, size_t name_len, uint32_t generation, bool ok, const char *msg, size_t msg_len);
 
+#define ZONVIE_SHADER_WINDOW_CHAINS_MAX 16
+
+typedef struct zonvie_shader_window_chain {
+    int64_t grid_id;                          /* the window's grid */
+    char    name[ZONVIE_SHADER_NAME_MAX + 1]; /* NUL-terminated chain name */
+} zonvie_shader_window_chain;
+
+/* The windows that have a chain and a grid right now, in no particular
+   order. Writes at most `cap` entries and returns how many it wrote. A
+   window with no grid yet is left out; it shows up in a later layout with
+   ZONVIE_LAYER_SHADER_CHAIN. Takes the core's grid lock: any thread, never
+   from inside a core callback. */
+ZONVIE_API uint32_t zonvie_core_shader_window_chains(zonvie_core *core, zonvie_shader_window_chain *out, uint32_t cap);
+
 /* zonvie_shader_compile_glsl with the chain's highlight bit range: the
    preamble's cell readers return (w >> hl_shift) masked to hl_count bits.
    hl_shift 0 and hl_count 32 is zonvie_shader_compile_glsl. A range past

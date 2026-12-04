@@ -20,6 +20,7 @@ const frontend_rules = @import("frontend_rules.zig");
 const glow_chain = @import("glow_chain.zig");
 const scroll_ease = @import("scroll_ease.zig");
 const highlight = @import("highlight.zig");
+const shader_registry = @import("shader_registry.zig");
 
 const pairs = .{
     .{ c.zonvie_glyph_entry, c_api.GlyphEntry },
@@ -67,6 +68,7 @@ const pairs = .{
     .{ c.zonvie_shader_result, c_api.zonvie_shader_result },
     .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
     .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
+    .{ c.zonvie_shader_window_chain, c_api.zonvie_shader_window_chain },
     .{ c.zonvie_surface_frame_terms, frontend_rules.SurfaceFrameTerms },
     .{ c.zonvie_surface_frame_decision, frontend_rules.SurfaceFrameDecision },
 };
@@ -179,6 +181,21 @@ test "the shader chain structs match field by field and the callback is the last
     try std.testing.expectEqual(@sizeOf(c.zonvie_callbacks), @offsetOf(c.zonvie_callbacks, "on_shader_chains_changed") + @sizeOf(?*const fn (?*anyopaque) callconv(.c) void));
 }
 
+test "the window chain list entry is 72 bytes with the name at 8, and the cap is the registry's" {
+    const C = c.zonvie_shader_window_chain;
+    const Z = c_api.zonvie_shader_window_chain;
+    // 8 (grid_id) + (ZONVIE_SHADER_NAME_MAX + 1) name bytes.
+    try std.testing.expectEqual(@as(usize, 8 + c.ZONVIE_SHADER_NAME_MAX + 1), @sizeOf(C));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(C));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(Z));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(C, "name"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Z, "name"));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(C, "grid_id"));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Z, "grid_id"));
+    try std.testing.expectEqual(@as(u32, 32), c.ZONVIE_LAYER_SHADER_CHAIN);
+    try std.testing.expectEqual(@as(usize, shader_registry.max_window_chains), c.ZONVIE_SHADER_WINDOW_CHAINS_MAX);
+}
+
 test "the header's Ghostty colour uniforms sit at 976/992/1008/1024 in 1040 bytes" {
     const U = c.zonvie_shader_uniforms;
     try std.testing.expectEqual(@as(usize, 1040), @sizeOf(U));
@@ -230,6 +247,8 @@ const constant_pairs = .{
     .{ c.ZONVIE_LAYER_FLOAT, c_api.LAYER_FLOAT },
     .{ c.ZONVIE_LAYER_MSG, c_api.LAYER_MSG },
     .{ c.ZONVIE_LAYER_TRANSLUCENT, c_api.LAYER_TRANSLUCENT },
+    .{ c.ZONVIE_LAYER_SHADER_CHAIN, c_api.LAYER_SHADER_CHAIN },
+    .{ c.ZONVIE_SHADER_WINDOW_CHAINS_MAX, c_api.SHADER_WINDOW_CHAINS_MAX },
     .{ c.ZONVIE_SHADER_LAYERS_MAX, c_api.SHADER_LAYERS_MAX },
     .{ c.ZONVIE_SHADER_LAYER_FLOAT, c_api.SHADER_LAYER_FLOAT },
     .{ c.ZONVIE_SHADER_LAYER_FONT_GRID, c_api.SHADER_LAYER_FONT_GRID },

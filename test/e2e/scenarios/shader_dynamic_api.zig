@@ -593,6 +593,42 @@ pub fn runWindowCloseRemoves(alloc: std.mem.Allocator) !void {
     try waitWindows(h, 0);
 }
 
+/// How many windows the core lists, and the first one's grid.
+fn listedWindows(h: *Harness, first_grid: *i64) usize {
+    var buf: [zc.SHADER_WINDOW_CHAINS_MAX]zc.zonvie_shader_window_chain = undefined;
+    const n = h.core.shaderWindowChains(&buf);
+    first_grid.* = if (n > 0) buf[0].grid_id else 0;
+    return n;
+}
+
+pub fn runWindowChainListed(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+    try h.command(define_a);
+    try waitChain(h, "a", 1);
+    try h.command("vsplit");
+    try h.command("lua zonvie.shader.use('a', { win = 0 })");
+    h.waitUntil({}, struct {
+        fn check(_: void, hh: *Harness) bool {
+            var grid: i64 = 0;
+            return listedWindows(hh, &grid) == 1 and grid > 1;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] the assigned split never appeared in the window chain list\n", .{});
+        return e;
+    };
+    try h.command("close");
+    h.waitUntil({}, struct {
+        fn check(_: void, hh: *Harness) bool {
+            var grid: i64 = 0;
+            return listedWindows(hh, &grid) == 0;
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] the closed window stayed in the window chain list\n", .{});
+        return e;
+    };
+}
+
 pub fn runWindowRepeatSendsNothing(alloc: std.mem.Allocator) !void {
     var h = try Harness.init(alloc, .{});
     defer h.deinit();
