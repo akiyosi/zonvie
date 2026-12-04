@@ -219,11 +219,12 @@ pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_
 }
 
 /// Pixels of [x0, x1) x [y0, y1) with any channel differing by more than 2.
-/// Captures of different sizes differ everywhere.
-pub fn regionDiff(a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize) usize {
-    const xe = @min(x1, a.w);
-    const ye = @min(y1, a.h);
-    if (xe <= x0 or ye <= y0) return 0;
+/// Captures of different sizes differ everywhere. An empty region, or one
+/// not inside `a`, is an error: a count of 0 over it would prove nothing.
+pub fn regionDiff(a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize) !usize {
+    try checkRegion(a, x0, y0, x1, y1);
+    const xe = x1;
+    const ye = y1;
     if (a.w != b.w or a.h != b.h) return (xe - x0) * (ye - y0);
     var n: usize = 0;
     var y = y0;
@@ -244,6 +245,13 @@ pub fn regionDiff(a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize
     return n;
 }
 
+fn checkRegion(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) !void {
+    if (x1 <= x0 or y1 <= y0 or x1 > img.w or y1 > img.h) {
+        std.debug.print("[gui] region ({d},{d})-({d},{d}) is empty or outside the {d}x{d} capture\n", .{ x0, y0, x1, y1, img.w, img.h });
+        return error.RegionUnusable;
+    }
+}
+
 /// Print the bounding box of what regionDiff counts, for a failure report.
 pub fn printDiffBox(label: []const u8, a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize) void {
     if (a.w != b.w or a.h != b.h) {
@@ -258,7 +266,7 @@ pub fn printDiffBox(label: []const u8, a: Image, b: Image, x0: usize, y0: usize,
     while (y < @min(y1, a.h)) : (y += 1) {
         var x = x0;
         while (x < @min(x1, a.w)) : (x += 1) {
-            if (regionDiff(a, b, x, y, x + 1, y + 1) == 0) continue;
+            if ((regionDiff(a, b, x, y, x + 1, y + 1) catch 0) == 0) continue;
             min_x = @min(min_x, x);
             min_y = @min(min_y, y);
             max_x = @max(max_x, x);
@@ -268,10 +276,10 @@ pub fn printDiffBox(label: []const u8, a: Image, b: Image, x0: usize, y0: usize,
     std.debug.print("[gui] {s}: differing pixels lie in ({d},{d})-({d},{d})\n", .{ label, min_x, min_y, max_x, max_y });
 }
 
-fn fraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize, comptime pred: fn (r: u8, g: u8, b: u8) bool) f64 {
-    const xe = @min(x1, img.w);
-    const ye = @min(y1, img.h);
-    if (xe <= x0 or ye <= y0) return 0;
+fn fraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize, comptime pred: fn (r: u8, g: u8, b: u8) bool) !f64 {
+    try checkRegion(img, x0, y0, x1, y1);
+    const xe = x1;
+    const ye = y1;
     var n: usize = 0;
     var y = y0;
     while (y < ye) : (y += 1) {
@@ -293,12 +301,13 @@ fn isRedHeavy(r: u8, _: u8, _: u8) bool {
 }
 
 /// The share of [x0, x1) x [y0, y1) that is pure red (r > 215, g < 60, b < 60).
-pub fn redFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+/// The region must be non-empty and inside the capture (regionDiff).
+pub fn redFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) !f64 {
     return fraction(img, x0, y0, x1, y1, isPureRed);
 }
 
 /// The share of [x0, x1) x [y0, y1) whose red channel is above 215.
-pub fn redChannelFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+pub fn redChannelFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) !f64 {
     return fraction(img, x0, y0, x1, y1, isRedHeavy);
 }
 

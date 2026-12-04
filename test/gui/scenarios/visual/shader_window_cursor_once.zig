@@ -209,7 +209,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var elsewhere = try g.captureStable(null, 8000);
     defer elsewhere.deinit(alloc);
     const red_elsewhere = common.find(elsewhere, common.frameRect(elsewhere), common.isRed);
-    const float_diff = common.regionDiff(covered, elsewhere, cursor_cell.x0, cursor_cell.y0, cursor_cell.x1, cursor_cell.y1);
+    const float_diff = try common.regionDiff(covered, elsewhere, cursor_cell.x0, cursor_cell.y0, cursor_cell.x1, cursor_cell.y1);
     // The float has to be what lies over the cell: it is not the black page.
     const float_px = common.find(elsewhere, cursor_cell, isFloatGrey).n;
     std.debug.print(

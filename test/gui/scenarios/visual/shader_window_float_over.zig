@@ -49,9 +49,9 @@ pub fn run(alloc: std.mem.Allocator) !void {
     if (bx1 > geo.win_w) return error.WindowTooNarrowForProbe;
 
     // A float the app never drew would leave both captures equal trivially.
-    const float_ink = common.regionDiff(before, tinted, fx0, fy0, fx1, fy1);
-    const beside = common.redChannelFraction(tinted, bx0, fy0, bx1, fy1);
-    const float_red = common.redChannelFraction(tinted, fx0, fy0, fx1, fy1);
+    const float_ink = try common.regionDiff(before, tinted, fx0, fy0, fx1, fy1);
+    const beside = try common.redChannelFraction(tinted, bx0, fy0, bx1, fy1);
+    const float_red = try common.redChannelFraction(tinted, fx0, fy0, fx1, fy1);
     std.debug.print(
         "[gui] float over a tinted window: float rect ({d},{d})-({d},{d}) differs by {d} px; red-heavy share beside {d:.4}, inside {d:.4}\n",
         .{ fx0, fy0, fx1, fy1, float_ink, beside, float_red },
@@ -65,8 +65,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     if (try g.evalInt("line('w0')") != 6) return error.WindowDidNotScroll;
     var scrolled = try g.captureStable(null, 8000);
     defer scrolled.deinit(alloc);
-    const moved = common.regionDiff(tinted, scrolled, bx0, fy0, bx1, fy1);
-    const float_after_scroll = common.regionDiff(before, scrolled, fx0, fy0, fx1, fy1);
+    const moved = try common.regionDiff(tinted, scrolled, bx0, fy0, bx1, fy1);
+    const float_after_scroll = try common.regionDiff(before, scrolled, fx0, fy0, fx1, fy1);
     std.debug.print("[gui] after 5 scrolled rows: float rect differs by {d} px ({d} px moved beside it)\n", .{ float_after_scroll, moved });
     if (moved == 0) return error.ScrollDidNotRender;
     if (float_after_scroll != 0) return error.FloatChangedAfterScroll;

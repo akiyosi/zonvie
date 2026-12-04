@@ -49,11 +49,11 @@ fn notTintOf(plain: common.Image, img: common.Image, rect: common.Rect) usize {
     return n;
 }
 
-fn diff(a: common.Image, b: common.Image, r: common.Rect) usize {
+fn diff(a: common.Image, b: common.Image, r: common.Rect) !usize {
     return common.regionDiff(a, b, r.x0, r.y0, r.x1, r.y1);
 }
 
-fn redShare(img: common.Image, r: common.Rect) f64 {
+fn redShare(img: common.Image, r: common.Rect) !f64 {
     return common.redChannelFraction(img, r.x0, r.y0, r.x1, r.y1);
 }
 
@@ -122,9 +122,9 @@ pub fn run(alloc: std.mem.Allocator) !void {
         .y1 = geo.row(float_row + float_h),
     };
     const frame = common.frameRect(probe);
-    const float_ink = diff(no_float, plain, rect);
-    const through = diff(no_float, probe, rect);
-    const elsewhere = diff(no_float, probe, frame);
+    const float_ink = try diff(no_float, plain, rect);
+    const through = try diff(no_float, probe, rect);
+    const elsewhere = try diff(no_float, probe, frame);
     std.debug.print(
         "[gui] float returning iBelowFloats: rect ({d},{d})-({d},{d}); the float covers {d} px of it; with the chain {d} px differ from the frame without a float, {d} px in the whole frame\n",
         .{ rect.x0, rect.y0, rect.x1, rect.y1, float_ink, through, elsewhere },
@@ -146,10 +146,10 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var both = try g.captureStable(null, 8000);
     defer both.deinit(alloc);
     const not_tinted = notTintOf(no_float, both, rect);
-    const red_before = redShare(no_float, rect);
+    const red_before = try redShare(no_float, rect);
     std.debug.print(
         "[gui] float over a tinted split: {d} px of its rect are not the split's tinted pixel (red-heavy share {d:.4}, without the tint {d:.4})\n",
-        .{ not_tinted, redShare(both, rect), red_before },
+        .{ not_tinted, try redShare(both, rect), red_before },
     );
     if (red_before > 0.5) return error.SplitAlreadyRed;
     if (not_tinted != 0) return error.BelowFloatsMissedWindowChain;
@@ -170,8 +170,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
         var off_rows: usize = 0;
         var ink_rows: usize = 0;
         for (shots, 0..) |img, i| {
-            worst = @min(worst, redShare(img, rect));
-            if (i > 0 and diff(shots[i - 1], img, rect) != 0) moving += 1;
+            worst = @min(worst, try redShare(img, rect));
+            if (i > 0 and (try diff(shots[i - 1], img, rect)) != 0) moving += 1;
             var y = rect.y0;
             while (y < rect.y1) : (y += 1) {
                 const a = rowHasInk(img, inside, y);
@@ -198,9 +198,9 @@ pub fn run(alloc: std.mem.Allocator) !void {
     defer hidden_after.deinit(alloc);
     var probe_after = try g.captureStable(null, 8000);
     defer probe_after.deinit(alloc);
-    const after = diff(hidden_after, probe_after, rect);
+    const after = try diff(hidden_after, probe_after, rect);
     std.debug.print("[gui] below probe after the scroll: {d} px of the float's rect differ from the frame with the float hidden\n", .{after});
-    if (diff(both, probe_after, rect) == 0) return error.ScrollDidNotRender;
+    if (try diff(both, probe_after, rect) == 0) return error.ScrollDidNotRender;
     if (after != 0) return error.BelowFloatsStaleAfterScroll;
 
     // 4) An identity chain on the float: the float's own pixels, in every
@@ -208,7 +208,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.assign(g, alloc, log_path, "win_identity", float_win);
     var ident = try g.captureStable(null, 8000);
     defer ident.deinit(alloc);
-    const at_rest = diff(plain, ident, rect);
+    const at_rest = try diff(plain, ident, rect);
     std.debug.print("[gui] identity on the float over the tinted split: {d} px differ from the float without a chain\n", .{at_rest});
     if (at_rest != 0) return error.FloatChangedByIdentity;
     {
@@ -224,8 +224,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
         var lost: usize = 0;
         var moving: usize = 0;
         for (shots, 0..) |img, i| {
-            lost = @max(lost, diff(plain, img, rect));
-            if (i > 0 and diff(shots[i - 1], img, beside) != 0) moving += 1;
+            lost = @max(lost, try diff(plain, img, rect));
+            if (i > 0 and (try diff(shots[i - 1], img, beside)) != 0) moving += 1;
         }
         std.debug.print(
             "[gui] identity on the float while the split scrolls: at most {d} px of the float differ; the split beside it changed between {d} of 11 capture pairs\n",

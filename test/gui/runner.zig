@@ -405,6 +405,10 @@ test "gui:visual_shader_window_tint" {
     try gated(can_capture, @import("scenarios/visual/shader_window_tint.zig"));
 }
 
+test "gui:visual_shader_window_before_grid" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_before_grid.zig"));
+}
+
 test "gui:visual_shader_window_identity" {
     try gated(can_capture, @import("scenarios/visual/shader_window_identity.zig"));
 }

@@ -76,8 +76,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const frame = common.frameRect(shaded);
 
     // The float is there, and the text under it shows through it.
-    const float_px = common.regionDiff(no_float, blended, rect.x0, rect.y0, rect.x1, rect.y1);
-    const through_px = common.regionDiff(solid, blended, rect.x0, rect.y0, rect.x1, rect.y1);
+    const float_px = try common.regionDiff(no_float, blended, rect.x0, rect.y0, rect.x1, rect.y1);
+    const through_px = try common.regionDiff(solid, blended, rect.x0, rect.y0, rect.x1, rect.y1);
     const inside = channelDiff(blended, shaded, rect, 4);
     const outside = channelDiff(blended, shaded, frame, 4);
     std.debug.print(
@@ -98,12 +98,14 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.assign(g, alloc, log_path, "win_tint_red", float_win);
     var tinted = try g.captureStable(null, 8000);
     defer tinted.deinit(alloc);
-    const red = common.redChannelFraction(tinted, rect.x0, rect.y0, rect.x1, rect.y1);
+    const red = try common.redChannelFraction(tinted, rect.x0, rect.y0, rect.x1, rect.y1);
     var around: usize = 0;
-    around += common.regionDiff(blended, tinted, frame.x0, frame.y0, frame.x1, rect.y0);
-    around += common.regionDiff(blended, tinted, frame.x0, rect.y1, frame.x1, frame.y1);
-    around += common.regionDiff(blended, tinted, frame.x0, rect.y0, rect.x0, rect.y1);
-    around += common.regionDiff(blended, tinted, rect.x1, rect.y0, frame.x1, rect.y1);
+    // The float can start at or above the frame's top (the frame leaves out
+    // the title bar), so the strip above it may not exist.
+    if (rect.y0 > frame.y0) around += try common.regionDiff(blended, tinted, frame.x0, frame.y0, frame.x1, rect.y0);
+    around += try common.regionDiff(blended, tinted, frame.x0, rect.y1, frame.x1, frame.y1);
+    around += try common.regionDiff(blended, tinted, frame.x0, rect.y0, rect.x0, rect.y1);
+    around += try common.regionDiff(blended, tinted, rect.x1, rect.y0, frame.x1, rect.y1);
     // Green and blue of the tinted float against the unshaded translucent one.
     var gb_over: usize = 0;
     {

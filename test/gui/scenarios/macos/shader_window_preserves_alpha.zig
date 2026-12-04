@@ -66,7 +66,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const mid = win.x0 + (win.x1 - win.x0) / 2;
     const first: common.Rect = .{ .x0 = win.x0, .y0 = win.y0, .x1 = mid - 2, .y1 = win.y1 };
     const second: common.Rect = .{ .x0 = mid + 2, .y0 = win.y0, .x1 = win.x1, .y1 = win.y1 };
-    const identity_diff = common.regionDiff(unassigned, identity, frame.x0, frame.y0, frame.x1, frame.y1);
+    const identity_diff = try common.regionDiff(unassigned, identity, frame.x0, frame.y0, frame.x1, frame.y1);
     std.debug.print(
         "[gui] alpha of the frame: opaque share {d:.4} without a window chain; an identity chain that keeps alpha changes {d} px of it\n",
         .{ opaque_share, identity_diff },
@@ -79,7 +79,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     defer owned.deinit(alloc);
     const owned_clear = share(owned, first, isBlack);
     const owned_opaque = share(owned, second, isWhite);
-    const owned_outside = common.regionDiff(unassigned, owned, win.x1 + 2, frame.y0, frame.x1, frame.y1);
+    const owned_outside = try common.regionDiff(unassigned, owned, win.x1 + 2, frame.y0, frame.x1, frame.y1);
 
     try common.assign(g, alloc, log_path, "flat", left_win);
     var flat = try g.captureStable(null, 8000);
