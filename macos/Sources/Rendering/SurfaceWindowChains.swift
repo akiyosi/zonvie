@@ -47,6 +47,27 @@ final class SurfaceWindowChainState {
         self.gridId = gridId
     }
 
+    /// This frame's cursor: `local` is the surface's cursor rect in this
+    /// window's pixels, read only while `inside`.
+    func updateCursor(inside: Bool, local: SIMD4<Float>) {
+        guard inside else {
+            cursor.inside = false
+            return
+        }
+        if !cursor.inside {
+            // No trail from the window the cursor came from.
+            cursor = (local, local, true)
+            return
+        }
+        // Sub-pixel movement is an ease sliding the cursor along, as for the
+        // surface's rect.
+        let d = local - cursor.current
+        if abs(d.x) >= 0.5 || abs(d.y) >= 0.5 || abs(d.z) >= 0.5 || abs(d.w) >= 0.5 {
+            cursor.previous = cursor.current
+        }
+        cursor.current = local
+    }
+
     /// True when every texture `chain` needs exists.
     fileprivate func texturesReady(for chain: CompiledShaderChain, needsBelow: Bool) -> Bool {
         input != nil && output != nil && (chain.pipelines.count < 2 || pong.ready)
