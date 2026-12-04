@@ -937,9 +937,15 @@ typedef void (*zonvie_on_callback_error_fn)(
    `grid` selects the texture: 1 is the main window's screen-space cell grid
    (composited floats are stamped there at their win_pos offset); any other
    value is the Neovim grid id of an EXTERNAL window (a win_external_pos
-   grid, or -100 for the ext-cmdline surface), and row/col are then local to
-   that grid. A frontend that keeps no per-window texture must ignore stamps
-   whose grid is not 1. */
+   grid, or -100 for the ext-cmdline surface), or the grid id of a non-root
+   layer whose window has a shader chain (ZONVIE_LAYER_SHADER_CHAIN), and
+   row/col are then local to that grid. A run edited in such a layer is
+   delivered twice: once for the texture of the surface it is placed on (at
+   its placement, as any layer), once under its own grid id. A clear marker
+   (count 0) for a surface's texture is followed by one for every such layer
+   on that surface, and a stamp of such a layer is never delivered in a
+   flush that cleared its surface's texture. A frontend that keeps no
+   per-window texture must ignore stamps whose grid is not 1. */
 typedef struct zonvie_cell_stamp {
     uint16_t row;
     uint16_t col;
@@ -968,10 +974,14 @@ typedef struct zonvie_cell_stamp {
    placement, so a float on an external window writes that window's texture.
    Cells a higher layer covers are not delivered for the row beneath; a row
    may therefore arrive as several runs. A layer drawn in its own font
-   (on_grid_font), and every layer of a surface whose root is drawn in its
-   own font, is the exception: its cells are not on the surface's lattice,
-   so its rows go to a band of their own below the root's rows, from column
-   0, and it covers nothing beneath. Bands follow in grid-id order
+   (on_grid_font), every layer of a surface whose root is drawn in its
+   own font, and a non-root layer whose window has a shader chain
+   (ZONVIE_LAYER_SHADER_CHAIN; the chain reads that window's text alone,
+   floats over it excluded) is the exception: its rows go to a band of its
+   own below the root's rows, from column 0, and it covers nothing beneath.
+   A surface root with a chain gets no band: its text stays the root's rows.
+   Assigning or removing a chain moves a band, so the whole surface is
+   redelivered once. Bands follow in grid-id order
    (zonvie_shader_fill_layers states the same rule to the shader).
    tex_rows x tex_cols is that texture's cell grid: the root's rows plus
    every band, as wide as the widest of the root and the bands; a change

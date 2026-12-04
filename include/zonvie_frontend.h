@@ -1115,11 +1115,16 @@ typedef enum {
    font (the cell in [3i+1] is that font's). FOCUSABLE: the layer takes
    mouse input (its zonvie_layer MOUSE_ENABLED flag); the frontend passes it.
    BORDER: reserved and never set, because Neovim's UI protocol does not
-   report a float's border; zonvie_shader_fill_layers clears it. */
-#define ZONVIE_SHADER_LAYER_FLOAT     (1u << 0)
-#define ZONVIE_SHADER_LAYER_FONT_GRID (1u << 1)
-#define ZONVIE_SHADER_LAYER_FOCUSABLE (1u << 2)
-#define ZONVIE_SHADER_LAYER_BORDER    (1u << 3)
+   report a float's border; zonvie_shader_fill_layers clears it.
+   LOCAL_ROWS: the entry is a window chain's own layer
+   (zonvie_shader_fill_window_layer sets it, zonvie_shader_fill_layers
+   clears it); iRowOffset is then that window's cells, and the preamble
+   finds a pixel's row after that cell's row offset. */
+#define ZONVIE_SHADER_LAYER_FLOAT      (1u << 0)
+#define ZONVIE_SHADER_LAYER_FONT_GRID  (1u << 1)
+#define ZONVIE_SHADER_LAYER_FOCUSABLE  (1u << 2)
+#define ZONVIE_SHADER_LAYER_BORDER     (1u << 3)
+#define ZONVIE_SHADER_LAYER_LOCAL_ROWS (1u << 4)
 
 /* Per-frame uniforms made available to custom shaders. Layout mirrors the
    `layout(std140, binding = 1) uniform ZonvieShaderUniforms { ... }` block
@@ -1207,7 +1212,9 @@ typedef struct zonvie_shader_uniforms {
    fragCoord space: the surface's iGridOrigin plus the layer's origin. A grid
    in its own font gives its cell and its extent (margin included); any
    other layer cell 0 and rows x cols global cells, except under a root in
-   its own font, where every layer gives a cell (its text has a band). z is
+   its own font, where every layer gives a cell (its text has a band), and
+   a layer flagged ZONVIE_LAYER_SHADER_CHAIN, which gives its cell (its text
+   has a band too). z is
    the layer's back-to-front rank (zonvie_layer.z), unique per surface. */
 typedef struct zonvie_shader_layer {
     int64_t  grid_id;
@@ -1355,9 +1362,49 @@ ZONVIE_API void zonvie_shader_fill_edit_uniforms(zonvie_shader_uniforms *u,
    Post: iRootRows == root_rows; iLayerCount in [0, MAX]; entries past
    iLayerCount are untouched and must not be read; iLayerCount ==
    min(n, MAX); flags word = the caller's flags with FONT_GRID set exactly
-   when the layer has a cell and BORDER always cleared. */
+   when the layer has a cell, BORDER and LOCAL_ROWS always cleared. */
 ZONVIE_API void zonvie_shader_fill_layers(zonvie_shader_uniforms *u,
     const zonvie_shader_layer *layers, size_t n, uint32_t root_rows);
+
+/* A window chain's layer table: one entry for `grid_id`, taken from the
+   surface's own list `layers` (the list zonvie_shader_fill_layers gets, with
+   a non-zero cell for every band layer). The entry's rect becomes
+   (0, 0, w_px, h_px), its band row is the one zonvie_shader_fill_layers
+   computes over all of `layers`, and iRootRows is that layer's rows. Its
+   flags are the caller's with FONT_GRID and LOCAL_ROWS set and BORDER
+   cleared. Returns false, with iLayerCount 0 and iRootRows 0, when `grid_id`
+   is not in `layers` or its cell is zero. Pure.
+   Pre: layers may be NULL only when n == 0; |grid_id| < 1 << 24. */
+ZONVIE_API bool zonvie_shader_fill_window_layer(zonvie_shader_uniforms *u,
+    const zonvie_shader_layer *layers, size_t n, uint32_t root_rows, int64_t grid_id);
+
+typedef struct zonvie_window_chain_layer {
+    int64_t  grid_id;
+    int32_t  x_px, y_px, w_px, h_px;  /* where this frame draws it, surface px */
+    int32_t  z;                       /* zonvie_layer.z; the root is 0 */
+    uint32_t chained;                 /* non-zero: run its chain */
+} zonvie_window_chain_layer;
+
+#define ZONVIE_WINDOW_CHAIN_STEP_RUN    0u  /* render layers[layer] alone, run its chain, paste it */
+#define ZONVIE_WINDOW_CHAIN_STEP_REDRAW 1u  /* redraw layers[layer] whole, clipped to `clip` */
+
+typedef struct zonvie_window_chain_step {
+    uint32_t kind;
+    uint32_t layer;                                       /* index into the input */
+    int32_t  clip_x_px, clip_y_px, clip_w_px, clip_h_px;  /* REDRAW only */
+} zonvie_window_chain_step;
+
+/* The order a surface composes its window chains in. Walks `layers` by
+   ascending z. A chained layer gives one RUN step. A layer that is not
+   chained gives one REDRAW step for each chained layer below it whose rect
+   it intersects, clipped to that intersection (in ascending z of the
+   chained layer). Layers with z above `z_limit` are left out (pass
+   INT32_MAX for the whole surface). Returns the number of steps the plan
+   has; writes the first `cap`. Pure.
+   Pre: z unique per surface; layers may be NULL only when n == 0, out only
+   when cap == 0. */
+ZONVIE_API size_t zonvie_shader_window_plan(const zonvie_window_chain_layer *layers, size_t n,
+    int32_t z_limit, zonvie_window_chain_step *out, size_t cap);
 
 /* The ZONVIE_SHADER_LAYER_* flags a frontend passes in zonvie_shader_layer
    for a zonvie_layer with `layer_flags`. Pure.

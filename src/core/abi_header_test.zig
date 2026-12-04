@@ -69,6 +69,8 @@ const pairs = .{
     .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
     .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
     .{ c.zonvie_shader_window_chain, c_api.zonvie_shader_window_chain },
+    .{ c.zonvie_window_chain_layer, c_api.zonvie_window_chain_layer },
+    .{ c.zonvie_window_chain_step, c_api.zonvie_window_chain_step },
     .{ c.zonvie_surface_frame_terms, frontend_rules.SurfaceFrameTerms },
     .{ c.zonvie_surface_frame_decision, frontend_rules.SurfaceFrameDecision },
 };
@@ -254,6 +256,9 @@ const constant_pairs = .{
     .{ c.ZONVIE_SHADER_LAYER_FONT_GRID, c_api.SHADER_LAYER_FONT_GRID },
     .{ c.ZONVIE_SHADER_LAYER_FOCUSABLE, c_api.SHADER_LAYER_FOCUSABLE },
     .{ c.ZONVIE_SHADER_LAYER_BORDER, c_api.SHADER_LAYER_BORDER },
+    .{ c.ZONVIE_SHADER_LAYER_LOCAL_ROWS, c_api.SHADER_LAYER_LOCAL_ROWS },
+    .{ c.ZONVIE_WINDOW_CHAIN_STEP_RUN, c_api.WINDOW_CHAIN_STEP_RUN },
+    .{ c.ZONVIE_WINDOW_CHAIN_STEP_REDRAW, c_api.WINDOW_CHAIN_STEP_REDRAW },
     .{ c.ZONVIE_SHADER_INPUT_CELL_AGE, c_api.SHADER_INPUT_CELL_AGE },
     .{ c.ZONVIE_SHADER_INPUT_CELL_TEXT, c_api.SHADER_INPUT_CELL_TEXT },
     .{ c.ZONVIE_SHADER_NAME_MAX, c_api.SHADER_NAME_MAX },
