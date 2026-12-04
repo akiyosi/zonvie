@@ -660,3 +660,58 @@ test "e2e:shader_dynamic_api_undefine_then_define_gets_new_generation" {
     try requireNvim();
     try @import("scenarios/shader_dynamic_api.zig").runUndefineThenDefineGetsNewGeneration(testing.allocator);
 }
+
+test "e2e:shader_dynamic_api_window_use_reaches_core" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowUseReachesCore(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_use_explicit_id" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowUseExplicitId(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_lua_errors" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowLuaErrors(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_limit" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowLimit(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_limit_prunes_dead_windows" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowLimitPrunesDeadWindows(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_close_removes" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowCloseRemoves(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_repeat_sends_nothing" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowRepeatSendsNothing(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_undefine_clears" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowUndefineClears(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_restart_clears" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowRestartClears(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_window_failed_chain_warns" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runWindowFailedChainWarns(testing.allocator);
+}
+
+test "e2e:shader_dynamic_api_global_use_unchanged" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runGlobalUseUnchanged(testing.allocator);
+}

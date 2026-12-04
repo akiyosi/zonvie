@@ -2455,7 +2455,15 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
         if (params.len > 0 and params[0] == .str) self.shaderUndefine(params[0].str);
     } else if (std.mem.eql(u8, method, "zonvie_shader_use")) {
         // [<str>] named, [nil] the [shaders] chain, [false] none.
-        if (params.len > 0) {
+        // [<str>, <int win>] assigns a window, [nil | false, <int win>] removes it.
+        if (params.len > 1 and params[1] == .int) {
+            switch (params[0]) {
+                .str => |s| self.shaderUseWindow(params[1].int, s),
+                .nil => self.shaderUseWindow(params[1].int, null),
+                .bool => |b| if (!b) self.shaderUseWindow(params[1].int, null),
+                else => {},
+            }
+        } else if (params.len > 0) {
             switch (params[0]) {
                 .str => |s| self.shaderUse(.{ .named = s }),
                 .nil => self.shaderUse(.default),
