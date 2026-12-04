@@ -76,29 +76,30 @@ pub fn layerRects(layers: []const core.Layer, fonts: anytype, cell_w_px: u32, ro
 
 /// Whether a main-surface layer flagged LAYER_SHADER_CHAIN is a case this
 /// frontend runs a window chain for. Left out, and drawn as without a chain:
-/// any layer of a translucent window (`opacity` below 1), and a float that
-/// is not a message whose chain reads iBelowFloats.
-pub fn windowChainEligible(flags: u32, opacity: f32, chain_reads_below: bool) bool {
-    if (flags & core.LAYER_SHADER_CHAIN == 0) return false;
-    if (opacity < 1.0) return false;
-    const float = flags & core.LAYER_FLOAT != 0 and flags & core.LAYER_MSG == 0;
-    return !(float and chain_reads_below);
+/// any layer of a translucent window (`opacity` below 1).
+pub fn windowChainEligible(flags: u32, opacity: f32) bool {
+    return flags & core.LAYER_SHADER_CHAIN != 0 and opacity >= 1.0;
+}
+
+/// Whether a layer is a win_float_pos float: the message grid carries FLOAT
+/// too and is none.
+pub fn layerIsFloat(flags: u32) bool {
+    return flags & core.LAYER_FLOAT != 0 and flags & core.LAYER_MSG == 0;
 }
 
 test "window chain eligible: flagged layers of an opaque window, translucent ones included" {
     const chain = core.LAYER_SHADER_CHAIN;
-    try std.testing.expect(windowChainEligible(chain, 1.0, false));
-    try std.testing.expect(!windowChainEligible(0, 1.0, false));
-    try std.testing.expect(windowChainEligible(chain | core.LAYER_TRANSLUCENT, 1.0, false));
-    try std.testing.expect(!windowChainEligible(chain, 0.9, false));
+    try std.testing.expect(windowChainEligible(chain, 1.0));
+    try std.testing.expect(!windowChainEligible(0, 1.0));
+    try std.testing.expect(windowChainEligible(chain | core.LAYER_TRANSLUCENT, 1.0));
+    try std.testing.expect(windowChainEligible(chain | core.LAYER_FLOAT, 1.0));
+    try std.testing.expect(!windowChainEligible(chain, 0.9));
 }
 
-test "window chain eligible: a float reading iBelowFloats is left out, a split or message is not" {
-    const chain = core.LAYER_SHADER_CHAIN;
-    try std.testing.expect(!windowChainEligible(chain | core.LAYER_FLOAT, 1.0, true));
-    try std.testing.expect(windowChainEligible(chain | core.LAYER_FLOAT, 1.0, false));
-    try std.testing.expect(windowChainEligible(chain | core.LAYER_FLOAT | core.LAYER_MSG, 1.0, true));
-    try std.testing.expect(windowChainEligible(chain, 1.0, true));
+test "layer is float: a win_float_pos float, not the message grid or a split" {
+    try std.testing.expect(layerIsFloat(core.LAYER_FLOAT));
+    try std.testing.expect(!layerIsFloat(core.LAYER_FLOAT | core.LAYER_MSG));
+    try std.testing.expect(!layerIsFloat(core.LAYER_MOUSE_ENABLED));
 }
 
 test "layer table: a layer with a window chain gets the surface cell" {

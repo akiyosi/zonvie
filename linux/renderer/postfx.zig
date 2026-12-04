@@ -273,10 +273,13 @@ pub const WinChain = struct {
     /// after the paste.
     prev: Rt = .{},
     /// The layer is translucent: its input is drawn over nothing and its
-    /// result laid over the frame under it. As of the last reconcile; a
-    /// layer that differs now is drawn plain until the next one.
+    /// result laid over the frame under it. `float`: it is a win_float_pos
+    /// float. Both as of the last reconcile; a layer that differs now is
+    /// drawn plain until the next one.
     translucent: bool = false,
-    /// The frame under the window, held while `translucent`.
+    float: bool = false,
+    /// The frame under the window, held while `translucent` or while it is
+    /// a `float` whose chain reads iBelowFloats.
     below: Rt = .{},
     /// The texture holding this frame's result; 0 until the chain ran in
     /// this frame's window stage.
@@ -699,33 +702,32 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
     if (p.win_names_len == 0 and p.win_len == 0 and !app.surface.main_has_shader_chain.load(.acquire)) return;
     if (!p.ready) return;
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
-    var translucent: [max_win * 2]bool = undefined;
-    var n = scanWindows(app, p, &cands, &translucent);
+    var flags: [max_win * 2]u32 = undefined;
+    var n = scanWindows(app, &cands, &flags);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, p, &cands, &translucent);
+            n = scanWindows(app, &cands, &flags);
         };
     }
     const names = p.win_names[0..p.win_names_len];
     var wants: [max_win]core.frontend_rules.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
-    var want_translucent: [max_win]bool = undefined;
-    for (wants[0..k], want_translucent[0..k]) |w, *tr| {
-        tr.* = for (cands[0..n], translucent[0..n]) |c, c_tr| {
-            if (c.grid_id == w.grid_id) break c_tr;
-        } else false;
+    var want_flags: [max_win]u32 = undefined;
+    for (wants[0..k], want_flags[0..k]) |w, *f| {
+        f.* = for (cands[0..n], flags[0..n]) |c, c_flags| {
+            if (c.grid_id == w.grid_id) break c_flags;
+        } else 0;
     }
-    reconcileEntries(app, p, wants[0..k], want_translucent[0..k]);
+    reconcileEntries(app, p, wants[0..k], want_flags[0..k]);
 }
 
-/// The main surface's flagged layers as window-chain candidates, and
-/// whether each is translucent, under App.mu. Returns how many of `cands`
-/// were written.
-fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, translucent: *[max_win * 2]bool) usize {
-    const names = p.win_names[0..p.win_names_len];
+/// The main surface's flagged layers as window-chain candidates, and each
+/// one's layer flags, under App.mu. Returns how many of `cands` were
+/// written.
+fn scanWindows(app: *App, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
@@ -735,22 +737,17 @@ fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.W
         if (layers.len > 1) for (layers[1..]) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
             if (n == cands.len) break;
-            const reads_below = for (names) |*nm| {
-                if (nm.grid_id != l.grid_id) continue;
-                const i = findNamed(p, std.mem.sliceTo(&nm.name, 0)) orelse break false;
-                break p.named[i].chain.uses_below;
-            } else false;
             const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
             cands[n] = .{
                 .grid_id = l.grid_id,
                 .z = l.z,
                 .w_px = g.widthPx(),
                 .h_px = g.heightPx(),
-                .flagged = shader_inputs.windowChainEligible(l.flags, opacity, reads_below),
+                .flagged = shader_inputs.windowChainEligible(l.flags, opacity),
                 .cols = l.cols,
                 .rows = l.rows,
             };
-            translucent[n] = l.flags & core.LAYER_TRANSLUCENT != 0;
+            flags[n] = l.flags;
             n += 1;
         };
     }
@@ -758,8 +755,8 @@ fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.W
 }
 
 /// Creates, resizes or deletes `p.win` entries to match `wants`;
-/// `translucent[i]` is whether `wants[i]`'s layer is translucent.
-fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant, translucent: []const bool) void {
+/// `layer_flags[i]` are the flags of `wants[i]`'s layer.
+fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -785,7 +782,9 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
         std.mem.swap(WinChain, e, &p.win[p.win_len]);
     }
     // New entries, and those whose size or chain changed.
-    for (wants, translucent) |w, w_translucent| {
+    for (wants, layer_flags) |w, w_flags| {
+        const w_translucent = w_flags & core.LAYER_TRANSLUCENT != 0;
+        const w_float = shader_inputs.layerIsFloat(w_flags);
         const ni = findNamed(p, w.name) orelse continue;
         const chain = &p.named[ni].chain;
         const e = for (p.win[0..p.win_len]) |*x| {
@@ -799,8 +798,9 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
         const same_size = e.w == w.w and e.h == w.h and e.cols == w.cols and e.rows == w.rows;
-        if (same_size and same_chain and e.translucent == w_translucent) continue;
+        if (same_size and same_chain and e.translucent == w_translucent and e.float == w_float) continue;
         e.translucent = w_translucent;
+        e.float = w_float;
         ensureWinTextures(e, w, chain);
         if (!same_size) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
         if (!same_chain) {
@@ -848,7 +848,7 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
 /// `e`'s GL objects at `w`'s size for `chain`'s needs: the colour targets
 /// at w x h (made or reallocated only at a new size), the pass targets
 /// while the chain has a second pass, iPrevFrame while it reads it, the
-/// frame under the window while it is `e.translucent`, and the cell textures
+/// frame under the window while the stage draws it (needsUnder), and the cell textures
 /// (cols x rows, storage only) while the chain reads the edit inputs.
 /// Context current; leaves some framebuffer bound.
 fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain: *const Chain) void {
@@ -858,7 +858,7 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
         if (chain.len > 1) r.ensure(w.w, w.h) else r.deinit();
     }
     if (chain.uses_prev) e.prev.ensure(w.w, w.h) else e.prev.deinit();
-    if (e.translucent) e.below.ensure(w.w, w.h) else e.below.deinit();
+    if (needsUnder(e, chain)) e.below.ensure(w.w, w.h) else e.below.deinit();
     const edit = chain.uses_edit or chain.uses_cell_text;
     const cells_changed = e.cols != w.cols or e.rows != w.rows;
     if (edit and (cells_changed or e.age_tex == 0)) {
@@ -880,6 +880,12 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
     e.h = w.h;
     e.cols = w.cols;
     e.rows = w.rows;
+}
+
+/// Whether the stage draws the frame under `e`'s window: for a translucent
+/// window's paste, and as the iBelowFloats of a float's chain that reads it.
+fn needsUnder(e: *const WinChain, chain: *const Chain) bool {
+    return e.translucent or (e.float and chain.uses_below);
 }
 
 /// The 1x1 RGBA32UI zero texel an unsigned sampler reads while no
@@ -1492,7 +1498,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
     if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
         const at = gl_renderer.followed(app, l, layers);
         const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags & core.LAYER_TRANSLUCENT != 0);
+        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
         if (entry_of[i] != null) any = true;
         plan_layers[i] = .{
             .grid_id = l.grid_id,
@@ -1549,8 +1555,9 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         const chain = &p.named[findNamed(p, e.name()).?].chain;
         const r = plan_layers[step.layer];
 
-        // The frame under the window, for a translucent window's paste.
-        if (e.translucent) {
+        // The frame under the window, for a translucent window's paste and
+        // for a float's chain that reads it.
+        if (needsUnder(e, chain)) {
             t.w_px = e.w;
             t.h_px = e.h;
             const under = drawUnder(app, t, p, e, r, steps[0..step_index], placed, &plan_layers, &entry_of);
@@ -1577,8 +1584,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         runWindowChain(app, p, e, chain, l, rects[0..rect_count], root_rows, text);
         e.result = e.output.tex;
         pasteWindow(p, p.wcomp.fbo, e, r.x_px, r.y_px);
-        const float = l.flags & core.LAYER_FLOAT != 0 and l.flags & core.LAYER_MSG == 0;
-        if (below_ok and !float) pasteWindow(p, p.below.fbo, e, r.x_px, r.y_px);
+        if (below_ok and !e.float) pasteWindow(p, p.below.fbo, e, r.x_px, r.y_px);
         // The result is next frame's iPrevFrame.
         if (chain.uses_prev) std.mem.swap(Rt, &e.prev, &e.output);
     }
@@ -1589,13 +1595,14 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
 }
 
 /// The entry for `grid_id` when it runs this frame: its textures are the
-/// layer's size and for its translucency now (a layout newer than the last
+/// layer's size and for its kind (translucent, float) now (a layout newer than the last
 /// reconcile is drawn plain until the next one), and its chain is compiled
 /// here at its generation.
-fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, translucent: bool) ?usize {
+fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32) ?usize {
     for (p.win[0..p.win_len], 0..) |*e, i| {
         if (e.grid_id != grid_id) continue;
-        if (e.w != w or e.h != h or e.cols != cols or e.rows != rows or e.translucent != translucent) return null;
+        if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
+        if (e.translucent != (layer_flags & core.LAYER_TRANSLUCENT != 0) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
         const ni = findNamed(p, e.name()) orelse return null;
         const chain = &p.named[ni].chain;
         if (chain.generation != e.generation or chain.len == 0) return null;
@@ -1685,8 +1692,9 @@ fn copyRect(p: *PostFx, dst_fbo: u32, src: u32, x: i32, y: i32, w: u32, h: u32) 
 /// `chain` over `e.input` into `e.output` (SurfaceWindowChainState.run,
 /// windows Renderer.runWindowChain). The uniforms are this frame's surface
 /// block with the geometry and the cursor made the window's; an input is
-/// bound only when the chain reads it; iBelowFloats is the background
-/// texel. Caller holds App.mu (the ease and the cell-age store's sync).
+/// bound only when the chain reads it; iBelowFloats is the frame under a
+/// float (`e.below`, drawn by the stage) and the background texel for any
+/// other window. Caller holds App.mu (the ease and the cell-age store's sync).
 fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: core.Layer, rects: []const core.zonvie_shader_layer, root_rows: u32, text: u32) void {
     const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
     const w: f32 = @floatFromInt(e.w);
@@ -1754,7 +1762,8 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
     gl.glActiveTexture(gl.GL_TEXTURE5);
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (rows != 0) rows else p.black);
     gl.glActiveTexture(gl.GL_TEXTURE6);
-    gl.glBindTexture(gl.GL_TEXTURE_2D, if (chain.uses_below and p.win_bg != 0) p.win_bg else p.black);
+    const below = if (!chain.uses_below) p.black else if (e.float) e.below.tex else p.win_bg;
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (below != 0) below else p.black);
 
     gl.glBindVertexArray(p.vao);
     gl.glDisable(gl.GL_BLEND);
