@@ -441,6 +441,14 @@ test "gui:visual_shader_window_redefine" {
     try gated(can_capture, @import("scenarios/visual/shader_window_redefine.zig"));
 }
 
+test "gui:visual_shader_window_float_chain" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_float_chain.zig"));
+}
+
+test "gui:visual_shader_window_translucent" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
+}
+
 test "gui:shader_window_animation_stops" {
     // macOS only: counts the macOS renderer's draw(in:) log lines.
     try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_animation_stops.zig"));
