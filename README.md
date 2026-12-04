@@ -667,17 +667,15 @@ Costs:
   compile. These are measurements on one machine, not guarantees. `use` does
   not compile.
 
-Platform status: whole-surface chains: macOS: tested; Windows, Linux:
-implemented, not yet verified on a real machine.
+Platform status: whole-surface chains: macOS, Linux: tested (GUI tests;
+Linux on Wayland under Hyprland); Windows: implemented, not yet verified on
+a real machine.
 
-Window chains: macOS: implemented and tested (GUI tests). Windows:
-cross-compiled, never run. Linux: type-checked only, never linked or run.
-On Windows and Linux only the main window is covered (opaque splits and
-floats). Not implemented there, and the window is drawn without the chain: a
-chain on a translucent window, a float's chain reading `iBelowFloats`, and a
-chain on an external window. On Linux, while `[window] opacity` is below 1
-no window chain runs at all; every window is drawn without its chain and no
-error is reported.
+Window chains: macOS, Linux: implemented and tested (GUI tests). Windows:
+cross-compiled, never run. On Windows only the main window is covered
+(opaque splits and floats). Not implemented there, and the window is drawn
+without the chain: a chain on a translucent window, a float's chain reading
+`iBelowFloats`, and a chain on an external window.
 
 ### zonvie_option_as_meta (RPC notification)
 
