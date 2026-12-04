@@ -272,6 +272,15 @@ pub const WinChain = struct {
     /// iPrevFrame, held while the chain reads it; swapped with `output`
     /// after the paste.
     prev: Rt = .{},
+    /// The layer is translucent: its input is drawn over nothing and its
+    /// result laid over the frame under it. As of the last reconcile; a
+    /// layer that differs now is drawn plain until the next one.
+    translucent: bool = false,
+    /// The frame under the window, held while `translucent`.
+    below: Rt = .{},
+    /// The texture holding this frame's result; 0 until the chain ran in
+    /// this frame's window stage.
+    result: u32 = 0,
     /// iCellAge (this grid's store) and iRowOffset (this window's own
     /// cells, origin zero), held while the chain reads the edit inputs.
     age_tex: u32 = 0,
@@ -320,6 +329,7 @@ pub const WinChain = struct {
         self.output.deinit();
         for (&self.ping) |*r| r.deinit();
         self.prev.deinit();
+        self.below.deinit();
         deleteTex(&self.age_tex);
         deleteTex(&self.row_tex);
         const ro = self.row_offsets;
@@ -689,24 +699,32 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
     if (p.win_names_len == 0 and p.win_len == 0 and !app.surface.main_has_shader_chain.load(.acquire)) return;
     if (!p.ready) return;
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
-    var n = scanWindows(app, p, &cands);
+    var translucent: [max_win * 2]bool = undefined;
+    var n = scanWindows(app, p, &cands, &translucent);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, p, &cands);
+            n = scanWindows(app, p, &cands, &translucent);
         };
     }
     const names = p.win_names[0..p.win_names_len];
     var wants: [max_win]core.frontend_rules.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
-    reconcileEntries(app, p, wants[0..k]);
+    var want_translucent: [max_win]bool = undefined;
+    for (wants[0..k], want_translucent[0..k]) |w, *tr| {
+        tr.* = for (cands[0..n], translucent[0..n]) |c, c_tr| {
+            if (c.grid_id == w.grid_id) break c_tr;
+        } else false;
+    }
+    reconcileEntries(app, p, wants[0..k], want_translucent[0..k]);
 }
 
-/// The main surface's flagged layers as window-chain candidates, under
-/// App.mu. Returns how many of `cands` were written.
-fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate) usize {
+/// The main surface's flagged layers as window-chain candidates, and
+/// whether each is translucent, under App.mu. Returns how many of `cands`
+/// were written.
+fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, translucent: *[max_win * 2]bool) usize {
     const names = p.win_names[0..p.win_names_len];
     var n: usize = 0;
     {
@@ -732,14 +750,16 @@ fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.W
                 .cols = l.cols,
                 .rows = l.rows,
             };
+            translucent[n] = l.flags & core.LAYER_TRANSLUCENT != 0;
             n += 1;
         };
     }
     return n;
 }
 
-/// Creates, resizes or deletes `p.win` entries to match `wants`.
-fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant) void {
+/// Creates, resizes or deletes `p.win` entries to match `wants`;
+/// `translucent[i]` is whether `wants[i]`'s layer is translucent.
+fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant, translucent: []const bool) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -765,7 +785,7 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
         std.mem.swap(WinChain, e, &p.win[p.win_len]);
     }
     // New entries, and those whose size or chain changed.
-    for (wants) |w| {
+    for (wants, translucent) |w, w_translucent| {
         const ni = findNamed(p, w.name) orelse continue;
         const chain = &p.named[ni].chain;
         const e = for (p.win[0..p.win_len]) |*x| {
@@ -779,7 +799,8 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
         const same_size = e.w == w.w and e.h == w.h and e.cols == w.cols and e.rows == w.rows;
-        if (same_size and same_chain) continue;
+        if (same_size and same_chain and e.translucent == w_translucent) continue;
+        e.translucent = w_translucent;
         ensureWinTextures(e, w, chain);
         if (!same_size) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
         if (!same_chain) {
@@ -826,8 +847,9 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
 
 /// `e`'s GL objects at `w`'s size for `chain`'s needs: the colour targets
 /// at w x h (made or reallocated only at a new size), the pass targets
-/// while the chain has a second pass, iPrevFrame while it reads it, and the
-/// cell textures (cols x rows, storage only) while it reads the edit inputs.
+/// while the chain has a second pass, iPrevFrame while it reads it, the
+/// frame under the window while it is `e.translucent`, and the cell textures
+/// (cols x rows, storage only) while the chain reads the edit inputs.
 /// Context current; leaves some framebuffer bound.
 fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain: *const Chain) void {
     e.input.ensure(w.w, w.h);
@@ -836,6 +858,7 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
         if (chain.len > 1) r.ensure(w.w, w.h) else r.deinit();
     }
     if (chain.uses_prev) e.prev.ensure(w.w, w.h) else e.prev.deinit();
+    if (e.translucent) e.below.ensure(w.w, w.h) else e.below.deinit();
     const edit = chain.uses_edit or chain.uses_cell_text;
     const cells_changed = e.cols != w.cols or e.rows != w.rows;
     if (edit and (cells_changed or e.age_tex == 0)) {
@@ -1430,10 +1453,12 @@ const stage_max_steps = 256;
 /// windows drawWindowChainStage), after the bloom, in
 /// zonvie_shader_window_plan's order (frontend_rules.windowChainPlan):
 /// - RUN: the layer alone at the origin of its entry's input over the
-///   editor's background, the cursor in it when it is on this window and no
-///   chain draws it; the chain on it with window-local uniforms; the result
-///   pasted over the window's rect of `p.wcomp`, alpha included, and of the
-///   whole-surface iBelowFloats when the window is not a float.
+///   editor's background (a translucent layer: over nothing, after the frame
+///   under it was drawn into the entry's `below`), the cursor in it when it
+///   is on this window and no chain draws it; the chain on it with
+///   window-local uniforms; the result pasted over the window's rect of
+///   `p.wcomp` (pasteWindow), and of the whole-surface iBelowFloats when the
+///   window is not a float.
 /// - REDRAW: a layer over a chained one, where the frame drew it, clipped to
 ///   the overlap, its cursor included, over the pasted result.
 /// Then the scrollbar and ext UI overlays the scene left out
@@ -1467,7 +1492,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
     if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
         const at = gl_renderer.followed(app, l, layers);
         const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows);
+        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags & core.LAYER_TRANSLUCENT != 0);
         if (entry_of[i] != null) any = true;
         plan_layers[i] = .{
             .grid_id = l.grid_id,
@@ -1510,18 +1535,29 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         p.win_bg_rgb = bg;
     }
     const text = if (p.win_text) uploadCellText(p) else 0;
+    for (p.win[0..p.win_len]) |*e| e.result = 0;
 
-    for (steps[0..step_count]) |step| {
+    for (steps[0..step_count], 0..) |step, step_index| {
         const l = placed[step.layer];
         if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
             t.skip_cursor = surface_owns_cursor;
-            gl_renderer.redrawLayerClippedLocked(app, t, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px });
+            gl_renderer.redrawLayerClippedLocked(app, t, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px }, .{ 0, 0 });
             continue;
         }
         const e = &p.win[entry_of[step.layer].?];
         const chain = &p.named[findNamed(p, e.name()).?].chain;
         const r = plan_layers[step.layer];
+
+        // The frame under the window, for a translucent window's paste.
+        if (e.translucent) {
+            t.w_px = e.w;
+            t.h_px = e.h;
+            const under = drawUnder(app, t, p, e, r, steps[0..step_index], placed, &plan_layers, &entry_of);
+            t.w_px = saved[0];
+            t.h_px = saved[1];
+            if (!under) continue;
+        }
 
         // The cursor, when it is on this window: into the input (through
         // the chain, under any float over its cell) unless a chain draws it.
@@ -1532,16 +1568,17 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
         t.w_px = e.w;
         t.h_px = e.h;
         t.skip_cursor = surface_owns_cursor or chain.owns_cursor;
-        const drawn = gl_renderer.renderLayerAloneLocked(app, t, l.grid_id, .{ r.x_px, r.y_px });
+        const drawn = gl_renderer.renderLayerAloneLocked(app, t, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
         t.w_px = saved[0];
         t.h_px = saved[1];
         // Nothing to run on: the frame keeps the window as the scene drew it.
         if (!drawn) continue;
 
         runWindowChain(app, p, e, chain, l, rects[0..rect_count], root_rows, text);
-        copyRect(p, p.wcomp.fbo, e.output.tex, r.x_px, r.y_px, e.w, e.h);
+        e.result = e.output.tex;
+        pasteWindow(p, p.wcomp.fbo, e, r.x_px, r.y_px);
         const float = l.flags & core.LAYER_FLOAT != 0 and l.flags & core.LAYER_MSG == 0;
-        if (below_ok and !float) copyRect(p, p.below.fbo, e.output.tex, r.x_px, r.y_px, e.w, e.h);
+        if (below_ok and !float) pasteWindow(p, p.below.fbo, e, r.x_px, r.y_px);
         // The result is next frame's iPrevFrame.
         if (chain.uses_prev) std.mem.swap(Rt, &e.prev, &e.output);
     }
@@ -1552,18 +1589,82 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snaps
 }
 
 /// The entry for `grid_id` when it runs this frame: its textures are the
-/// layer's size now (a layout newer than the last reconcile is drawn plain
-/// until the next one), and its chain is compiled here at its generation.
-fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32) ?usize {
+/// layer's size and for its translucency now (a layout newer than the last
+/// reconcile is drawn plain until the next one), and its chain is compiled
+/// here at its generation.
+fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, translucent: bool) ?usize {
     for (p.win[0..p.win_len], 0..) |*e, i| {
         if (e.grid_id != grid_id) continue;
-        if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
+        if (e.w != w or e.h != h or e.cols != cols or e.rows != rows or e.translucent != translucent) return null;
         const ni = findNamed(p, e.name()) orelse return null;
         const chain = &p.named[ni].chain;
         if (chain.generation != e.generation or chain.len == 0) return null;
         return i;
     }
     return null;
+}
+
+/// The frame under `e`'s window into `e.below` (macOS encodeWindowChainBelow):
+/// every layer below it, whole, over the editor's background, with the
+/// window's corner `r` at the texture's, then the plan steps before the
+/// window's own (`before`: the plan walks by ascending z, so they are the
+/// plan of the layers under it), each lower chain's result of this frame
+/// pasted rather than run again. No cursor. `t` is sized as the entry. False
+/// when nothing could be drawn. Caller holds App.mu.
+fn drawUnder(
+    app: *App,
+    t: *gl_renderer.Target,
+    p: *PostFx,
+    e: *WinChain,
+    r: core.zonvie_window_chain_layer,
+    before: []const core.zonvie_window_chain_step,
+    placed: []const core.Layer,
+    plan_layers: *const [stage_max_layers]core.zonvie_window_chain_layer,
+    entry_of: *const [stage_max_layers]?usize,
+) bool {
+    const skip_cursor = t.skip_cursor;
+    defer t.skip_cursor = skip_cursor;
+    t.skip_cursor = true;
+    const origin = [2]i32{ r.x_px, r.y_px };
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.below.fbo);
+    if (!gl_renderer.renderUnderLocked(app, t, r.z, origin)) return false;
+    for (before) |step| {
+        const lower = plan_layers[step.layer];
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+            // The clip in the texture's px, cut to it.
+            const x0 = @max(0, step.clip_x_px - r.x_px);
+            const y0 = @max(0, step.clip_y_px - r.y_px);
+            const x1 = @min(@as(i32, @intCast(e.w)), step.clip_x_px + step.clip_w_px - r.x_px);
+            const y1 = @min(@as(i32, @intCast(e.h)), step.clip_y_px + step.clip_h_px - r.y_px);
+            if (x1 <= x0 or y1 <= y0) continue;
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.below.fbo);
+            gl_renderer.redrawLayerClippedLocked(app, t, placed[step.layer].grid_id, .{ x0, y0, x1 - x0, y1 - y0 }, origin);
+            continue;
+        }
+        const le = &p.win[entry_of[step.layer].?];
+        pasteWindow(p, e.below.fbo, le, lower.x_px - r.x_px, lower.y_px - r.y_px);
+    }
+    return true;
+}
+
+/// `e`'s result of this frame over the top-down framebuffer `dst_fbo`, the
+/// window's corner at (x, y) (macOS encodeWindowChainPaste); nothing when
+/// the chain has not run this frame. An opaque window's replaces its rect,
+/// alpha included. A translucent window's rect becomes the frame under it
+/// (`e.below`) with the result over it: result.rgb + below * (1 - input
+/// alpha), the input's alpha over the frame's. So the alpha the chain wrote
+/// is ignored, and its colour is taken as premultiplied by the window's
+/// alpha, as its input is. Leaves blending off.
+fn pasteWindow(p: *PostFx, dst_fbo: u32, e: *const WinChain, x: i32, y: i32) void {
+    if (e.result == 0) return;
+    if (!e.translucent) return copyRect(p, dst_fbo, e.result, x, y, e.w, e.h);
+    copyRect(p, dst_fbo, e.below.tex, x, y, e.w, e.h);
+    gl.glEnable(gl.GL_BLEND);
+    gl.glBlendFuncSeparate(gl.GL_ZERO, gl.GL_ONE_MINUS_SRC_ALPHA, gl.GL_ONE, gl.GL_ONE_MINUS_SRC_ALPHA);
+    drawFullscreen(p.copy, e.input.tex, false);
+    gl.glBlendFuncSeparate(gl.GL_ONE, gl.GL_ONE, gl.GL_ZERO, gl.GL_ONE);
+    drawFullscreen(p.copy, e.result, false);
+    gl.glDisable(gl.GL_BLEND);
 }
 
 /// `src` (a top-down texture) over the rect (x, y, w, h) of the top-down
