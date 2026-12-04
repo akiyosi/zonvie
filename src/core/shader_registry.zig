@@ -5,6 +5,7 @@ pub const max_chains = 16;
 pub const max_passes = 8;
 pub const max_source_bytes = 1 << 20;
 pub const max_name_bytes = 63;
+pub const max_window_chains = 16;
 
 pub const DefineError = error{
     InvalidName, // empty, longer than max_name_bytes, or contains a NUL
@@ -37,6 +38,21 @@ pub const Chain = struct {
 
 pub const DefineOutcome = enum { unchanged, changed };
 
+/// .unchanged: the window already had that name (or had none to remove).
+pub const WindowUse = enum { unchanged, changed, unknown_name, full };
+
+pub const WindowChain = struct { win: i64, name: []const u8 }; // name borrows from the registry
+
+const WindowEntry = struct {
+    win: i64,
+    name_buf: [max_name_bytes]u8,
+    name_len: u8,
+
+    fn name(self: *const WindowEntry) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
 const Kind = enum { default, none, named };
 
 pub const Registry = struct {
@@ -51,6 +67,10 @@ pub const Registry = struct {
     // caches by (name, generation), so a generation is never reused within
     // this registry's lifetime: not after undefine, clear or resetSession.
     last_generation: u32 = 0,
+    // Window assignments in insertion order; entries [0, window_count) are live.
+    // Every live entry names a defined chain.
+    windows: [max_window_chains]WindowEntry = undefined,
+    window_count: u8 = 0,
 
     pub fn init(alloc: std.mem.Allocator) Registry {
         return .{ .alloc = alloc };
@@ -143,12 +163,67 @@ pub const Registry = struct {
                 self.active_name = null;
                 self.active_kind = .default;
             }
+            var w: usize = 0;
+            while (w < self.window_count) {
+                if (std.mem.eql(u8, self.windows[w].name(), name)) {
+                    self.removeWindowAt(w);
+                } else {
+                    w += 1;
+                }
+            }
             self.freeChain(c);
             _ = self.chains.orderedRemove(i);
             self.rev +%= 1;
             return true;
         }
         return false;
+    }
+
+    /// `name == null` removes the assignment of `win`. A name no chain has is
+    /// .unknown_name; a 17th window is .full; both change nothing. Assigning the
+    /// name a window already has, or removing from a window that has none, is
+    /// .unchanged. `rev` moves exactly when the result is .changed.
+    pub fn setWindowChain(self: *Registry, win: i64, name: ?[]const u8) WindowUse {
+        const index: ?usize = for (self.windows[0..self.window_count], 0..) |e, i| {
+            if (e.win == win) break i;
+        } else null;
+        const n = name orelse {
+            const i = index orelse return .unchanged;
+            self.removeWindowAt(i);
+            self.rev +%= 1;
+            return .changed;
+        };
+        const chain = self.find(n) orelse return .unknown_name;
+        if (index) |i| {
+            if (std.mem.eql(u8, self.windows[i].name(), chain.name)) return .unchanged;
+            setEntryName(&self.windows[i], chain.name);
+            self.rev +%= 1;
+            return .changed;
+        }
+        if (self.window_count >= max_window_chains) return .full;
+        const e = &self.windows[self.window_count];
+        e.win = win;
+        setEntryName(e, chain.name);
+        self.window_count += 1;
+        self.rev +%= 1;
+        return .changed;
+    }
+
+    pub fn windowChain(self: *const Registry, win: i64) ?[]const u8 {
+        for (self.windows[0..self.window_count]) |*e| {
+            if (e.win == win) return e.name();
+        }
+        return null;
+    }
+
+    pub fn windowChainCount(self: *const Registry) usize {
+        return self.window_count;
+    }
+
+    pub fn windowChainAt(self: *const Registry, index: usize) ?WindowChain {
+        if (index >= self.window_count) return null;
+        const e = &self.windows[index];
+        return .{ .win = e.win, .name = e.name() };
     }
 
     /// The config chain's declaration. Returns whether its range changed.
@@ -256,7 +331,7 @@ pub const Registry = struct {
 
     /// Removes every chain and the default declaration; active becomes .default.
     pub fn clear(self: *Registry) void {
-        const had = self.chains.items.len != 0 or self.default_names.len != 0 or self.active_kind != .default;
+        const had = self.chains.items.len != 0 or self.default_names.len != 0 or self.active_kind != .default or self.window_count != 0;
         self.dropAll();
         self.chains.clearRetainingCapacity();
         if (had) self.rev +%= 1;
@@ -266,7 +341,8 @@ pub const Registry = struct {
     /// default declaration keeps its range: frontends compiled the config
     /// chain with that shift and do not recompile it.
     pub fn resetSession(self: *Registry) void {
-        const had = self.chains.items.len != 0 or self.active_kind != .default;
+        const had = self.chains.items.len != 0 or self.active_kind != .default or self.window_count != 0;
+        self.window_count = 0;
         for (self.chains.items) |*c| self.freeChain(c);
         self.chains.clearRetainingCapacity();
         self.clearActiveName();
@@ -283,7 +359,7 @@ pub const Registry = struct {
         return &self.chains.items[index];
     }
 
-    /// +1 on every define/undefine/setDefaultDecl/setActive/recordResult/clear/resetSession that changed something.
+    /// +1 on every define/undefine/setDefaultDecl/setActive/recordResult/setWindowChain/clear/resetSession that changed something.
     pub fn revision(self: *const Registry) u32 {
         return self.rev;
     }
@@ -291,6 +367,7 @@ pub const Registry = struct {
     // Frees every chain, the default declaration and the active name, leaving
     // the chain list's items stale: callers clear or deinit it right after.
     fn dropAll(self: *Registry) void {
+        self.window_count = 0;
         for (self.chains.items) |*c| self.freeChain(c);
         freeList(self.alloc, self.default_names);
         self.default_names = &.{};
@@ -304,6 +381,16 @@ pub const Registry = struct {
         self.last_generation +%= 1;
         if (self.last_generation == 0) self.last_generation = 1;
         return self.last_generation;
+    }
+
+    fn removeWindowAt(self: *Registry, index: usize) void {
+        std.mem.copyForwards(WindowEntry, self.windows[index .. self.window_count - 1], self.windows[index + 1 .. self.window_count]);
+        self.window_count -= 1;
+    }
+
+    fn setEntryName(e: *WindowEntry, name: []const u8) void {
+        @memcpy(e.name_buf[0..name.len], name);
+        e.name_len = @intCast(name.len);
     }
 
     fn clearActiveName(self: *Registry) void {
@@ -704,6 +791,127 @@ test "shader_registry: resetSession drops chains and the selection but keeps the
     try std.testing.expect(r.activeNow() == .default);
     try std.testing.expectEqual(@as(u8, 3), r.defaultHlShift());
     try std.testing.expectEqual(@as(u8, 2), r.defaultHlCount());
+}
+
+test "shader_registry: a window assignment is stored, replaced and removed" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = try r.define("b", &.{"y"}, .on);
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(1000, "a"));
+    try std.testing.expectEqualStrings("a", r.windowChain(1000).?);
+    try std.testing.expectEqual(@as(usize, 1), r.windowChainCount());
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(1000, "b"));
+    try std.testing.expectEqualStrings("b", r.windowChain(1000).?);
+    try std.testing.expectEqual(@as(usize, 1), r.windowChainCount());
+    const e = r.windowChainAt(0).?;
+    try std.testing.expectEqual(@as(i64, 1000), e.win);
+    try std.testing.expectEqualStrings("b", e.name);
+    try std.testing.expect(r.windowChainAt(1) == null);
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(1000, null));
+    try std.testing.expect(r.windowChain(1000) == null);
+    try std.testing.expectEqual(@as(usize, 0), r.windowChainCount());
+}
+
+test "shader_registry: repeating an assignment or removing a missing one changes nothing" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(1000, "a"));
+    const rev = r.revision();
+    try std.testing.expectEqual(WindowUse.unchanged, r.setWindowChain(1000, "a"));
+    try std.testing.expectEqual(rev, r.revision());
+    try std.testing.expectEqual(WindowUse.unchanged, r.setWindowChain(2000, null));
+    try std.testing.expectEqual(rev, r.revision());
+    try std.testing.expectEqual(@as(usize, 1), r.windowChainCount());
+}
+
+test "shader_registry: an unknown name is refused" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    const rev = r.revision();
+    try std.testing.expectEqual(WindowUse.unknown_name, r.setWindowChain(1000, "nope"));
+    try std.testing.expectEqual(@as(usize, 0), r.windowChainCount());
+    try std.testing.expectEqual(rev, r.revision());
+}
+
+test "shader_registry: the 17th window is refused and the 16 stay" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = try r.define("b", &.{"y"}, .on);
+    var w: i64 = 1;
+    while (w <= max_window_chains) : (w += 1) {
+        try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(w, "a"));
+    }
+    const rev = r.revision();
+    try std.testing.expectEqual(WindowUse.full, r.setWindowChain(17, "a"));
+    try std.testing.expectEqual(@as(usize, max_window_chains), r.windowChainCount());
+    try std.testing.expect(r.windowChain(17) == null);
+    try std.testing.expectEqual(rev, r.revision());
+    // A window that already has an entry is not a new window.
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(3, "b"));
+    try std.testing.expectEqualStrings("b", r.windowChain(3).?);
+    try std.testing.expectEqual(@as(usize, max_window_chains), r.windowChainCount());
+    // Removing frees a slot, and removal keeps the order of the rest.
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(1, null));
+    try std.testing.expectEqual(@as(i64, 2), r.windowChainAt(0).?.win);
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(17, "a"));
+    try std.testing.expectEqual(@as(i64, 17), r.windowChainAt(max_window_chains - 1).?.win);
+}
+
+test "shader_registry: undefine removes that chain from every window, once" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = try r.define("b", &.{"y"}, .on);
+    _ = r.setWindowChain(1, "a");
+    _ = r.setWindowChain(2, "a");
+    _ = r.setWindowChain(3, "b");
+    const rev0 = r.revision();
+    try std.testing.expect(r.undefine("a"));
+    try std.testing.expectEqual(@as(usize, 1), r.windowChainCount());
+    try std.testing.expectEqual(@as(i64, 3), r.windowChainAt(0).?.win);
+    try std.testing.expectEqualStrings("b", r.windowChainAt(0).?.name);
+    try std.testing.expect(r.windowChain(1) == null);
+    try std.testing.expect(r.windowChain(2) == null);
+    try std.testing.expectEqual(rev0 +% 1, r.revision());
+}
+
+test "shader_registry: resetSession and clear empty the table and count it as a change" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = r.setWindowChain(1, "a");
+    const rev0 = r.revision();
+    r.resetSession();
+    try std.testing.expectEqual(@as(usize, 0), r.windowChainCount());
+    try std.testing.expect(r.windowChain(1) == null);
+    try std.testing.expect(r.revision() != rev0);
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = r.setWindowChain(1, "a");
+    const rev = r.revision();
+    r.clear();
+    try std.testing.expect(r.windowChain(1) == null);
+    try std.testing.expectEqual(@as(usize, 0), r.windowChainCount());
+    try std.testing.expect(r.revision() != rev);
+}
+
+test "shader_registry: assignments leave inputFlags and the active selection alone" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
+    _ = try r.define("b", &.{"y"}, .on);
+    try std.testing.expect(r.setActive(.{ .named = "b" }));
+    const flags = r.inputFlags();
+    _ = r.setWindowChain(1, "a");
+    _ = r.setWindowChain(2, "b");
+    try std.testing.expectEqual(flags, r.inputFlags());
+    try std.testing.expectEqualStrings("b", r.activeNow().named);
+    _ = r.setWindowChain(1, null);
+    try std.testing.expectEqual(flags, r.inputFlags());
+    try std.testing.expectEqualStrings("b", r.activeNow().named);
 }
 
 test "shader_registry: only the first report for a generation is recorded" {
