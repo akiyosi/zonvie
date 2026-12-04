@@ -507,6 +507,10 @@ zonvie.shader.use(name)            -- show a defined chain
 zonvie.shader.use(nil)             -- back to the [shaders] chain
 zonvie.shader.use(false)           -- no shader
 zonvie.shader.undefine(name)       -- remove a chain
+
+zonvie.shader.use(name, { win = winid })   -- a chain on one window
+zonvie.shader.use(nil, { win = winid })    -- remove that window's chain
+zonvie.shader.use(false, { win = winid })  -- same as nil
 ```
 
 `spec` fields:
@@ -522,8 +526,7 @@ zonvie.shader.undefine(name)       -- remove a chain
 compile, the old one stays. When the new definition declares different
 `@zonvie-hl-groups` and fails to compile, the old version keeps drawing but
 may read the new declaration's bits until a definition succeeds. `use` raises
-an error for a name that was not defined, and `use(name, { win = ... })` is
-not supported yet (the chain is global to the Zonvie window). Selecting a chain
+an error for a name that was not defined. Selecting a chain
 that failed to compile (with no earlier version that compiled) keeps the
 current chain and warns once, when it becomes the selection. Using the chain already in use does nothing.
 `undefine` of the chain in use falls back to the `[shaders]` chain.
@@ -566,8 +569,62 @@ your config. When Zonvie attaches to a Neovim that is already running (a
 socket connection), `init.lua` has already run and the API did not exist
 then; call it from a `UIEnter` autocmd instead.
 
+#### One window
+
+`use(name, { win = winid })` applies a chain to one Neovim window, under the
+whole-surface chain. A window chain sees only that window's grid (text,
+number, sign and fold columns, winbar) and never the statuslines,
+separators, message grid, or the ext-cmdline, popupmenu and messages
+windows. `iResolution` and `fragCoord` are the window's own, so existing
+shaders work unchanged.
+
+- Order: window chains first, then the whole-surface chain on top of the
+  result. A float above a window is not fed to that window's chain. A float
+  can have its own chain, and reads what is under it through `iBelowFloats`.
+- Lifetime: the assignment belongs to the window id. It survives buffer
+  changes and tab switches, and ends when the window closes and on
+  `:restart`. `win = 0` is the current window at the time of the call.
+- Errors: `use` raises for an undefined name, an invalid window, and a 17th
+  window. A chain that never compiled leaves the window plain and warns once.
+- A cursor in a window with a chain is part of that window's picture, so a
+  chain that moves pixels moves it. A float lying over the cursor's cell then
+  hides the cursor; without a chain the cursor shows over the float.
+- A window with a chain shows no glow inside it; glow elsewhere is unchanged.
+- Cell helpers (`zonvieCellAt`, `zonvieCellGroupsAt`, ...) in a window chain
+  return that window's own cells, also under a float and during a smooth
+  scroll.
+- A translucent window (`winblend`) with a chain: the chain's own alpha is
+  ignored and its output is taken as premultiplied by the window's alpha. A
+  chain that changes colours strongly can come out brighter than on an
+  opaque window. An identity chain is indistinguishable from no chain.
+- `iBelowFloats` in a window chain is, for a float, the picture under it
+  (cropped to its rect, window chains' results included); for a non-float
+  window, the default background colour. The whole-surface chain's
+  `iBelowFloats` contains non-float windows' results and never a float's.
+- An external window can have a chain. Cells under a float hosted on that
+  window are read from the float (pixels are not mixed). A float hosted on an
+  external window does not get its own chain; the assignment has no effect.
+
+Re-assign on `BufWinEnter` to follow the buffer in a window. A repeat of the
+current assignment sends nothing:
+
+```lua
+zonvie.shader.define("paper", { paths = { "~/shaders/paper.glsl" } })
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  callback = function(ev)
+    local md = vim.bo[ev.buf].filetype == "markdown"
+    zonvie.shader.use(md and "paper" or nil, { win = 0 })
+  end,
+})
+```
+
 Limits:
 
+- 16 windows with a chain at once.
+- With more than 16 layers on a surface, the whole-surface chain cannot read
+  the cell text of a window that has a chain and lies below the 16th layer.
+- A window that has a chain and its own font (per-window font) gets no
+  `iCellAge` data; text and highlight groups still work.
 - 8 passes per chain, 16 defined chains, 1 MiB per source, names of 1 to 63 bytes.
   A `define` over a limit is rejected and reported like a compile failure.
 - Highlight groups declared with `@zonvie-hl-groups` share one 32-bit mask
@@ -586,6 +643,16 @@ Costs:
 
 - A defined chain that reads cell text or `iCellAge` makes Zonvie send that
   data whether or not the chain is in use. `undefine` chains you no longer need.
+- Each window assignment or removal resends that surface's cell text once.
+- A window chain costs GPU time on every frame presented for its surface,
+  whether or not the window changed; an idle surface (no frame presented)
+  costs nothing. On one Apple M1 (Debug build, 2400 x 1380 px drawable, one
+  vertical split, a one-pass identity chain, smooth scrolling, 300 frames
+  averaged) one assigned split added about 1.3 ms of GPU time per frame
+  (1.7 ms to 3.0 ms), and about 1.2 ms when the assigned split was not the
+  one changing. One run per case on one machine; a multi-pass chain, a float
+  reading `iBelowFloats`, a translucent float, an external window and more
+  than one assigned window were not measured.
 - A declared group that is a `:hi link` in Neovim is rewritten to its
   resolved definition, and stays so after `undefine`.
 - `define` compiles on the main thread, so the UI stops for the duration. On
@@ -597,8 +664,16 @@ Costs:
   compile. These are measurements on one machine, not guarantees. `use` does
   not compile.
 
-Platform status: macOS: tested; Windows, Linux: implemented, not yet verified
-on a real machine.
+Platform status: whole-surface chains: macOS: tested; Windows, Linux:
+implemented, not yet verified on a real machine.
+
+Window chains: macOS: implemented and tested (GUI tests). Windows:
+cross-compiled, never run. Linux: type-checked only, never linked or run.
+On Windows and Linux only the main window is covered (opaque splits and
+floats). Not implemented there, and the window is drawn without the chain: a
+chain on a translucent window, a float's chain reading `iBelowFloats`, and a
+chain on an external window. Also there is no glow on the part of a float
+that lies over a window with a chain.
 
 ### zonvie_option_as_meta (RPC notification)
 

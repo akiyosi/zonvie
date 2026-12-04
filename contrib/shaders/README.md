@@ -162,6 +162,12 @@ cursor's rect only to time an animation:
   (`ZonvieTsErrorRow`), not searched for along the row: in a split, the
   cells further along a row belong to the next window.
 
+A sample can also be assigned to one window with
+`zonvie.shader.use(name, { win = winid })`. The shader then runs in that
+window's own coordinates, the cell helpers return that window's cells, the
+cursor's rect is relative to the window, and `iCursorVisible` is 0 while the
+cursor is in another window.
+
 ## Design notes
 
 The samples follow a few rules, taken from a survey of editor features and
