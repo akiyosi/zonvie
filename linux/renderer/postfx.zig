@@ -216,9 +216,13 @@ pub const PostFx = struct {
     frame: i32 = 0,
     uniforms: Uniforms = .{},
     cursor_cur: [4]f32 = .{ 0, 0, 0, 0 },
-    /// The core's (grid, chain name) list as of the last syncChains.
+    /// The core's (grid, chain name) list as of the last syncChains or
+    /// reconcileWindows re-read.
     win_names: [max_win]core.zonvie_shader_window_chain = undefined,
     win_names_len: usize = 0,
+    /// windowChainUnnamedKey of the last reconcileWindows: the names are
+    /// read again there when it changes to non-zero.
+    win_unnamed_key: u64 = 0,
     /// The main surface's window chains (reconcileWindows), in no order (the
     /// stage walks the plan); entries past `win_len` hold only their CPU row-offset buffers for reuse.
     win: [max_win]WinChain = @splat(.{}),
@@ -239,6 +243,9 @@ pub const PostFx = struct {
 
 /// The core's limit on window assignments (SHADER_WINDOW_CHAINS_MAX).
 const max_win = 16;
+comptime {
+    std.debug.assert(max_win == core.SHADER_WINDOW_CHAINS_MAX);
+}
 
 /// One main-surface window that draws through a shader chain of its own
 /// (macOS SurfaceWindowChainState, windows d3d11 WindowChain). Every colour
@@ -672,12 +679,35 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// an entry that is new, changed size or changed chain. A window this
 /// frontend does not run a chain for (shader_inputs.windowChainEligible), or
 /// whose chain is not compiled here, gets no entry and draws as without one.
-/// With no name listed and no entry this returns at the first test.
+/// With no name listed, no entry and no flagged layer this returns at the
+/// first test. A flagged layer the names do not list belongs to a window
+/// that got its grid after they were read: they are read again here (main
+/// thread, outside App.mu and any core callback), once per set of such
+/// windows (frontend_rules.windowChainUnnamedKey), and the layout scanned
+/// again with them.
 pub fn reconcileWindows(app: *App, p: *PostFx) void {
-    if (p.win_names_len == 0 and p.win_len == 0) return;
+    if (p.win_names_len == 0 and p.win_len == 0 and !app.surface.main_has_shader_chain.load(.acquire)) return;
     if (!p.ready) return;
-    const names = p.win_names[0..p.win_names_len];
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
+    var n = scanWindows(app, p, &cands);
+    const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
+    if (unnamed != p.win_unnamed_key) {
+        p.win_unnamed_key = unnamed;
+        if (unnamed != 0) if (app.corep) |cp| {
+            syncWindowNames(cp, p);
+            n = scanWindows(app, p, &cands);
+        };
+    }
+    const names = p.win_names[0..p.win_names_len];
+    var wants: [max_win]core.frontend_rules.WindowChainWant = undefined;
+    const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
+    reconcileEntries(app, p, wants[0..k]);
+}
+
+/// The main surface's flagged layers as window-chain candidates, under
+/// App.mu. Returns how many of `cands` were written.
+fn scanWindows(app: *App, p: *PostFx, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate) usize {
+    const names = p.win_names[0..p.win_names_len];
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
@@ -705,9 +735,11 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
             n += 1;
         };
     }
-    var wants: [max_win]core.frontend_rules.WindowChainWant = undefined;
-    const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
+    return n;
+}
 
+/// Creates, resizes or deletes `p.win` entries to match `wants`.
+fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.WindowChainWant) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -719,7 +751,7 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
     var i: usize = 0;
     while (i < p.win_len) {
         const e = &p.win[i];
-        const keep = for (wants[0..k]) |w| {
+        const keep = for (wants) |w| {
             if (w.grid_id == e.grid_id) break findNamed(p, w.name) != null;
         } else false;
         if (keep) {
@@ -733,7 +765,7 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
         std.mem.swap(WinChain, e, &p.win[p.win_len]);
     }
     // New entries, and those whose size or chain changed.
-    for (wants[0..k]) |w| {
+    for (wants) |w| {
         const ni = findNamed(p, w.name) orelse continue;
         const chain = &p.named[ni].chain;
         const e = for (p.win[0..p.win_len]) |*x| {

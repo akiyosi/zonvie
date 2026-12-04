@@ -367,11 +367,4 @@ final class SurfaceWindowChains {
     func state(gridId: Int64) -> SurfaceWindowChainState? {
         states[gridId]
     }
-
-    func removeAll() {
-        states.removeAll()
-        waiting.removeAll()
-        hasUnnamedLayer = false
-        needsAnimation = false
-    }
 }

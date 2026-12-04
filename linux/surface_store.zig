@@ -182,6 +182,10 @@ pub const SurfaceStore = struct {
     grids: std.AutoHashMapUnmanaged(i64, *GridRows) = .empty,
     /// Surface 1, the main window.
     main: Layers = .{},
+    /// Whether `main`'s committed layers have one with
+    /// ZONVIE_LAYER_SHADER_CHAIN. Written by commit under App.mu; read
+    /// without it by postfx.reconcileWindows, which then takes App.mu.
+    main_has_shader_chain: std.atomic.Value(bool) = .init(false),
     /// External surfaces by root grid id. Opened and closed immediately
     /// (on_external_window is not transactional); their layers are staged.
     others: std.AutoHashMapUnmanaged(i64, *Layers) = .empty,
@@ -351,6 +355,12 @@ pub const SurfaceStore = struct {
         }
         // Before the rows: their damage is placed by the layers they commit with.
         if (self.main.staged and !std.mem.eql(u8, std.mem.sliceAsBytes(self.main.front.items), std.mem.sliceAsBytes(self.main.back.items))) self.damage.markFull();
+        if (self.main.staged) {
+            const flagged = for (self.main.back.items) |l| {
+                if (l.flags & core.LAYER_SHADER_CHAIN != 0) break true;
+            } else false;
+            self.main_has_shader_chain.store(flagged, .release);
+        }
         self.main.commit();
         if (self.destroyed.items.len != 0) self.damage.markFull();
         var it = self.grids.iterator();
