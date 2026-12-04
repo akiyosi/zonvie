@@ -5283,7 +5283,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         committedCursor: SurfaceCursorSlot,
         surfaceChainDrawsCursor: Bool
     ) -> Bool {
-        guard let copyVB = shared.copyVertexBuffer, let bilinSamp = shared.bilinearSampler else { return false }
         let surfaceCellWi = Int(f.cellWi)
         let surfaceCellHi = Int(f.cellHi)
         let padOriginPx = simd_float2(Float(inset.left), Float(inset.top))
@@ -5374,7 +5373,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
 
             guard let state = windowChains.state(gridId: layer.gridId),
-                  let input = state.input, let output = state.output else { continue }
+                  let input = state.input, state.output != nil else { continue }
             let widthPx = state.sizePx.width
             let heightPx = state.sizePx.height
             let sizePx = CGSize(width: widthPx, height: heightPx)
@@ -5450,70 +5449,27 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
 
             // 2) Its chain, in the window's own coordinates, with the inputs
             // it reads: each is this window's, and none is bound unread.
-            var u = surfaceUniforms
-            u.iResolution = (Float(widthPx), Float(heightPx), 1)
-            u.iWindowOffset = (0, 0)
-            u.iWindowSize = (Float(widthPx), Float(heightPx))
-            u.iGridOrigin = (0, 0)
-            u.iCellSize = (cellWidthPx, cellHeightPx)
-            u.iCursorCellSize = (cellWidthPx, cellHeightPx)
-            u.iLayerCount = 0
-            u.iRootRows = Int32(clamping: layer.rows)
-            u.iCursorVisible = cursorInside ? surfaceUniforms.iCursorVisible : 0
-            u.iCurrentCursor = (state.cursor.current.x, state.cursor.current.y, state.cursor.current.z, state.cursor.current.w)
-            u.iPreviousCursor = (state.cursor.previous.x, state.cursor.previous.y, state.cursor.previous.z, state.cursor.previous.w)
-            var cellAge: MTLTexture? = nil
-            var rowOffset: MTLTexture? = nil
-            if chain.usesEditInputs {
+            guard state.run(
+                cmd: cmd, shared: shared, surfaceUniforms: surfaceUniforms,
+                cellPx: (cellWidthPx, cellHeightPx), cols: layer.cols, rows: layer.rows, rootRows: layer.rows,
+                scrollOffset: scrollOffset, cellText: f.cellTextTexture,
+                isFloat: isFloat, clearColor: clearColor,
                 // The window's text is a band of the surface's iCellText:
                 // the one entry names it, at the window's origin. The list is
                 // the one the surface uniforms were filled from.
-                let found = shaderLayerScratch.withUnsafeBufferPointer {
-                    zonvie_shader_fill_window_layer(&u, $0.baseAddress, $0.count, surfaceRootRows, layer.gridId)
+                fillLayerTable: { u in
+                    shaderLayerScratch.withUnsafeBufferPointer {
+                        zonvie_shader_fill_window_layer(&u, $0.baseAddress, $0.count, surfaceRootRows, layer.gridId)
+                    }
                 }
-                if !found {
-                    u.iRootRows = Int32(clamping: layer.rows)
-                }
-                cellAge = shared.cellAge.texture(
-                    grid: layer.gridId, cols: layer.cols, rows: layer.rows, device: shared.device)
-                u.iTimeLastEdit = shared.cellAge.lastEdit(grid: layer.gridId)
-                rowOffset = state.rowOffset.texture(
-                    cols: layer.cols, rows: layer.rows,
-                    cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
-                    gridOriginPx: simd_float2(0, 0),
-                    viewportHeightPx: Float(heightPx),
-                    offsets: [], rootOffset: scrollOffset,
-                    layerRect: { _ in (simd_float2(0, 0), layer.cols, layer.rows) },
-                    device: shared.device)
-            } else {
-                u.iTimeLastEdit = 0
-            }
-            // A float's iBelowFloats is the frame under it; any other
-            // window's is the default background.
-            let chainBelow = !chain.usesBelowFloats ? nil
-                : isFloat ? state.below : shared.windowChainBackgroundTexture(clearColor: clearColor)
-            // The last pass writes the feedback slot when the chain reads
-            // iPrevFrame; that slot is the result and the next frame's
-            // previous frame. Its first frame reads its own input.
-            let feedback = chain.usesPrevFrame && state.feedback.ready ? state.feedback : nil
-            let result = feedback?.write ?? output
-            guard encodeSurfaceCustomShaderChain(
-                cmd: cmd, pipelines: chain.pipelines, input: input, output: result,
-                pong: state.pong, pongSize: sizePx, viewportSize: sizePx,
-                uvScale: SIMD2<Float>(1, 1), copyVertexBuffer: copyVB, sampler: bilinSamp,
-                uniforms: u,
-                prevFrame: feedback.map { $0.primed ? $0.read! : input },
-                cellAge: cellAge,
-                cellText: chain.usesCellText ? f.cellTextTexture : nil,
-                rowOffset: rowOffset,
-                belowFloats: chainBelow
             ) else { return false }
-            feedback?.rotate()
-            state.result = result
 
             // 3) The result over the window's rect: an overwrite, alpha
             // included, so nothing of the unshaded window shows through; a
-            // translucent window's over the frame under it.
+            // translucent window's over the frame under it. There the
+            // window's coverage is the alpha of its own picture: the alpha
+            // the chain wrote is ignored, and the chain's colour is taken as
+            // premultiplied by the window's alpha, as its input is.
             for targetIndex in 0..<2 {
                 guard let target = targetIndex == 0 ? pad : below else { continue }
                 guard encodeWindowChainPaste(

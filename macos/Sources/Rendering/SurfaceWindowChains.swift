@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import Metal
+import simd
 
 /// One window of a surface that draws through a shader chain of its own
 /// (`zonvie.shader.use(name, { win })`): the textures the chain runs between
@@ -20,9 +21,9 @@ final class SurfaceWindowChainState {
     /// Held only by a state that needs one of the two.
     private(set) var below: MTLTexture?
     /// The texture this frame's chain run wrote, which is what a paste
-    /// reads: `output`, or the feedback slot the run filled. Set by the run;
+    /// reads: `output`, or the feedback slot the run filled. Set by `run`;
     /// nil until the first one at this size.
-    var result: MTLTexture?
+    private(set) var result: MTLTexture?
     /// The root of an external surface: drawn from the surface's own rows,
     /// and its iCellAge store is the surface's, not this state's to drop.
     fileprivate(set) var isSurfaceRoot = false
@@ -66,6 +67,84 @@ final class SurfaceWindowChainState {
             cursor.previous = cursor.current
         }
         cursor.current = local
+    }
+
+    /// Run the chain on `input`, in the window's own coordinates, and leave
+    /// what it wrote in `result`. Call after `updateCursor`.
+    ///
+    /// The uniforms are the surface's (`surfaceUniforms`, so time, frame and
+    /// colours are shared) with the geometry and the cursor made the
+    /// window's: the window is the whole resolution, its grid starts at the
+    /// origin, it has no layers and `rootRows` rows of `cellPx` cells.
+    /// Each input is this window's and none is bound unread: iCellAge and
+    /// iRowOffset are `cols` x `rows` cells (`scrollOffset` is the offset the
+    /// window's rows were drawn with, in the input's space), `cellText` is
+    /// the plane the window's text is in, and `fillLayerTable` names its band
+    /// there (it returns false when the window has none and reads the
+    /// lattice). iBelowFloats is the frame under a float (`below`) and the
+    /// default background under any other window. The last pass writes the
+    /// feedback slot when the chain reads iPrevFrame: that slot is the result
+    /// and the next frame's previous frame; its first frame reads the input.
+    /// Returns false when a pass could not be encoded.
+    func run(
+        cmd: MTLCommandBuffer, shared: SharedRenderResources, surfaceUniforms: zonvie_shader_uniforms,
+        cellPx: (width: Float, height: Float), cols: Int, rows: Int, rootRows: Int,
+        scrollOffset: GridSurfaceRenderer.ScrollOffset?, cellText: MTLTexture?,
+        isFloat: Bool, clearColor: MTLClearColor,
+        fillLayerTable: (inout zonvie_shader_uniforms) -> Bool
+    ) -> Bool {
+        guard let input, let output, let copyVB = shared.copyVertexBuffer,
+              let sampler = shared.bilinearSampler else { return false }
+        let size = CGSize(width: sizePx.width, height: sizePx.height)
+        var u = surfaceUniforms
+        u.iResolution = (Float(sizePx.width), Float(sizePx.height), 1)
+        u.iWindowOffset = (0, 0)
+        u.iWindowSize = (Float(sizePx.width), Float(sizePx.height))
+        u.iGridOrigin = (0, 0)
+        u.iCellSize = (cellPx.width, cellPx.height)
+        u.iCursorCellSize = (cellPx.width, cellPx.height)
+        u.iLayerCount = 0
+        u.iRootRows = Int32(clamping: rootRows)
+        u.iCursorVisible = cursor.inside ? surfaceUniforms.iCursorVisible : 0
+        u.iCurrentCursor = (cursor.current.x, cursor.current.y, cursor.current.z, cursor.current.w)
+        u.iPreviousCursor = (cursor.previous.x, cursor.previous.y, cursor.previous.z, cursor.previous.w)
+        var cellAge: MTLTexture? = nil
+        var rowOffsetTexture: MTLTexture? = nil
+        if chain.usesEditInputs {
+            if !fillLayerTable(&u) {
+                u.iRootRows = Int32(clamping: rootRows)
+            }
+            cellAge = shared.cellAge.texture(grid: gridId, cols: cols, rows: rows, device: shared.device)
+            u.iTimeLastEdit = shared.cellAge.lastEdit(grid: gridId)
+            rowOffsetTexture = rowOffset.texture(
+                cols: cols, rows: rows,
+                cellWidthPx: cellPx.width, cellHeightPx: cellPx.height,
+                gridOriginPx: simd_float2(0, 0),
+                viewportHeightPx: Float(sizePx.height),
+                offsets: [], rootOffset: scrollOffset,
+                layerRect: { _ in (simd_float2(0, 0), cols, rows) },
+                device: shared.device)
+        } else {
+            u.iTimeLastEdit = 0
+        }
+        let chainBelow = !chain.usesBelowFloats ? nil
+            : isFloat ? below : shared.windowChainBackgroundTexture(clearColor: clearColor)
+        let slot = chain.usesPrevFrame && feedback.ready ? feedback : nil
+        let written = slot?.write ?? output
+        guard encodeSurfaceCustomShaderChain(
+            cmd: cmd, pipelines: chain.pipelines, input: input, output: written,
+            pong: pong, pongSize: size, viewportSize: size,
+            uvScale: SIMD2<Float>(1, 1), copyVertexBuffer: copyVB, sampler: sampler,
+            uniforms: u,
+            prevFrame: slot.map { $0.primed ? $0.read! : input },
+            cellAge: cellAge,
+            cellText: chain.usesCellText ? cellText : nil,
+            rowOffset: rowOffsetTexture,
+            belowFloats: chainBelow
+        ) else { return false }
+        slot?.rotate()
+        result = written
+        return true
     }
 
     /// True when every texture `chain` needs exists.
@@ -124,8 +203,10 @@ final class SurfaceWindowChainState {
 /// window's corner at (`xPx`, `yPx`). Without `blend` it overwrites the
 /// window's rect, alpha included. With it (a translucent window) the rect
 /// becomes the frame under the window (`state.below`) with the result over
-/// it, the window's own alpha deciding how much shows through. Encodes
-/// nothing when the state has not run. Returns false when the pass could not
+/// it: result.rgb + below * (1 - input alpha), with the input's alpha over
+/// the frame's. So on a translucent window the alpha the chain wrote is
+/// ignored, and the chain's colour is taken as premultiplied by the window's
+/// alpha, as its input is. Encodes nothing when the state has not run. Returns false when the pass could not
 /// be made.
 func encodeWindowChainPaste(
     cmd: MTLCommandBuffer, target: MTLTexture, state: SurfaceWindowChainState,

@@ -718,6 +718,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// What `windowChains` was last reconciled against: the committed
     /// layout, the chains compiled, and the root's draw size.
     private var windowChainSignature: (layout: UInt64, chains: UInt64, widthPx: Int, heightPx: Int) = (.max, .max, 0, 0)
+    private var windowChainSizeMismatchLogged = false
     /// Advances with every committed layout. Under `lock`.
     private var committedLayoutRevision: UInt64 = 0
     private let scrollScratch = SurfaceScrollScratchTexture()
@@ -3806,18 +3807,25 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         pipeline: MTLRenderPipelineState, sampler: MTLSamplerState, atlasTex: MTLTexture, view: MTKView,
         surfaceChainDrawsCursor: Bool
     ) -> Bool {
-        guard let copyVB = shared.copyVertexBuffer, let bilinSamp = shared.bilinearSampler else { return false }
         guard let state = windowChains.state(gridId: gridId),
-              let input = state.input, let output = state.output else { return true }
+              let input = state.input, state.output != nil else { return true }
         let widthPx = Int(f.vpWidth)
         let heightPx = Int(f.vpHeight)
         guard state.sizePx.width == widthPx, state.sizePx.height == heightPx else {
             // A size the textures do not have: the window is drawn plain for
-            // this frame and reconciled before the next.
+            // this frame and reconciled before the next. The reconcile of
+            // this same draw sized them from the columns, rows and cell this
+            // viewport is made of, so this is one frame at most; logged once
+            // per run of mismatches so that a lasting one shows.
+            if !windowChainSizeMismatchLogged {
+                windowChainSizeMismatchLogged = true
+                ZonvieCore.appLog("[WindowChain] grid=\(gridId) size mismatch: textures \(state.sizePx.width)x\(state.sizePx.height), viewport \(widthPx)x\(heightPx)")
+            }
             windowChainSignature.layout = .max
             requestRedraw()
             return true
         }
+        windowChainSizeMismatchLogged = false
         let sizePx = CGSize(width: widthPx, height: heightPx)
         let chain = state.chain
         let clearColor = makeSurfaceClearColor(bgRGB: surfaceBgRGB, clearAlpha: surfaceClearAlpha)
@@ -3844,6 +3852,8 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
                 encodesRootRows: f.rowMode, encodesHostedLayers: false,
                 rowPassPlan: .allRowsWithRetained),
             committed: committed, rpd: inputRPD, pipeline: pipeline, sampler: sampler,
+            // belowFloats: as for iBelowFloats, a second pass over the
+            // root's rows that must not log the frame's row lines again.
             atlasTex: atlasTex, backTex: input, view: view, belowFloats: true, masksFixedFloats: false)
         f.viewportMetrics = surfaceMetrics
 
@@ -3882,50 +3892,16 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // 2) The chain, in the grid's own coordinates, with the inputs it
         // reads. The root has no band of the cell-text plane: its table is
         // empty and its cells are the lattice's.
-        var u = surfaceUniforms
-        u.iResolution = (Float(widthPx), Float(heightPx), 1)
-        u.iWindowOffset = (0, 0)
-        u.iWindowSize = (Float(widthPx), Float(heightPx))
-        u.iGridOrigin = (0, 0)
-        u.iCursorCellSize = u.iCellSize
-        u.iLayerCount = 0
-        u.iRootRows = Int32(clamping: f.snapGridRows)
-        u.iCursorVisible = cursorInside ? surfaceUniforms.iCursorVisible : 0
-        u.iCurrentCursor = (state.cursor.current.x, state.cursor.current.y, state.cursor.current.z, state.cursor.current.w)
-        u.iPreviousCursor = (state.cursor.previous.x, state.cursor.previous.y, state.cursor.previous.z, state.cursor.previous.w)
-        var cellAge: MTLTexture? = nil
-        var rowOffset: MTLTexture? = nil
-        if chain.usesEditInputs {
-            let cols = Int(gridCols)
-            let rows = Int(gridRows)
-            cellAge = shared.cellAge.texture(grid: gridId, cols: cols, rows: rows, device: shared.device)
-            rowOffset = state.rowOffset.texture(
-                cols: cols, rows: rows,
-                cellWidthPx: u.iCellSize.0, cellHeightPx: u.iCellSize.1,
-                gridOriginPx: simd_float2(0, 0),
-                viewportHeightPx: Float(heightPx),
-                offsets: [], rootOffset: f.scrollOffset,
-                layerRect: { _ in (simd_float2(0, 0), cols, rows) },
-                device: shared.device)
-        } else {
-            u.iTimeLastEdit = 0
-        }
-        let feedback = chain.usesPrevFrame && state.feedback.ready ? state.feedback : nil
-        let result = feedback?.write ?? output
-        guard encodeSurfaceCustomShaderChain(
-            cmd: cmd, pipelines: chain.pipelines, input: input, output: result,
-            pong: state.pong, pongSize: sizePx, viewportSize: sizePx,
-            uvScale: SIMD2<Float>(1, 1), copyVertexBuffer: copyVB, sampler: bilinSamp,
-            uniforms: u,
-            prevFrame: feedback.map { $0.primed ? $0.read! : input },
-            cellAge: cellAge,
-            cellText: chain.usesCellText ? f.cellTextTexture : nil,
-            rowOffset: rowOffset,
-            // The root is not a float: under it is the default background.
-            belowFloats: chain.usesBelowFloats ? shared.windowChainBackgroundTexture(clearColor: clearColor) : nil
+        // The cell is the root's own, as the surface's uniforms have it; the
+        // cell textures are sized as this surface sizes its own.
+        guard state.run(
+            cmd: cmd, shared: shared, surfaceUniforms: surfaceUniforms,
+            cellPx: (surfaceUniforms.iCellSize.0, surfaceUniforms.iCellSize.1),
+            cols: Int(gridCols), rows: Int(gridRows), rootRows: Int(f.snapGridRows),
+            scrollOffset: f.scrollOffset, cellText: f.cellTextTexture,
+            isFloat: false, clearColor: clearColor,
+            fillLayerTable: { _ in false }
         ) else { return false }
-        feedback?.rotate()
-        state.result = result
 
         // 3) The result over the grid's rect, then the hosted layers over it.
         guard let rootClip = clampScissor(
