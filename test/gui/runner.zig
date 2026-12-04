@@ -479,13 +479,15 @@ test "gui:shader_dynamic_decorated" {
 }
 
 test "gui:shader_dynamic_extwin" {
-    // macOS only: captures an external window by its window number.
-    try gated(is_macos and can_capture, @import("scenarios/macos/shader_dynamic_extwin.zig"));
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_dynamic_extwin.zig"));
 }
 
 test "gui:shader_dynamic_inputs_without_flush" {
-    // macOS only: the other frontends' input enabling is not verified here.
-    try gated(is_macos and can_capture, @import("scenarios/macos/shader_dynamic_inputs_without_flush.zig"));
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_dynamic_inputs_without_flush.zig"));
+}
+
+test "gui:visual_shader_dynamic_cell_text_idle" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_cell_text_idle.zig"));
 }
 
 test "gui:visual_ts_shader_windows" {
