@@ -758,7 +758,7 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
             i += 1;
             continue;
         }
-        applog.appLog("[CustomShader] window chain grid {d} '{s}' detached\n", .{ e.grid_id, e.name() });
+        applog.appLog("[WindowChain] grid={d} detached\n", .{e.grid_id});
         app.cell_age.drop(e.grid_id);
         e.releaseGl();
         p.win_len -= 1;
@@ -775,12 +775,13 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
             const x = &p.win[p.win_len];
             p.win_len += 1;
             x.grid_id = w.grid_id;
-            applog.appLog("[CustomShader] window chain grid {d} '{s}' attached\n", .{ w.grid_id, w.name });
             break :blk x;
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
-        if (e.w == w.w and e.h == w.h and e.cols == w.cols and e.rows == w.rows and same_chain) continue;
+        const same_size = e.w == w.w and e.h == w.h and e.cols == w.cols and e.rows == w.rows;
+        if (same_size and same_chain) continue;
         ensureWinTextures(e, w, chain);
+        if (!same_size) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
         if (!same_chain) {
             @memcpy(e.name_buf[0..w.name.len], w.name);
             e.name_len = w.name.len;
@@ -791,8 +792,8 @@ fn reconcileEntries(app: *App, p: *PostFx, wants: []const core.frontend_rules.Wi
                 gl.glClearColor(0, 0, 0, 0);
                 gl.glClear(gl.GL_COLOR_BUFFER_BIT);
             }
+            applog.appLog("[WindowChain] grid={d} chain='{s}' gen={d} attached\n", .{ e.grid_id, w.name, chain.generation });
         }
-        applog.appLog("[CustomShader] window chain grid {d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
     }
     // Shared objects and flags.
     var animating = false;
