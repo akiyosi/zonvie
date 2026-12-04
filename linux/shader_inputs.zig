@@ -40,13 +40,22 @@ pub fn latticeCell(root_font: ?GridFont, cell_w_px: u32, row_h_px: u32) [2]u32 {
 pub fn fillLayers(u: *core.zonvie_shader_uniforms, layers: []const core.Layer, fonts: anytype, cell_w_px: u32, row_h_px: u32) void {
     var in: [256]core.zonvie_shader_layer = undefined;
     const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
+    const n = layerRects(layers, fonts, cell_w_px, row_h_px, &in);
+    core.fillLayers(u, in[0..n], root_rows);
+}
+
+/// The rect list fillLayers hands core.fillLayers, which a window chain's
+/// core.fillWindowLayer also reads: the topmost `in.len` non-root layers. A
+/// layer whose window has a chain of its own (LAYER_SHADER_CHAIN) has its
+/// text in a band, so it gets a cell as a grid in its own font does.
+pub fn layerRects(layers: []const core.Layer, fonts: anytype, cell_w_px: u32, row_h_px: u32, in: *[256]core.zonvie_shader_layer) usize {
     const root_font = layers.len != 0 and fonts.gridFont(layers[0].grid_id) != null;
     const placed = if (layers.len > 1) layers[1..] else layers[0..0];
     var n: usize = 0;
     for (placed[placed.len - @min(placed.len, in.len) ..]) |l| {
         const f = fonts.gridFont(l.grid_id);
         const g = layer_geom.Geom.of(l, f, cell_w_px, row_h_px);
-        const has_cell = f != null or root_font;
+        const has_cell = f != null or root_font or l.flags & core.LAYER_SHADER_CHAIN != 0;
         in[n] = .{
             .grid_id = l.grid_id,
             .x_px = @floatFromInt(l.x_px),
@@ -62,7 +71,57 @@ pub fn fillLayers(u: *core.zonvie_shader_uniforms, layers: []const core.Layer, f
         };
         n += 1;
     }
-    core.fillLayers(u, in[0..n], root_rows);
+    return n;
+}
+
+/// Whether a main-surface layer flagged LAYER_SHADER_CHAIN is a case this
+/// frontend runs a window chain for. Left out, and drawn as without a chain:
+/// a translucent layer and any layer of a translucent window (`opacity`
+/// below 1: the paste would need the frame under it), and a float that is
+/// not a message whose chain reads iBelowFloats (the frame under a float is
+/// not drawn here).
+pub fn windowChainEligible(flags: u32, opacity: f32, chain_reads_below: bool) bool {
+    if (flags & core.LAYER_SHADER_CHAIN == 0) return false;
+    if (flags & core.LAYER_TRANSLUCENT != 0 or opacity < 1.0) return false;
+    const float = flags & core.LAYER_FLOAT != 0 and flags & core.LAYER_MSG == 0;
+    return !(float and chain_reads_below);
+}
+
+test "window chain eligible: only flagged opaque layers" {
+    const chain = core.LAYER_SHADER_CHAIN;
+    try std.testing.expect(windowChainEligible(chain, 1.0, false));
+    try std.testing.expect(!windowChainEligible(0, 1.0, false));
+    try std.testing.expect(!windowChainEligible(chain | core.LAYER_TRANSLUCENT, 1.0, false));
+    try std.testing.expect(!windowChainEligible(chain, 0.9, false));
+}
+
+test "window chain eligible: a float reading iBelowFloats is left out, a split or message is not" {
+    const chain = core.LAYER_SHADER_CHAIN;
+    try std.testing.expect(!windowChainEligible(chain | core.LAYER_FLOAT, 1.0, true));
+    try std.testing.expect(windowChainEligible(chain | core.LAYER_FLOAT, 1.0, false));
+    try std.testing.expect(windowChainEligible(chain | core.LAYER_FLOAT | core.LAYER_MSG, 1.0, true));
+    try std.testing.expect(windowChainEligible(chain, 1.0, true));
+}
+
+test "layer table: a layer with a window chain gets the surface cell" {
+    const layers = [_]core.Layer{
+        .{ .grid_id = 1, .anchor_grid = 1, .x_px = 0, .y_px = 0, .rows = 10, .cols = 20, .z = 0, .flags = 0 },
+        .{ .grid_id = 2, .anchor_grid = 1, .x_px = 80, .y_px = 0, .rows = 10, .cols = 10, .z = 1, .flags = core.LAYER_SHADER_CHAIN },
+        .{ .grid_id = 3, .anchor_grid = 1, .x_px = 0, .y_px = 0, .rows = 10, .cols = 10, .z = 2, .flags = 0 },
+    };
+    const fonts: TestFonts = .{ .id = 99, .f = .{ .font_id = 1, .cell_w_px = 12, .cell_h_px = 24, .extent_w_px = 60, .extent_h_px = 48 } };
+    var in: [256]core.zonvie_shader_layer = undefined;
+    const n = layerRects(&layers, fonts, 8, 16, &in);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(f32, 8), in[0].cell_w_px);
+    try std.testing.expectEqual(@as(f32, 16), in[0].cell_h_px);
+    try std.testing.expectEqual(@as(f32, 80), in[0].w_px);
+    try std.testing.expectEqual(@as(f32, 0), in[1].cell_w_px);
+    // The window chain's one-entry table finds its band after the root's rows.
+    var u: core.zonvie_shader_uniforms = .{};
+    try std.testing.expect(core.fillWindowLayer(&u, in[0..n], 10, 2));
+    try std.testing.expectEqual([4]f32{ 0, 0, 80, 160 }, u.iLayers[0]);
+    try std.testing.expectEqual(@as(f32, 10), u.iLayers[1][2]);
 }
 
 /// iRowOffset's CPU side: per surface cell, how many pixels down this
