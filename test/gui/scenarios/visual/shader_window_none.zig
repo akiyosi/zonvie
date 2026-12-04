@@ -33,7 +33,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var tinted = try g.captureStable(null, 8000);
     defer tinted.deinit(alloc);
     const title = before.h / 8;
-    if (common.regionDiff(before, tinted, 0, title, common.fx(before, 0.45), before.h) == 0) return error.WindowNotTinted;
+    if (try common.regionDiff(before, tinted, 0, title, common.fx(before, 0.45), before.h) == 0) return error.WindowNotTinted;
 
     try common.unassign(g, alloc, log_path, left_win);
     var after = try g.captureStable(null, 8000);
@@ -41,7 +41,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
 
     const detached = try common.countChainLines(alloc, log_path, " detached");
     const textures = try common.countChainLines(alloc, log_path, " textures ");
-    const left_over = common.regionDiff(before, after, 0, title, common.frameRight(before), before.h);
+    const left_over = try common.regionDiff(before, after, 0, title, common.frameRight(before), before.h);
     std.debug.print("[gui] window chain removed: detached={d} textures={d}; {d} px differ from before the assignment\n", .{ detached, textures, left_over });
     if (detached != 1) return error.DetachedLineCount;
     if (textures != 1) return error.TextureCreationCount;

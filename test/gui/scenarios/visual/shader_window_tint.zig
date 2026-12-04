@@ -32,14 +32,14 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const title = after.h / 8;
     const win_bottom = geo.top + geo.win_h;
 
-    const red = common.redChannelFraction(after, 0, @max(title, geo.top), common.fx(after, 0.45), win_bottom);
-    const right = common.regionDiff(before, after, common.fx(after, 0.55), title, common.frameRight(after), after.h);
+    const red = try common.redChannelFraction(after, 0, @max(title, geo.top), common.fx(after, 0.45), win_bottom);
+    const right = try common.regionDiff(before, after, common.fx(after, 0.55), title, common.frameRight(after), after.h);
     // Everything under the window's last row: both statuslines and the
     // command line, across the whole width.
     if (after.h - win_bottom < @as(usize, @intFromFloat(geo.cell_h))) return error.NoRowsBelowWindow;
-    const bottom_rows = common.regionDiff(before, after, 0, win_bottom, common.frameRight(after), after.h);
+    const bottom_rows = try common.regionDiff(before, after, 0, win_bottom, common.frameRight(after), after.h);
     // A tint that reached nothing would pass both "unchanged" checks.
-    const left_changed = common.regionDiff(before, after, 0, @max(title, geo.top), common.fx(after, 0.45), win_bottom);
+    const left_changed = try common.regionDiff(before, after, 0, @max(title, geo.top), common.fx(after, 0.45), win_bottom);
     std.debug.print(
         "[gui] window tint: red-heavy share of the left window {d:.4}; changed px left={d} right={d} bottom rows={d}\n",
         .{ red, left_changed, right, bottom_rows },

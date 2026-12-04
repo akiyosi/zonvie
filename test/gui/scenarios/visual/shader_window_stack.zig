@@ -48,8 +48,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
 
     const blue_before = share(swapped, left);
     const blue = share(stacked, left);
-    const right_diff = common.regionDiff(swapped, stacked, right.x0, frame.y0, frame.x1, right.y1);
-    const below_diff = common.regionDiff(swapped, stacked, 0, right.y1, frame.x1, frame.y1);
+    const right_diff = try common.regionDiff(swapped, stacked, right.x0, frame.y0, frame.x1, right.y1);
+    const below_diff = try common.regionDiff(swapped, stacked, 0, right.y1, frame.x1, frame.y1);
     std.debug.print(
         "[gui] window chain under a surface chain: blue-heavy share of the left window {d:.4} (swap alone {d:.4}); right window differs by {d} px, rows below by {d} px\n",
         .{ blue, blue_before, right_diff, below_diff },

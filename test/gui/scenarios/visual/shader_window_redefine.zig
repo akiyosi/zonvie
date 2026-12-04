@@ -83,7 +83,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     // Both windows and what lies between them; the command line below
     // them holds the failure's message.
     const frame: common.Rect = .{ .x0 = wins[0].x0, .y0 = wins[0].y0, .x1 = @min(wins[1].x1, common.frameRight(redefined)), .y1 = wins[0].y1 };
-    const failure_diff = common.regionDiff(redefined, after_failure, frame.x0, frame.y0, frame.x1, frame.y1);
+    const failure_diff = try common.regionDiff(redefined, after_failure, frame.x0, frame.y0, frame.x1, frame.y1);
     const detached = try common.countChainLines(alloc, log_path, " detached");
     std.debug.print("[gui] failed redefinition: frame differs by {d} px; detached lines {d}\n", .{ failure_diff, detached });
     if (failure_diff != 0) return error.FailedRedefinitionChangedFrame;
@@ -96,7 +96,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var undefined_frame = try g.captureStable(null, 8000);
     defer undefined_frame.deinit(alloc);
     const left_over = common.find(undefined_frame, frame, common.isRed).n;
-    const undefine_diff = common.regionDiff(plain, undefined_frame, frame.x0, frame.y0, frame.x1, frame.y1);
+    const undefine_diff = try common.regionDiff(plain, undefined_frame, frame.x0, frame.y0, frame.x1, frame.y1);
     std.debug.print("[gui] undefined: {d} pure red px; frame differs from before the chain by {d} px\n", .{ left_over, undefine_diff });
     if (left_over != 0) return error.ChainDrawnAfterUndefine;
     if (undefine_diff != 0) return error.FrameNotRestoredAfterUndefine;

@@ -136,7 +136,7 @@ fn runSpotlight(alloc: std.mem.Allocator) !void {
     // The float has to be drawn, and has to cover marks.
     const float_ink = common.changed(plain, plain_float, float_rect, mark_threshold).n;
     const covered = common.changed(plain, window, float_rect, mark_threshold).n;
-    const float_diff = common.regionDiff(plain_float, window_float, float_rect.x0 + 1, float_rect.y0 + 1, float_rect.x1 - 1, float_rect.y1 - 1);
+    const float_diff = try common.regionDiff(plain_float, window_float, float_rect.x0 + 1, float_rect.y0 + 1, float_rect.x1 - 1, float_rect.y1 - 1);
     // The pixel rows just under the float, inside the function: cells read
     // from the float's text would end the frame at the float's edge and draw
     // its hairline here.

@@ -113,8 +113,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var replaced = try g.captureStable(null, 8000);
     defer replaced.deinit(alloc);
     const half = narrow.x0 + (narrow.x1 - narrow.x0) / 2;
-    const first_half = common.redFraction(replaced, narrow.x0 + 1, narrow.y0 + 1, half - 2, narrow.y1 - 1);
-    const second_half = common.redFraction(replaced, half + 2, narrow.y0 + 1, narrow.x1 - 1, narrow.y1 - 1);
+    const first_half = try common.redFraction(replaced, narrow.x0 + 1, narrow.y0 + 1, half - 2, narrow.y1 - 1);
+    const second_half = try common.redFraction(replaced, half + 2, narrow.y0 + 1, narrow.x1 - 1, narrow.y1 - 1);
     const made_at_replace = try textures(alloc);
     std.debug.print(
         "[gui] chain replaced: textures lines {d}; pure red share of the first half {d:.4}, the second {d:.4}\n",
