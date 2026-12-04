@@ -1460,6 +1460,11 @@ pub const Grid = struct {
     // grid_id -> Neovim window handle (from win_pos/win_float_pos/win_external_pos events)
     grid_win_ids: std.AutoHashMapUnmanaged(i64, i64) = .{},
 
+    // The windows that have a shader chain, mirrored from the shader registry
+    // (guarded by grid_mu) so the flush never takes shader_registry_mu.
+    shader_chain_wins: [16]i64 = undefined,
+    shader_chain_win_count: u8 = 0,
+
     // Window handle -> whether that float follows the buffer (see
     // GridPos.follows_scroll). The UI protocol does not say; the core asks
     // Neovim once per window, for the windows queued in float_config_wanted.
@@ -3581,6 +3586,17 @@ pub const Grid = struct {
     pub fn getWinId(self: *const Grid, grid_id: i64) ?i64 {
         const effective_id = if (grid_id == -1) self.cursor_grid else grid_id;
         return self.grid_win_ids.get(effective_id);
+    }
+
+    /// Whether `grid_id`'s window has a shader chain. False while nothing is
+    /// assigned, without touching grid_win_ids: the flush asks this per layer.
+    pub fn hasShaderChain(self: *const Grid, grid_id: i64) bool {
+        if (self.shader_chain_win_count == 0) return false;
+        const win = self.grid_win_ids.get(grid_id) orelse return false;
+        for (self.shader_chain_wins[0..self.shader_chain_win_count]) |w| {
+            if (w == win) return true;
+        }
+        return false;
     }
 
     // =========================================================================

@@ -4833,7 +4833,8 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
         // written as a uniform loop over all layers would otherwise skip
         // layers[0] and leave the root grid unclickable. Today's consumers all
         // iterate layers[1..], so this changes nothing for them.
-        .flags = c_api.LAYER_MOUSE_ENABLED,
+        .flags = c_api.LAYER_MOUSE_ENABLED |
+            (if (self.grid.hasShaderChain(surface_id)) c_api.LAYER_SHADER_CHAIN else 0),
     }) catch |err| {
         failSurfaceLayout(self, err);
         return &.{};
@@ -4861,7 +4862,8 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
                 (if (ent.zindex > 0) c_api.LAYER_FLOAT else 0) |
                 (if (ent.zindex > 0 and gridHasBlendedCell(self, &sg)) c_api.LAYER_TRANSLUCENT else 0) |
                 // msg_set_pos is the only placement without a window id.
-                (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0),
+                (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0) |
+                (if (self.grid.hasShaderChain(ent.grid_id)) c_api.LAYER_SHADER_CHAIN else 0),
         }) catch |err| {
             failSurfaceLayout(self, err);
             return &.{};
@@ -18008,6 +18010,129 @@ test "surface layout places splits and floats as ordered layers" {
     notifySurfaceLayouts(&core);
     try std.testing.expectEqual(@as(usize, 2), state.count);
     try std.testing.expectEqual(@as(i64, 2), state.layers[1].grid_id);
+}
+
+const ShaderWinLayoutState = struct {
+    calls: u32 = 0,
+    surface: i64 = 0,
+    count: usize = 0,
+    layers: [8]c_api.Layer = undefined,
+
+    fn onLayout(ctx: ?*anyopaque, surface_id: i64, layers: [*]const c_api.Layer, count: usize, _: u32, _: u32) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.surface = surface_id;
+        self.count = @min(count, self.layers.len);
+        for (0..self.count) |i| self.layers[i] = layers[i];
+    }
+
+    fn flagged(self: *const @This(), grid_id: i64) bool {
+        for (self.layers[0..self.count]) |l| {
+            if (l.grid_id == grid_id) return l.flags & c_api.LAYER_SHADER_CHAIN != 0;
+        }
+        return false;
+    }
+
+    fn flaggedCount(self: *const @This()) usize {
+        var n: usize = 0;
+        for (self.layers[0..self.count]) |l| {
+            if (l.flags & c_api.LAYER_SHADER_CHAIN != 0) n += 1;
+        }
+        return n;
+    }
+};
+
+test "shader win: an assigned split's layer carries SHADER_CHAIN and the layout is re-emitted" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    try core.grid.resizeGrid(3, 4, 10);
+    try core.grid.setWinPos(3, 1001, 6, 5);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    try std.testing.expectEqual(@as(usize, 0), state.flaggedCount());
+
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 3), state.count);
+    try std.testing.expect(state.flagged(2));
+    try std.testing.expect(!state.flagged(3));
+    try std.testing.expect(!state.flagged(1));
+    try std.testing.expectEqual(@as(usize, 1), state.flaggedCount());
+
+    core.shaderUseWindow(1000, null);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 3), state.calls);
+    try std.testing.expectEqual(@as(usize, 0), state.flaggedCount());
+}
+
+test "shader win: an unchanged assignment set emits no layout" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    try std.testing.expect(state.flagged(2));
+
+    // The same assignment again, an assignment of a window that has no grid,
+    // and a second flush change nothing the layout shows.
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    core.shaderUseWindow(5000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+}
+
+test "shader win: an assigned external root carries the flag on layers[0]" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 3, 6);
+    try std.testing.expect(try core.grid.setWinExternalPos(2, 42));
+    notifyExternalWindowChanges(&core);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(i64, 2), state.surface);
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_SHADER_CHAIN == 0);
+    const calls = state.calls;
+
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(42, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(calls + 1, state.calls);
+    try std.testing.expectEqual(@as(i64, 2), state.surface);
+    try std.testing.expectEqual(@as(i64, 2), state.layers[0].grid_id);
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_SHADER_CHAIN != 0);
+    // The root flag does not take the always-set MOUSE_ENABLED away.
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_MOUSE_ENABLED != 0);
 }
 
 test "a new external window is created, then laid out, then sent its rows" {

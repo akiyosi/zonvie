@@ -6039,6 +6039,7 @@ pub const Core = struct {
         self.grid_mu.lockUncancelable(clock.io());
         self.shader_registry_mu.lockUncancelable(clock.io());
         const removed = self.shader_registry.undefine(name);
+        if (removed) self.syncShaderChainWinsLocked();
         self.shader_registry_mu.unlock(clock.io());
         if (removed) self.syncShaderHlFromRegistryLocked();
         self.grid_mu.unlock(clock.io());
@@ -6072,6 +6073,43 @@ pub const Core = struct {
         if (changed) self.notifyShaderChainsChanged();
     }
 
+    /// grid_mu and shader_registry_mu held. Copies the registry's windows into
+    /// grid.shader_chain_wins. The layers' ZONVIE_LAYER_SHADER_CHAIN flag is
+    /// part of the layout, which the flush re-emits when a flag changes, so
+    /// no surface is marked dirty here.
+    fn syncShaderChainWinsLocked(self: *Core) void {
+        const n = self.shader_registry.windowChainCount();
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            self.grid.shader_chain_wins[i] = self.shader_registry.windowChainAt(i).?.win;
+        }
+        self.grid.shader_chain_win_count = @intCast(n);
+    }
+
+    /// zonvie_core_shader_window_chains. Takes grid_mu then
+    /// shader_registry_mu. Windows that have no grid yet are left out.
+    pub fn shaderWindowChains(self: *Core, out: []c_api.zonvie_shader_window_chain) usize {
+        self.grid_mu.lockUncancelable(clock.io());
+        defer self.grid_mu.unlock(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        defer self.shader_registry_mu.unlock(clock.io());
+        var written: usize = 0;
+        var i: usize = 0;
+        while (i < self.shader_registry.windowChainCount() and written < out.len) : (i += 1) {
+            const wc = self.shader_registry.windowChainAt(i).?;
+            var it = self.grid.grid_win_ids.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* != wc.win) continue;
+                out[written].grid_id = e.key_ptr.*;
+                @memset(&out[written].name, 0);
+                @memcpy(out[written].name[0..wc.name.len], wc.name);
+                written += 1;
+                break;
+            }
+        }
+        return written;
+    }
+
     /// `zonvie_shader_use` with a window. Takes grid_mu then shader_registry_mu
     /// (grid-side state of the assignment is kept in the same critical
     /// section); the callback and the send run after both are released.
@@ -6087,10 +6125,13 @@ pub const Core = struct {
         switch (outcome) {
             .unknown_name => self.queueShaderResultLocked(name.?, 0, false, "shader chain is not defined"),
             .full => self.log.write("shader use: window table full, assignment for window {d} dropped\n", .{win}),
-            .changed => if (name) |n| {
-                const c = self.shader_registry.find(n).?;
-                if (c.state == .failed and c.good_generation == 0) {
-                    self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; the window is drawn without it");
+            .changed => {
+                self.syncShaderChainWinsLocked();
+                if (name) |n| {
+                    const c = self.shader_registry.find(n).?;
+                    if (c.state == .failed and c.good_generation == 0) {
+                        self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; the window is drawn without it");
+                    }
                 }
             },
             .unchanged => {},
@@ -6143,6 +6184,7 @@ pub const Core = struct {
                     self.log.write("shader hl groups: declaration not restored after session reset: {any}\n", .{e});
                 }
             }
+            self.syncShaderChainWinsLocked();
         }
         self.shader_registry_mu.unlock(clock.io());
         if (had) self.syncShaderHlFromRegistryLocked();
@@ -11777,6 +11819,81 @@ test "shader rpc: undefine clears the windows using the chain and fires once" {
     shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
     try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
     try std.testing.expectEqual(fires + 1, probe.fires);
+}
+
+test "shader win: the list names only windows that have a grid" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resize(10, 40);
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 2000);
+
+    var buf: [shader_registry.max_window_chains]c_api.zonvie_shader_window_chain = undefined;
+    try std.testing.expectEqual(@as(usize, 1), core.shaderWindowChains(&buf));
+    try std.testing.expectEqual(@as(i64, 2), buf[0].grid_id);
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&buf[0].name, 0));
+
+    // A window that gets its grid later joins the list.
+    try core.grid.resizeGrid(3, 2, 6);
+    try core.grid.setWinPos(3, 2000, 6, 5);
+    try std.testing.expectEqual(@as(usize, 2), core.shaderWindowChains(&buf));
+
+    // A smaller buffer is filled, not overrun.
+    try std.testing.expectEqual(@as(usize, 1), core.shaderWindowChains(buf[0..1]));
+    try std.testing.expectEqual(@as(usize, 0), core.shaderWindowChains(buf[0..0]));
+}
+
+test "shader win: undefine and session reset empty the grid-side mirror" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    try std.testing.expectEqual(@as(u8, 2), core.grid.shader_chain_win_count);
+    try std.testing.expectEqual(@as(i64, 1000), core.grid.shader_chain_wins[0]);
+
+    shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
+    try std.testing.expectEqual(@as(u8, 0), core.grid.shader_chain_win_count);
+
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(u8, 1), core.grid.shader_chain_win_count);
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(u8, 0), core.grid.shader_chain_win_count);
+
+    // Removing one window leaves the others.
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expectEqual(@as(u8, 1), core.grid.shader_chain_win_count);
+    try std.testing.expectEqual(@as(i64, 1001), core.grid.shader_chain_wins[0]);
+}
+
+test "shader win: hasShaderChain is false for every grid while nothing is assigned" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resize(10, 40);
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    try core.grid.resizeGrid(3, 2, 6);
+    try core.grid.setWinFloatPos(3, 1001, 1, 3, 50, 0, 1, true);
+    for ([_]i64{ -1, 0, 1, 2, 3, 4, 1000 }) |g| {
+        try std.testing.expect(!core.grid.hasShaderChain(g));
+    }
+
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expect(core.grid.hasShaderChain(2));
+    try std.testing.expect(!core.grid.hasShaderChain(3));
+    try std.testing.expect(!core.grid.hasShaderChain(1));
+    try std.testing.expect(!core.grid.hasShaderChain(4));
+
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expect(!core.grid.hasShaderChain(2));
 }
 
 test "shader rpc: a stale compile result is ignored" {

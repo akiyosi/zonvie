@@ -481,6 +481,13 @@ typedef void (*zonvie_on_external_window_close_fn)(
    must not carry its pixels by a scroll copy: they hold the layers beneath
    as well, which did not scroll. */
 #define ZONVIE_LAYER_TRANSLUCENT (1u << 4)
+/* This layer's window has a shader chain assigned with
+   zonvie.shader.use(name, { win }). Its iCellText rows are in a band of
+   their own, as a font grid's are (zonvie_cell_text_row). Set on a surface
+   root too (an external window); a root has no band. The flag changes in
+   the flush that moves the text, so a frontend that reads it from the
+   committed layout sees both together. Names: zonvie_core_shader_window_chains. */
+#define ZONVIE_LAYER_SHADER_CHAIN (1u << 5)
 
 typedef struct zonvie_layer {
     int64_t  grid_id;

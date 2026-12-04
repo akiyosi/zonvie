@@ -82,6 +82,7 @@ pub const LAYER_MOUSE_ENABLED: u32 = 1 << 1;
 pub const LAYER_FLOAT: u32 = 1 << 2;
 pub const LAYER_MSG: u32 = 1 << 3;
 pub const LAYER_TRANSLUCENT: u32 = 1 << 4;
+pub const LAYER_SHADER_CHAIN: u32 = 1 << 5;
 
 pub const Layer = extern struct {
     grid_id: i64,
@@ -1763,6 +1764,25 @@ pub export fn zonvie_core_shader_chain_info(p: ?*zonvie_core, index: u32, out: ?
     o.hl_shift = chain.hl_shift;
     o.hl_count = @intCast(chain.hl_names.len);
     return true;
+}
+
+pub const SHADER_WINDOW_CHAINS_MAX: u32 = 16;
+
+comptime {
+    std.debug.assert(SHADER_WINDOW_CHAINS_MAX == shader_registry.max_window_chains);
+}
+
+pub const zonvie_shader_window_chain = extern struct {
+    grid_id: i64,
+    name: [SHADER_NAME_MAX + 1]u8,
+};
+
+/// Takes grid_mu (and shader_registry_mu inside it); see include/zonvie_frontend.h.
+pub export fn zonvie_core_shader_window_chains(p: ?*zonvie_core, out: ?[*]zonvie_shader_window_chain, cap: u32) callconv(.c) u32 {
+    const o = out orelse return 0;
+    if (p == null or cap == 0) return 0;
+    const c = &asBox(p.?).core;
+    return @intCast(c.shaderWindowChains(o[0..cap]));
 }
 
 pub const zonvie_shader_sources = opaque {};
