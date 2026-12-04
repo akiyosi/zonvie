@@ -1001,8 +1001,16 @@ fn syncInputs(app: *App, cp: *core.zonvie_core, registry_flags: u32) void {
     const union_flags = shader_inputs.inputUnion(app.shader_config_input_flags, registry_flags);
     app.shader_wants_cell_text.store(union_flags & core.SHADER_INPUT_CELL_TEXT != 0, .release);
     if (union_flags == app.shader_input_union_sent) return;
+    const grew = union_flags & ~app.shader_input_union_sent != 0;
     app.shader_input_union_sent = union_flags;
     core.zonvie_core_set_shader_inputs_enabled(cp, @intCast(app.shader_config_input_flags));
+    // The core fills a newly enabled input on its next flush, and with
+    // nothing changing on screen Neovim sends none: drive one, with every
+    // row resent.
+    if (grew) {
+        core.zonvie_core_force_resend(cp);
+        core.zonvie_core_retry_flush(cp);
+    }
 }
 
 /// One shader's GLSL cross-compiled by the core to GLSL 330
