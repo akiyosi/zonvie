@@ -5363,6 +5363,11 @@ pub fn drawScrollbarOverlayOverUnderlay(
     track_rect: c.RECT,
 ) !?c.RECT {
     const captured_rect = (try g.captureScrollbarUnderlay(track_rect)) orelse return null;
+    // With window chains the frame presented is the window stage's copy:
+    // the bar goes over the window results there, and back_tex stays clean
+    // (the copy is made afresh from it every row frame).
+    const on_composite = g.window_chain_count != 0 and g.bindWindowCompositeTarget();
+    defer if (on_composite) g.bindBackTarget();
     try drawScrollbarOverlay(g, vb_ptr, vb_bytes_ptr, scrollbar_verts);
     return captured_rect;
 }
@@ -6098,14 +6103,16 @@ fn drawWindowChainStage(
     if (!g.beginWindowComposite()) return;
     const vp = p.bloomViewport(g.width);
     var ok = true;
+    const vp_w: f32 = @floatFromInt(rowModeViewportWidth(g, p));
+    const vp_h: f32 = @floatFromInt(p.content_height);
     defer {
+        g.setLayerTransform(0, 0, vp_w, vp_h) catch {
+            ok = false;
+        };
         g.endWindowComposite(ok);
         // The row frame's content viewport, as the bloom pass leaves it.
         g.setContentViewport(vp.x, vp.y, vp.w, vp.h);
     }
-
-    const vp_w: f32 = @floatFromInt(rowModeViewportWidth(g, p));
-    const vp_h: f32 = @floatFromInt(p.content_height);
 
     var plan_layers: [window_stage_max_layers]core.zonvie_window_chain_layer = undefined;
     for (placed, 0..) |layer, i| {
@@ -6160,6 +6167,24 @@ fn drawWindowChainStage(
                 .bottom = step.clip_y_px + step.clip_h_px,
             };
             if (!drawLayerWhole(g, src, d, clip)) ok = false;
+            // The paste under this layer covered the cursor drawCursorOverlay
+            // put in back_tex over it; the redraw puts it back, in the same
+            // clip, so exactly one cursor shows. in.blink_visible already
+            // says no while the whole-surface chain draws it.
+            if (in.cursor_grid == layer.grid_id) {
+                const shown = render_pipeline_helpers.cursorVertsForFrame(Vertex, in.cursor_verts, in.blink_visible);
+                if (shown.len != 0) if (surface.cursor_vb.*) |cvb| {
+                    var sc = clip;
+                    sc_fn(ctx, 1, &sc);
+                    const ease_px: f32 = if (cursor_ease) |e| e.offset_px else 0;
+                    g.setLayerTransformScrolled(in.cursor_layer_origin[0], in.cursor_layer_origin[1], vp_w, vp_h, ease_px) catch {
+                        ok = false;
+                    };
+                    g.drawVB(cvb, shown.len) catch {
+                        ok = false;
+                    };
+                };
+            }
             continue;
         }
 
@@ -6234,9 +6259,6 @@ fn drawWindowChainStage(
         }
         g.pasteWindowChain(idx, rect.x_px, rect.y_px, !layer.is_float or layer.is_msg);
     }
-    g.setLayerTransform(0, 0, vp_w, vp_h) catch {
-        ok = false;
-    };
 }
 
 /// What a surface owns across paints for its row pass: the row-frame state
