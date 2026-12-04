@@ -313,8 +313,8 @@ pub const WinChain = struct {
         self.output.deinit();
         for (&self.ping) |*r| r.deinit();
         self.prev.deinit();
-        if (self.age_tex != 0) gl.glDeleteTextures(1, &self.age_tex);
-        if (self.row_tex != 0) gl.glDeleteTextures(1, &self.row_tex);
+        deleteTex(&self.age_tex);
+        deleteTex(&self.row_tex);
         const ro = self.row_offsets;
         self.* = .{ .row_offsets = ro };
     }
@@ -787,7 +787,7 @@ pub fn reconcileWindows(app: *App, p: *PostFx) void {
         nearest();
         // Uploaded with the background's colour at the first frame.
         p.win_bg_rgb = 0xFFFFFFFF;
-    } else if (!below and p.win_bg != 0) gl.glDeleteTextures(1, &p.win_bg);
+    } else if (!below) deleteTex(&p.win_bg);
     if (p.win_len == 0) p.wcomp.deinit();
 }
 
@@ -817,8 +817,8 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
         e.age_cache = .{};
         e.row_offsets.dirty = true;
     } else if (!edit) {
-        if (e.age_tex != 0) gl.glDeleteTextures(1, &e.age_tex);
-        if (e.row_tex != 0) gl.glDeleteTextures(1, &e.row_tex);
+        deleteTex(&e.age_tex);
+        deleteTex(&e.row_tex);
     }
     e.w = w.w;
     e.h = w.h;
@@ -1659,6 +1659,13 @@ fn syncCellAge(app: *App, p: *PostFx, surface_id: i64, root: ?core.Layer) u32 {
     return p.age_tex;
 }
 
+/// Deletes texture `tex` when it exists and zeroes the name, so a guard
+/// that tests it for 0 creates it again rather than using a dead name.
+fn deleteTex(tex: *u32) void {
+    if (tex.* != 0) gl.glDeleteTextures(1, tex);
+    tex.* = 0;
+}
+
 fn nearest() void {
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
@@ -1747,7 +1754,7 @@ pub fn unrealize(p: *PostFx) void {
     for (&p.win) |*e| e.releaseGl();
     p.win_len = 0;
     p.wcomp.deinit();
-    if (p.win_bg != 0) gl.glDeleteTextures(1, &p.win_bg);
+    deleteTex(&p.win_bg);
     if (p.age_tex != 0) gl.glDeleteTextures(1, &p.age_tex);
     if (p.text_tex != 0) gl.glDeleteTextures(1, &p.text_tex);
     if (p.zero_text != 0) gl.glDeleteTextures(1, &p.zero_text);
