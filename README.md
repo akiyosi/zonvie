@@ -584,12 +584,15 @@ shaders work unchanged.
 - Lifetime: the assignment belongs to the window id. It survives buffer
   changes and tab switches, and ends when the window closes and on
   `:restart`. `win = 0` is the current window at the time of the call.
+  `undefine(name)` removes that chain from every window it was assigned to.
 - Errors: `use` raises for an undefined name, an invalid window, and a 17th
   window. A chain that never compiled leaves the window plain and warns once.
 - A cursor in a window with a chain is part of that window's picture, so a
   chain that moves pixels moves it. A float lying over the cursor's cell then
   hides the cursor; without a chain the cursor shows over the float.
-- A window with a chain shows no glow inside it; glow elsewhere is unchanged.
+- Glow (`vim.g.zonvie_glow`) is not shown inside a window with a chain.
+  Where a float lies over a window with a chain, the float's glow over that
+  overlap is not shown either. Glow elsewhere is still drawn.
 - Cell helpers (`zonvieCellAt`, `zonvieCellGroupsAt`, ...) in a window chain
   return that window's own cells, also under a float and during a smooth
   scroll.
@@ -646,9 +649,9 @@ Costs:
 - Each window assignment or removal resends that surface's cell text once.
 - A window chain costs GPU time on every frame presented for its surface,
   whether or not the window changed; an idle surface (no frame presented)
-  costs nothing. On one Apple M1 (Debug build, 2400 x 1380 px drawable, one
-  vertical split, a one-pass identity chain, smooth scrolling, 300 frames
-  averaged) one assigned split added about 1.3 ms of GPU time per frame
+  costs nothing. On one Apple M1 (Debug build with full logging on, no
+  whole-surface chain, 2400 x 1380 px drawable, one vertical split, a
+  one-pass identity chain, smooth scrolling, 300 frames averaged) one assigned split added about 1.3 ms of GPU time per frame
   (1.7 ms to 3.0 ms), and about 1.2 ms when the assigned split was not the
   one changing. One run per case on one machine; a multi-pass chain, a float
   reading `iBelowFloats`, a translucent float, an external window and more
@@ -672,8 +675,9 @@ cross-compiled, never run. Linux: type-checked only, never linked or run.
 On Windows and Linux only the main window is covered (opaque splits and
 floats). Not implemented there, and the window is drawn without the chain: a
 chain on a translucent window, a float's chain reading `iBelowFloats`, and a
-chain on an external window. Also there is no glow on the part of a float
-that lies over a window with a chain.
+chain on an external window. On Linux, while `[window] opacity` is below 1
+no window chain runs at all; every window is drawn without its chain and no
+error is reported.
 
 ### zonvie_option_as_meta (RPC notification)
 
