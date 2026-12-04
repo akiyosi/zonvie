@@ -1772,10 +1772,11 @@ comptime {
     std.debug.assert(SHADER_WINDOW_CHAINS_MAX == shader_registry.max_window_chains);
 }
 
-pub const zonvie_shader_window_chain = extern struct {
-    grid_id: i64,
-    name: [SHADER_NAME_MAX + 1]u8,
-};
+pub const zonvie_shader_window_chain = frontend_rules.ShaderWindowChain;
+
+comptime {
+    std.debug.assert(@typeInfo(@FieldType(zonvie_shader_window_chain, "name")).array.len == SHADER_NAME_MAX + 1);
+}
 
 /// Takes grid_mu (and shader_registry_mu inside it); see include/zonvie_frontend.h.
 pub export fn zonvie_core_shader_window_chains(p: ?*zonvie_core, out: ?[*]zonvie_shader_window_chain, cap: u32) callconv(.c) u32 {
