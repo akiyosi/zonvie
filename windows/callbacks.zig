@@ -2830,6 +2830,7 @@ pub fn onSurfaceLayout(
             .is_float = (l.flags & core.LAYER_FLOAT) != 0,
             .is_msg = (l.flags & core.LAYER_MSG) != 0,
             .is_translucent = (l.flags & core.LAYER_TRANSLUCENT) != 0,
+            .has_shader_chain = (l.flags & core.LAYER_SHADER_CHAIN) != 0,
         };
     }
     tbs.stageLayers(staged);

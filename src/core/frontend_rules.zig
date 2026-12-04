@@ -1413,6 +1413,57 @@ pub fn windowChainPlan(layers: []const WindowChainLayer, z_limit: i32, out: []Wi
     return n;
 }
 
+/// One (grid, chain name) of zonvie_core_shader_window_chains
+/// (zonvie_shader_window_chain): the name is NUL-terminated in
+/// SHADER_NAME_MAX + 1 bytes. C ABI layout; it must not change.
+pub const ShaderWindowChain = extern struct {
+    grid_id: i64,
+    name: [64]u8,
+};
+
+/// One layer of a surface as a window-chain state would be made for it.
+/// `w_px` / `h_px`: the layer's draw size (a grid in its own font: its
+/// extent), which is the size of every texture of its state. `cols` /
+/// `rows`: its cell grid, the size of its iCellAge and iRowOffset.
+pub const WindowChainCandidate = struct { grid_id: i64, z: i32, w_px: u32, h_px: u32, flagged: bool, cols: u32 = 0, rows: u32 = 0 };
+
+/// A layer that gets a window-chain state: its grid, texture size, cell
+/// grid and the chain name, which points into the `names` it was made from.
+pub const WindowChainWant = struct { grid_id: i64, w: u32, h: u32, name: []const u8, cols: u32 = 0, rows: u32 = 0 };
+
+/// Which layers of a surface get a window-chain state. A layer does when it
+/// carries ZONVIE_LAYER_SHADER_CHAIN (`flagged`), `names` (what
+/// zonvie_core_shader_window_chains returned) lists its grid, and its draw
+/// size is not empty. A flagged layer without a name is one whose names are
+/// older than the layout; it gets none until they are read again. When more
+/// qualify than `out` holds, the lowest z are kept. Written in ascending z.
+/// Returns how many of `out` were written. Pure; no allocation.
+pub fn windowChainWants(layers: []const WindowChainCandidate, names: []const ShaderWindowChain, out: []WindowChainWant) usize {
+    var n: usize = 0;
+    var above: ?i32 = null;
+    while (n < out.len) {
+        var pick: ?usize = null;
+        var pick_name: usize = 0;
+        for (layers, 0..) |l, i| {
+            if (!l.flagged or l.w_px == 0 or l.h_px == 0) continue;
+            if (above) |a| if (l.z <= a) continue;
+            if (pick != null and l.z >= layers[pick.?].z) continue;
+            const ni = for (names, 0..) |nm, k| {
+                if (nm.grid_id == l.grid_id) break k;
+            } else continue;
+            pick = i;
+            pick_name = ni;
+        }
+        const i = pick orelse break;
+        const l = layers[i];
+        above = l.z;
+        const raw = &names[pick_name].name;
+        out[n] = .{ .grid_id = l.grid_id, .w = l.w_px, .h = l.h_px, .name = std.mem.sliceTo(raw, 0), .cols = l.cols, .rows = l.rows };
+        n += 1;
+    }
+    return n;
+}
+
 test "shader active: a named chain not compiled yet keeps the current one" {
     const cached = [_][]const u8{"blue"};
     try std.testing.expectEqual(ShaderActiveChoice.keep_current, shaderActiveChoice(SHADER_ACTIVE_NAMED, "green", &cached, true));
@@ -1528,6 +1579,70 @@ test "windowChainPlan: the return value counts steps past cap" {
     // Nothing past cap is written.
     try std.testing.expectEqual(redrawStep(99, 1, 1, 1, 1), out[1]);
     try std.testing.expectEqual(@as(usize, 3), windowChainPlan(&layers, std.math.maxInt(i32), out[0..0]));
+}
+
+fn wname(grid_id: i64, name: []const u8) ShaderWindowChain {
+    var out: ShaderWindowChain = .{ .grid_id = grid_id, .name = @splat(0) };
+    @memcpy(out.name[0..name.len], name);
+    return out;
+}
+
+test "window chain wants: only flagged layers that have a name" {
+    const layers = [_]WindowChainCandidate{
+        .{ .grid_id = 1, .z = 0, .w_px = 800, .h_px = 600, .flagged = false },
+        .{ .grid_id = 2, .z = 1, .w_px = 400, .h_px = 600, .flagged = true },
+        // Flagged, but the names read from the core do not list it yet.
+        .{ .grid_id = 3, .z = 2, .w_px = 400, .h_px = 600, .flagged = true },
+        // Named, but not flagged in this layout.
+        .{ .grid_id = 4, .z = 3, .w_px = 200, .h_px = 100, .flagged = false },
+    };
+    const names = [_]ShaderWindowChain{ wname(2, "tint"), wname(4, "wave") };
+    var out: [16]WindowChainWant = undefined;
+    const n = windowChainWants(&layers, &names, &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(i64, 2), out[0].grid_id);
+    try std.testing.expectEqualStrings("tint", out[0].name);
+    try std.testing.expectEqual(@as(u32, 400), out[0].w);
+    try std.testing.expectEqual(@as(u32, 600), out[0].h);
+    try std.testing.expectEqual(@as(usize, 0), windowChainWants(&layers, &.{}, &out));
+}
+
+test "window chain wants: size is the layer's draw size, font extent included" {
+    // A grid in its own font: 20 cols x 5 rows of a 13x27 cell plus its
+    // margin, so the draw size is the extent the caller passes, not
+    // cols x the surface cell.
+    const layers = [_]WindowChainCandidate{
+        .{ .grid_id = 7, .z = 4, .w_px = 266, .h_px = 140, .flagged = true, .cols = 20, .rows = 5 },
+        // Nothing to draw into: no state.
+        .{ .grid_id = 8, .z = 5, .w_px = 0, .h_px = 140, .flagged = true },
+    };
+    const names = [_]ShaderWindowChain{ wname(7, "glow"), wname(8, "glow") };
+    var out: [16]WindowChainWant = undefined;
+    const n = windowChainWants(&layers, &names, &out);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(WindowChainWant{ .grid_id = 7, .w = 266, .h = 140, .name = out[0].name, .cols = 20, .rows = 5 }, out[0]);
+    try std.testing.expectEqualStrings("glow", out[0].name);
+}
+
+test "window chain wants: more than 16 flagged layers keep the 16 lowest z" {
+    var layers: [20]WindowChainCandidate = undefined;
+    var names: [20]ShaderWindowChain = undefined;
+    for (0..20) |i| {
+        // z descending with the index, so the 16 kept are not the first 16.
+        const g: i64 = @intCast(100 + i);
+        layers[i] = .{ .grid_id = g, .z = @intCast(40 - i), .w_px = 10, .h_px = 10, .flagged = true };
+        names[i] = wname(g, "x");
+    }
+    var out: [16]WindowChainWant = undefined;
+    const n = windowChainWants(&layers, &names, &out);
+    try std.testing.expectEqual(@as(usize, 16), n);
+    // Ascending z: z 21 (index 19, grid 119) first, z 36 (index 4, grid 104) last.
+    for (out[0..n], 0..) |w, k| try std.testing.expectEqual(@as(i64, 119 - @as(i64, @intCast(k))), w.grid_id);
+    // Fewer slots than wants: the lowest z fill them.
+    var small: [2]WindowChainWant = undefined;
+    try std.testing.expectEqual(@as(usize, 2), windowChainWants(&layers, &names, &small));
+    try std.testing.expectEqual(@as(i64, 119), small[0].grid_id);
+    try std.testing.expectEqual(@as(i64, 118), small[1].grid_id);
 }
 
 /// The highlight-group names a shader declares with

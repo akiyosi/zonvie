@@ -491,6 +491,10 @@ pub const SurfaceLayer = struct {
     /// layers beneath, so its rows are never reset before they are drawn and
     /// its pixels are never carried by a scroll copy.
     is_translucent: bool = false,
+    /// ZONVIE_LAYER_SHADER_CHAIN: the layer's window has a shader chain of
+    /// its own (zonvie.shader.use(name, { win })). Its cell text is in a band
+    /// of the surface's plane, so fillShaderLayers gives it the surface cell.
+    has_shader_chain: bool = false,
     /// A grid drawn in its own font (on_grid_font), stamped at commit
     /// (App.commitGridFonts): its cell and the pixel box the core clips it
     /// to, margin included. 0 = the surface's cell.
@@ -604,6 +608,86 @@ fn setLayerFont(l: *SurfaceLayer, gf: ?GridFontPx) void {
 pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32, cell_w_px: u32, row_h_px: u32) void {
     var in: [256]core.zonvie_shader_layer = undefined;
     const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
+    const n = shaderLayerRects(layers, origin, cell_w_px, row_h_px, &in);
+    var u: core.zonvie_shader_uniforms = .{};
+    core.fillLayers(&u, in[0..n], root_rows);
+    r.shader_root_rows = u.iRootRows;
+    r.shader_layer_count = u.iLayerCount;
+    r.shader_layers = u.iLayers;
+}
+
+/// UI thread, ctx_mu held, before the main surface's row frame: make the
+/// renderer's window-chain states match the committed layout `layers` and
+/// the names last read (app.window_chain_names). A window whose case this
+/// renderer does not run a chain for is left out and drawn as it is without
+/// one: a translucent window (its paste would need the frame under it), and
+/// a float whose chain reads iBelowFloats (the frame under it is not drawn
+/// here). A surface with no flagged layer and no state does nothing more
+/// than look at the flags.
+pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const SurfaceLayer) void {
+    if (g.window_chain_count == 0) {
+        const any = for (layers) |l| {
+            if (l.has_shader_chain) break true;
+        } else false;
+        if (!any) return;
+    }
+    const cell_w_px: i32 = @intCast(@max(1, app.cell_w_px));
+    const row_h_px: i32 = @intCast(app.rowHeightPx());
+    const names = app.window_chain_names[0..app.window_chain_name_count];
+    var cands: [d3d11.max_window_chains * 2]core.frontend_rules.WindowChainCandidate = undefined;
+    var n: usize = 0;
+    if (layers.len > 1) for (layers[1..]) |l| {
+        if (!l.has_shader_chain) continue;
+        if (n == cands.len) break;
+        var flagged = !l.is_translucent;
+        if (flagged and l.is_float and !l.is_msg) {
+            for (names) |*nm| {
+                if (nm.grid_id != l.grid_id) continue;
+                if (g.namedChainUsesBelowFloats(std.mem.sliceTo(&nm.name, 0))) flagged = false;
+                break;
+            }
+        }
+        cands[n] = .{
+            .grid_id = l.grid_id,
+            .z = l.z,
+            .w_px = @intCast(@max(0, l.widthPx(cell_w_px))),
+            .h_px = @intCast(@max(0, l.rowsBandPx(0, l.rows, row_h_px)[1])),
+            .flagged = flagged,
+            .cols = l.cols,
+            .rows = l.rows,
+        };
+        n += 1;
+    };
+    var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
+    const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
+    g.reconcileWindowChains(wants[0..k]);
+}
+
+/// Read the (grid, chain name) list from the core; when it changed, keep
+/// it, repaint the main surface whole and drive a flush (the core resends a
+/// surface itself when its cell-text bands change). UI thread, outside any
+/// core callback: zonvie_core_shader_window_chains takes the grid lock.
+/// Returns whether the list changed.
+pub fn syncWindowChainNames(app: *App) bool {
+    const corep = app.corep orelse return false;
+    var buf: [core.SHADER_WINDOW_CHAINS_MAX]core.zonvie_shader_window_chain = undefined;
+    const got: usize = @min(core.zonvie_core_shader_window_chains(corep, &buf, @intCast(buf.len)), buf.len);
+    const same = got == app.window_chain_name_count and for (buf[0..got], app.window_chain_names[0..got]) |a, b| {
+        if (a.grid_id != b.grid_id or !std.mem.eql(u8, std.mem.sliceTo(&a.name, 0), std.mem.sliceTo(&b.name, 0))) break false;
+    } else true;
+    if (same) return false;
+    @memcpy(app.window_chain_names[0..got], buf[0..got]);
+    app.window_chain_name_count = got;
+    requestSurfaceFullPaint(app, &app.surf);
+    zonvie_core_retry_flush(corep);
+    return true;
+}
+
+/// The rect list fillShaderLayers hands core.fillLayers, which a window
+/// chain's zonvie_shader_fill_window_layer also reads. A layer whose window
+/// has a chain of its own has its text in a band, so it gets the surface
+/// cell as a root in its own font gives every layer.
+pub fn shaderLayerRects(layers: []const SurfaceLayer, origin: [2]f32, cell_w_px: u32, row_h_px: u32, in: *[256]core.zonvie_shader_layer) usize {
     const root_font = layers.len != 0 and layers[0].font_cell_w_px > 0;
     const placed = if (layers.len > 1) layers[1..] else layers[0..0];
     var n: usize = 0;
@@ -615,8 +699,8 @@ pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32
             .y_px = origin[1] + @as(f32, @floatFromInt(l.y_px)),
             .w_px = @floatFromInt(if (font) l.font_extent_w_px else l.cols * cell_w_px),
             .h_px = @floatFromInt(if (font) l.font_extent_h_px else l.rows * row_h_px),
-            .cell_w_px = @floatFromInt(if (font) l.font_cell_w_px else if (root_font) cell_w_px else 0),
-            .cell_h_px = @floatFromInt(if (font) l.font_cell_h_px else if (root_font) row_h_px else 0),
+            .cell_w_px = @floatFromInt(if (font) l.font_cell_w_px else if (root_font or l.has_shader_chain) cell_w_px else 0),
+            .cell_h_px = @floatFromInt(if (font) l.font_cell_h_px else if (root_font or l.has_shader_chain) row_h_px else 0),
             .rows = l.rows,
             .cols = l.cols,
             .z = @intCast(@max(l.z, 0)),
@@ -626,11 +710,7 @@ pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32
         };
         n += 1;
     }
-    var u: core.zonvie_shader_uniforms = .{};
-    core.fillLayers(&u, in[0..n], root_rows);
-    r.shader_root_rows = u.iRootRows;
-    r.shader_layer_count = u.iLayerCount;
-    r.shader_layers = u.iLayers;
+    return n;
 }
 
 /// The row height and cell width of `grid_id`'s layer, or the surface's when
@@ -5626,9 +5706,6 @@ fn drawBelowFloats(
 
     if (in.layer_src) |src| if (in.layers.len > 1 and layer_row_h_px > 0) for (in.layers[1..]) |layer| {
         if (layer.is_float and !layer.is_msg) continue;
-        const state = src.paint.layerState(layer.grid_id) orelse continue;
-        const rows = src.rows(layer);
-        const row_limit = @min(rows.len, state.row_vbs.items.len);
         const d = LayerRowDrawCtx{
             .layer = layer,
             .layer_w_px = layer.widthPx(cell_w_px),
@@ -5642,47 +5719,79 @@ fn drawBelowFloats(
             .ctx_ptr = ctx,
             .rs_set_sc_fn = sc_fn,
         };
-        const region = state.ease.region(row_limit);
-        // A layer row overwrites its band with the bg first, as
-        // drawLayerRowUnder does, so a translucent row does not blend over
-        // the root beneath it.
-        for (0..row_limit) |ri| {
-            if (ri >= region[0] and ri < region[1]) continue;
-            var sc = layerRowsScissor(d, @intCast(ri), @as(u32, @intCast(ri)) + 1) orelse continue;
-            sc_fn(ctx, 1, &sc);
-            const empty = rows[ri].slot == SLOT_NONE or src.pool.slotPtrConst(rows[ri].slot).verts.items.len == 0;
-            if (render_pipeline_helpers.layerRowClearsFirst(.{
-                .opacity = g.opacity,
-                .blur_enabled = g.blur_enabled,
-                .row_is_empty = empty,
-                .easing = false,
-                .layer_is_translucent = layer.is_translucent,
-            })) g.drawClearRowOverwrite() catch {
-                ok = false;
-            };
-            drawBelowRow(g, &state.row_vbs.items[ri], rows[ri], src.pool, ri, d.origin_x, d.origin_y, d.row_h_px, vp_w, vp_h, null) catch {
-                ok = false;
-            };
-        }
-        if (region[1] > region[0]) {
-            if (layerRowsScissor(d, region[0], region[1])) |sc0| {
-                var sc = sc0;
-                sc_fn(ctx, 1, &sc);
-                if (!layer.is_translucent) g.drawClearRowOverwrite() catch {
-                    ok = false;
-                };
-                for (region[0]..region[1]) |ri| {
-                    drawBelowRow(g, &state.row_vbs.items[ri], rows[ri], src.pool, ri, d.origin_x, d.origin_y, d.row_h_px, vp_w, vp_h, state.ease.offset_px) catch {
-                        ok = false;
-                    };
-                }
-                if (state.ease.drawRetained(g, d.origin_x, d.origin_y, vp_w, vp_h, d.row_h_px) != 0) ok = false;
-            }
-        }
+        if (!drawLayerWhole(g, src, d, null)) ok = false;
     };
     g.setLayerTransform(0, 0, vp_w, vp_h) catch {
         ok = false;
     };
+}
+
+/// Every row of `d.layer` from the pinned set, at the same scroll-ease
+/// offsets the normal pass drew, each under its own scissor cut to `clip`
+/// when given. Reads only the pinned set; a row whose own buffer is not
+/// current is drawn from the renderer's scratch buffer (drawBelowRow).
+/// False when a row could not be drawn. Leaves the scissor and transform
+/// of its last draw.
+fn drawLayerWhole(g: *d3d11.Renderer, src: LayerFrameSource, d: LayerRowDrawCtx, clip: ?c.D3D11_RECT) bool {
+    const layer = d.layer;
+    const sc_fn = d.rs_set_sc_fn orelse return false;
+    const ctx = d.ctx_ptr orelse return false;
+    const vp_w = d.base_vp.w;
+    const vp_h = d.base_vp.h;
+    var ok = true;
+    const state = src.paint.layerState(layer.grid_id) orelse return ok;
+    const rows = src.rows(layer);
+    const row_limit = @min(rows.len, state.row_vbs.items.len);
+    const region = state.ease.region(row_limit);
+    // A layer row overwrites its band with the bg first, as
+    // drawLayerRowUnder does, so a translucent row does not blend over
+    // the root beneath it.
+    for (0..row_limit) |ri| {
+        if (ri >= region[0] and ri < region[1]) continue;
+        var sc = clipScissor(layerRowsScissor(d, @intCast(ri), @as(u32, @intCast(ri)) + 1), clip) orelse continue;
+        sc_fn(ctx, 1, &sc);
+        const empty = rows[ri].slot == SLOT_NONE or src.pool.slotPtrConst(rows[ri].slot).verts.items.len == 0;
+        if (render_pipeline_helpers.layerRowClearsFirst(.{
+            .opacity = g.opacity,
+            .blur_enabled = g.blur_enabled,
+            .row_is_empty = empty,
+            .easing = false,
+            .layer_is_translucent = layer.is_translucent,
+        })) g.drawClearRowOverwrite() catch {
+            ok = false;
+        };
+        drawBelowRow(g, &state.row_vbs.items[ri], rows[ri], src.pool, ri, d.origin_x, d.origin_y, d.row_h_px, vp_w, vp_h, null) catch {
+            ok = false;
+        };
+    }
+    if (region[1] > region[0]) {
+        if (clipScissor(layerRowsScissor(d, region[0], region[1]), clip)) |sc0| {
+            var sc = sc0;
+            sc_fn(ctx, 1, &sc);
+            if (!layer.is_translucent) g.drawClearRowOverwrite() catch {
+                ok = false;
+            };
+            for (region[0]..region[1]) |ri| {
+                drawBelowRow(g, &state.row_vbs.items[ri], rows[ri], src.pool, ri, d.origin_x, d.origin_y, d.row_h_px, vp_w, vp_h, state.ease.offset_px) catch {
+                    ok = false;
+                };
+            }
+            if (state.ease.drawRetained(g, d.origin_x, d.origin_y, vp_w, vp_h, d.row_h_px) != 0) ok = false;
+        }
+    }
+    return ok;
+}
+
+/// `sc` cut to `clip`, or null when nothing of it is left. No clip: `sc`.
+fn clipScissor(sc: ?c.D3D11_RECT, clip: ?c.D3D11_RECT) ?c.D3D11_RECT {
+    var r = sc orelse return null;
+    const k = clip orelse return r;
+    r.left = @max(r.left, k.left);
+    r.top = @max(r.top, k.top);
+    r.right = @min(r.right, k.right);
+    r.bottom = @min(r.bottom, k.bottom);
+    if (r.right <= r.left or r.bottom <= r.top) return null;
+    return r;
 }
 
 /// One row of drawBelowFloats under the scissor the caller set: from the
@@ -5943,7 +6052,191 @@ pub fn drawSurfaceRowFrame(
             in.draw_params,
         )) out.bloom_failed = true;
     }
+
+    // Window shader chains run on the finished frame, glow included, into a
+    // copy of it (window_composite); back_tex keeps the retained rows.
+    if (g.window_chain_count != 0 and !out.incomplete()) if (in.layer_src) |src| {
+        drawWindowChainStage(g, src, surface, in, out.rows.ctx_ptr, out.rows.rs_set_sc_fn, layer_row_h_px, cell_w_px, cursor_ease);
+    };
     return out;
+}
+
+/// The most layers and steps the window stage plans on the stack. A surface
+/// past either presents without its window chains that frame.
+const window_stage_max_layers = 128;
+const window_stage_max_steps = 256;
+
+/// The window stage of a row frame (macOS GridSurfaceRenderer
+/// encodeWindowChainStage), in zonvie_shader_window_plan's order:
+/// - RUN: the layer alone, whole, at the origin of its state's input over
+///   the surface's clear colour, the cursor in it when it is on this window
+///   and no chain draws it; the chain on it with window-local uniforms; the
+///   result pasted over the window's rect of the frame copy, and of the
+///   whole-surface below-floats target when the window is not a float.
+/// - REDRAW: a layer over a chained one, whole at its frame position,
+///   clipped to the overlap, over the pasted result.
+/// The whole-surface chain and the present then read the copy. Any failure
+/// leaves the copy unused, so the frame presents as it would without window
+/// chains. Reads only the pinned set.
+fn drawWindowChainStage(
+    g: *d3d11.Renderer,
+    src: LayerFrameSource,
+    surface: RowFrameSurface,
+    in: RowFrameInput,
+    ctx_ptr: ?*c.ID3D11DeviceContext,
+    rs_set_sc_fn: ?RSSetScissorRectsFn,
+    layer_row_h_px: i32,
+    cell_w_px: i32,
+    cursor_ease: ?CursorEase,
+) void {
+    const p = in.draw_params;
+    const sc_fn = rs_set_sc_fn orelse return;
+    const ctx = ctx_ptr orelse return;
+    if (in.layers.len <= 1 or layer_row_h_px <= 0) return;
+    const placed = in.layers[1..];
+    if (placed.len > window_stage_max_layers) return;
+    if (!g.beginWindowComposite()) return;
+    const vp = p.bloomViewport(g.width);
+    var ok = true;
+    defer {
+        g.endWindowComposite(ok);
+        // The row frame's content viewport, as the bloom pass leaves it.
+        g.setContentViewport(vp.x, vp.y, vp.w, vp.h);
+    }
+
+    const vp_w: f32 = @floatFromInt(rowModeViewportWidth(g, p));
+    const vp_h: f32 = @floatFromInt(p.content_height);
+
+    var plan_layers: [window_stage_max_layers]core.zonvie_window_chain_layer = undefined;
+    for (placed, 0..) |layer, i| {
+        plan_layers[i] = .{
+            .grid_id = layer.grid_id,
+            .x_px = p.x_offset + layer.x_px,
+            .y_px = p.y_offset + layer.y_px,
+            .w_px = layer.widthPx(cell_w_px),
+            .h_px = layer.rowsBandPx(0, layer.rows, layer_row_h_px)[1],
+            .z = layer.z,
+            .chained = @intFromBool(g.windowChainIndex(layer.grid_id) != null),
+        };
+    }
+    var steps: [window_stage_max_steps]core.zonvie_window_chain_step = undefined;
+    const step_count = core.frontend_rules.windowChainPlan(plan_layers[0..placed.len], std.math.maxInt(i32), &steps);
+    if (step_count > steps.len) {
+        ok = false;
+        return;
+    }
+
+    // The rect list the whole-surface chain's table is made from, for a
+    // window chain's band row; only a chain that reads the edit inputs
+    // looks at it.
+    var rects: [256]core.zonvie_shader_layer = undefined;
+    const rect_count = shaderLayerRects(in.layers, g.shader_grid_origin, @intCast(cell_w_px), @intCast(layer_row_h_px), &rects);
+
+    for (steps[0..step_count]) |step| {
+        const layer = placed[step.layer];
+        const rect = plan_layers[step.layer];
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+            if (!g.bindWindowComposite(@intCast(vp.x), @intCast(vp.y), vp.w, vp.h)) {
+                ok = false;
+                return;
+            }
+            const d = LayerRowDrawCtx{
+                .layer = layer,
+                .layer_w_px = layer.widthPx(cell_w_px),
+                .origin_x = @floatFromInt(layer.x_px),
+                .origin_y = @floatFromInt(layer.y_px),
+                .base_vp = .{ .x = 0, .y = 0, .w = vp_w, .h = vp_h },
+                .x_offset = p.x_offset,
+                .y_offset = p.y_offset,
+                .content_right = p.content_right,
+                .row_h_px = layer.rowHeightPx(layer_row_h_px),
+                .ctx_ptr = ctx,
+                .rs_set_sc_fn = sc_fn,
+            };
+            const clip: c.D3D11_RECT = .{
+                .left = step.clip_x_px,
+                .top = step.clip_y_px,
+                .right = step.clip_x_px + step.clip_w_px,
+                .bottom = step.clip_y_px + step.clip_h_px,
+            };
+            if (!drawLayerWhole(g, src, d, clip)) ok = false;
+            continue;
+        }
+
+        // RUN.
+        const idx = g.windowChainIndex(layer.grid_id) orelse continue;
+        const st = &g.window_chains[idx];
+        if (!g.beginWindowInput(idx)) {
+            ok = false;
+            return;
+        }
+        const w: f32 = @floatFromInt(st.w);
+        const h: f32 = @floatFromInt(st.h);
+        // The layer at the input's origin: its own rows, at their own scroll
+        // offsets, nothing else's.
+        var alone = layer;
+        alone.x_px = 0;
+        alone.y_px = 0;
+        const d = LayerRowDrawCtx{
+            .layer = alone,
+            .layer_w_px = @intCast(st.w),
+            .origin_x = 0,
+            .origin_y = 0,
+            .base_vp = .{ .x = 0, .y = 0, .w = w, .h = h },
+            .x_offset = 0,
+            .y_offset = 0,
+            .content_right = @intCast(st.w),
+            .row_h_px = layer.rowHeightPx(layer_row_h_px),
+            .ctx_ptr = ctx,
+            .rs_set_sc_fn = sc_fn,
+        };
+        if (!drawLayerWhole(g, src, d, null)) ok = false;
+
+        // The cursor, when it is on this window: drawn into the input
+        // (so it goes through the chain and is hidden by a float over its
+        // cell) unless a chain draws it. in.blink_visible already says no
+        // while the whole-surface chain draws it.
+        const inside = in.cursor_grid == layer.grid_id;
+        const c_rect = g.shader_cursor_current;
+        st.updateCursor(inside, .{ c_rect[0] - @as(f32, @floatFromInt(rect.x_px)), c_rect[1] - @as(f32, @floatFromInt(rect.y_px)), c_rect[2], c_rect[3] });
+        if (inside and !g.windowChainOwnsCursor(idx)) {
+            const shown = render_pipeline_helpers.cursorVertsForFrame(Vertex, in.cursor_verts, in.blink_visible);
+            if (shown.len != 0) if (surface.cursor_vb.*) |cvb| {
+                var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
+                sc_fn(ctx, 1, &sc);
+                const ease_px: f32 = if (cursor_ease) |e| e.offset_px else 0;
+                g.setLayerTransformScrolled(0, 0, w, h, ease_px) catch {
+                    ok = false;
+                };
+                g.drawVB(cvb, shown.len) catch {
+                    ok = false;
+                };
+            };
+        }
+
+        // iRowOffset: the offset this window's rows were drawn with.
+        if (src.paint.layerState(layer.grid_id)) |ls| {
+            if (ls.ease.easing) {
+                g.setWindowRowOffsets(idx, ls.ease.region(layer.rows), ls.ease.offset_px);
+            } else g.setWindowRowOffsets(idx, .{ 0, 0 }, 0);
+        }
+
+        const cell = layerCellPx(in.layers, layer.grid_id, cell_w_px, layer_row_h_px);
+        if (!g.runWindowChain(idx, .{
+            .cell_w_px = @floatFromInt(cell[0]),
+            .cell_h_px = @floatFromInt(cell[1]),
+            .rows = layer.rows,
+            .layer_rects = rects[0..rect_count],
+            .root_rows = in.layers[0].rows,
+        })) {
+            ok = false;
+            return;
+        }
+        g.pasteWindowChain(idx, rect.x_px, rect.y_px, !layer.is_float or layer.is_msg);
+    }
+    g.setLayerTransform(0, 0, vp_w, vp_h) catch {
+        ok = false;
+    };
 }
 
 /// What a surface owns across paints for its row pass: the row-frame state
@@ -6385,6 +6678,12 @@ pub const App = struct {
     // (UI thread only) is the union the core was last told about.
     shader_input_union: u32 = 0,
     shader_input_union_sent: u32 = 0,
+    // grid -> chain name of every window with a chain of its own, as
+    // zonvie_core_shader_window_chains last listed them
+    // (syncWindowChainNames). UI thread only; the core thread never reads
+    // them. The paint's reconcileWindowChains points into this buffer.
+    window_chain_names: [core.SHADER_WINDOW_CHAINS_MAX]core.zonvie_shader_window_chain = undefined,
+    window_chain_name_count: usize = 0,
     // Set by the tray menu's "Quit" so the next WM_CLOSE runs the real
     // graceful-quit path instead of hiding back to the tray (close_to_tray).
     tray_quit_requested: bool = false,

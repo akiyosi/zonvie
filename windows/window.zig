@@ -969,7 +969,7 @@ fn syncShaderInputsEnabled(app: *App, force: bool) void {
 /// chain reads a time-varying uniform. External windows animate from the
 /// same tick and install the same chain. SetTimer on a running id re-arms it.
 fn updateShaderAnimTimer(hwnd: c.HWND, app: *App) void {
-    const animate = if (app.renderer) |*r| r.any_custom_shader_needs_animation else false;
+    const animate = if (app.renderer) |*r| r.any_custom_shader_needs_animation or r.window_chains_need_animation else false;
     if (animate) {
         const tr = c.SetTimer(
             hwnd,
@@ -1014,6 +1014,15 @@ fn syncShaderChainsOnUiThread(hwnd: c.HWND, app: *App) void {
     const changed = app.renderer.?.syncShaderChainsFromCore(app.corep, &app.config, &app.mu);
     syncShaderInputsEnabled(app, false);
     if (changed) applyShaderChainToSurfaces(hwnd, app);
+    // Window chains: the paint reconciles the states against the list and
+    // the chains just compiled; a changed list repaints the main surface.
+    // A redefined chain (same list) is picked up there too, but only by a
+    // paint, so one is asked for whenever a window chain exists.
+    const names_changed = app_mod.syncWindowChainNames(app);
+    if (names_changed or app.window_chain_name_count != 0) {
+        if (!names_changed) app_mod.requestSurfaceFullPaint(app, &app.surf);
+        _ = c.InvalidateRect(hwnd, null, c.FALSE);
+    }
 }
 
 /// After the main renderer installed another chain: each external window
@@ -2529,6 +2538,13 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
     if (g.custom_shader_pipelines.items.len != 0)
         app_mod.fillShaderLayers(g, in.tbs_snapshot.layers.slice(), g.shader_grid_origin, g.cell_w_px, g.cell_h_px);
 
+    // Window shader chains: states for this layout, made before the frame
+    // draws (textures are created here only for a new state or size). The
+    // animation timer follows a change of whether one of them animates.
+    const window_chains_animated = g.window_chains_need_animation;
+    app_mod.reconcileMainWindowChains(app, g, in.tbs_snapshot.layers.slice());
+    if (g.window_chains_need_animation != window_chains_animated) updateShaderAnimTimer(hwnd, app);
+
     if (!in.snap.row_mode) return drawMainFlatFrame(hwnd, app, g, in, geom);
     return drawMainRowFrame(hwnd, app, g, in, geom, resized_before_draw);
 }
@@ -3169,6 +3185,8 @@ fn drawMainRowFrame(
             recoverMainPaintFailure(hwnd, app);
             return .abort;
         };
+        // Drawn after the window stage: into the frame copy as well.
+        if (g.window_chain_count != 0) g.syncWindowCompositeRect(.{ .left = 0, .top = 0, .right = client.right, .bottom = @intCast(geom.caption_band_px) });
     }
     addMainGutterAndChromeBands(&present, geom, client);
 
@@ -3399,6 +3417,9 @@ fn presentMainRowFrame(
     };
     // An empty list already presents it.
     if (present_rects.items.len != 0) present.addOpt(captured_scrollbar_rect);
+    // Drawn after the window stage: into the frame copy as well, over the
+    // window results in its strip.
+    if (g.window_chain_count != 0) if (captured_scrollbar_rect) |r| g.syncWindowCompositeRect(r);
 
     // When seed_clear is true, the back buffer was just cleared.
     // We must do a full present to sync the cleared state to all swapchain buffers,
@@ -4938,9 +4959,18 @@ pub export fn WndProc(
                         // visible external windows above keep animating.
                         if (c.IsIconic(hwnd) == 0) {
                             if (app.renderer) |*r| {
-                                // A blink toggle repaints without a flush.
-                                r.cursor_blink_on = app.cursor_blink.visible;
-                                r.presentShaderAnimationFrame();
+                                if (r.window_chains_need_animation) {
+                                    // A window chain runs on the layer's
+                                    // rows, which only a row frame draws:
+                                    // repaint whole instead of re-running
+                                    // the surface chain on the last frame.
+                                    app_mod.requestSurfaceFullPaint(app, &app.surf);
+                                    _ = c.InvalidateRect(hwnd, null, c.FALSE);
+                                } else {
+                                    // A blink toggle repaints without a flush.
+                                    r.cursor_blink_on = app.cursor_blink.visible;
+                                    r.presentShaderAnimationFrame();
+                                }
                             }
                         }
                         if (app.renderer) |*r| anim_dev_lost = anim_dev_lost or r.device_lost;
@@ -5383,6 +5413,10 @@ pub export fn WndProc(
                     // new device, and the active one installed. Unpublished,
                     // so no other thread can read it: no lock.
                     _ = r.syncShaderChainsFromCore(app.corep, &app.config, null);
+                    // The new renderer holds no window-chain state; the
+                    // first paint's reconcileWindowChains makes every one
+                    // again from the names, which are read afresh here.
+                    _ = app_mod.syncWindowChainNames(app);
                     if (carried_shader) |s| {
                         r.custom_shader_start_qpc = s.start_qpc;
                         r.custom_shader_last_qpc = s.last_qpc;

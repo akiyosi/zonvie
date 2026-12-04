@@ -308,6 +308,126 @@ pub const CompiledChain = struct {
     }
 };
 
+pub const WindowChainWant = core.frontend_rules.WindowChainWant;
+pub const max_window_chains = 16;
+
+/// One window of the surface that draws through a shader chain of its own:
+/// the textures the chain runs between and the chain it runs (macOS
+/// SurfaceWindowChainState). Every texture is exactly `w` x `h`, the
+/// window's draw size, so the chain samples with a UV scale of 1. UI thread.
+pub const WindowChain = struct {
+    grid_id: i64 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    /// Index into named_chains as of the last reconcile; the run checks it
+    /// still names `name()` at `generation`.
+    chain_index: ?usize = null,
+    name_buf: [core.SHADER_NAME_MAX + 1]u8 = @splat(0),
+    name_len: usize = 0,
+    generation: u32 = 0,
+    format: c.DXGI_FORMAT = 0,
+    /// The layer alone, over the surface's clear colour.
+    input: Tex2D = .{},
+    /// The chain's last pass, unless the chain reads iPrevFrame.
+    output: Tex2D = .{},
+    /// Held while the chain has a second pass.
+    pong: [2]Tex2D = .{ .{}, .{} },
+    /// iPrevFrame, held while the chain reads it: the last pass writes
+    /// [feedback_index], which is pasted and then becomes the next frame's
+    /// read slot.
+    feedback: [2]Tex2D = .{ .{}, .{} },
+    feedback_index: u1 = 0,
+    feedback_primed: bool = false,
+    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
+    /// the cursor was on this window in the last frame drawn. The rects keep
+    /// their last values while it is elsewhere.
+    cursor_cur: [4]f32 = @splat(0),
+    cursor_prev: [4]f32 = @splat(0),
+    cursor_inside: bool = false,
+    /// iCellAge (this grid's store) and iRowOffset (this window's own
+    /// cells, origin zero), `cell_cols` x `cell_rows`; held while the chain
+    /// reads the edit inputs.
+    cell_cols: u32 = 0,
+    cell_rows: u32 = 0,
+    cell_age: Tex2D = .{},
+    cell_age_cache: core.cell_age_store.SyncCache = .{},
+    /// cell_age holds no upload yet.
+    cell_age_fresh: bool = false,
+    row_offset: Tex2D = .{},
+    row_offsets_px: []f32 = &.{},
+    row_offsets_dirty: bool = false,
+    /// What this frame's run wrote (`output` or the feedback slot): what
+    /// the paste reads. Null until the first run at this size.
+    result: ?*c.ID3D11Texture2D = null,
+
+    pub fn name(self: *const WindowChain) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    /// This frame's cursor: `local` is the surface's cursor rect in this
+    /// window's pixels, read only while `inside`.
+    pub fn updateCursor(self: *WindowChain, inside: bool, local: [4]f32) void {
+        if (!inside) {
+            self.cursor_inside = false;
+            return;
+        }
+        if (!self.cursor_inside) {
+            // No trail from the window the cursor came from.
+            self.cursor_cur = local;
+            self.cursor_prev = local;
+            self.cursor_inside = true;
+            return;
+        }
+        // Sub-pixel movement is an ease sliding the cursor along.
+        for (local, self.cursor_cur) |a, b| {
+            if (@abs(a - b) >= 0.5) {
+                self.cursor_prev = self.cursor_cur;
+                break;
+            }
+        }
+        self.cursor_cur = local;
+    }
+
+    fn releaseSized(self: *WindowChain) void {
+        self.input.release();
+        self.output.release();
+        for (&self.pong) |*t| t.release();
+        for (&self.feedback) |*t| t.release();
+        self.feedback_index = 0;
+        self.feedback_primed = false;
+        self.result = null;
+    }
+
+    fn releaseCells(self: *WindowChain, alloc: std.mem.Allocator) void {
+        self.cell_age.release();
+        self.row_offset.release();
+        alloc.free(self.row_offsets_px);
+        self.row_offsets_px = &.{};
+        self.cell_cols = 0;
+        self.cell_rows = 0;
+        self.cell_age_cache = .{};
+        self.cell_age_fresh = false;
+    }
+
+    fn release(self: *WindowChain, alloc: std.mem.Allocator) void {
+        self.releaseSized();
+        self.releaseCells(alloc);
+    }
+};
+
+/// What a window chain's run needs from the frame (macOS
+/// SurfaceWindowChainState.run's arguments).
+pub const WindowChainFrame = struct {
+    /// The layer's cell and rows (its own font's when it has one).
+    cell_w_px: f32,
+    cell_h_px: f32,
+    rows: u32,
+    /// The surface's layer rects (app.shaderLayerRects) and its root rows,
+    /// for zonvie_shader_fill_window_layer's band row.
+    layer_rects: []const core.zonvie_shader_layer,
+    root_rows: u32,
+};
+
 /// The selection custom_shader_pipelines was last installed from.
 const AppliedChain = struct {
     kind: enum { none, default, named },
@@ -617,6 +737,34 @@ pub const Renderer = struct {
     /// arm a ~60Hz WM_TIMER for continuous redraw; without it shaders
     /// that depend on iTime would only advance on Neovim flushes.
     any_custom_shader_needs_animation: bool = false,
+
+    // --- Window shader chains (zonvie.shader.use(name, { win })) ---
+    //
+    // UI thread only; no core-thread reader. A renderer with
+    // window_chain_count == 0 holds none of these textures and runs no
+    // window stage. Every texture here is made by reconcileWindowChains.
+    window_chains: [max_window_chains]WindowChain = [_]WindowChain{.{}} ** max_window_chains,
+    window_chain_count: usize = 0,
+    /// The frame with the window results pasted in: what the whole-surface
+    /// chain and the present read while window_chain_count != 0 (back_tex
+    /// keeps the retained rows only). Logical size.
+    window_composite: Tex2D = .{},
+    window_composite_w: u32 = 0,
+    window_composite_h: u32 = 0,
+    /// This row frame's window stage finished the copy; cleared by drawEx.
+    window_composite_valid: bool = false,
+    /// iBelowFloats of a window chain on a window that is not a float: one
+    /// texel of the default background (bg * opacity, opacity). Held while a
+    /// state's chain reads iBelowFloats.
+    window_chain_bg: Tex2D = .{},
+    window_chain_bg_rgba: [4]f32 = .{ -1, -1, -1, -1 },
+    /// A window chain of this surface animates (the main loop's tick then
+    /// paints whole row frames; see updateShaderAnimTimer).
+    window_chains_need_animation: bool = false,
+    /// The surface's uniform block of this row frame, made once by the
+    /// window stage and reused by the whole-surface chain.
+    window_frame_uniforms: core.zonvie_shader_uniforms = .{},
+    window_frame_uniforms_pending: bool = false,
 
     // Sizing
     width: u32 = 1,
@@ -932,6 +1080,7 @@ pub const Renderer = struct {
         safeRelease(&self.row_offset_srv);
         safeRelease(&self.row_offset_tex);
         self.row_offsets_px.deinit(self.alloc);
+        self.releaseWindowChains();
 
         safeRelease(&self.vb);
         safeRelease(&self.rs);
@@ -1333,6 +1482,11 @@ pub const Renderer = struct {
         // back_tex is about to change; only a row frame's below pass
         // (beginBelowFloats/endBelowFloats) makes the target match it again.
         self.below_floats_valid = false;
+        // Likewise the window stage's copy and its uniform block.
+        if (self.window_chain_count != 0) {
+            self.window_composite_valid = false;
+            self.window_frame_uniforms_pending = false;
+        }
 
         const ctx_vtbl = ctx.*.lpVtbl;
 
@@ -1559,7 +1713,11 @@ pub const Renderer = struct {
             t0_ns = core.clock.nowNs();
         }
 
-        const force_full_copy_effective = force_full_copy or !self.has_presented_once;
+        // A window chain can change its whole rect on a frame whose damage
+        // names none of it, so such a frame is copied whole, from the copy
+        // the results were pasted into.
+        const composite = if (self.window_chain_count != 0) self.windowCompositeTex() else null;
+        const force_full_copy_effective = force_full_copy or !self.has_presented_once or composite != null;
 
         // Custom post-process shader pass: runs on the fully-rendered
         // back_tex and writes its output directly into the current
@@ -1582,7 +1740,7 @@ pub const Renderer = struct {
         if (shader_handled) {
             did_full_copy = true; // shader pass wrote the full frame to bb
         } else {
-            copied_damage = try self.copyQueuedBackDamage(ctx, back_tex, &copied_rects);
+            copied_damage = try self.copyQueuedBackDamage(ctx, composite orelse back_tex, &copied_rects);
             did_full_copy = copied_damage.full;
         }
         if (log_enabled) {
@@ -2143,6 +2301,12 @@ pub const Renderer = struct {
             .bottom = @intCast(self.height),
         };
         if (ctx_vtbl.*.RSSetScissorRects) |f| f(ctx, 1, &sr);
+    }
+
+    /// bindContentViewport with the whole viewport as the scissor.
+    pub fn setContentViewport(self: *Renderer, x: u32, y: u32, w: u32, h: u32) void {
+        const ctx = self.ctx orelse return;
+        bindContentViewport(ctx, x, y, w, h, null);
     }
 
     /// Bind drawEx's content viewport and its scissor: `dirty` (viewport-
@@ -3093,6 +3257,534 @@ pub const Renderer = struct {
         var rtvs: [1]?*c.ID3D11RenderTargetView = .{self.back_rtv};
         set_rtvs(ctx, 1, &rtvs[0], null);
         if (vt.*.RSSetScissorRects) |set_sc| set_sc(ctx, self.below_floats_saved_sc_n, &self.below_floats_saved_sc);
+    }
+
+    /// UI thread, ctx_mu held. Makes, resizes and drops window-chain states
+    /// so that there is exactly one per `wanted` entry whose chain is
+    /// compiled (macOS SurfaceWindowChains.reconcile). Creates textures only
+    /// for a new state, a new size, a chain that gained a second pass or
+    /// began to read iPrevFrame or the edit inputs, and the frame copy and
+    /// background texel for the first state. A want whose textures cannot be
+    /// made gets no state: that window is drawn as it is without a chain.
+    /// With no state before and none wanted it does nothing.
+    pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant) void {
+        if (self.window_chain_count == 0 and wanted.len == 0) return;
+        const dev = self.device orelse return;
+        const back = self.back_tex orelse return;
+        var back_desc: c.D3D11_TEXTURE2D_DESC = undefined;
+        const get_desc = back.*.lpVtbl.*.GetDesc orelse return;
+        get_desc(back, &back_desc);
+        const fmt = back_desc.Format;
+        const rt_sr = c.D3D11_BIND_RENDER_TARGET | c.D3D11_BIND_SHADER_RESOURCE;
+
+        var next: [max_window_chains]WindowChain = undefined;
+        var n: usize = 0;
+        var taken: [max_window_chains]bool = @splat(false);
+        var any_below = false;
+        var animate = false;
+        for (wanted) |want| {
+            if (n == max_window_chains) break;
+            const ci = self.findNamedChain(want.name) orelse continue;
+            const chain = &self.named_chains.items[ci];
+            if (chain.pipelines.items.len == 0 or want.name.len > core.SHADER_NAME_MAX) continue;
+            var st: WindowChain = .{ .grid_id = want.grid_id };
+            for (self.window_chains[0..self.window_chain_count], 0..) |*old, k| {
+                if (!taken[k] and old.grid_id == want.grid_id) {
+                    st = old.*;
+                    taken[k] = true;
+                    break;
+                }
+            }
+            var created = false;
+            if (st.input.tex == null or st.w != want.w or st.h != want.h or st.format != fmt) {
+                st.releaseSized();
+                st.input = createTex2D(dev, want.w, want.h, fmt, rt_sr) orelse .{};
+                st.output = createTex2D(dev, want.w, want.h, fmt, rt_sr) orelse .{};
+                st.w = want.w;
+                st.h = want.h;
+                st.format = fmt;
+                created = true;
+            }
+            const passes = chain.pipelines.items.len;
+            if (passes < 2) {
+                for (&st.pong) |*t| t.release();
+            } else if (st.pong[0].tex == null or st.pong[1].tex == null) {
+                for (&st.pong) |*t| t.* = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
+                created = true;
+            }
+            if (!chain.uses_prev_frame) {
+                for (&st.feedback) |*t| t.release();
+                st.feedback_primed = false;
+            } else if (st.feedback[0].tex == null or st.feedback[1].tex == null) {
+                for (&st.feedback) |*t| t.* = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
+                st.feedback_index = 0;
+                st.feedback_primed = false;
+                created = true;
+            }
+            if (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0) {
+                st.releaseCells(self.alloc);
+            } else if (st.cell_age.tex == null or st.cell_cols != want.cols or st.cell_rows != want.rows) {
+                st.releaseCells(self.alloc);
+                const cells = @as(usize, want.cols) * want.rows;
+                if (self.alloc.alloc(f32, cells)) |buf| {
+                    @memset(buf, 0);
+                    st.row_offsets_px = buf;
+                    st.cell_age = createTex2D(dev, want.cols, want.rows, c.DXGI_FORMAT_R32_FLOAT, c.D3D11_BIND_SHADER_RESOURCE) orelse .{};
+                    st.row_offset = createTex2D(dev, want.cols, want.rows, c.DXGI_FORMAT_R32_FLOAT, c.D3D11_BIND_SHADER_RESOURCE) orelse .{};
+                    st.cell_cols = want.cols;
+                    st.cell_rows = want.rows;
+                    st.cell_age_fresh = true;
+                    st.row_offsets_dirty = true;
+                } else |_| {}
+                created = true;
+            }
+            const ready = st.input.rtv != null and st.output.rtv != null and
+                (passes < 2 or (st.pong[0].rtv != null and st.pong[1].rtv != null)) and
+                (!chain.uses_prev_frame or (st.feedback[0].rtv != null and st.feedback[1].rtv != null)) and
+                (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0 or (st.cell_age.srv != null and st.row_offset.srv != null));
+            if (created) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ st.grid_id, st.w, st.h });
+            if (!ready) {
+                // Without its textures the window is drawn as it is without
+                // a chain; the next reconcile tries again.
+                st.release(self.alloc);
+                continue;
+            }
+            if (st.name_len == 0 or st.generation != chain.generation or !std.mem.eql(u8, st.name(), want.name)) {
+                @memcpy(st.name_buf[0..want.name.len], want.name);
+                st.name_len = want.name.len;
+                st.generation = chain.generation;
+                // Another chain's output is not this chain's previous frame.
+                st.feedback_primed = false;
+                applog.appLog("[WindowChain] grid={d} chain='{s}' gen={d} attached\n", .{ st.grid_id, want.name, chain.generation });
+            }
+            st.chain_index = ci;
+            any_below = any_below or chain.uses_below_floats;
+            animate = animate or chain.needs_animation;
+            next[n] = st;
+            n += 1;
+        }
+        for (self.window_chains[0..self.window_chain_count], 0..) |*old, k| {
+            if (taken[k]) continue;
+            applog.appLog("[WindowChain] grid={d} detached\n", .{old.grid_id});
+            // The window's iCellAge store goes with its chain.
+            if (old.cell_age.tex != null) if (self.cell_age) |stores| stores.drop(old.grid_id);
+            old.release(self.alloc);
+        }
+        @memcpy(self.window_chains[0..n], next[0..n]);
+        for (self.window_chains[n..]) |*s| s.* = .{};
+        self.window_chain_count = n;
+        self.window_chains_need_animation = animate;
+
+        if (n == 0) {
+            self.window_composite.release();
+            self.window_composite_w = 0;
+            self.window_composite_h = 0;
+            self.window_composite_valid = false;
+            self.window_chain_bg.release();
+            self.window_chain_bg_rgba = .{ -1, -1, -1, -1 };
+            self.window_frame_uniforms_pending = false;
+            return;
+        }
+        if (self.window_composite.tex == null or self.window_composite_w != self.width or self.window_composite_h != self.height) {
+            self.window_composite.release();
+            self.window_composite_valid = false;
+            self.window_composite = createTex2D(dev, self.width, self.height, fmt, rt_sr) orelse .{};
+            self.window_composite_w = if (self.window_composite.rtv != null) self.width else 0;
+            self.window_composite_h = if (self.window_composite.rtv != null) self.height else 0;
+        }
+        if (!any_below) {
+            self.window_chain_bg.release();
+            self.window_chain_bg_rgba = .{ -1, -1, -1, -1 };
+        } else if (self.window_chain_bg.tex == null) {
+            self.window_chain_bg = createTex2D(dev, 1, 1, c.DXGI_FORMAT_R32G32B32A32_FLOAT, c.D3D11_BIND_SHADER_RESOURCE) orelse .{};
+            self.window_chain_bg_rgba = .{ -1, -1, -1, -1 };
+        }
+        _ = self.ensureShaderUniformsCb();
+    }
+
+    /// Every window-chain state and the textures the stage shares. Device
+    /// loss and deinit; the stores they read stay.
+    pub fn releaseWindowChains(self: *Renderer) void {
+        for (self.window_chains[0..self.window_chain_count]) |*s| s.release(self.alloc);
+        for (&self.window_chains) |*s| s.* = .{};
+        self.window_chain_count = 0;
+        self.window_chains_need_animation = false;
+        self.window_composite.release();
+        self.window_composite_w = 0;
+        self.window_composite_h = 0;
+        self.window_composite_valid = false;
+        self.window_chain_bg.release();
+        self.window_chain_bg_rgba = .{ -1, -1, -1, -1 };
+        self.window_frame_uniforms_pending = false;
+    }
+
+    /// The state of `grid_id`'s window chain, or null.
+    pub fn windowChainIndex(self: *const Renderer, grid_id: i64) ?usize {
+        for (self.window_chains[0..self.window_chain_count], 0..) |*s, i| {
+            if (s.grid_id == grid_id) return i;
+        }
+        return null;
+    }
+
+    /// The compiled chain `name` reads iBelowFloats.
+    pub fn namedChainUsesBelowFloats(self: *const Renderer, name: []const u8) bool {
+        const i = self.findNamedChain(name) orelse return false;
+        return self.named_chains.items[i].uses_below_floats;
+    }
+
+    /// The chain of state `idx`, when the cache still holds the generation
+    /// the state was reconciled with.
+    fn windowChainOf(self: *const Renderer, idx: usize) ?*const CompiledChain {
+        const st = &self.window_chains[idx];
+        const ci = st.chain_index orelse return null;
+        if (ci >= self.named_chains.items.len) return null;
+        const chain = &self.named_chains.items[ci];
+        if (chain.generation != st.generation or !std.mem.eql(u8, chain.name, st.name())) return null;
+        if (chain.pipelines.items.len == 0) return null;
+        return chain;
+    }
+
+    /// State `idx`'s chain draws the cursor (`@zonvie-owns-cursor`).
+    pub fn windowChainOwnsCursor(self: *const Renderer, idx: usize) bool {
+        const chain = self.windowChainOf(idx) orelse return false;
+        return chain.owns_cursor;
+    }
+
+    fn windowCompositeTex(self: *const Renderer) ?*c.ID3D11Texture2D {
+        if (!self.window_composite_valid or self.window_composite_w != self.width or self.window_composite_h != self.height) return null;
+        return self.window_composite.tex;
+    }
+
+    /// Start the window stage of a row frame: the frame (back_tex) is
+    /// copied into window_composite, which the results are then pasted into
+    /// and the layers over them redrawn on, and this frame's uniform block
+    /// is made (the one clock and frame-counter advance of the frame). False
+    /// when the copy is not available; the frame is then presented from
+    /// back_tex, without window chains.
+    pub fn beginWindowComposite(self: *Renderer) bool {
+        self.window_composite_valid = false;
+        if (self.window_chain_count == 0) return false;
+        const comp = self.window_composite.tex orelse return false;
+        if (self.window_composite_w != self.width or self.window_composite_h != self.height) return false;
+        const back = self.back_tex orelse return false;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        const copy_sub = vt.*.CopySubresourceRegion orelse return false;
+        // Unbound before the copy, as drawCustomShaderPass does.
+        set_rtvs(ctx, 0, null, null);
+        const box: c.D3D11_BOX = .{ .left = 0, .top = 0, .front = 0, .right = self.width, .bottom = self.height, .back = 1 };
+        copy_sub(ctx, @ptrCast(comp), 0, 0, 0, 0, @ptrCast(back), 0, &box);
+        self.window_frame_uniforms = self.composeFrameUniforms();
+        self.custom_shader_frame_index +%= 1;
+        self.window_frame_uniforms_pending = true;
+        return true;
+    }
+
+    /// Point the row pipeline at window_composite with the row frame's
+    /// content viewport, for a REDRAW step.
+    pub fn bindWindowComposite(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+        const rtv = self.window_composite.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(vp_x), .TopLeftY = @floatFromInt(vp_y), .Width = @floatFromInt(vp_w), .Height = @floatFromInt(vp_h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
+        return true;
+    }
+
+    /// Point the row pipeline at state `idx`'s input, whole, and clear it to
+    /// the surface's clear colour (drawClearRowOverwrite). The caller then
+    /// draws the layer at the origin. False when that could not be done.
+    pub fn beginWindowInput(self: *Renderer, idx: usize) bool {
+        const st = &self.window_chains[idx];
+        const rtv = st.input.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = 0, .TopLeftY = 0, .Width = @floatFromInt(st.w), .Height = @floatFromInt(st.h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
+        var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
+        if (vt.*.RSSetScissorRects) |f| f(ctx, 1, &sc);
+        self.drawClearRowOverwrite() catch return false;
+        return true;
+    }
+
+    /// This frame's iRowOffset of state `idx`: rows [region[0], region[1])
+    /// are drawn `offset_px` down, every other cell at rest. No-op while
+    /// the chain does not read the edit inputs.
+    pub fn setWindowRowOffsets(self: *Renderer, idx: usize, region: [2]u32, offset_px: f32) void {
+        const st = &self.window_chains[idx];
+        if (st.row_offsets_px.len == 0 or st.cell_cols == 0) return;
+        const cols: usize = st.cell_cols;
+        for (0..st.cell_rows) |r| {
+            const v: f32 = if (r >= region[0] and r < region[1]) offset_px else 0;
+            for (st.row_offsets_px[r * cols .. (r + 1) * cols]) |*x| {
+                if (x.* != v) {
+                    x.* = v;
+                    st.row_offsets_dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Run state `idx`'s chain on its input, in the window's own
+    /// coordinates, and leave what it wrote in its `result` (macOS
+    /// SurfaceWindowChainState.run). Call after the input is drawn and
+    /// updateCursor. The uniforms are this frame's surface block with the
+    /// geometry and the cursor made the window's. Binds an input only when
+    /// the chain reads it; iBelowFloats is the background texel. Leaves the
+    /// row pipeline bound, with no render target. False when nothing ran.
+    pub fn runWindowChain(self: *Renderer, idx: usize, f: WindowChainFrame) bool {
+        const st = &self.window_chains[idx];
+        const chain = self.windowChainOf(idx) orelse return false;
+        const pipelines = chain.pipelines.items;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const vs_fs = self.vs_custom_post orelse self.vs_fullscreen orelse return false;
+        const sampler = self.bilinear_sampler orelse return false;
+        const cb = self.custom_shader_uniforms_cb orelse return false;
+        const in_srv = st.input.srv orelse return false;
+        const out_rtv = st.output.rtv orelse return false;
+        if (pipelines.len > 1 and (st.pong[0].srv == null or st.pong[1].srv == null)) return false;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        const set_srvs = vt.*.PSSetShaderResources orelse return false;
+        const set_ps = vt.*.PSSetShader orelse return false;
+        const draw_fn = vt.*.Draw orelse return false;
+        set_rtvs(ctx, 0, null, null);
+
+        var u = self.window_frame_uniforms;
+        u.iResolution = .{ @floatFromInt(st.w), @floatFromInt(st.h), 1 };
+        u.iWindowOffset = .{ 0, 0 };
+        u.iWindowSize = .{ @floatFromInt(st.w), @floatFromInt(st.h) };
+        u.iGridOrigin = .{ 0, 0 };
+        u.iCellSize = .{ f.cell_w_px, f.cell_h_px };
+        u.iCursorCellSize = .{ f.cell_w_px, f.cell_h_px };
+        u.iLayerCount = 0;
+        u.iRootRows = @intCast(f.rows);
+        if (!st.cursor_inside) u.iCursorVisible = 0;
+        u.iCurrentCursor = st.cursor_cur;
+        u.iPreviousCursor = st.cursor_prev;
+
+        var cell_age_srv: ?*c.ID3D11ShaderResourceView = null;
+        var row_offset_srv: ?*c.ID3D11ShaderResourceView = null;
+        if (chain.uses_edit_inputs and st.cell_age.tex != null) {
+            if (!core.fillWindowLayer(&u, f.layer_rects, f.root_rows, st.grid_id)) u.iRootRows = @intCast(f.rows);
+            if (self.cell_age) |stores| {
+                var values: []const f32 = &.{};
+                switch (stores.sync(st.grid_id, st.cell_cols, st.cell_rows, st.cell_age_fresh, &st.cell_age_cache, &values)) {
+                    .unavailable => {},
+                    .clean => cell_age_srv = st.cell_age.srv,
+                    .dirty => {
+                        defer stores.endUpload();
+                        if (vt.*.UpdateSubresource) |update| {
+                            update(ctx, @ptrCast(st.cell_age.tex.?), 0, null, @ptrCast(values.ptr), st.cell_cols * @sizeOf(f32), 0);
+                            st.cell_age_fresh = false;
+                            cell_age_srv = st.cell_age.srv;
+                        }
+                    },
+                }
+            }
+            u.iTimeLastEdit = st.cell_age_cache.last_edit;
+            if (st.row_offsets_dirty) {
+                if (vt.*.UpdateSubresource) |update| {
+                    update(ctx, @ptrCast(st.row_offset.tex.?), 0, null, @ptrCast(st.row_offsets_px.ptr), st.cell_cols * @sizeOf(f32), 0);
+                    st.row_offsets_dirty = false;
+                }
+            }
+            row_offset_srv = st.row_offset.srv;
+        } else {
+            u.iTimeLastEdit = 0;
+        }
+        const cell_text_srv: ?*c.ID3D11ShaderResourceView = if (chain.uses_cell_text) self.ensureCellTextTexture(ctx, vt) else null;
+        var below_srv: ?*c.ID3D11ShaderResourceView = null;
+        if (chain.uses_below_floats) if (self.window_chain_bg.tex) |bg_tex| {
+            const rgb = self.default_bg_rgb.load(.acquire);
+            var rgba: [4]f32 = .{ 0, 0, 0, self.opacity };
+            if (rgb != 0xFFFFFFFF) {
+                rgba[0] = @as(f32, @floatFromInt((rgb >> 16) & 0xFF)) / 255.0 * self.opacity;
+                rgba[1] = @as(f32, @floatFromInt((rgb >> 8) & 0xFF)) / 255.0 * self.opacity;
+                rgba[2] = @as(f32, @floatFromInt(rgb & 0xFF)) / 255.0 * self.opacity;
+            }
+            if (!std.mem.eql(f32, &rgba, &self.window_chain_bg_rgba)) {
+                if (vt.*.UpdateSubresource) |update| {
+                    update(ctx, @ptrCast(bg_tex), 0, null, @ptrCast(&rgba), @sizeOf([4]f32), 0);
+                    self.window_chain_bg_rgba = rgba;
+                }
+            }
+            below_srv = self.window_chain_bg.srv;
+        };
+
+        if (!writeShaderUniforms(ctx, vt, cb, &u)) return false;
+
+        // The last pass writes the feedback slot when the chain reads
+        // iPrevFrame: that slot is the result and the next frame's previous
+        // frame; its first frame reads the input.
+        var prev_srv: ?*c.ID3D11ShaderResourceView = null;
+        var feedback_write: ?*const Tex2D = null;
+        if (chain.uses_prev_frame and st.feedback[0].rtv != null and st.feedback[1].rtv != null) {
+            feedback_write = &st.feedback[st.feedback_index];
+            prev_srv = if (st.feedback_primed) st.feedback[1 - st.feedback_index].srv else in_srv;
+        }
+
+        if (vt.*.IASetPrimitiveTopology) |set_topo| set_topo(ctx, c.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        if (vt.*.IASetInputLayout) |set_il| set_il(ctx, null);
+        if (vt.*.VSSetShader) |set_vs| set_vs(ctx, vs_fs, null, 0);
+        if (vt.*.PSSetSamplers) |set_samplers| {
+            var samps: [1]?*c.ID3D11SamplerState = .{sampler};
+            set_samplers(ctx, 0, 1, &samps[0]);
+        }
+        if (vt.*.PSSetConstantBuffers) |set_cbs| {
+            var cbs: [1]?*c.ID3D11Buffer = .{cb};
+            set_cbs(ctx, 1, 1, &cbs[0]);
+        }
+        if (vt.*.OMSetBlendState) |set_blend| set_blend(ctx, null, null, 0xFFFFFFFF);
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = 0, .TopLeftY = 0, .Width = @floatFromInt(st.w), .Height = @floatFromInt(st.h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |set_vp| set_vp(ctx, 1, &vp);
+        var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
+        if (vt.*.RSSetScissorRects) |set_sc| set_sc(ctx, 1, &sc);
+
+        var ran = true;
+        for (pipelines, 0..) |pipeline, i| {
+            const ps_i = pipeline.pixel_shader orelse continue;
+            const is_last = i == pipelines.len - 1;
+            const input: ?*c.ID3D11ShaderResourceView = if (i == 0) in_srv else st.pong[(i - 1) % 2].srv;
+            const output: ?*c.ID3D11RenderTargetView = if (is_last)
+                (if (feedback_write) |fw| fw.rtv else out_rtv)
+            else
+                st.pong[i % 2].rtv;
+            if (input == null or output == null) {
+                ran = false;
+                break;
+            }
+            var null_srv: [1]?*c.ID3D11ShaderResourceView = .{null};
+            set_srvs(ctx, 0, 1, &null_srv[0]);
+            var rtvs: [1]?*c.ID3D11RenderTargetView = .{output};
+            set_rtvs(ctx, 1, &rtvs[0], null);
+            var in_srvs: [1]?*c.ID3D11ShaderResourceView = .{input};
+            set_srvs(ctx, 0, 1, &in_srvs[0]);
+            // Every slot is bound, null included: the immediate context is
+            // shared, so a slot left alone would hold another pass's texture.
+            var extra: [5]?*c.ID3D11ShaderResourceView = .{ prev_srv, cell_age_srv, cell_text_srv, row_offset_srv, below_srv };
+            set_srvs(ctx, 2, 5, &extra[0]);
+            set_ps(ctx, ps_i, null, 0);
+            draw_fn(ctx, 3, 0);
+        }
+
+        // Unbind everything this run bound for read, so the result and the
+        // feedback slots can be copied from and rendered to.
+        set_rtvs(ctx, 0, null, null);
+        var nulls: [7]?*c.ID3D11ShaderResourceView = @splat(null);
+        set_srvs(ctx, 0, 7, &nulls[0]);
+        if (ran) {
+            if (feedback_write) |fw| {
+                st.result = fw.tex;
+                st.feedback_index = 1 - st.feedback_index;
+                st.feedback_primed = true;
+            } else st.result = st.output.tex;
+        }
+        self.restoreRowPipeline();
+        return ran;
+    }
+
+    /// The main grid pipeline state the row draws expect, after a pass that
+    /// bound its own (as drawCustomShaderPass restores it).
+    fn restoreRowPipeline(self: *Renderer) void {
+        const ctx = self.ctx orelse return;
+        const vt = ctx.*.lpVtbl;
+        if (vt.*.PSSetShaderResources) |set_srvs| {
+            var atlas_srvs: [1]?*c.ID3D11ShaderResourceView = .{self.atlas_srv};
+            set_srvs(ctx, 0, 1, &atlas_srvs[0]);
+        }
+        if (vt.*.PSSetSamplers) |set_samplers| {
+            var samps: [1]?*c.ID3D11SamplerState = .{self.sampler};
+            set_samplers(ctx, 0, 1, &samps[0]);
+        }
+        if (vt.*.VSSetShader) |set_vs| if (self.vs) |vs_main| set_vs(ctx, vs_main, null, 0);
+        if (vt.*.PSSetShader) |set_ps| if (self.ps) |ps_main| set_ps(ctx, ps_main, null, 0);
+        if (vt.*.IASetInputLayout) |set_il| if (self.il) |il_main| set_il(ctx, il_main);
+        if (vt.*.OMSetBlendState) |set_blend| if (self.blend) |bl| {
+            var blend_factor: [4]f32 = .{ 0, 0, 0, 0 };
+            set_blend(ctx, bl, &blend_factor, 0xFFFFFFFF);
+        };
+        // setLayerTransform skips a value it thinks is resident; the slot
+        // itself was not touched, so the cached value stays valid.
+    }
+
+    /// Lay state `idx`'s result of this frame on window_composite with the
+    /// window's corner at (`x_px`, `y_px`), overwriting the rect, alpha
+    /// included; and on the whole-surface below-floats target too when
+    /// `into_below` (a window that is not a float) and that target is
+    /// current. Clipped to the frame. Nothing when the state has not run.
+    pub fn pasteWindowChain(self: *Renderer, idx: usize, x_px: i32, y_px: i32, into_below: bool) void {
+        const st = &self.window_chains[idx];
+        const src = st.result orelse return;
+        const comp = self.window_composite.tex orelse return;
+        const ctx = self.ctx orelse return;
+        const vt = ctx.*.lpVtbl;
+        const copy_sub = vt.*.CopySubresourceRegion orelse return;
+        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 0, null, null);
+        const w: i32 = @intCast(self.window_composite_w);
+        const h: i32 = @intCast(self.window_composite_h);
+        const x0 = @max(x_px, 0);
+        const y0 = @max(y_px, 0);
+        const x1 = @min(x_px + @as(i32, @intCast(st.w)), w);
+        const y1 = @min(y_px + @as(i32, @intCast(st.h)), h);
+        if (x1 <= x0 or y1 <= y0) return;
+        const box: c.D3D11_BOX = .{
+            .left = @intCast(x0 - x_px),
+            .top = @intCast(y0 - y_px),
+            .front = 0,
+            .right = @intCast(x1 - x_px),
+            .bottom = @intCast(y1 - y_px),
+            .back = 1,
+        };
+        copy_sub(ctx, @ptrCast(comp), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+        if (into_below and self.shader_wants_below_floats and self.below_floats_valid and
+            self.below_floats_w == self.width and self.below_floats_h == self.height)
+        {
+            if (self.below_floats.tex) |below| copy_sub(ctx, @ptrCast(below), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+        }
+    }
+
+    /// Copy `rect` of back_tex over window_composite: chrome drawn into
+    /// back_tex after the window stage (the caption overlay, the scrollbar)
+    /// would otherwise be missing from the presented frame.
+    pub fn syncWindowCompositeRect(self: *Renderer, rect: c.RECT) void {
+        const comp = self.windowCompositeTex() orelse return;
+        const back = self.back_tex orelse return;
+        const ctx = self.ctx orelse return;
+        const vt = ctx.*.lpVtbl;
+        const copy_sub = vt.*.CopySubresourceRegion orelse return;
+        const x0: i32 = @max(rect.left, 0);
+        const y0: i32 = @max(rect.top, 0);
+        const x1: i32 = @min(rect.right, @as(i32, @intCast(self.width)));
+        const y1: i32 = @min(rect.bottom, @as(i32, @intCast(self.height)));
+        if (x1 <= x0 or y1 <= y0) return;
+        const box: c.D3D11_BOX = .{ .left = @intCast(x0), .top = @intCast(y0), .front = 0, .right = @intCast(x1), .bottom = @intCast(y1), .back = 1 };
+        var rtv_saved: [1]?*c.ID3D11RenderTargetView = .{null};
+        if (vt.*.OMGetRenderTargets) |get_rtvs| get_rtvs(ctx, 1, &rtv_saved[0], null);
+        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 0, null, null);
+        copy_sub(ctx, @ptrCast(comp), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(back), 0, &box);
+        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 1, &rtv_saved[0], null);
+        safeRelease(&rtv_saved[0]);
+    }
+
+    /// End the window stage: back_rtv is the target again, and the copy is
+    /// what the frame presents when `complete` (every RUN and REDRAW landed);
+    /// otherwise the frame presents back_tex, without window chains.
+    pub fn endWindowComposite(self: *Renderer, complete: bool) void {
+        self.window_composite_valid = complete;
+        const ctx = self.ctx orelse return;
+        const vt = ctx.*.lpVtbl;
+        if (vt.*.OMSetRenderTargets) |set_rtvs| {
+            var rtvs: [1]?*c.ID3D11RenderTargetView = .{self.back_rtv};
+            set_rtvs(ctx, 1, &rtvs[0], null);
+        }
     }
 
     fn releaseFeedbackTextures(self: *Renderer) void {
@@ -4128,7 +4820,25 @@ pub const Renderer = struct {
     fn updateCustomShaderUniforms(self: *Renderer, ctx: *c.ID3D11DeviceContext, ctx_vtbl: anytype) void {
         if (self.custom_shader_pipelines.items.len == 0) return;
 
-        const dev = self.device orelse return;
+        const cb = self.ensureShaderUniformsCb() orelse return;
+        // The row frame's window stage already made this frame's block (and
+        // advanced the clock and the frame counter for it): the whole-surface
+        // chain gets the same value.
+        if (self.window_chain_count != 0 and self.window_frame_uniforms_pending) {
+            self.window_frame_uniforms_pending = false;
+            _ = writeShaderUniforms(ctx, ctx_vtbl, cb, &self.window_frame_uniforms);
+            return;
+        }
+        const u = self.composeFrameUniforms();
+        if (!writeShaderUniforms(ctx, ctx_vtbl, cb, &u)) return;
+
+        self.custom_shader_frame_index +%= 1;
+    }
+
+    /// The constant buffer the custom chains read at b1, created on first
+    /// use.
+    fn ensureShaderUniformsCb(self: *Renderer) ?*c.ID3D11Buffer {
+        const dev = self.device orelse return null;
         if (self.custom_shader_uniforms_cb == null) {
             var bd: c.D3D11_BUFFER_DESC = std.mem.zeroes(c.D3D11_BUFFER_DESC);
             bd.ByteWidth = @sizeOf(core.zonvie_shader_uniforms);
@@ -4136,13 +4846,31 @@ pub const Renderer = struct {
             bd.BindFlags = c.D3D11_BIND_CONSTANT_BUFFER;
             bd.CPUAccessFlags = c.D3D11_CPU_ACCESS_WRITE;
             const dev_vtbl = dev.*.lpVtbl;
-            const create_buf = dev_vtbl.*.CreateBuffer orelse return;
+            const create_buf = dev_vtbl.*.CreateBuffer orelse return null;
             var cb: ?*c.ID3D11Buffer = null;
-            if (c.FAILED(create_buf(dev, &bd, null, &cb)) or cb == null) return;
+            if (c.FAILED(create_buf(dev, &bd, null, &cb)) or cb == null) return null;
             self.custom_shader_uniforms_cb = cb;
         }
-        const cb = self.custom_shader_uniforms_cb orelse return;
+        return self.custom_shader_uniforms_cb;
+    }
 
+    /// Map / Unmap — cheap for a 160-byte dynamic CB. False when the map
+    /// failed and nothing was written.
+    fn writeShaderUniforms(ctx: *c.ID3D11DeviceContext, ctx_vtbl: anytype, cb: *c.ID3D11Buffer, u: *const core.zonvie_shader_uniforms) bool {
+        const map_fn = ctx_vtbl.*.Map orelse return false;
+        const unmap_fn = ctx_vtbl.*.Unmap orelse return false;
+        var mapped: c.D3D11_MAPPED_SUBRESOURCE = undefined;
+        const hr_map = map_fn(ctx, @ptrCast(cb), 0, c.D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+        if (c.FAILED(hr_map)) return false;
+        @memcpy(@as([*]u8, @ptrCast(mapped.pData))[0..@sizeOf(core.zonvie_shader_uniforms)], @as([*]const u8, @ptrCast(u))[0..@sizeOf(core.zonvie_shader_uniforms)]);
+        unmap_fn(ctx, @ptrCast(cb), 0);
+        return true;
+    }
+
+    /// This frame's Shadertoy uniform block. Advances the shader clock
+    /// (iTimeDelta, the frame-rate average); the caller advances the frame
+    /// counter once the block is used.
+    fn composeFrameUniforms(self: *Renderer) core.zonvie_shader_uniforms {
         var freq: c.LARGE_INTEGER = undefined;
         var now: c.LARGE_INTEGER = undefined;
         _ = c.QueryPerformanceFrequency(&freq);
@@ -4230,17 +4958,7 @@ pub const Renderer = struct {
             u.iDate[3] = secs_in_day;
         }
         // iMouse unimplemented on Windows — stays zero.
-
-        // Map / Unmap — cheap for a 160-byte dynamic CB.
-        const map_fn = ctx_vtbl.*.Map orelse return;
-        const unmap_fn = ctx_vtbl.*.Unmap orelse return;
-        var mapped: c.D3D11_MAPPED_SUBRESOURCE = undefined;
-        const hr_map = map_fn(ctx, @ptrCast(cb), 0, c.D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (c.FAILED(hr_map)) return;
-        @memcpy(@as([*]u8, @ptrCast(mapped.pData))[0..@sizeOf(core.zonvie_shader_uniforms)], @as([*]const u8, @ptrCast(&u))[0..@sizeOf(core.zonvie_shader_uniforms)]);
-        unmap_fn(ctx, @ptrCast(cb), 0);
-
-        self.custom_shader_frame_index +%= 1;
+        return u;
     }
 
     /// Apply the custom shader chain. Reads a scratch copy of back_tex
@@ -4259,7 +4977,9 @@ pub const Renderer = struct {
     ) bool {
         const pipelines = self.custom_shader_pipelines.items;
         if (pipelines.len == 0) return false;
-        const back = self.back_tex orelse {
+        // With window chains the frame is the copy their results were
+        // pasted into; back_tex keeps the retained rows only.
+        const back = (if (self.window_chain_count != 0) self.windowCompositeTex() else null) orelse self.back_tex orelse {
             if (applog.isEnabled()) applog.appLog("[CustomShader] skip: back_tex null\n", .{});
             return false;
         };
