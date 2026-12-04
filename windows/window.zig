@@ -3417,9 +3417,6 @@ fn presentMainRowFrame(
     };
     // An empty list already presents it.
     if (present_rects.items.len != 0) present.addOpt(captured_scrollbar_rect);
-    // Drawn after the window stage: into the frame copy as well, over the
-    // window results in its strip.
-    if (g.window_chain_count != 0) if (captured_scrollbar_rect) |r| g.syncWindowCompositeRect(r);
 
     // When seed_clear is true, the back buffer was just cleared.
     // We must do a full present to sync the cleared state to all swapchain buffers,

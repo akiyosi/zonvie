@@ -3346,6 +3346,7 @@ pub const Renderer = struct {
             if (!ready) {
                 // Without its textures the window is drawn as it is without
                 // a chain; the next reconcile tries again.
+                if (st.cell_age.tex != null) if (self.cell_age) |stores| stores.drop(st.grid_id);
                 st.release(self.alloc);
                 continue;
             }
@@ -3493,6 +3494,27 @@ pub const Renderer = struct {
         var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(vp_x), .TopLeftY = @floatFromInt(vp_y), .Width = @floatFromInt(vp_w), .Height = @floatFromInt(vp_h), .MinDepth = 0, .MaxDepth = 1 };
         if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
         return true;
+    }
+
+    /// Make window_composite the render target, when this row frame's
+    /// window stage finished it (an overlay drawn after the stage goes over
+    /// the window results there). False, with nothing bound, otherwise.
+    pub fn bindWindowCompositeTarget(self: *Renderer) bool {
+        if (self.windowCompositeTex() == null) return false;
+        const rtv = self.window_composite.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const set_rtvs = ctx.*.lpVtbl.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        return true;
+    }
+
+    /// back_rtv is the render target again.
+    pub fn bindBackTarget(self: *Renderer) void {
+        const ctx = self.ctx orelse return;
+        const set_rtvs = ctx.*.lpVtbl.*.OMSetRenderTargets orelse return;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{self.back_rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
     }
 
     /// Point the row pipeline at state `idx`'s input, whole, and clear it to
