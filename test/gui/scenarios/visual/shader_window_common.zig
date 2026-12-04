@@ -1,0 +1,265 @@
+// Shared steps and pixel measures of the visual/shader_window_* scenarios:
+// a shader chain assigned to one Neovim window with
+// `zonvie.shader.use(name, { win = winid })`.
+//
+// The app logs one `[WindowChain] grid=<g> chain='<name>' gen=<n> attached`
+// line when a window starts drawing through its chain, `detached` when it
+// stops, and `textures <w>x<h>` each time it makes that window's textures.
+// The scenarios wait on those lines instead of sleeping, and read the
+// window's pixel size from the last one.
+
+const std = @import("std");
+const fixture = @import("fixture.zig");
+const driver = @import("../../driver.zig");
+const app_log = @import("../../app_log.zig");
+const gui_io = @import("../../gui_io.zig");
+
+pub const Image = driver.capture.Image;
+
+const config_dir = "test/gui/fixtures/config_dynamic_shader_init";
+const chain_marker = "[WindowChain]";
+
+/// Launch against the dynamic-shader fixture with nothing drawn through a
+/// whole-surface chain (the fixture's init.lua selects one), and with every
+/// part of the screen that follows the cursor switched off.
+pub fn open(alloc: std.mem.Allocator, log_path: []const u8) !*driver.Gui {
+    std.Io.Dir.cwd().createDirPath(gui_io.io(), "tmp") catch {};
+    std.Io.Dir.cwd().deleteFile(gui_io.io(), log_path) catch {};
+    var g = try fixture.openWithLogAndConfig(alloc, log_path, config_dir);
+    errdefer g.deinit();
+    const mark = try app_log.lineMark(alloc, log_path);
+    try g.exec("execute('lua zonvie.shader.use(false)')");
+    try app_log.waitAfter(alloc, log_path, "[CustomShader] active chain -> none", mark, 10_000);
+    try g.exec("execute('set nocursorline noruler noshowcmd guicursor+=a:blinkon0 scrolloff=0 nowrap noswapfile')");
+    return g;
+}
+
+/// Define chain `name` from one fixture shader.
+pub fn define(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8) !void {
+    const expr = try std.fmt.allocPrint(
+        alloc,
+        "execute('lua zonvie.shader.define(\"{s}\", {{ paths = {{ \"test/gui/fixtures/shaders/{s}.glsl\" }} }})')",
+        .{ name, name },
+    );
+    defer alloc.free(expr);
+    try g.exec(expr);
+}
+
+/// Lines both `a` and `b` occur on, among the `[WindowChain]` lines past
+/// `after_line`.
+fn chainLines(alloc: std.mem.Allocator, log_path: []const u8, a: []const u8, b: []const u8, after_line: usize) !usize {
+    const lines = try app_log.linesAfter(alloc, log_path, chain_marker, after_line);
+    defer alloc.free(lines);
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (std.mem.indexOf(u8, line, a) != null and std.mem.indexOf(u8, line, b) != null) n += 1;
+    }
+    return n;
+}
+
+fn waitChainLine(alloc: std.mem.Allocator, log_path: []const u8, a: []const u8, b: []const u8, after_line: usize) !void {
+    var timer = gui_io.Timer.start();
+    while (true) {
+        if ((chainLines(alloc, log_path, a, b, after_line) catch 0) > 0) return;
+        if (timer.read() / std.time.ns_per_ms >= 10_000) {
+            std.debug.print("[gui] app log never held a {s} line with \"{s}\" and \"{s}\" past line {d}\n", .{ chain_marker, a, b, after_line });
+            return error.Timeout;
+        }
+        gui_io.sleepNs(20 * std.time.ns_per_ms);
+    }
+}
+
+/// `zonvie.shader.use(name, { win = <win_expr> })`, then wait until the app
+/// draws that window through the chain. `win_expr` is a Lua expression.
+pub fn assign(g: *driver.Gui, alloc: std.mem.Allocator, log_path: []const u8, name: []const u8, win_expr: []const u8) !void {
+    const mark = try app_log.lineMark(alloc, log_path);
+    const expr = try std.fmt.allocPrint(
+        alloc,
+        "execute('lua zonvie.shader.use(\"{s}\", {{ win = {s} }})')",
+        .{ name, win_expr },
+    );
+    defer alloc.free(expr);
+    try g.exec(expr);
+    const chain = try std.fmt.allocPrint(alloc, "chain='{s}'", .{name});
+    defer alloc.free(chain);
+    try waitChainLine(alloc, log_path, chain, " attached", mark);
+}
+
+/// `zonvie.shader.use(nil, { win = <win_expr> })`, then wait until the app
+/// stops drawing that window through a chain.
+pub fn unassign(g: *driver.Gui, alloc: std.mem.Allocator, log_path: []const u8, win_expr: []const u8) !void {
+    const mark = try app_log.lineMark(alloc, log_path);
+    const expr = try std.fmt.allocPrint(alloc, "execute('lua zonvie.shader.use(nil, {{ win = {s} }})')", .{win_expr});
+    defer alloc.free(expr);
+    try g.exec(expr);
+    try waitChainLine(alloc, log_path, "grid=", " detached", mark);
+}
+
+/// `[WindowChain]` lines holding `what`, over the whole log.
+pub fn countChainLines(alloc: std.mem.Allocator, log_path: []const u8, what: []const u8) !usize {
+    return chainLines(alloc, log_path, chain_marker, what, 0);
+}
+
+/// Where an assigned window sits in a capture, in capture pixels. The
+/// capture is the whole OS window at drawable resolution with the editor
+/// view at its bottom, so a drawable row is `top` rows down the capture.
+pub const Geometry = struct {
+    /// Capture row of the editor view's first pixel row.
+    top: usize,
+    /// The assigned window's size.
+    win_w: usize,
+    win_h: usize,
+    cell_w: f64,
+    cell_h: f64,
+
+    pub fn col(self: Geometry, c: f64) usize {
+        return @intFromFloat(@round(c * self.cell_w));
+    }
+
+    pub fn row(self: Geometry, r: f64) usize {
+        return self.top + @as(usize, @intFromFloat(@round(r * self.cell_h)));
+    }
+};
+
+fn lastLine(alloc: std.mem.Allocator, log_path: []const u8, marker: []const u8) ![]u8 {
+    const lines = try app_log.linesAfter(alloc, log_path, marker, 0);
+    defer alloc.free(lines);
+    var it = std.mem.splitBackwardsScalar(u8, std.mem.trimEnd(u8, lines, "\n"), '\n');
+    const line = it.next() orelse return error.LogLineMissing;
+    if (line.len == 0) return error.LogLineMissing;
+    return alloc.dupe(u8, line);
+}
+
+/// The two numbers after `key`, separated by `sep`.
+fn pairAfter(line: []const u8, key: []const u8, sep: []const u8) ?[2]f64 {
+    const at = std.mem.indexOf(u8, line, key) orelse return null;
+    const rest = line[at + key.len ..];
+    const mid = std.mem.indexOf(u8, rest, sep) orelse return null;
+    var end = mid + sep.len;
+    while (end < rest.len and (std.ascii.isDigit(rest[end]) or rest[end] == '.')) : (end += 1) {}
+    const a = std.fmt.parseFloat(f64, rest[0..mid]) catch return null;
+    const b = std.fmt.parseFloat(f64, rest[mid + sep.len .. end]) catch return null;
+    return .{ a, b };
+}
+
+/// The geometry of the window the app last made chain textures for, which
+/// has `win_cols` x `win_rows` cells (`winwidth()`, `winheight()`).
+pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_cols: i64, win_rows: i64) !Geometry {
+    const textures = try lastLine(alloc, log_path, " textures ");
+    defer alloc.free(textures);
+    const tex = pairAfter(textures, " textures ", "x") orelse return error.TexturesLineUnparsable;
+    const fetch = try lastLine(alloc, log_path, "drawableSize=(");
+    defer alloc.free(fetch);
+    const drawable = pairAfter(fetch, "drawableSize=(", ", ") orelse return error.DrawableSizeUnparsable;
+    const drawable_h: usize = @intFromFloat(drawable[1]);
+    if (drawable_h > img.h or win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
+    const geo: Geometry = .{
+        .top = img.h - drawable_h,
+        .win_w = @intFromFloat(tex[0]),
+        .win_h = @intFromFloat(tex[1]),
+        .cell_w = tex[0] / @as(f64, @floatFromInt(win_cols)),
+        .cell_h = tex[1] / @as(f64, @floatFromInt(win_rows)),
+    };
+    std.debug.print(
+        "[gui] window chain geometry: capture {d}x{d}, drawable {d:.0}x{d:.0}, window {d}x{d} px, cell {d:.1}x{d:.1}\n",
+        .{ img.w, img.h, drawable[0], drawable[1], geo.win_w, geo.win_h, geo.cell_w, geo.cell_h },
+    );
+    return geo;
+}
+
+/// Pixels of [x0, x1) x [y0, y1) with any channel differing by more than 2.
+/// Captures of different sizes differ everywhere.
+pub fn regionDiff(a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize) usize {
+    const xe = @min(x1, a.w);
+    const ye = @min(y1, a.h);
+    if (xe <= x0 or ye <= y0) return 0;
+    if (a.w != b.w or a.h != b.h) return (xe - x0) * (ye - y0);
+    var n: usize = 0;
+    var y = y0;
+    while (y < ye) : (y += 1) {
+        var x = x0;
+        while (x < xe) : (x += 1) {
+            const i = (y * a.w + x) * 4;
+            var c: usize = 0;
+            while (c < 3) : (c += 1) {
+                const d = @as(i32, a.rgba[i + c]) - @as(i32, b.rgba[i + c]);
+                if (@abs(d) > 2) {
+                    n += 1;
+                    break;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+/// Print the bounding box of what regionDiff counts, for a failure report.
+pub fn printDiffBox(label: []const u8, a: Image, b: Image, x0: usize, y0: usize, x1: usize, y1: usize) void {
+    if (a.w != b.w or a.h != b.h) {
+        std.debug.print("[gui] {s}: captures differ in size ({d}x{d} vs {d}x{d})\n", .{ label, a.w, a.h, b.w, b.h });
+        return;
+    }
+    var min_x: usize = a.w;
+    var min_y: usize = a.h;
+    var max_x: usize = 0;
+    var max_y: usize = 0;
+    var y = y0;
+    while (y < @min(y1, a.h)) : (y += 1) {
+        var x = x0;
+        while (x < @min(x1, a.w)) : (x += 1) {
+            if (regionDiff(a, b, x, y, x + 1, y + 1) == 0) continue;
+            min_x = @min(min_x, x);
+            min_y = @min(min_y, y);
+            max_x = @max(max_x, x);
+            max_y = @max(max_y, y);
+        }
+    }
+    std.debug.print("[gui] {s}: differing pixels lie in ({d},{d})-({d},{d})\n", .{ label, min_x, min_y, max_x, max_y });
+}
+
+fn fraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize, comptime pred: fn (r: u8, g: u8, b: u8) bool) f64 {
+    const xe = @min(x1, img.w);
+    const ye = @min(y1, img.h);
+    if (xe <= x0 or ye <= y0) return 0;
+    var n: usize = 0;
+    var y = y0;
+    while (y < ye) : (y += 1) {
+        var x = x0;
+        while (x < xe) : (x += 1) {
+            const i = (y * img.w + x) * 4;
+            if (pred(img.rgba[i], img.rgba[i + 1], img.rgba[i + 2])) n += 1;
+        }
+    }
+    return @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt((xe - x0) * (ye - y0)));
+}
+
+fn isPureRed(r: u8, g: u8, b: u8) bool {
+    return r > 215 and g < 60 and b < 60;
+}
+
+fn isRedHeavy(r: u8, _: u8, _: u8) bool {
+    return r > 215;
+}
+
+/// The share of [x0, x1) x [y0, y1) that is pure red (r > 215, g < 60, b < 60).
+pub fn redFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+    return fraction(img, x0, y0, x1, y1, isPureRed);
+}
+
+/// The share of [x0, x1) x [y0, y1) whose red channel is above 215.
+pub fn redChannelFraction(img: Image, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+    return fraction(img, x0, y0, x1, y1, isRedHeavy);
+}
+
+/// The right edge of what a whole-frame comparison covers. The strip past it
+/// holds the rightmost window's scrollbar, which shows and hides on a timer
+/// of its own and is not drawn by the pass under test.
+pub fn frameRight(img: Image) usize {
+    return fx(img, 0.97);
+}
+
+/// `frac` of the capture's width, in pixels.
+pub fn fx(img: Image, frac: f64) usize {
+    return @intFromFloat(@as(f64, @floatFromInt(img.w)) * frac);
+}

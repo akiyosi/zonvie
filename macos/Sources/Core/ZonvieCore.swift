@@ -1622,7 +1622,8 @@ final class ZonvieCore {
                         mouseEnabled: (l.flags & UInt32(ZONVIE_LAYER_MOUSE_ENABLED)) != 0,
                         isFloat: (l.flags & UInt32(ZONVIE_LAYER_FLOAT)) != 0,
                         isMsg: (l.flags & UInt32(ZONVIE_LAYER_MSG)) != 0,
-                        isTranslucent: (l.flags & UInt32(ZONVIE_LAYER_TRANSLUCENT)) != 0
+                        isTranslucent: (l.flags & UInt32(ZONVIE_LAYER_TRANSLUCENT)) != 0,
+                        hasShaderChain: (l.flags & UInt32(ZONVIE_LAYER_SHADER_CHAIN)) != 0
                     ))
                 }
                 me.onSurfaceLayout(
@@ -3224,6 +3225,23 @@ final class ZonvieCore {
             guard let self, let corePtr = self.core else { return }
             zonvie_core_force_resend(corePtr)
             self.scheduleFlushRetry()
+        }
+    }
+
+    /// Main thread, after the windows that have a shader chain, or a chain
+    /// one of them draws with, changed. Every surface draws again, and one
+    /// flush is driven: the core flags the layers at its next flush, and with
+    /// nothing changing on screen Neovim sends none. No resend is forced; the
+    /// core resends a surface's cell text itself when its band set changes.
+    /// One main-queue turn later for the same reason as shaderInputsGrew.
+    func windowShaderChainsChanged() {
+        requestRedraw()
+        externalGridViewsLock.lock()
+        let views = externalGridViews
+        externalGridViewsLock.unlock()
+        for (_, gridView) in views { gridView.requestRedraw() }
+        DispatchQueue.main.async { [weak self] in
+            self?.scheduleFlushRetry()
         }
     }
 

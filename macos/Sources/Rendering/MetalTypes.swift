@@ -1177,6 +1177,9 @@ struct SurfaceLayer {
     /// layers beneath. Its rows are never reset before they are drawn, its
     /// pixels are never carried by a scroll copy, and it hides nothing.
     var isTranslucent: Bool = false
+    /// ZONVIE_LAYER_SHADER_CHAIN: the layer's window has a shader chain of
+    /// its own, and its cell text is on a band of the surface's plane.
+    var hasShaderChain: Bool = false
     /// A grid drawn in its own font (on_grid_font): its cell and the pixel
     /// box the core clips it to, margin included. 0 = the surface's cell.
     var cellWidthPx: Int = 0
