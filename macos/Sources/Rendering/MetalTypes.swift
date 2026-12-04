@@ -4686,14 +4686,22 @@ final class SurfacePingPongTextures {
 /// and history.
 final class SurfaceFeedbackTextures {
     private var textures: [MTLTexture?] = [nil, nil]
-    private var size: CGSize = .zero
+    private(set) var size: CGSize = .zero
     private var index = 0
     /// True once a full frame has been written into the slot `read` names;
     /// before that it holds uninitialized memory.
     private(set) var primed = false
 
+    var ready: Bool { textures[0] != nil && textures[1] != nil }
     var write: MTLTexture? { textures[index] }
     var read: MTLTexture? { textures[1 - index] }
+
+    /// Forget the frame in `read` and keep the textures: the next frame is
+    /// the first of a new history.
+    func resetHistory() {
+        index = 0
+        primed = false
+    }
 
     func invalidate() {
         textures = [nil, nil]
