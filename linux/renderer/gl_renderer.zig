@@ -67,6 +67,15 @@ pub const Target = struct {
     /// (FLOAT without MSG) are not drawn, and the eases this frame's scene
     /// pass planned are reused rather than planned again.
     skip_floats: bool = false,
+    /// The window-chain passes (postfx windowStage): only this grid's layer
+    /// (and the cursor when it is on it) is drawn, `origin_px` (surface px)
+    /// up and left of where the frame draws it, and, as for `skip_floats`,
+    /// this frame's eases are reused rather than planned again.
+    only_grid: ?i64 = null,
+    origin_px: [2]i32 = .{ 0, 0 },
+    /// The main scene leaves out its scrollbar and ext UI overlays: the
+    /// window-chain stage draws them over its result (drawMainChromeLocked).
+    defer_chrome: bool = false,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -448,7 +457,7 @@ const SurfaceDraw = struct { verts: usize = 0, moving: bool = false };
 /// bodily with its anchor window's smooth scroll, as Neovim re-places it
 /// once the scroll lands (layer_geom.scrollAnchor). Caller holds App.mu; the
 /// anchor, behind the float, has had its ease planned this frame.
-fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer {
+pub fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer {
     const own = app.surface.gridEase(layer.grid_id);
     const anchor = layer_geom.scrollAnchor(layer, if (own) |e| e.easing else false, layers) orelse return layer;
     const e = app.surface.gridEase(anchor.grid_id) orelse return layer;
@@ -456,6 +465,15 @@ fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer
     var moved = layer;
     moved.y_px += @intFromFloat(@round(e.offset_px));
     return moved;
+}
+
+/// `layer` moved up and left by `t.origin_px` (0 but in a window chain's
+/// input pass).
+fn shifted(t: *const Target, layer: core.Layer) core.Layer {
+    var l = layer;
+    l.x_px -= t.origin_px[0];
+    l.y_px -= t.origin_px[1];
+    return l;
 }
 
 /// One surface's layers back-to-front, eased, then the cursor when its grid
@@ -467,7 +485,8 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // drawn over the clear the two would compound, so the clear goes from
     // under that layer. Not under blur, where the core drops those cells
     // and the clear is their background.
-    if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0) {
+    // Window chains run only on an opaque window (shader_inputs.windowChainEligible).
+    if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
         scissorRows(app, t, layers[0], 0, layers[0].rows);
         gl.glClearColor(0, 0, 0, 0);
@@ -477,17 +496,19 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
+        if (t.only_grid) |g| if (layer.grid_id != g) continue;
         const grid = app.surface.committedGrid(layer.grid_id) orelse continue;
         const ease = app.surface.gridEase(layer.grid_id).?;
-        if (!t.skip_floats) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
+        if (!t.skip_floats and t.only_grid == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
-        out.verts += drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px);
+        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
     }
     const cur = app.surface.committedCursor();
     if (cur.verts.len == 0 or !app.cursor_blink.visible or t.skip_cursor) return out;
+    if (t.only_grid) |g| if (cur.grid_id != g) return out;
     for (layers) |placed| {
         if (placed.grid_id != cur.grid_id) continue;
-        const layer = followed(app, placed, layers);
+        const layer = shifted(t, followed(app, placed, layers));
         out.verts += cur.verts.len;
         // The cursor rides its grid's ease, clipped like the region.
         const ease = app.surface.gridEase(layer.grid_id);
@@ -539,8 +560,11 @@ pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
 
     const layers = app.surface.committedLayers();
     const d = drawSurface(app, t, layers, @intCast(t0));
-    drawScrollbar(app, t, &app.scrollbar, 1);
-    const overlay_verts = drawOverlays(app, t, 1);
+    var overlay_verts: usize = 0;
+    if (!t.defer_chrome) {
+        drawScrollbar(app, t, &app.scrollbar, 1);
+        overlay_verts = drawOverlays(app, t, 1);
+    }
 
     if (applog.isEnabled()) {
         const us = @divTrunc(clock.nowNs() - t0, 1000);
@@ -599,6 +623,9 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     t.fb_w_px = if (app.win_w_px != 0) app.win_w_px else t.w_px;
     t.fb_h_px = if (app.win_h_px != 0) app.win_h_px else t.h_px;
     postfx.prepare(app, &app.postfx);
+    // Window chains are run on the main surface only; before `active`,
+    // which a window chain alone turns on.
+    postfx.reconcileWindows(app, &app.postfx);
     const fx = postfx.active(app, &app.postfx);
     var out: Swap = .{};
     switch (planFrame(app, t, fx, buffer_age)) {
@@ -616,7 +643,7 @@ pub fn render(app: *App, buffer_age: u32) Swap {
                 app.test_full_redraw = false;
                 applog.appLog("[trace] event=full_frame_done surface=1\n", .{});
             }
-            if (f.moving or app.postfx.animating) startEaseTick(app);
+            if (f.moving or app.postfx.animating or app.postfx.win_animating) startEaseTick(app);
         },
         .none => out.skip = true,
         .bands => |n| {
@@ -852,6 +879,70 @@ pub fn renderBelowFloatsLocked(app: *App, t: *Target, surface_id: i64) bool {
     return true;
 }
 
+/// The glyph atlas on unit 0, where the row pipeline samples it; the
+/// post-processing passes bind other textures there.
+fn bindAtlas(app: *const App) void {
+    gl.glActiveTexture(gl.GL_TEXTURE0);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, app.glyph_tex.tex);
+}
+
+/// A window chain's input (postfx windowStage RUN): the main surface's layer
+/// of `grid_id` alone into the bound framebuffer, which is `t.w_px` x
+/// `t.h_px` (the layer's draw size) and top-down (`t.flip_y`), with
+/// `origin_px` (where the frame draws the layer, surface px) at its corner,
+/// over the editor's background. The cursor too when it is on that layer
+/// and `t.skip_cursor` is not set. This frame's eases, as the scene pass
+/// planned them. False when nothing could be drawn. Caller holds App.mu.
+pub fn renderLayerAloneLocked(app: *App, t: *Target, grid_id: i64, origin_px: [2]i32) bool {
+    if (t.program == 0 or !begin(app, t)) return false;
+    bindAtlas(app);
+    t.only_grid = grid_id;
+    t.origin_px = origin_px;
+    defer {
+        t.only_grid = null;
+        t.origin_px = .{ 0, 0 };
+    }
+    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+    return true;
+}
+
+/// A window-chain REDRAW (postfx windowStage): the main surface's layer of
+/// `grid_id` where this frame drew it, over the bound framebuffer (the
+/// frame, `t.w_px` x `t.h_px`), clipped to `clip` (surface px: x, y, w, h),
+/// and the cursor when it is on that layer and `t.skip_cursor` is not set:
+/// the paste under it covered both. Leaves the scissor test off. Caller
+/// holds App.mu.
+pub fn redrawLayerClippedLocked(app: *App, t: *Target, grid_id: i64, clip: [4]i32) void {
+    if (t.program == 0) return;
+    viewport(t);
+    bindAtlas(app);
+    if (!bind(app, t)) return;
+    t.only_grid = grid_id;
+    t.clip = .{ t.ox_px + clip[0], t.oy_px + clip[1], t.ox_px + clip[0] + clip[2], t.oy_px + clip[1] + clip[3] };
+    defer {
+        t.only_grid = null;
+        t.clip = null;
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+    }
+    // Every draw below stays inside the clip, those that set no scissor of
+    // their own included.
+    endScissor(t);
+    _ = drawSurface(app, t, app.surface.committedLayers(), 0);
+}
+
+/// The main surface's scrollbar and ext UI overlays over the bound
+/// framebuffer, as renderMainLocked draws them after the layers unless
+/// `t.defer_chrome`: the window-chain stage draws them over its result, so
+/// they are over the windows it pasted. Caller holds App.mu.
+pub fn drawMainChromeLocked(app: *App, t: *Target) void {
+    if (t.program == 0) return;
+    viewport(t);
+    bindAtlas(app);
+    if (!bind(app, t)) return;
+    drawScrollbar(app, t, &app.scrollbar, 1);
+    _ = drawOverlays(app, t, 1);
+}
+
 /// The surface's scrollbar over its grids, under the ext UI overlays.
 /// Caller holds App.mu.
 fn drawScrollbar(app: *App, t: *Target, st: *const scrollbar.State, surface_id: i64) void {
@@ -877,7 +968,7 @@ pub fn renderExternal(app: *App, t: *Target, p: *postfx.PostFx, surface_id: i64)
     else
         renderExternalScene(app, t, surface_id);
     if (applog.isEnabled()) applog.appLog("[trace] event=frame_done surface={d}\n", .{surface_id});
-    return f.moving or p.animating;
+    return f.moving or p.animating or p.win_animating;
 }
 
 /// A panel popup's render signal (panel_popup.zig): panel `kind` at

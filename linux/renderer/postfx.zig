@@ -16,6 +16,7 @@ const App = @import("../app.zig").App;
 const gl_renderer = @import("gl_renderer.zig");
 const applog = @import("../app_log.zig");
 const shader_inputs = @import("../shader_inputs.zig");
+const layer_geom = @import("../layer_geom.zig");
 
 const glow_chain = core.glow_chain;
 const Uniforms = core.zonvie_shader_uniforms;
@@ -215,12 +216,115 @@ pub const PostFx = struct {
     frame: i32 = 0,
     uniforms: Uniforms = .{},
     cursor_cur: [4]f32 = .{ 0, 0, 0, 0 },
+    /// The core's (grid, chain name) list as of the last syncChains.
+    win_names: [max_win]core.zonvie_shader_window_chain = undefined,
+    win_names_len: usize = 0,
+    /// The main surface's window chains (reconcileWindows), in no order (the
+    /// stage walks the plan); entries past `win_len` hold only their CPU row-offset buffers for reuse.
+    win: [max_win]WinChain = @splat(.{}),
+    win_len: usize = 0,
+    /// Some window chain reads time: the frame clock keeps drawing.
+    win_animating: bool = false,
+    /// Some window chain reads iCellText: the scene's hold stages it.
+    win_text: bool = false,
+    /// The frame the window stage composes: the scene with each window's
+    /// result pasted, what the whole-surface chain then reads. Held while
+    /// `win_len != 0`.
+    wcomp: Rt = .{},
+    /// A window chain's iBelowFloats: 1x1 of the editor's background
+    /// (`win_bg_rgb`), held while some window chain reads it.
+    win_bg: u32 = 0,
+    win_bg_rgb: u32 = 0,
+};
+
+/// The core's limit on window assignments (SHADER_WINDOW_CHAINS_MAX).
+const max_win = 16;
+
+/// One main-surface window that draws through a shader chain of its own
+/// (macOS SurfaceWindowChainState, windows d3d11 WindowChain). Every colour
+/// target is exactly `w` x `h`, the layer's draw size, top-down like every
+/// offscreen target here. Main thread, the main context current.
+pub const WinChain = struct {
+    grid_id: i64 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    /// The layer's cell grid: the size of `age_tex` and `row_tex`.
+    cols: u32 = 0,
+    rows: u32 = 0,
+    /// The chain this window runs: a `PostFx.named` entry, found by name
+    /// each frame and run only at `generation`.
+    name_buf: [core.SHADER_NAME_MAX + 1]u8 = undefined,
+    name_len: usize = 0,
+    generation: u32 = 0,
+    /// The layer alone over the background, then the cursor.
+    input: Rt = .{},
+    /// The last pass's target: what the paste reads.
+    output: Rt = .{},
+    /// Between passes, held while the chain has more than one.
+    ping: [2]Rt = @splat(.{}),
+    /// iPrevFrame, held while the chain reads it; swapped with `output`
+    /// after the paste.
+    prev: Rt = .{},
+    /// iCellAge (this grid's store) and iRowOffset (this window's own
+    /// cells, origin zero), held while the chain reads the edit inputs.
+    age_tex: u32 = 0,
+    age_fresh: bool = false,
+    age_cache: core.cell_age_store.SyncCache = .{},
+    row_tex: u32 = 0,
+    /// CPU memory: kept across unrealize and reuse of the slot, freed by deinit.
+    row_offsets: shader_inputs.RowOffsets = .{},
+    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
+    /// the cursor was on this window in the last frame drawn.
+    cursor_cur: [4]f32 = .{ 0, 0, 0, 0 },
+    cursor_prev: [4]f32 = .{ 0, 0, 0, 0 },
+    cursor_inside: bool = false,
+
+    fn name(self: *const WinChain) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    /// This frame's cursor: `local` is the surface's cursor rect in this
+    /// window's pixels, read only while `inside` (windows WindowChain.updateCursor).
+    fn updateCursor(self: *WinChain, inside: bool, local: [4]f32) void {
+        if (!inside) {
+            self.cursor_inside = false;
+            return;
+        }
+        if (!self.cursor_inside) {
+            // No trail from the window the cursor came from.
+            self.cursor_cur = local;
+            self.cursor_prev = local;
+            self.cursor_inside = true;
+            return;
+        }
+        // Sub-pixel movement is an ease sliding the cursor along.
+        for (local, self.cursor_cur) |a, b| {
+            if (@abs(a - b) >= 0.5) {
+                self.cursor_prev = self.cursor_cur;
+                break;
+            }
+        }
+        self.cursor_cur = local;
+    }
+
+    /// Deletes every GL object; keeps the CPU row offsets. Context current.
+    fn releaseGl(self: *WinChain) void {
+        self.input.deinit();
+        self.output.deinit();
+        for (&self.ping) |*r| r.deinit();
+        self.prev.deinit();
+        if (self.age_tex != 0) gl.glDeleteTextures(1, &self.age_tex);
+        if (self.row_tex != 0) gl.glDeleteTextures(1, &self.row_tex);
+        const ro = self.row_offsets;
+        self.* = .{ .row_offsets = ro };
+    }
 };
 
 /// Whether a surface drawn with `p` needs the offscreen path this frame.
 pub fn active(app: *App, p: *const PostFx) bool {
     if (p.failed) return false;
     if (p.custom_len != 0) return true;
+    if (p.win_len != 0) return true;
     const cp = app.corep orelse return false;
     return core.zonvie_core_get_glow_enabled(cp);
 }
@@ -458,6 +562,7 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     var state = std.mem.zeroes(core.zonvie_shader_state);
     core.zonvie_core_shader_state(cp, &state);
     syncInputs(app, cp, state.registry_input_flags);
+    syncWindowNames(cp, p);
 
     var listed: [max_named][core.SHADER_NAME_MAX + 1]u8 = undefined;
     var listed_count: usize = 0;
@@ -540,6 +645,198 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     // `p.custom` must not keep pointing at deleted programs.
     if (dropped_applied) uninstall(p);
     applyActive(app, p);
+}
+
+/// The core's (grid, chain name) list into `p.win_names`. Main thread, from
+/// syncChains: outside App.mu and outside any core callback, as
+/// zonvie_core_shader_window_chains takes the core's grid lock, which the
+/// core thread holds while it takes App.mu in its callbacks (lock order:
+/// grid lock, then App.mu). When the list changed the core is asked for a
+/// flush, so a layout the assignment changed reaches the next frame.
+fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
+    var buf: [max_win]core.zonvie_shader_window_chain = undefined;
+    const got: usize = @min(core.zonvie_core_shader_window_chains(cp, &buf, buf.len), buf.len);
+    const same = got == p.win_names_len and for (buf[0..got], p.win_names[0..got]) |a, b| {
+        if (a.grid_id != b.grid_id or !std.mem.eql(u8, std.mem.sliceTo(&a.name, 0), std.mem.sliceTo(&b.name, 0))) break false;
+    } else true;
+    if (same) return;
+    @memcpy(p.win_names[0..got], buf[0..got]);
+    p.win_names_len = got;
+    core.zonvie_core_retry_flush(cp);
+}
+
+/// Main thread, `p`'s context current, after prepare and before `active`
+/// (gl_renderer.render; the main surface only): make `p.win` match the
+/// committed layout and the names last read. Takes App.mu to read the
+/// layout, and creates, resizes or deletes GL objects outside it, only for
+/// an entry that is new, changed size or changed chain. A window this
+/// frontend does not run a chain for (shader_inputs.windowChainEligible), or
+/// whose chain is not compiled here, gets no entry and draws as without one.
+/// With no name listed and no entry this returns at the first test.
+pub fn reconcileWindows(app: *App, p: *PostFx) void {
+    if (p.win_names_len == 0 and p.win_len == 0) return;
+    if (!p.ready) return;
+    const names = p.win_names[0..p.win_names_len];
+    var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
+    var n: usize = 0;
+    {
+        app.mu.lockUncancelable(clock.io());
+        defer app.mu.unlock(clock.io());
+        const layers = app.surface.committedLayers();
+        const opacity = app.window_cfg.opacity;
+        if (layers.len > 1) for (layers[1..]) |l| {
+            if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
+            if (n == cands.len) break;
+            const reads_below = for (names) |*nm| {
+                if (nm.grid_id != l.grid_id) continue;
+                const i = findNamed(p, std.mem.sliceTo(&nm.name, 0)) orelse break false;
+                break p.named[i].chain.uses_below;
+            } else false;
+            const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
+            cands[n] = .{
+                .grid_id = l.grid_id,
+                .z = l.z,
+                .w_px = g.widthPx(),
+                .h_px = g.heightPx(),
+                .flagged = shader_inputs.windowChainEligible(l.flags, opacity, reads_below),
+                .cols = l.cols,
+                .rows = l.rows,
+            };
+            n += 1;
+        };
+    }
+    var wants: [max_win]core.frontend_rules.WindowChainWant = undefined;
+    const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
+
+    // Rt.ensure binds its framebuffer and clears under the scissor:
+    // renderFrame reads the binding on entry as the screen's.
+    var bound_fbo: gl.GLint = 0;
+    gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &bound_fbo);
+    defer gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(bound_fbo));
+    gl.glDisable(gl.GL_SCISSOR_TEST);
+
+    // Entries no longer wanted, or whose chain is not compiled here.
+    var i: usize = 0;
+    while (i < p.win_len) {
+        const e = &p.win[i];
+        const keep = for (wants[0..k]) |w| {
+            if (w.grid_id == e.grid_id) break findNamed(p, w.name) != null;
+        } else false;
+        if (keep) {
+            i += 1;
+            continue;
+        }
+        applog.appLog("[CustomShader] window chain grid {d} '{s}' detached\n", .{ e.grid_id, e.name() });
+        app.cell_age.drop(e.grid_id);
+        e.releaseGl();
+        p.win_len -= 1;
+        std.mem.swap(WinChain, e, &p.win[p.win_len]);
+    }
+    // New entries, and those whose size or chain changed.
+    for (wants[0..k]) |w| {
+        const ni = findNamed(p, w.name) orelse continue;
+        const chain = &p.named[ni].chain;
+        const e = for (p.win[0..p.win_len]) |*x| {
+            if (x.grid_id == w.grid_id) break x;
+        } else blk: {
+            if (p.win_len == max_win) break :blk null;
+            const x = &p.win[p.win_len];
+            p.win_len += 1;
+            x.grid_id = w.grid_id;
+            applog.appLog("[CustomShader] window chain grid {d} '{s}' attached\n", .{ w.grid_id, w.name });
+            break :blk x;
+        } orelse continue;
+        const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
+        if (e.w == w.w and e.h == w.h and e.cols == w.cols and e.rows == w.rows and same_chain) continue;
+        ensureWinTextures(e, w, chain);
+        if (!same_chain) {
+            @memcpy(e.name_buf[0..w.name.len], w.name);
+            e.name_len = w.name.len;
+            e.generation = chain.generation;
+            // The new chain's first frame must not read the old one's output.
+            if (e.prev.tex != 0) {
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.prev.fbo);
+                gl.glClearColor(0, 0, 0, 0);
+                gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+            }
+        }
+        applog.appLog("[CustomShader] window chain grid {d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
+    }
+    // Shared objects and flags.
+    var animating = false;
+    var text = false;
+    var below = false;
+    for (p.win[0..p.win_len]) |*e| {
+        const ni = findNamed(p, e.name()) orelse continue;
+        const c = &p.named[ni].chain;
+        if (c.animating) animating = true;
+        if (c.uses_cell_text) text = true;
+        if (c.uses_below) below = true;
+    }
+    p.win_animating = animating;
+    p.win_text = text;
+    if (text) ensureZeroText(p);
+    if (below and p.win_bg == 0) {
+        gl.glGenTextures(1, &p.win_bg);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, p.win_bg);
+        const zero = [_]u8{ 0, 0, 0, 255 };
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 1, 1, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &zero);
+        // No mip levels: the default mipmapped min filter would leave it
+        // incomplete.
+        nearest();
+        // Uploaded with the background's colour at the first frame.
+        p.win_bg_rgb = 0xFFFFFFFF;
+    } else if (!below and p.win_bg != 0) gl.glDeleteTextures(1, &p.win_bg);
+    if (p.win_len == 0) p.wcomp.deinit();
+}
+
+/// `e`'s GL objects at `w`'s size for `chain`'s needs: the colour targets
+/// at w x h (made or reallocated only at a new size), the pass targets
+/// while the chain has a second pass, iPrevFrame while it reads it, and the
+/// cell textures (cols x rows, storage only) while it reads the edit inputs.
+/// Context current; leaves some framebuffer bound.
+fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain: *const Chain) void {
+    e.input.ensure(w.w, w.h);
+    e.output.ensure(w.w, w.h);
+    for (&e.ping) |*r| {
+        if (chain.len > 1) r.ensure(w.w, w.h) else r.deinit();
+    }
+    if (chain.uses_prev) e.prev.ensure(w.w, w.h) else e.prev.deinit();
+    const edit = chain.uses_edit or chain.uses_cell_text;
+    const cells_changed = e.cols != w.cols or e.rows != w.rows;
+    if (edit and (cells_changed or e.age_tex == 0)) {
+        for ([_]*u32{ &e.age_tex, &e.row_tex }) |tex| {
+            if (tex.* == 0) gl.glGenTextures(1, tex);
+            gl.glBindTexture(gl.GL_TEXTURE_2D, tex.*);
+            nearest();
+            gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_R32F, @intCast(w.cols), @intCast(w.rows), 0, gl.GL_RED, gl.GL_FLOAT, null);
+        }
+        // Storage holds garbage until the first upload.
+        e.age_fresh = true;
+        e.age_cache = .{};
+        e.row_offsets.dirty = true;
+    } else if (!edit) {
+        if (e.age_tex != 0) gl.glDeleteTextures(1, &e.age_tex);
+        if (e.row_tex != 0) gl.glDeleteTextures(1, &e.row_tex);
+    }
+    e.w = w.w;
+    e.h = w.h;
+    e.cols = w.cols;
+    e.rows = w.rows;
+}
+
+/// The 1x1 RGBA32UI zero texel an unsigned sampler reads while no
+/// iCellText row has arrived. Context current.
+fn ensureZeroText(p: *PostFx) void {
+    if (p.zero_text != 0) return;
+    // An unsigned sampler must not read the RGBA8 `black`.
+    gl.glGenTextures(1, &p.zero_text);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, p.zero_text);
+    const zero_u = [_]u32{ 0, 0, 0, 0 };
+    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA32UI, 1, 1, 0, gl.GL_RGBA_INTEGER, gl.GL_UNSIGNED_INT, &zero_u);
+    nearest();
 }
 
 fn findNamed(p: *const PostFx, name: []const u8) ?usize {
@@ -651,15 +948,7 @@ fn install(p: *PostFx, chain: ?*const Chain) void {
     // The cell text may have been left unstaged while the old chain did not
     // read it: the next frame takes the whole store.
     p.text_lost = true;
-    if (p.uses_cell_text and p.zero_text == 0) {
-        // An unsigned sampler must not read the RGBA8 `black`.
-        gl.glGenTextures(1, &p.zero_text);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, p.zero_text);
-        const zero_u = [_]u32{ 0, 0, 0, 0 };
-        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
-        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA32UI, 1, 1, 0, gl.GL_RGBA_INTEGER, gl.GL_UNSIGNED_INT, &zero_u);
-        nearest();
-    }
+    if (p.uses_cell_text) ensureZeroText(p);
 }
 
 /// No chain applied, before the programs `p.custom` points at are deleted.
@@ -844,7 +1133,8 @@ fn bloom(app: *App, t: *gl_renderer.Target, p: *PostFx, cp: *core.zonvie_core, s
 /// drawable px, y down, and its colour; null when it is not on this surface.
 /// Caller holds App.mu.
 /// `shown`: the cursor is lit, not in the off phase of a `guicursor` blink.
-const CursorState = struct { rect: [4]f32, color: [4]f32, cell: [2]f32, shown: bool };
+/// `grid_id`, `layer_xy`: the cursor's grid and where its layer is placed.
+const CursorState = struct { rect: [4]f32, color: [4]f32, cell: [2]f32, shown: bool, grid_id: i64, layer_xy: [2]f32 };
 fn cursorState(app: *App, surface_id: i64) ?CursorState {
     const cur = app.surface.committedCursor();
     if (cur.verts.len == 0) return null;
@@ -858,7 +1148,14 @@ fn cursorState(app: *App, surface_id: i64) ?CursorState {
         @floatFromInt(if (f) |g| g.cell_w_px else app.cell_w_px),
         @floatFromInt(if (f) |g| g.cell_h_px else app.cell_h_px),
     };
-    return .{ .rect = .{ b.left, b.bottom, b.width(), b.height() }, .color = cur.verts[0].color, .cell = cell, .shown = app.cursor_blink.visible };
+    return .{
+        .rect = .{ b.left, b.bottom, b.width(), b.height() },
+        .color = cur.verts[0].color,
+        .cell = cell,
+        .shown = app.cursor_blink.visible,
+        .grid_id = cur.grid_id,
+        .layer_xy = .{ @floatFromInt(layer.x_px), @floatFromInt(layer.y_px) },
+    };
 }
 
 /// What a shaded frame reads of App state, taken under the App.mu hold that
@@ -885,7 +1182,7 @@ fn snapshotLocked(app: *App, p: *PostFx, surface_id: i64) Snapshot {
             if (l.grid_id == surface_id) break l;
         } else null;
     }
-    if (p.uses_cell_text) stageCellText(app, p, surface_id);
+    if (p.uses_cell_text or p.win_text) stageCellText(app, p, surface_id);
     return s;
 }
 
@@ -976,12 +1273,15 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.scene.fbo);
     t.flip_y = true;
     t.skip_cursor = shaderDrawsCursor(p);
+    // The window stage draws the scrollbar and overlays over its result.
+    t.defer_chrome = p.win_len != 0;
     // One App.mu hold draws the scene's rows and snapshots the shader
     // inputs; the GL uploads run from the snapshot after it.
     const t0 = clock.nowNs();
     app.mu.lockUncancelable(clock.io());
     const f = if (surface_id == 1) gl_renderer.renderMainLocked(app, t, t0) else gl_renderer.renderExternalSceneLocked(app, t, surface_id, t0);
-    const snap: Snapshot = if (p.custom_len != 0) snapshotLocked(app, p, surface_id) else .{};
+    t.defer_chrome = false;
+    const snap: Snapshot = if (p.custom_len != 0 or p.win_len != 0) snapshotLocked(app, p, surface_id) else .{};
     // Same hold, after the scene pass planned the eases it reuses. Bound
     // below only when this frame's render completed.
     var below_ok = false;
@@ -999,6 +1299,13 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     if (app.corep) |cp| {
         if (core.zonvie_core_get_glow_enabled(cp)) bloom(app, t, p, cp, surface_id);
     }
+    // Window chains on the finished scene, glow included; the uniforms of
+    // this frame are filled there, once.
+    var composed = false;
+    if (p.win_len != 0) {
+        fillUniforms(app, t, p, &snap);
+        composed = windowStage(app, t, p, &snap, below_ok);
+    }
     t.flip_y = screen_top_down;
 
     gl.glBindVertexArray(p.vao);
@@ -1009,7 +1316,7 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         gl_renderer.viewport(&in_window);
         gl.glUseProgram(p.copy.prog);
         gl.glUniform1f(p.copy.u_scale, 1);
-        drawFullscreen(p.copy, p.scene.tex, to_screen);
+        drawFullscreen(p.copy, if (composed) p.wcomp.tex else p.scene.tex, to_screen);
         return f;
     }
 
@@ -1020,7 +1327,13 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     const age = if (p.uses_edit) syncCellAge(app, p, surface_id, snap.age_root) else 0;
     const rows = if (p.uses_edit) uploadRowOffsets(p) else 0;
     const text = if (p.uses_cell_text) uploadCellText(p) else 0;
-    fillUniforms(app, t, p, &snap);
+    if (p.win_len == 0) {
+        fillUniforms(app, t, p, &snap);
+    } else {
+        // Filled before the window stage; iTimeLastEdit as of this frame's
+        // syncCellAge, as fillUniforms would set it.
+        p.uniforms.iTimeLastEdit = if (p.uses_edit) p.age_cache.last_edit else 0;
+    }
     gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
     gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &p.uniforms);
     gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, 1, p.ubo);
@@ -1040,7 +1353,7 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         gl.glActiveTexture(gl.GL_TEXTURE6);
         gl.glBindTexture(gl.GL_TEXTURE_2D, if (below_ok) p.below.tex else p.black);
     }
-    var src = p.scene.tex;
+    var src = if (composed) p.wcomp.tex else p.scene.tex;
     for (p.custom[0..p.custom_len], 0..) |c, i| {
         const last = i + 1 == p.custom_len;
         if (last) {
@@ -1065,6 +1378,254 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         std.mem.swap(Rt, &p.prev, &p.out);
     }
     return f;
+}
+
+/// The most layers and steps the window stage plans on the stack. A
+/// surface past either draws that frame without its window chains.
+const stage_max_layers = 128;
+const stage_max_steps = 256;
+
+/// The window stage of the main surface (macOS encodeWindowChainStage,
+/// windows drawWindowChainStage), after the bloom, in
+/// zonvie_shader_window_plan's order (frontend_rules.windowChainPlan):
+/// - RUN: the layer alone at the origin of its entry's input over the
+///   editor's background, the cursor in it when it is on this window and no
+///   chain draws it; the chain on it with window-local uniforms; the result
+///   pasted over the window's rect of `p.wcomp`, alpha included, and of the
+///   whole-surface iBelowFloats when the window is not a float.
+/// - REDRAW: a layer over a chained one, where the frame drew it, clipped to
+///   the overlap, its cursor included, over the pasted result.
+/// Then the scrollbar and ext UI overlays the scene left out
+/// (`t.defer_chrome`), over everything. True when `p.wcomp` holds the
+/// composed frame; false when no window runs this frame, with the scrollbar
+/// and overlays drawn into `p.scene` instead, so it is the frame as without
+/// window chains. One App.mu hold, after the bloom's: this frame's eases are
+/// reused, not planned again. Leaves the scissor test and blending off.
+fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, snap: *const Snapshot, below_ok: bool) bool {
+    app.mu.lockUncancelable(clock.io());
+    defer app.mu.unlock(clock.io());
+    const saved = .{ t.w_px, t.h_px, t.flip_y, t.skip_cursor };
+    defer {
+        t.w_px = saved[0];
+        t.h_px = saved[1];
+        t.flip_y = saved[2];
+        t.skip_cursor = saved[3];
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glDisable(gl.GL_BLEND);
+    }
+    // Every target here is top-down.
+    t.flip_y = true;
+    const surface_owns_cursor = shaderDrawsCursor(p);
+    t.skip_cursor = surface_owns_cursor;
+
+    const layers = app.surface.committedLayers();
+    const placed = if (layers.len > 1) layers[1..] else layers[0..0];
+    var plan_layers: [stage_max_layers]core.zonvie_window_chain_layer = undefined;
+    var entry_of: [stage_max_layers]?usize = undefined;
+    var any = false;
+    if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
+        const at = gl_renderer.followed(app, l, layers);
+        const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
+        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows);
+        if (entry_of[i] != null) any = true;
+        plan_layers[i] = .{
+            .grid_id = l.grid_id,
+            .x_px = at.x_px,
+            .y_px = at.y_px,
+            .w_px = @intCast(g.widthPx()),
+            .h_px = @intCast(g.heightPx()),
+            .z = @intCast(l.z),
+            .chained = @intFromBool(entry_of[i] != null),
+        };
+    };
+    var steps: [stage_max_steps]core.zonvie_window_chain_step = undefined;
+    const step_count = if (any) core.frontend_rules.windowChainPlan(plan_layers[0..placed.len], std.math.maxInt(i32), &steps) else 0;
+    if (!any or step_count > steps.len) {
+        // A layout that changed since reconcileWindows (sizes differ), or a
+        // chain not compiled at the entry's generation: the next frame's
+        // reconcile follows it.
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.scene.fbo);
+        gl_renderer.drawMainChromeLocked(app, t);
+        return false;
+    }
+
+    // A new texture is cleared, which the scissor would limit.
+    gl.glDisable(gl.GL_SCISSOR_TEST);
+    p.wcomp.ensure(t.w_px, t.h_px);
+    copyRect(p, p.wcomp.fbo, p.scene.tex, 0, 0, t.w_px, t.h_px);
+
+    // The rect list the whole-surface layer table is made from, for a
+    // window chain's band row.
+    var rects: [256]core.zonvie_shader_layer = undefined;
+    const rect_count = shader_inputs.layerRects(layers, &app.surface, app.cell_w_px, app.cell_h_px, &rects);
+    const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
+    if (p.win_bg != 0 and p.win_bg_rgb != app.default_bg) {
+        const bg = app.default_bg;
+        // Window chains run only on an opaque window: alpha 1.
+        const texel = [_]u8{ @truncate(bg >> 16), @truncate(bg >> 8), @truncate(bg), 255 };
+        gl.glBindTexture(gl.GL_TEXTURE_2D, p.win_bg);
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &texel);
+        p.win_bg_rgb = bg;
+    }
+    const text = if (p.win_text) uploadCellText(p) else 0;
+
+    for (steps[0..step_count]) |step| {
+        const l = placed[step.layer];
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+            gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
+            t.skip_cursor = surface_owns_cursor;
+            gl_renderer.redrawLayerClippedLocked(app, t, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px });
+            continue;
+        }
+        const e = &p.win[entry_of[step.layer].?];
+        const chain = &p.named[findNamed(p, e.name()).?].chain;
+        const r = plan_layers[step.layer];
+
+        // The cursor, when it is on this window: into the input (through
+        // the chain, under any float over its cell) unless a chain draws it.
+        const cur = snap.cursor;
+        const inside = if (cur) |c| c.grid_id == l.grid_id else false;
+        if (cur) |c| e.updateCursor(inside, .{ c.rect[0] - c.layer_xy[0], c.rect[1] - c.layer_xy[1], c.rect[2], c.rect[3] }) else e.updateCursor(false, .{ 0, 0, 0, 0 });
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
+        t.w_px = e.w;
+        t.h_px = e.h;
+        t.skip_cursor = surface_owns_cursor or chain.owns_cursor;
+        const drawn = gl_renderer.renderLayerAloneLocked(app, t, l.grid_id, .{ r.x_px, r.y_px });
+        t.w_px = saved[0];
+        t.h_px = saved[1];
+        // Nothing to run on: the frame keeps the window as the scene drew it.
+        if (!drawn) continue;
+
+        runWindowChain(app, p, e, chain, l, rects[0..rect_count], root_rows, text);
+        copyRect(p, p.wcomp.fbo, e.output.tex, r.x_px, r.y_px, e.w, e.h);
+        const float = l.flags & core.LAYER_FLOAT != 0 and l.flags & core.LAYER_MSG == 0;
+        if (below_ok and !float) copyRect(p, p.below.fbo, e.output.tex, r.x_px, r.y_px, e.w, e.h);
+        // The result is next frame's iPrevFrame.
+        if (chain.uses_prev) std.mem.swap(Rt, &e.prev, &e.output);
+    }
+    t.skip_cursor = surface_owns_cursor;
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
+    gl_renderer.drawMainChromeLocked(app, t);
+    return true;
+}
+
+/// The entry for `grid_id` when it runs this frame: its textures are the
+/// layer's size now (a layout newer than the last reconcile is drawn plain
+/// until the next one), and its chain is compiled here at its generation.
+fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32) ?usize {
+    for (p.win[0..p.win_len], 0..) |*e, i| {
+        if (e.grid_id != grid_id) continue;
+        if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
+        const ni = findNamed(p, e.name()) orelse return null;
+        const chain = &p.named[ni].chain;
+        if (chain.generation != e.generation or chain.len == 0) return null;
+        return i;
+    }
+    return null;
+}
+
+/// `src` (a top-down texture) over the rect (x, y, w, h) of the top-down
+/// framebuffer `dst_fbo`, replacing it, alpha included; what falls outside
+/// the framebuffer is clipped by the viewport.
+fn copyRect(p: *PostFx, dst_fbo: u32, src: u32, x: i32, y: i32, w: u32, h: u32) void {
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dst_fbo);
+    gl.glBindVertexArray(p.vao);
+    gl.glDisable(gl.GL_BLEND);
+    gl.glDisable(gl.GL_SCISSOR_TEST);
+    // A top-down target's row y is the image's row y.
+    gl.glViewport(x, y, @intCast(w), @intCast(h));
+    gl.glUseProgram(p.copy.prog);
+    gl.glUniform1f(p.copy.u_scale, 1);
+    drawFullscreen(p.copy, src, false);
+}
+
+/// `chain` over `e.input` into `e.output` (SurfaceWindowChainState.run,
+/// windows Renderer.runWindowChain). The uniforms are this frame's surface
+/// block with the geometry and the cursor made the window's; an input is
+/// bound only when the chain reads it; iBelowFloats is the background
+/// texel. Caller holds App.mu (the ease and the cell-age store's sync).
+fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: core.Layer, rects: []const core.zonvie_shader_layer, root_rows: u32, text: u32) void {
+    const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
+    const w: f32 = @floatFromInt(e.w);
+    const h: f32 = @floatFromInt(e.h);
+    var u = p.uniforms;
+    u.iResolution = .{ w, h, 1 };
+    u.iWindowOffset = .{ 0, 0 };
+    u.iWindowSize = .{ w, h };
+    u.iGridOrigin = .{ 0, 0 };
+    u.iCellSize = .{ @floatFromInt(g.cell_w_px), @floatFromInt(g.row_h_px) };
+    u.iCursorCellSize = u.iCellSize;
+    u.iLayerCount = 0;
+    u.iRootRows = @intCast(l.rows);
+    if (!e.cursor_inside) u.iCursorVisible = 0;
+    u.iCurrentCursor = e.cursor_cur;
+    u.iPreviousCursor = e.cursor_prev;
+
+    var age: u32 = 0;
+    var rows: u32 = 0;
+    u.iTimeLastEdit = 0;
+    if ((chain.uses_edit or chain.uses_cell_text) and e.age_tex != 0) {
+        if (!core.fillWindowLayer(&u, rects, root_rows, l.grid_id)) u.iRootRows = @intCast(l.rows);
+        var values: []const f32 = &.{};
+        switch (app.cell_age.sync(e.grid_id, e.cols, e.rows, e.age_fresh, &e.age_cache, &values)) {
+            .unavailable => {},
+            .clean => age = e.age_tex,
+            .dirty => {
+                defer app.cell_age.endUpload();
+                gl.glBindTexture(gl.GL_TEXTURE_2D, e.age_tex);
+                gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, @intCast(e.cols), @intCast(e.rows), gl.GL_RED, gl.GL_FLOAT, values.ptr);
+                e.age_fresh = false;
+                age = e.age_tex;
+            },
+        }
+        u.iTimeLastEdit = e.age_cache.last_edit;
+        // iRowOffset: the offset this window's rows were drawn with, in its
+        // own cells.
+        const ro = &e.row_offsets;
+        ro.begin(app.alloc, e.cols, e.rows);
+        if (app.surface.gridEase(l.grid_id)) |ease| {
+            const region = ease.region();
+            if (region[1] > region[0]) ro.add(0, e.cols, region[0], region[1], ease.offset_px);
+        }
+        if (ro.cols == e.cols and ro.rows == e.rows) {
+            if (ro.dirty) {
+                gl.glBindTexture(gl.GL_TEXTURE_2D, e.row_tex);
+                gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, @intCast(e.cols), @intCast(e.rows), gl.GL_RED, gl.GL_FLOAT, ro.values.items.ptr);
+                ro.dirty = false;
+            }
+            rows = e.row_tex;
+        }
+    }
+
+    gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
+    gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &u);
+    gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, 1, p.ubo);
+    gl.glActiveTexture(gl.GL_TEXTURE2);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (chain.uses_prev and e.prev.tex != 0) e.prev.tex else p.black);
+    gl.glActiveTexture(gl.GL_TEXTURE3);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (age != 0) age else p.black);
+    if (chain.uses_cell_text) {
+        gl.glActiveTexture(gl.GL_TEXTURE4);
+        gl.glBindTexture(gl.GL_TEXTURE_2D, if (text != 0) text else p.zero_text);
+    }
+    gl.glActiveTexture(gl.GL_TEXTURE5);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (rows != 0) rows else p.black);
+    gl.glActiveTexture(gl.GL_TEXTURE6);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (chain.uses_below and p.win_bg != 0) p.win_bg else p.black);
+
+    gl.glBindVertexArray(p.vao);
+    gl.glDisable(gl.GL_BLEND);
+    gl.glDisable(gl.GL_SCISSOR_TEST);
+    gl.glViewport(0, 0, @intCast(e.w), @intCast(e.h));
+    var src = e.input.tex;
+    for (chain.passes[0..chain.len], 0..) |c, i| {
+        const last = i + 1 == chain.len;
+        const dst = if (last) &e.output else &e.ping[i % 2];
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, dst.fbo);
+        drawFullscreen(c.pass, src, false);
+        if (!last) src = e.ping[i % 2].tex;
+    }
 }
 
 /// This surface's iCellAge texture, uploaded when the core stamped it since
@@ -1181,6 +1742,12 @@ pub fn unrealize(p: *PostFx) void {
     p.prev.deinit();
     p.out.deinit();
     p.below.deinit();
+    // The next prepare's syncChains reads the names again and the next
+    // reconcile rebuilds the entries.
+    for (&p.win) |*e| e.releaseGl();
+    p.win_len = 0;
+    p.wcomp.deinit();
+    if (p.win_bg != 0) gl.glDeleteTextures(1, &p.win_bg);
     if (p.age_tex != 0) gl.glDeleteTextures(1, &p.age_tex);
     if (p.text_tex != 0) gl.glDeleteTextures(1, &p.text_tex);
     if (p.zero_text != 0) gl.glDeleteTextures(1, &p.zero_text);
@@ -1196,11 +1763,15 @@ pub fn unrealize(p: *PostFx) void {
     const row_offsets = p.row_offsets;
     var text_scratch = p.text_scratch;
     text_scratch.clearRetainingCapacity();
-    p.* = .{ .row_offsets = row_offsets, .text_scratch = text_scratch };
+    // Each slot keeps its row-offset buffer (releaseGl).
+    const win = p.win;
+    p.* = .{ .row_offsets = row_offsets, .text_scratch = text_scratch, .win = win };
 }
 
-/// Frees what outlives the context: the row offsets' and cell text's buffers.
+/// Frees what outlives the context: the row offsets' and cell text's
+/// buffers, the window chains' included.
 pub fn deinit(p: *PostFx, alloc: std.mem.Allocator) void {
     p.row_offsets.deinit(alloc);
     p.text_scratch.deinit(alloc);
+    for (&p.win) |*e| e.row_offsets.deinit(alloc);
 }
