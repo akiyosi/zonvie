@@ -298,12 +298,11 @@ final class SharedRenderResources {
     /// and a switch must find the stores already filled. Gates the cell-age
     /// stores on every surface.
     private(set) var shaderWantsEditInputs: Bool = false
-    /// The same union for the cell text. Gates the cell-text stores and
-    /// their row writes, on every surface.
+    /// The same union for the cell text. Gates the cell-text stores' staging
+    /// on every surface. Their row writes are not gated: the core sends rows
+    /// only while this union reads cell text, and resends every row itself
+    /// when it turns on.
     private(set) var shaderWantsCellText: Bool = false
-    /// `shaderWantsCellText` published for the core thread, which latches it
-    /// once per flush (ZonvieCore on_flush_begin).
-    let cellTextOptIn = OSAllocatedUnfairLock(initialState: false)
     /// `!customShaderPipelines.isEmpty` published for the core thread
     /// (ZonvieCore prepareExternalVertexArray, run from on_vertices_row). The
     /// arrays are rewritten on the main thread by a switch, so the core
@@ -328,10 +327,12 @@ final class SharedRenderResources {
     /// presence change redoes the decorated surfaces' background, which
     /// depends on whether a chain is active.
     var onActiveShaderChainChanged: ((_ presenceChanged: Bool) -> Void)?
-    /// Fired on the main thread after the input union gained a bit. The
-    /// core fills a newly enabled input on its next flush, and with nothing
-    /// changing on screen Neovim sends none: the owner drives one.
-    var onShaderInputsGrew: (() -> Void)?
+    /// Fired on the main thread after the core was told new config-chain
+    /// input flags. The core fills an input that turned on at its next
+    /// flush, but runs none for this call, and with nothing changing on
+    /// screen Neovim sends none: the owner drives one. (An input a defined
+    /// chain turns on is filled by the core itself.)
+    var onShaderConfigInputsChanged: (() -> Void)?
     /// Fired on the main thread after `windowChainRevision` advanced. The
     /// owner redraws every surface and drives one flush, which is what
     /// carries a changed assignment into the surface layout.
@@ -434,8 +435,8 @@ final class SharedRenderResources {
     /// Which chain the arrays point at (label and generation); nil before
     /// the first apply after a pipeline build.
     private var appliedShaderChain: (label: String, generation: UInt32)?
-    /// The input union as of the last zonvie_core_set_shader_inputs_enabled.
-    private var shaderInputUnionSent: UInt32 = 0
+    /// The config chain's flags as of the last zonvie_core_set_shader_inputs_enabled.
+    private var shaderConfigInputFlagsSent: UInt32 = 0
     /// The iCellAge state of every surface, keyed the way the core stamps it.
     let cellAge = SurfaceCellAgeStores()
     /// The iCellText state of every surface, keyed the same way.
@@ -1635,22 +1636,22 @@ extension SharedRenderResources {
     /// Keep the cell-age / cell-text stores for the union of the config
     /// chain's inputs and the registry's, which is what the core produces.
     /// The core is told the config chain's flags and ORs in the registry's
-    /// itself; telling it again makes it resend every row's inputs, which a
-    /// grown union needs to fill its stores. So it is told only when the
-    /// union changed, never on a switch.
+    /// itself, resending every row when the registry turns an input on.
+    /// Telling it again makes it resend every row's inputs, so it is told
+    /// only when the config chain's flags changed, never on a switch.
+    /// The cell-text stores are kept when the union drops cell text: rows
+    /// the core resent for an input turned on again between the core's
+    /// change and this main-thread read must not be wiped, and that resend
+    /// overwrites every row the stores hold.
     private func updateShaderInputStores(registryFlags: UInt32) {
         let union = defaultShaderInputFlags | registryFlags
         shaderWantsEditInputs = union & UInt32(ZONVIE_SHADER_INPUT_CELL_AGE) != 0
         shaderWantsCellText = union & UInt32(ZONVIE_SHADER_INPUT_CELL_TEXT) != 0
         if !shaderWantsEditInputs { cellAge.removeAll() }
-        if !shaderWantsCellText { cellText.removeAll() }
-        let wantsCellText = shaderWantsCellText
-        cellTextOptIn.withLock { $0 = wantsCellText }
-        if union != shaderInputUnionSent, let core = shaderCorePointer() {
-            let grew = union & ~shaderInputUnionSent != 0
-            shaderInputUnionSent = union
+        if defaultShaderInputFlags != shaderConfigInputFlagsSent, let core = shaderCorePointer() {
+            shaderConfigInputFlagsSent = defaultShaderInputFlags
             zonvie_core_set_shader_inputs_enabled(core, Int32(defaultShaderInputFlags))
-            if grew { onShaderInputsGrew?() }
+            onShaderConfigInputsChanged?()
         }
     }
 
@@ -2114,7 +2115,8 @@ extension SharedRenderResources {
             // it reads them; the core adds what the registry's chains read.
             if let core {
                 zonvie_core_set_shader_inputs_enabled(core, Int32(defaultShaderInputFlags))
-                shaderInputUnionSent = defaultShaderInputFlags
+                shaderConfigInputFlagsSent = defaultShaderInputFlags
+                onShaderConfigInputsChanged?()
             }
             // Compiles what init.lua defined, so it reaches the first frame,
             // and applies the active chain (the config chain by default).

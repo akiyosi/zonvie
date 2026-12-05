@@ -179,8 +179,6 @@ final class ZonvieCore {
     static var appLogVerbose = false
     // Core callback thread only; shared with every surface in this bracket.
     private var renderTraceFlushId: UInt64 = 0
-    /// The cell-text opt-in as of this flush's on_flush_begin. Core thread only.
-    private var flushWantsCellText = false
     /// Whether a core flush bracket is open. A destroy that arrives outside one
     /// has no on_flush_end to publish against and would be cleared by the next
     /// begin, so it is released immediately instead of staged.
@@ -1168,9 +1166,6 @@ final class ZonvieCore {
                 me.renderTraceFlushId &+= 1
                 me.terminalView?.renderer.renderTraceFlushId = me.renderTraceFlushId
                 ZonvieCore.renderTrace("flush=\(me.renderTraceFlushId) event=begin")
-                // Latched once per flush: a pipeline rebuild on another thread
-                // changes the opt-in only between flushes, never mid-flush.
-                me.flushWantsCellText = me.terminalView?.renderer.shared.cellTextOptIn.withLock { $0 } ?? false
                 // The shader cursor has one staged slot for the whole flush,
                 // written by whichever surface draws the cursor. A measurement
                 // left by a flush that never committed describes vertices that
@@ -1724,7 +1719,9 @@ final class ZonvieCore {
                 guard let ctx, let row else { return }
                 let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
                 // Core thread, grid_mu held. Only the CPU mirror is written.
-                guard me.flushWantsCellText, let shared = me.terminalView?.renderer.shared else { return }
+                // Not gated: the core sends rows only while some chain reads
+                // cell text, and resends every row when that turns on.
+                guard let shared = me.terminalView?.renderer.shared else { return }
                 shared.cellText.apply(row)
             },
             on_shader_chains_changed: { ctx in
@@ -3216,15 +3213,15 @@ final class ZonvieCore {
         }
     }
 
-    /// Main thread, after the shader input union gained a bit. Every row of
-    /// every surface is resent so the new input fills now, not at the next
-    /// change on screen. One main-queue turn later for the same reason as
-    /// activeShaderChainChanged's resend.
-    func shaderInputsGrew() {
+    /// Main thread, after the core was told new config-chain input flags.
+    /// The core resends every row's inputs at its next flush; one is driven
+    /// so a newly enabled input fills now, not at the next change on
+    /// screen. One main-queue turn later for the same reason as
+    /// activeShaderChainChanged's resend. An input a defined chain turns on
+    /// needs none of this: the core fills it itself.
+    func shaderConfigInputsChanged() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, let corePtr = self.core else { return }
-            zonvie_core_force_resend(corePtr)
-            self.scheduleFlushRetry()
+            self?.scheduleFlushRetry()
         }
     }
 
@@ -3233,7 +3230,7 @@ final class ZonvieCore {
     /// flush is driven: the core flags the layers at its next flush, and with
     /// nothing changing on screen Neovim sends none. No resend is forced; the
     /// core resends a surface's cell text itself when its band set changes.
-    /// One main-queue turn later for the same reason as shaderInputsGrew.
+    /// One main-queue turn later for the same reason as shaderConfigInputsChanged.
     func windowShaderChainsChanged() {
         requestRedraw()
         externalGridViewsLock.lock()

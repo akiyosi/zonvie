@@ -423,7 +423,7 @@ fn onCellAgeStamps(ctx: ?*anyopaque, stamps: ?[*]const core.zonvie_cell_stamp, n
 /// never App.mu, which would stall the main thread for the flush.
 fn onCellTextRow(ctx: ?*anyopaque, row: *const core.zonvie_cell_text_row) callconv(.c) void {
     const app = appFrom(ctx);
-    shader_inputs.stageCellText(&app.cell_text, app.flush_wants_cell_text, row.*);
+    shader_inputs.stageCellText(&app.cell_text, row.*);
 }
 
 /// Not coupled to a flush: a background tab's agent still updates.
@@ -467,7 +467,6 @@ fn onGridDestroy(ctx: ?*anyopaque, grid_id: i64) callconv(.c) void {
 fn onFlushBegin(ctx: ?*anyopaque) callconv(.c) void {
     const app = appFrom(ctx);
     app.flush_failed = false;
-    app.flush_wants_cell_text = app.shader_wants_cell_text.load(.acquire);
     app.in_flush = true;
     app.trace_flush += 1;
     traceRender(app, "event=begin\n", .{});

@@ -938,13 +938,12 @@ pub fn scheduleReliableWindowMessage(
 }
 
 /// Tell the core which shader inputs (iCellAge / iCellText) the [shaders]
-/// chain reads; the core ORs in what the chains defined from Neovim read.
-/// It records no cell-age stamps and sends no cell text until told, so a
-/// shader that reads the inputs would silently get zeros. Also publishes the
-/// union the core now produces (app.shader_input_union), which keeps the
-/// cell-text store filled while ANY defined chain reads it, so a switch
-/// finds it filled. Every call into the core makes it resend every row's
-/// cell text, so it is made only when the union changed, or (`force`) after
+/// chain reads; the core ORs in what the chains defined from Neovim read,
+/// and fills an input those turn on by itself. It records no cell-age
+/// stamps and sends no cell text until told, so a shader that reads the
+/// inputs would silently get zeros. Every call into the core makes it
+/// resend every row's cell text at its next flush, so it is made only when
+/// the [shaders] chain's flags changed, or (`force`) after
 /// loadCustomShaderPipelines on the MAIN renderer, whose [shaders] flags the
 /// core must hold. Never on a switch.
 fn syncShaderInputsEnabled(app: *App, force: bool) void {
@@ -954,14 +953,8 @@ fn syncShaderInputsEnabled(app: *App, force: bool) void {
         if (r.default_chain.uses_edit_inputs) config_flags |= core.SHADER_INPUT_CELL_AGE;
         if (r.default_chain.uses_cell_text) config_flags |= core.SHADER_INPUT_CELL_TEXT;
     }
-    var state = std.mem.zeroes(core.zonvie_shader_state);
-    core.zonvie_core_shader_state(corep, &state);
-    const union_flags = config_flags | state.registry_input_flags;
-    app.mu.lockUncancelable(core.clock.io());
-    app.shader_input_union = union_flags;
-    app.mu.unlock(core.clock.io());
-    if (!force and union_flags == app.shader_input_union_sent) return;
-    app.shader_input_union_sent = union_flags;
+    if (!force and config_flags == app.shader_config_input_flags_sent) return;
+    app.shader_config_input_flags_sent = config_flags;
     core.zonvie_core_set_shader_inputs_enabled(corep, @intCast(config_flags));
 }
 

@@ -579,7 +579,8 @@ const ErrText = struct {
 /// lists that this PostFx has not cached, report each first compile of a
 /// generation, drop chains the core no longer lists, then apply the active
 /// chain. Each chain is built aside and enters the cache only once whole;
-/// `p.custom` changes only in applyActive. Also republishes the input union.
+/// `p.custom` changes only in applyActive. Also tells the core the config
+/// chain's inputs when they changed (syncInputs).
 pub fn syncChains(app: *App, p: *PostFx) void {
     // Taken first: a notification during the sync (our own report fires one)
     // leaves this PostFx unsynced, and the next frame looks again.
@@ -587,7 +588,7 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     const cp = app.corep orelse return applyActive(app, p);
     var state = std.mem.zeroes(core.zonvie_shader_state);
     core.zonvie_core_shader_state(cp, &state);
-    syncInputs(app, cp, state.registry_input_flags);
+    syncInputs(app, cp);
     syncWindowNames(cp, p);
 
     var listed: [max_named][core.SHADER_NAME_MAX + 1]u8 = undefined;
@@ -1040,27 +1041,18 @@ fn uninstall(p: *PostFx) void {
     p.applied = .{};
 }
 
-/// Publish the shader inputs the core produces: the [shaders] chain's and
-/// every defined chain's (`registry_flags`). shader_wants_cell_text keeps the
-/// cell-text store filled while ANY chain reads it, so a switch finds it
-/// filled, and drops back when none does. The core is told the [shaders]
-/// chain's flags only when the union changed: every call makes it resend
-/// every row's cell text. Main thread, outside any core callback; never
+/// Tell the core the inputs the [shaders] chain reads; the core ORs in the
+/// defined chains' itself, and fills an input that turns on through them
+/// without being asked. Only when the config chain's flags changed: every
+/// call makes the core resend every row's cell text. The core runs no
+/// flush for this call, so one is driven here, which fills an input the
+/// config chain turned on. Main thread, outside any core callback; never
 /// from the switch path.
-fn syncInputs(app: *App, cp: *core.zonvie_core, registry_flags: u32) void {
-    const union_flags = shader_inputs.inputUnion(app.shader_config_input_flags, registry_flags);
-    app.shader_wants_cell_text.store(union_flags & core.SHADER_INPUT_CELL_TEXT != 0, .release);
-    if (union_flags == app.shader_input_union_sent) return;
-    const grew = union_flags & ~app.shader_input_union_sent != 0;
-    app.shader_input_union_sent = union_flags;
+fn syncInputs(app: *App, cp: *core.zonvie_core) void {
+    if (app.shader_config_input_flags == app.shader_config_input_flags_sent) return;
+    app.shader_config_input_flags_sent = app.shader_config_input_flags;
     core.zonvie_core_set_shader_inputs_enabled(cp, @intCast(app.shader_config_input_flags));
-    // The core fills a newly enabled input on its next flush, and with
-    // nothing changing on screen Neovim sends none: drive one, with every
-    // row resent.
-    if (grew) {
-        core.zonvie_core_force_resend(cp);
-        core.zonvie_core_retry_flush(cp);
-    }
+    core.zonvie_core_retry_flush(cp);
 }
 
 /// One shader's GLSL cross-compiled by the core to GLSL 330
