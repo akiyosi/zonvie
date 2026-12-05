@@ -3860,11 +3860,9 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // The cursor, in this grid's pixels: the surface's rect is in the
         // space its uniforms place the grid in.
         let cursorInside = f.cursorOwner == gridId && shared.shaderCursor.snapshot().gridId == gridId
-        let cursorRect = surfaceUniforms.iCurrentCursor
-        state.updateCursor(inside: cursorInside, local: SIMD4<Float>(
-            cursorRect.0 - surfaceUniforms.iGridOrigin.0, cursorRect.1 - surfaceUniforms.iGridOrigin.1,
-            cursorRect.2, cursorRect.3))
-        let chainDrawsCursor = chain.ownsCursor && state.cursor.current.z > 0 && state.cursor.current.w > 0
+        state.updateCursor(inside: cursorInside, rect: surfaceUniforms.iCurrentCursor,
+                           origin: surfaceUniforms.iGridOrigin)
+        let chainDrawsCursor = chain.ownsCursor && state.cursor.current.2 > 0 && state.cursor.current.3 > 0
         if cursorInside, !surfaceChainDrawsCursor {
             // The native cursor is part of what this chain reads, drawn
             // once, here; a hosted layer redrawn above the root covers it.

@@ -342,12 +342,9 @@ pub const WindowChain = struct {
     feedback: [2]Tex2D = .{ .{}, .{} },
     feedback_index: u1 = 0,
     feedback_primed: bool = false,
-    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
-    /// the cursor was on this window in the last frame drawn. The rects keep
-    /// their last values while it is elsewhere.
-    cursor_cur: [4]f32 = @splat(0),
-    cursor_prev: [4]f32 = @splat(0),
-    cursor_inside: bool = false,
+    /// iCurrentCursor / iPreviousCursor in this window's pixels
+    /// (core.windowCursorStep).
+    cursor: core.zonvie_window_cursor = .{},
     /// iCellAge (this grid's store) and iRowOffset (this window's own
     /// cells, origin zero), `cell_cols` x `cell_rows`; held while the chain
     /// reads the edit inputs.
@@ -366,30 +363,6 @@ pub const WindowChain = struct {
 
     pub fn name(self: *const WindowChain) []const u8 {
         return self.name_buf[0..self.name_len];
-    }
-
-    /// This frame's cursor: `local` is the surface's cursor rect in this
-    /// window's pixels, read only while `inside`.
-    pub fn updateCursor(self: *WindowChain, inside: bool, local: [4]f32) void {
-        if (!inside) {
-            self.cursor_inside = false;
-            return;
-        }
-        if (!self.cursor_inside) {
-            // No trail from the window the cursor came from.
-            self.cursor_cur = local;
-            self.cursor_prev = local;
-            self.cursor_inside = true;
-            return;
-        }
-        // Sub-pixel movement is an ease sliding the cursor along.
-        for (local, self.cursor_cur) |a, b| {
-            if (@abs(a - b) >= 0.5) {
-                self.cursor_prev = self.cursor_cur;
-                break;
-            }
-        }
-        self.cursor_cur = local;
     }
 
     fn releaseSized(self: *WindowChain) void {
@@ -3584,17 +3557,7 @@ pub const Renderer = struct {
         set_rtvs(ctx, 0, null, null);
 
         var u = self.window_frame_uniforms;
-        u.iResolution = .{ @floatFromInt(st.w), @floatFromInt(st.h), 1 };
-        u.iWindowOffset = .{ 0, 0 };
-        u.iWindowSize = .{ @floatFromInt(st.w), @floatFromInt(st.h) };
-        u.iGridOrigin = .{ 0, 0 };
-        u.iCellSize = .{ f.cell_w_px, f.cell_h_px };
-        u.iCursorCellSize = .{ f.cell_w_px, f.cell_h_px };
-        u.iLayerCount = 0;
-        u.iRootRows = @intCast(f.rows);
-        if (!st.cursor_inside) u.iCursorVisible = 0;
-        u.iCurrentCursor = st.cursor_cur;
-        u.iPreviousCursor = st.cursor_prev;
+        core.fillWindowUniforms(&u, st.w, st.h, .{ f.cell_w_px, f.cell_h_px }, f.rows, st.cursor);
 
         var cell_age_srv: ?*c.ID3D11ShaderResourceView = null;
         var row_offset_srv: ?*c.ID3D11ShaderResourceView = null;

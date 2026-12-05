@@ -4526,6 +4526,152 @@ pub export fn zonvie_shader_fill_window_layer(
     return fillWindowLayer(u, if (layers) |p| p[0..n] else &.{}, root_rows, grid_id);
 }
 
+/// A window chain's cursor: iCurrentCursor / iPreviousCursor in the
+/// window's pixels, and whether the cursor was on the window in the last
+/// frame drawn. The rects keep their last values while it is elsewhere.
+pub const zonvie_window_cursor = extern struct {
+    current: [4]f32 = .{ 0, 0, 0, 0 },
+    previous: [4]f32 = .{ 0, 0, 0, 0 },
+    inside: bool = false,
+};
+
+/// This frame's window cursor from the last frame's `prev`. `rect` is the
+/// surface's cursor rect (x, y, w, h) in the space `origin` is in, read only
+/// while `inside`; the result's rects are `rect` moved by -origin, not
+/// clipped to the window. Entering the window sets both rects (no trail from
+/// the window the cursor came from); a move of half a pixel or more in any
+/// component shifts current into previous, a smaller one (an ease sliding
+/// the cursor along) only updates current. Leaving keeps the rects. Pure.
+pub fn windowCursorStep(prev: zonvie_window_cursor, inside: bool, rect: [4]f32, origin: [2]f32) zonvie_window_cursor {
+    if (!inside) {
+        var out = prev;
+        out.inside = false;
+        return out;
+    }
+    const local: [4]f32 = .{ rect[0] - origin[0], rect[1] - origin[1], rect[2], rect[3] };
+    if (!prev.inside) return .{ .current = local, .previous = local, .inside = true };
+    var out: zonvie_window_cursor = .{ .current = local, .previous = prev.previous, .inside = true };
+    for (local, prev.current) |a, b| {
+        if (@abs(a - b) >= 0.5) {
+            out.previous = prev.current;
+            break;
+        }
+    }
+    std.debug.assert(out.inside and std.mem.eql(f32, &out.current, &local));
+    return out;
+}
+
+pub export fn zonvie_shader_window_cursor_step(
+    prev: *const zonvie_window_cursor,
+    inside: bool,
+    x_px: f32,
+    y_px: f32,
+    w_px: f32,
+    h_px: f32,
+    origin_x_px: f32,
+    origin_y_px: f32,
+) callconv(.c) zonvie_window_cursor {
+    return windowCursorStep(prev.*, inside, .{ x_px, y_px, w_px, h_px }, .{ origin_x_px, origin_y_px });
+}
+
+/// Make the surface block `u` a window chain's: the window (`w_px` x `h_px`)
+/// is the whole resolution, its grid starts at the origin, it has no layers
+/// and `rows` rows of `cell` cells, and the cursor is `cursor`'s, visible
+/// only when the surface's is and `cursor.inside`. Every other field (time,
+/// frame, colours, cursor colours and change time) stays the surface's. Pure.
+pub fn fillWindowUniforms(u: *zonvie_shader_uniforms, w_px: u32, h_px: u32, cell: [2]f32, rows: u32, cursor: zonvie_window_cursor) void {
+    const w: f32 = @floatFromInt(w_px);
+    const h: f32 = @floatFromInt(h_px);
+    u.iResolution = .{ w, h, 1 };
+    u.iWindowOffset = .{ 0, 0 };
+    u.iWindowSize = .{ w, h };
+    u.iGridOrigin = .{ 0, 0 };
+    u.iCellSize = cell;
+    u.iCursorCellSize = cell;
+    u.iLayerCount = 0;
+    u.iRootRows = @intCast(@min(rows, std.math.maxInt(i32)));
+    if (!cursor.inside) u.iCursorVisible = 0;
+    u.iCurrentCursor = cursor.current;
+    u.iPreviousCursor = cursor.previous;
+    std.debug.assert(u.iLayerCount == 0 and u.iRootRows >= 0);
+}
+
+pub export fn zonvie_shader_fill_window_uniforms(
+    u: *zonvie_shader_uniforms,
+    w_px: u32,
+    h_px: u32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    rows: u32,
+    cursor: *const zonvie_window_cursor,
+) callconv(.c) void {
+    fillWindowUniforms(u, w_px, h_px, .{ cell_w_px, cell_h_px }, rows, cursor.*);
+}
+
+test "windowCursorStep: entering sets both rects in the window's pixels" {
+    const c = windowCursorStep(.{ .current = .{ 1, 1, 1, 1 }, .previous = .{ 2, 2, 2, 2 } }, true, .{ 110, 220, 9, 20 }, .{ 100, 200 });
+    try std.testing.expect(c.inside);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, c.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, c.previous);
+}
+
+test "windowCursorStep: a move of half a pixel or more shifts current into previous" {
+    const a = windowCursorStep(.{}, true, .{ 10, 20, 9, 20 }, .{ 0, 0 });
+    const b = windowCursorStep(a, true, .{ 19, 20, 9, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19, 20, 9, 20 }, b.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, b.previous);
+    // A shape change alone counts as a change.
+    const s = windowCursorStep(b, true, .{ 19, 20, 2, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19, 20, 9, 20 }, s.previous);
+}
+
+test "windowCursorStep: sub-pixel movement keeps previous" {
+    const a = windowCursorStep(.{}, true, .{ 10, 20, 9, 20 }, .{ 0, 0 });
+    const b = windowCursorStep(.{ .current = .{ 19, 20, 9, 20 }, .previous = a.current, .inside = true }, true, .{ 19.4, 20, 9, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19.4, 20, 9, 20 }, b.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, b.previous);
+}
+
+test "windowCursorStep: outside keeps the rects; a rect past the window is not clipped" {
+    const a = windowCursorStep(.{}, true, .{ 5, 5, 9, 20 }, .{ 50, 60 });
+    try std.testing.expectEqual([4]f32{ -45, -55, 9, 20 }, a.current);
+    const out = windowCursorStep(a, false, .{ 999, 999, 1, 1 }, .{ 0, 0 });
+    try std.testing.expect(!out.inside);
+    try std.testing.expectEqual(a.current, out.current);
+    try std.testing.expectEqual(a.previous, out.previous);
+    // Coming back is an entry: no trail.
+    const back = windowCursorStep(out, true, .{ 70, 80, 9, 20 }, .{ 50, 60 });
+    try std.testing.expectEqual(back.current, back.previous);
+}
+
+test "fillWindowUniforms: geometry and cursor become the window's, the rest stays" {
+    var u: zonvie_shader_uniforms = .{};
+    u.iTime = 3.5;
+    u.iTimeCursorChange = 2;
+    u.iWindowOffset = .{ 7, 8 };
+    u.iGridOrigin = .{ 4, 4 };
+    u.iLayerCount = 5;
+    u.iCursorVisible = 1;
+    const cur: zonvie_window_cursor = .{ .current = .{ 1, 2, 3, 4 }, .previous = .{ 5, 6, 7, 8 }, .inside = true };
+    fillWindowUniforms(&u, 300, 200, .{ 9, 20 }, 10, cur);
+    try std.testing.expectEqual([3]f32{ 300, 200, 1 }, u.iResolution);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, u.iWindowOffset);
+    try std.testing.expectEqual([2]f32{ 300, 200 }, u.iWindowSize);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, u.iGridOrigin);
+    try std.testing.expectEqual([2]f32{ 9, 20 }, u.iCellSize);
+    try std.testing.expectEqual([2]f32{ 9, 20 }, u.iCursorCellSize);
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 10), u.iRootRows);
+    try std.testing.expectEqual(@as(i32, 1), u.iCursorVisible);
+    try std.testing.expectEqual(cur.current, u.iCurrentCursor);
+    try std.testing.expectEqual(cur.previous, u.iPreviousCursor);
+    try std.testing.expectEqual(@as(f32, 3.5), u.iTime);
+    try std.testing.expectEqual(@as(f32, 2), u.iTimeCursorChange);
+    var o = u;
+    fillWindowUniforms(&o, 300, 200, .{ 9, 20 }, 10, .{ .inside = false });
+    try std.testing.expectEqual(@as(i32, 0), o.iCursorVisible);
+}
+
 /// The shader preamble's texture and uniform-block bindings.
 pub const shader_binding = shader_compiler.bindings;
 

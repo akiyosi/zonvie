@@ -316,38 +316,12 @@ pub const WinChain = struct {
     row_tex: u32 = 0,
     /// CPU memory: kept across unrealize and reuse of the slot, freed by deinit.
     row_offsets: shader_inputs.RowOffsets = .{},
-    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
-    /// the cursor was on this window in the last frame drawn.
-    cursor_cur: [4]f32 = .{ 0, 0, 0, 0 },
-    cursor_prev: [4]f32 = .{ 0, 0, 0, 0 },
-    cursor_inside: bool = false,
+    /// iCurrentCursor / iPreviousCursor in this window's pixels
+    /// (core.windowCursorStep).
+    cursor: core.zonvie_window_cursor = .{},
 
     fn name(self: *const WinChain) []const u8 {
         return self.name_buf[0..self.name_len];
-    }
-
-    /// This frame's cursor: `local` is the surface's cursor rect in this
-    /// window's pixels, read only while `inside` (windows WindowChain.updateCursor).
-    fn updateCursor(self: *WinChain, inside: bool, local: [4]f32) void {
-        if (!inside) {
-            self.cursor_inside = false;
-            return;
-        }
-        if (!self.cursor_inside) {
-            // No trail from the window the cursor came from.
-            self.cursor_cur = local;
-            self.cursor_prev = local;
-            self.cursor_inside = true;
-            return;
-        }
-        // Sub-pixel movement is an ease sliding the cursor along.
-        for (local, self.cursor_cur) |a, b| {
-            if (@abs(a - b) >= 0.5) {
-                self.cursor_prev = self.cursor_cur;
-                break;
-            }
-        }
-        self.cursor_cur = local;
     }
 
     /// Deletes every GL object; keeps the CPU row offsets. Context current.
@@ -1623,7 +1597,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
         // the chain, under any float over its cell) unless a chain draws it.
         const cur = snap.cursor;
         const inside = if (cur) |c| c.grid_id == l.grid_id else false;
-        if (cur) |c| e.updateCursor(inside, .{ c.rect[0] - c.layer_xy[0], c.rect[1] - c.layer_xy[1], c.rect[2], c.rect[3] }) else e.updateCursor(false, .{ 0, 0, 0, 0 });
+        e.cursor = if (cur) |c| core.windowCursorStep(e.cursor, inside, c.rect, c.layer_xy) else core.windowCursorStep(e.cursor, false, .{ 0, 0, 0, 0 }, .{ 0, 0 });
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
         t.w_px = e.w;
         t.h_px = e.h;
@@ -1751,20 +1725,8 @@ fn copyRect(p: *PostFx, dst_fbo: u32, src: u32, x: i32, y: i32, w: u32, h: u32) 
 /// other window. Caller holds App.mu (the ease and the cell-age store's sync).
 fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: core.Layer, rects: []const core.zonvie_shader_layer, root_rows: u32, text: u32) void {
     const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-    const w: f32 = @floatFromInt(e.w);
-    const h: f32 = @floatFromInt(e.h);
     var u = p.uniforms;
-    u.iResolution = .{ w, h, 1 };
-    u.iWindowOffset = .{ 0, 0 };
-    u.iWindowSize = .{ w, h };
-    u.iGridOrigin = .{ 0, 0 };
-    u.iCellSize = .{ @floatFromInt(g.cell_w_px), @floatFromInt(g.row_h_px) };
-    u.iCursorCellSize = u.iCellSize;
-    u.iLayerCount = 0;
-    u.iRootRows = @intCast(l.rows);
-    if (!e.cursor_inside) u.iCursorVisible = 0;
-    u.iCurrentCursor = e.cursor_cur;
-    u.iPreviousCursor = e.cursor_prev;
+    core.fillWindowUniforms(&u, e.w, e.h, .{ @floatFromInt(g.cell_w_px), @floatFromInt(g.row_h_px) }, l.rows, e.cursor);
 
     var age: u32 = 0;
     var rows: u32 = 0;
