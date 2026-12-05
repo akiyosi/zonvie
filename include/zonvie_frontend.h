@@ -1480,7 +1480,12 @@ typedef struct zonvie_shader_chain_info {
 
 /* Any thread, not from inside a core callback. Copies out under the registry lock.
    zonvie_core_shader_chain_info returns false (out zeroed) for an index at
-   or past chain_count. */
+   or past chain_count.
+   The two together are not one snapshot: a change between calls can shift
+   the indices. A frontend that drops cached chains the listing did not name
+   reads the state again after the listing and drops nothing when
+   `revision` moved (frontend_rules.shaderChainsPrunable); the change fires
+   on_shader_chains_changed after it is made, so the next sync lists again. */
 ZONVIE_API void zonvie_core_shader_state(zonvie_core *core, zonvie_shader_state *out);
 ZONVIE_API bool zonvie_core_shader_chain_info(zonvie_core *core, uint32_t index, zonvie_shader_chain_info *out);
 

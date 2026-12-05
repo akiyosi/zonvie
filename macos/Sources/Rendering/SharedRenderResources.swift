@@ -1476,8 +1476,14 @@ extension SharedRenderResources {
             }
         }
         // A name the core no longer lists (undefine, session reset) is not
-        // drawn again; with it active the core has already fallen back.
-        for name in namedShaderChains.keys where listedComplete && !listed.contains(name) {
+        // drawn again; with it active the core has already fallen back. A
+        // revision that moved during the listing leaves it unpruned
+        // (frontend_rules.shaderChainsPrunable): the change's
+        // on_shader_chains_changed queues another sync on the main queue.
+        var after = zonvie_shader_state()
+        zonvie_core_shader_state(core, &after)
+        let prunable = listedComplete && after.revision == state.revision
+        for name in namedShaderChains.keys where prunable && !listed.contains(name) {
             namedShaderChains.removeValue(forKey: name)
             compiledOrDropped = true
             ZonvieCore.appLog("[CustomShader] chain '\(name)' dropped")
