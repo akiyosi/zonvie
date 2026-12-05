@@ -1335,6 +1335,25 @@ pub fn shaderActiveChoice(active_kind: u32, active_name: []const u8, cached_name
     };
 }
 
+/// Whether a frontend may drop the cached chains its listing did not name.
+/// The listing (zonvie_core_shader_state, then zonvie_core_shader_chain_info
+/// per index) is not atomic: an undefine and a define between two reads can
+/// shift a live chain past the indices read. `rev_before` is the state's
+/// revision read before the listing and `rev_after` one read after it; a
+/// changed revision means the list may be wrong, so nothing is dropped this
+/// round. Every registry change fires on_shader_chains_changed after it, so
+/// the next sync lists again. `complete`: every index was read and fit.
+pub fn shaderChainsPrunable(rev_before: u32, rev_after: u32, complete: bool) bool {
+    return complete and rev_before == rev_after;
+}
+
+test "shader chains prunable: only a complete listing at one revision" {
+    try std.testing.expect(shaderChainsPrunable(7, 7, true));
+    try std.testing.expect(!shaderChainsPrunable(7, 8, true));
+    try std.testing.expect(!shaderChainsPrunable(7, 7, false));
+    try std.testing.expect(!shaderChainsPrunable(0xFFFF_FFFF, 0, true));
+}
+
 /// One layer of a surface for windowChainPlan (zonvie_window_chain_layer).
 pub const WindowChainLayer = extern struct {
     grid_id: i64,

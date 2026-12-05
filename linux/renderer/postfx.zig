@@ -648,9 +648,14 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     }
 
     // A name the core no longer lists (undefine, session reset) is not drawn
-    // again; with it active the core has already fallen back.
+    // again; with it active the core has already fallen back. A revision
+    // that moved during the listing leaves it unpruned: the change's
+    // notification bumped shader_chains_rev after chains_seen was read, so
+    // the next frame syncs again.
+    var after = std.mem.zeroes(core.zonvie_shader_state);
+    core.zonvie_core_shader_state(cp, &after);
     var dropped_applied = false;
-    if (listed_complete) {
+    if (core.frontend_rules.shaderChainsPrunable(state.revision, after.revision, listed_complete)) {
         var i: usize = 0;
         while (i < p.named_len) {
             const cached = p.named[i].name();

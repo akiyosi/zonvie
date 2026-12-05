@@ -4330,8 +4330,13 @@ pub const Renderer = struct {
         }
 
         // A name the core no longer lists (undefine, session reset) is not
-        // drawn again; with it active the core has already fallen back.
-        if (listed_complete) {
+        // drawn again; with it active the core has already fallen back. A
+        // revision that moved during the listing leaves it unpruned: the
+        // change's on_shader_chains_changed posts WM_APP_SHADER_CHAINS again
+        // (shader_chains_posted was cleared before this sync read the state).
+        var after = std.mem.zeroes(core.zonvie_shader_state);
+        core.zonvie_core_shader_state(cp, &after);
+        if (core.frontend_rules.shaderChainsPrunable(state.revision, after.revision, listed_complete)) {
             var i: usize = 0;
             while (i < self.named_chains.items.len) {
                 const cached = self.named_chains.items[i].name;
