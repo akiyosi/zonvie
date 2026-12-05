@@ -249,15 +249,20 @@ final class SurfaceWindowChains {
     /// (frontend_rules.windowChainUnnamedKey, as Linux and Windows apply
     /// it), so a window the core still lists no name for after that read
     /// does not cause a read on every reconcile.
-    func takeUnnamedReread() -> Bool {
+    private func takeUnnamedReread() -> Bool {
         guard unnamedKey != rereadUnnamedKey else { return false }
         rereadUnnamedKey = unnamedKey
         return unnamedKey != 0
     }
 
     /// zonvie_shader_window_plan input and output, reused frame to frame.
-    var planLayers: [zonvie_window_chain_layer] = []
-    var planSteps: [zonvie_window_chain_step] = []
+    /// `planLayers` is filled by `appendPlanLayer` between `beginPlan` and
+    /// `endPlan`; the host maps index i back to its own layer.
+    private(set) var planLayers: [zonvie_window_chain_layer] = []
+    private var planSteps: [zonvie_window_chain_step] = []
+    private var planSizeMismatch = false
+    /// A size mismatch is logged once per run of frames that have one.
+    private var sizeMismatchLogged = false
 
     var isEmpty: Bool { states.isEmpty }
 
@@ -284,6 +289,12 @@ final class SurfaceWindowChains {
         defer {
             unnamedKey = unnamedGrids.withUnsafeBufferPointer {
                 zonvie_window_chain_unnamed_key($0.baseAddress, $0.count)
+            }
+            if takeUnnamedReread() {
+                // The layout flags a window the names read from the core do
+                // not list yet; once per such set of windows. The read takes
+                // the core's grid lock, so it is not made from a draw.
+                DispatchQueue.main.async { [shared] in shared.syncShaderChainsFromCore() }
             }
         }
         // A surface with no assignment, before and now, does no more than
@@ -366,4 +377,287 @@ final class SurfaceWindowChains {
     func state(gridId: Int64) -> SurfaceWindowChainState? {
         states[gridId]
     }
+
+    // MARK: - The stage
+
+    /// Starts this frame's plan input.
+    func beginPlan() {
+        planLayers.removeAll(keepingCapacity: true)
+        planSizeMismatch = false
+    }
+
+    /// One layer of this frame, where it is drawn in the pad (`x_px` ..
+    /// `h_px`, the scissor-padded rect) and at what size (`drawWidthPx` x
+    /// `drawHeightPx`). It is chained when it has a state of exactly that
+    /// size; a state of another size (its font changed under an unchanged
+    /// layout) leaves it plain for this frame, and `endPlan` says so.
+    func appendPlanLayer(
+        gridId: Int64, xPx: Int, yPx: Int, wPx: Int, hPx: Int, z: Int,
+        drawWidthPx: Int, drawHeightPx: Int
+    ) {
+        var chained = false
+        if let state = states[gridId] {
+            chained = state.sizePx.width == drawWidthPx && state.sizePx.height == drawHeightPx
+            if !chained {
+                planSizeMismatch = true
+                if !sizeMismatchLogged {
+                    sizeMismatchLogged = true
+                    ZonvieCore.appLog("[WindowChain] grid=\(gridId) size mismatch: textures \(state.sizePx.width)x\(state.sizePx.height), layer \(drawWidthPx)x\(drawHeightPx)")
+                }
+            }
+        }
+        planLayers.append(zonvie_window_chain_layer(
+            grid_id: gridId,
+            x_px: Int32(clamping: xPx), y_px: Int32(clamping: yPx),
+            w_px: Int32(clamping: wPx), h_px: Int32(clamping: hPx),
+            z: Int32(clamping: z), chained: chained ? 1 : 0))
+    }
+
+    /// Makes the plan of the layers appended since `beginPlan`. Returns true
+    /// when a layer was left plain for a size mismatch: the caller then
+    /// reconciles before the next frame and asks for it.
+    func endPlan() -> Bool {
+        if !planSizeMismatch { sizeMismatchLogged = false }
+        // The step array grows to the largest plan seen and is then reused.
+        var stepCount = 0
+        for _ in 0..<2 {
+            stepCount = planLayers.withUnsafeBufferPointer { layers in
+                planSteps.withUnsafeMutableBufferPointer { steps in
+                    zonvie_shader_window_plan(layers.baseAddress, layers.count, Int32.max, steps.baseAddress, steps.count)
+                }
+            }
+            if stepCount <= planSteps.count { break }
+            planSteps = [zonvie_window_chain_step](repeating: zonvie_window_chain_step(), count: stepCount)
+        }
+        planStepCount = stepCount
+        return planSizeMismatch
+    }
+    private var planStepCount = 0
+
+    /// Where pad pixel (0, 0) lies in the space of the surface uniforms'
+    /// cursor rect. The main surface's rect is in its drawable pixels (0);
+    /// an external surface's is in the main drawable's (its iWindowOffset).
+    /// A window's cursor origin is this plus its planned rect's corner,
+    /// which is where its result is pasted.
+    static func cursorOrigin(
+        planned: zonvie_window_chain_layer, padOriginInCursorSpacePx: (Float, Float)
+    ) -> (Float, Float) {
+        (padOriginInCursorSpacePx.0 + Float(planned.x_px), padOriginInCursorSpacePx.1 + Float(planned.y_px))
+    }
+
+    /// Whether the native cursor goes into a window chain's input this frame
+    /// and whether that chain then has the cursor (the caller draws it
+    /// nowhere else). Pure.
+    /// - `inside`: the uniforms' cursor rect is this window's.
+    /// - `ownsVertices`: the surface's cursor vertices belong to this window.
+    /// - `chainDrawsCursor`: the window's chain draws a cursor and the rect
+    ///   has an area.
+    static func cursorDecision(
+        inside: Bool, ownsVertices: Bool, chainDrawsCursor: Bool, surfaceChainDrawsCursor: Bool
+    ) -> (drawNative: Bool, taken: Bool) {
+        let taken = inside && !surfaceChainDrawsCursor && (chainDrawsCursor || ownsVertices)
+        return (taken && !chainDrawsCursor, taken)
+    }
+
+    /// The window chains of this frame, composed into `pad`, the copy of the
+    /// frame that is presented or handed to the whole-surface chain, in the
+    /// order of the plan `endPlan` made: a window with a chain is drawn alone
+    /// into its own texture, its chain runs on that with the window's own
+    /// coordinates, and the result replaces the window's rect in `pad`;
+    /// every layer above it is then redrawn inside that rect. So no pixel of
+    /// another window reaches a chain, and none is lost under a paste.
+    /// `belowFloats` (iBelowFloats of the whole-surface chain, at the pad's
+    /// extent) gets the same steps for the layers it holds.
+    ///
+    /// The cursor (`cursorDecision`): when it is on a window with a chain,
+    /// the native cursor is drawn into that chain's input after the layer,
+    /// unless that chain or the whole-surface chain draws it itself.
+    ///
+    /// Pre: `endPlan` was called this frame after the last `appendPlanLayer`.
+    /// Returns false when an encoder could not be made; the caller abandons
+    /// the frame.
+    func encodeStage<Host: WindowChainStageHost>(
+        _ f: inout Host.Frame, host: Host,
+        cmd: MTLCommandBuffer, pad: MTLTexture, belowFloats: MTLTexture?,
+        surfaceUniforms: zonvie_shader_uniforms, cursorGridId: Int64,
+        padOriginInCursorSpacePx: (Float, Float),
+        surfaceChainDrawsCursor: Bool, clearColor: MTLClearColor,
+        shared: SharedRenderResources
+    ) -> Bool {
+        assert(planStepCount <= planSteps.count, "endPlan must run before encodeStage")
+        for i in 0..<planStepCount {
+            let step = planSteps[i]
+            let index = Int(step.layer)
+            let planned = planLayers[index]
+            let layer = host.windowChainLayer(f, at: index)
+            assert(layer.gridId == planned.grid_id, "the host's layer index must match planLayers")
+            let isFloat = layer.isFloat && !layer.isMsg
+            // iBelowFloats holds the layers the below-floats pass draws.
+            let below = isFloat ? nil : belowFloats
+
+            if step.kind == UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) {
+                for targetIndex in 0..<2 {
+                    guard let target = targetIndex == 0 ? pad : below else { continue }
+                    guard let clip = clampScissor(
+                        x: Int(step.clip_x_px), y: Int(step.clip_y_px),
+                        width: Int(step.clip_w_px), height: Int(step.clip_h_px),
+                        targetWidth: target.width, targetHeight: target.height
+                    ) else { continue }
+                    guard host.encodeWindowChainRedraw(
+                        &f, cmd: cmd, target: target, layerIndex: index, clip: clip,
+                        into: targetIndex == 0 ? .pad : .belowFloats
+                    ) else { return false }
+                }
+                continue
+            }
+
+            guard let state = states[layer.gridId], let input = state.input, state.output != nil else { continue }
+            let chain = state.chain
+            // A translucent window is drawn over nothing and its result is
+            // laid over the frame under it; without the pipelines for that
+            // it is treated as opaque.
+            let blend = layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+
+            // 0) The frame under the window, for a float's chain that reads
+            // it and for a translucent window's paste.
+            if let under = state.below, blend != nil || (isFloat && chain.usesBelowFloats) {
+                guard encodeUnder(
+                    &f, host: host, cmd: cmd, target: under, stepsBefore: i, planned: planned,
+                    layerIndex: index, clearColor: clearColor, shared: shared
+                ) else { return false }
+            }
+
+            // 1) The layer alone, at the texture's origin.
+            guard host.encodeWindowChainInput(
+                &f, cmd: cmd, input: input, layerIndex: index,
+                clearColor: blend != nil ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0) : clearColor
+            ) else { return false }
+
+            // The cursor, in this window's pixels.
+            let inside = cursorGridId == layer.gridId
+            state.updateCursor(
+                inside: inside, rect: surfaceUniforms.iCurrentCursor,
+                origin: Self.cursorOrigin(planned: planned, padOriginInCursorSpacePx: padOriginInCursorSpacePx))
+            let decision = Self.cursorDecision(
+                inside: inside, ownsVertices: host.windowChainOwnsCursorVertices(f, gridId: layer.gridId),
+                chainDrawsCursor: chain.ownsCursor && state.cursor.current.2 > 0 && state.cursor.current.3 > 0,
+                surfaceChainDrawsCursor: surfaceChainDrawsCursor)
+            if decision.drawNative {
+                // Part of the window's picture, so a layer redrawn above the
+                // window covers it.
+                guard host.encodeWindowChainCursor(&f, cmd: cmd, input: input, state: state, layerIndex: index)
+                else { return false }
+            }
+            if decision.taken { host.windowChainTookCursor(&f) }
+
+            // 2) Its chain, in the window's own coordinates.
+            guard host.runWindowChain(
+                &f, cmd: cmd, state: state, layerIndex: index,
+                surfaceUniforms: surfaceUniforms, isFloat: isFloat, clearColor: clearColor
+            ) else { return false }
+
+            // 3) The result over the window's rect: an overwrite, alpha
+            // included, so nothing of the unshaded window shows through; a
+            // translucent window's over the frame under it.
+            for targetIndex in 0..<2 {
+                guard let target = targetIndex == 0 ? pad : below else { continue }
+                guard encodeWindowChainPaste(
+                    cmd: cmd, target: target, state: state, blend: blend,
+                    xPx: Int(planned.x_px), yPx: Int(planned.y_px), shared: shared
+                ) else { return false }
+            }
+        }
+        return true
+    }
+
+    /// The frame under plan layer `layerIndex` into `target`, which has the
+    /// layer's size and lies where `planned` puts it: the host's root rows
+    /// and lower layers, then the plan steps that precede the layer's own
+    /// (`stepsBefore`: the plan walks by ascending z, so they are the plan
+    /// of the layers under it), with each lower window chain's result of
+    /// this frame pasted instead of run again. No cursor, as in the
+    /// whole-surface iBelowFloats.
+    private func encodeUnder<Host: WindowChainStageHost>(
+        _ f: inout Host.Frame, host: Host, cmd: MTLCommandBuffer, target: MTLTexture, stepsBefore: Int,
+        planned: zonvie_window_chain_layer, layerIndex: Int, clearColor: MTLClearColor,
+        shared: SharedRenderResources
+    ) -> Bool {
+        guard host.encodeWindowChainUnder(
+            &f, cmd: cmd, target: target, planned: planned, layerIndex: layerIndex, clearColor: clearColor
+        ) else { return false }
+        for j in 0..<stepsBefore {
+            let step = planSteps[j]
+            let lowerIndex = Int(step.layer)
+            let lowerPlanned = planLayers[lowerIndex]
+            if step.kind == UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) {
+                guard let clip = clampScissor(
+                    x: Int(step.clip_x_px) - Int(planned.x_px), y: Int(step.clip_y_px) - Int(planned.y_px),
+                    width: Int(step.clip_w_px), height: Int(step.clip_h_px),
+                    targetWidth: target.width, targetHeight: target.height
+                ) else { continue }
+                guard host.encodeWindowChainRedraw(
+                    &f, cmd: cmd, target: target, layerIndex: lowerIndex, clip: clip, into: .under(planned)
+                ) else { return false }
+                continue
+            }
+            let lower = host.windowChainLayer(f, at: lowerIndex)
+            guard let lowerState = states[lower.gridId] else { continue }
+            let xPx = Int(lowerPlanned.x_px) - Int(planned.x_px)
+            let yPx = Int(lowerPlanned.y_px) - Int(planned.y_px)
+            guard xPx < target.width, yPx < target.height,
+                  xPx + lowerState.sizePx.width > 0, yPx + lowerState.sizePx.height > 0 else { continue }
+            guard encodeWindowChainPaste(
+                cmd: cmd, target: target, state: lowerState,
+                blend: lower.isTranslucent && lowerState.below != nil ? shared.windowChainBlendPipelines : nil,
+                xPx: xPx, yPx: yPx, shared: shared
+            ) else { return false }
+        }
+        return true
+    }
+}
+
+/// The target of a window-chain REDRAW step.
+enum WindowChainRedrawTarget {
+    /// The pad, in the surface's pixels.
+    case pad
+    /// The whole-surface chain's iBelowFloats, at the pad's extent.
+    case belowFloats
+    /// A window's `below` texture, whose corner is at the planned layer's
+    /// corner in the pad.
+    case under(zonvie_window_chain_layer)
+}
+
+/// What a surface draws for `SurfaceWindowChains.encodeStage`: the
+/// surface-specific passes. The stage owns the order, the cursor decision
+/// and the pastes. Index `layerIndex` is into `planLayers` as the host
+/// appended them. Each encode returns false when an encoder could not be made.
+protocol WindowChainStageHost: AnyObject {
+    associatedtype Frame
+    /// The layer of plan entry `index`.
+    func windowChainLayer(_ f: Frame, at index: Int) -> SurfaceLayer
+    /// True when the surface's cursor vertices belong to `gridId`.
+    func windowChainOwnsCursorVertices(_ f: Frame, gridId: Int64) -> Bool
+    /// The layer redrawn whole into `target`, inside `clip` (target pixels).
+    func encodeWindowChainRedraw(
+        _ f: inout Frame, cmd: MTLCommandBuffer, target: MTLTexture, layerIndex: Int,
+        clip: MTLScissorRect, into: WindowChainRedrawTarget) -> Bool
+    /// The layer alone into `input`, at its origin, over `clearColor`.
+    func encodeWindowChainInput(
+        _ f: inout Frame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,
+        clearColor: MTLClearColor) -> Bool
+    /// The root's rows and every layer under the layer, over `clearColor`,
+    /// into `target` whose corner is at `planned`'s.
+    func encodeWindowChainUnder(
+        _ f: inout Frame, cmd: MTLCommandBuffer, target: MTLTexture,
+        planned: zonvie_window_chain_layer, layerIndex: Int, clearColor: MTLClearColor) -> Bool
+    /// The native cursor into `input`, in the window's pixels.
+    func encodeWindowChainCursor(
+        _ f: inout Frame, cmd: MTLCommandBuffer, input: MTLTexture,
+        state: SurfaceWindowChainState, layerIndex: Int) -> Bool
+    /// Records that a window chain has the cursor this frame.
+    func windowChainTookCursor(_ f: inout Frame)
+    /// `state.run` with the layer's cells and inputs.
+    func runWindowChain(
+        _ f: inout Frame, cmd: MTLCommandBuffer, state: SurfaceWindowChainState, layerIndex: Int,
+        surfaceUniforms: zonvie_shader_uniforms, isFloat: Bool, clearColor: MTLClearColor) -> Bool
 }
