@@ -1327,7 +1327,23 @@ ZONVIE_API void zonvie_core_set_ext_windows(zonvie_core *core, int enabled);
    With a bit clear the core builds nothing for it and never fires its
    callback, so a shader that reads only iCellAge pays nothing for cell
    text. A shader that reads iCellText passes both bits. Frontends toggle
-   this when a shader that reads the inputs is loaded or unloaded. */
+   this when a shader that reads the inputs is loaded or unloaded.
+   `flags` are the frontend's own (its config.toml chain's). The core
+   produces those ORed with the inputs of every chain defined from Neovim
+   (zonvie_shader_state.registry_input_flags), and keeps that union itself:
+   when a define, undefine or session reset changes it, the core switches
+   its callbacks on or off, and when an input turns on it resends every row
+   of every surface in a flush it runs itself on its RPC thread (no core
+   lock held by the caller; the usual flush callbacks, grid lock held),
+   before on_shader_chains_changed reports the change. A frontend therefore
+   stores every on_cell_text_row / on_cell_age_stamps it receives and need
+   not call this, force a resend or drive a flush when a defined chain
+   changes the union. This call itself runs no flush: when it turns an
+   input on, the rows go out at the next flush, so a frontend that wants
+   them now calls zonvie_core_retry_flush after it. Every call makes the
+   next flush resend every row's cell text, so call it only when the
+   frontend's own flags changed. Takes the grid lock: not from inside a
+   core callback. */
 ZONVIE_API void zonvie_core_set_shader_inputs_enabled(zonvie_core *core, int32_t flags);
 
 /* Process due message timeouts (including the throttled message float scroll)

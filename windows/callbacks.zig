@@ -1505,9 +1505,6 @@ pub fn onFlushBegin(ctx: ?*anyopaque) callconv(.c) void {
     app.log_flush_row_callbacks = 0;
     app.log_flush_vertex_count = 0;
     app.core_flush_active.store(true, .release);
-    // The union, not the active chain's flag: rows are stored while any
-    // defined chain reads them, so a switch finds them filled.
-    app.flush_wants_cell_text = app.shader_input_union & core.SHADER_INPUT_CELL_TEXT != 0;
     app.mu.unlock(core.clock.io());
 }
 
@@ -2295,13 +2292,14 @@ pub fn onCellAgeStamps(
 }
 
 /// One row's codepoints for the iCellText shader input. Core thread,
-/// grid_mu held; writes only the CPU mirror, whose own lock suffices.
-/// `flush_wants_cell_text` is latched at onFlushBegin and holds for the
-/// whole flush, so no row takes app.mu, which would stall the UI thread for
-/// the length of a flush.
+/// grid_mu held; writes only the CPU mirror, whose own lock suffices, so no
+/// row takes app.mu, which would stall the UI thread for the length of a
+/// flush. Every row is stored: the core sends rows only while some chain
+/// (the [shaders] one or one defined from Neovim, active or not) reads
+/// iCellText, so a switch finds them filled, and it resends every row
+/// itself when that input turns on.
 pub fn onCellTextRow(ctx: ?*anyopaque, row: *const core.zonvie_cell_text_row) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    if (!app.flush_wants_cell_text) return;
     app.cell_text.applyRow(row.*);
 }
 

@@ -6712,12 +6712,9 @@ pub const App = struct {
     // A WM_APP_SHADER_CHAINS refused by d3dOperationBlocked; the
     // finishActiveOperation that ends the blocking operation posts it again.
     shader_sync_deferred: bool = false,
-    // ZONVIE_SHADER_INPUT_* the core produces: the [shaders] chain's flags
-    // OR every defined chain's. Written by the UI thread under `mu`; the core
-    // thread reads it under `mu` at flush begin. `shader_input_union_sent`
-    // (UI thread only) is the union the core was last told about.
-    shader_input_union: u32 = 0,
-    shader_input_union_sent: u32 = 0,
+    // ZONVIE_SHADER_INPUT_* the [shaders] chain reads, as the core was last
+    // told (zonvie_core_set_shader_inputs_enabled). UI thread only.
+    shader_config_input_flags_sent: u32 = 0,
     // grid -> chain name of every window with a chain of its own, as
     // zonvie_core_shader_window_chains last listed them
     // (syncWindowChainNames). UI thread only; the core thread never reads
@@ -6985,9 +6982,6 @@ pub const App = struct {
     cell_age: core.cell_age_store.Stores,
     /// iCellText mirrors, written by on_cell_text_row.
     cell_text: core.cell_text_store.Stores,
-    /// Whether the loaded chain reads iCellText, as of this flush's begin.
-    /// Core thread only: written at onFlushBegin, read per row.
-    flush_wants_cell_text: bool = false,
     /// One slot per decorated grid id; see ParkedExternalWindow.
     parked_external_windows: [4]?ParkedExternalWindow = .{null} ** 4,
 

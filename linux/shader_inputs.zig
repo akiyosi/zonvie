@@ -9,11 +9,11 @@ const layer_geom = @import("layer_geom.zig");
 const GridFont = layer_geom.GridFont;
 const Stores = core.cell_text_store.Stores;
 
-/// on_cell_text_row's body. `wanted` is latched at on_flush_begin from
-/// whether a loaded shader reads iCellText; without one a row stages
-/// nothing, so the stores never allocate.
-pub fn stageCellText(stores: *Stores, wanted: bool, row: core.zonvie_cell_text_row) void {
-    if (!wanted) return;
+/// on_cell_text_row's body. Every row is staged: the core sends rows only
+/// while some chain (the [shaders] one or one defined from Neovim) reads
+/// iCellText, and resends every row itself when that input turns on, so
+/// without such a chain the stores never allocate.
+pub fn stageCellText(stores: *Stores, row: core.zonvie_cell_text_row) void {
     stores.applyRow(row);
 }
 
@@ -202,12 +202,6 @@ pub fn chainCompileTarget(state: u32, generation: u32, good_generation: u32, cac
     return null;
 }
 
-/// Shader inputs the core must produce: the [shaders] chain's and every
-/// Neovim-defined chain's, active or not, so a switch finds them filled.
-pub fn inputUnion(config_flags: u32, registry_flags: u32) u32 {
-    return config_flags | registry_flags;
-}
-
 test "chain compile: a pending generation not cached is compiled and reported" {
     try std.testing.expectEqual(CompileTarget{ .generation = 2, .report = true }, chainCompileTarget(0, 2, 1, 1).?);
     try std.testing.expectEqual(CompileTarget{ .generation = 1, .report = true }, chainCompileTarget(0, 1, 0, null).?);
@@ -228,26 +222,18 @@ test "chain compile: a cached current generation compiles nothing" {
     try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(0, 5, 4, 5));
 }
 
-test "input union: a registry chain's cell text outlives the config chain's absence" {
-    const text = core.frontend_rules.SHADER_INPUT_CELL_TEXT;
-    try std.testing.expect(inputUnion(0, text) & text != 0);
-    try std.testing.expectEqual(@as(u32, 0), inputUnion(0, 0));
-}
-
-test "cell text: no shader uses it -> store absent and callback is a no-op" {
+test "cell text: no row staged -> store absent; a staged row reaches it" {
     var stores = Stores.init(std.testing.allocator);
     defer stores.deinit();
     const cps = [_]u32{ 'a', 0x112233, 0x445566, 1, 'b', 0x112233, 0x445566, 0 };
     const row: core.zonvie_cell_text_row = .{ .grid = 1, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &cps };
-    stageCellText(&stores, false, row);
     stores.commit(1);
     try std.testing.expectEqual(@as(usize, 0), stores.stores.items.len);
     var cache: core.cell_text_store.SyncCache = .{};
     var values: []const u32 = &.{};
     try std.testing.expectEqual(core.cell_text_store.SyncResult.unavailable, stores.sync(cellTextGrid(1), true, &cache, &values));
 
-    // With a shader that reads it, the same row reaches the store.
-    stageCellText(&stores, true, row);
+    stageCellText(&stores, row);
     stores.commit(1);
     try std.testing.expectEqual(core.cell_text_store.SyncResult.dirty, stores.sync(cellTextGrid(1), true, &cache, &values));
     defer stores.endUpload();
@@ -259,8 +245,8 @@ test "external surface syncs its own grid's cell text" {
     defer stores.deinit();
     const main_cps = [_]u32{ 'm', 1, 2, 3, 'm', 1, 2, 3, 'm', 1, 2, 3 };
     const ext_cps = [_]u32{ 'x', 4, 5, 6, 'y', 7, 8, 9 };
-    stageCellText(&stores, true, .{ .grid = 1, .tex_rows = 1, .tex_cols = 3, .row = 0, .col = 0, .count = 3, .texels = &main_cps });
-    stageCellText(&stores, true, .{ .grid = 7, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &ext_cps });
+    stageCellText(&stores, .{ .grid = 1, .tex_rows = 1, .tex_cols = 3, .row = 0, .col = 0, .count = 3, .texels = &main_cps });
+    stageCellText(&stores, .{ .grid = 7, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &ext_cps });
     stores.commit(1);
     stores.commit(7);
     var cache: core.cell_text_store.SyncCache = .{};
