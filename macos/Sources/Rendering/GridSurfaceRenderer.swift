@@ -5431,10 +5431,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // The cursor, in this window's pixels. The surface's rect is in
             // drawable pixels; the input starts at the layer's draw origin.
             let cursorInside = cursorGridId == layer.gridId
-            let cursorRect = surfaceUniforms.iCurrentCursor
-            state.updateCursor(inside: cursorInside, local: SIMD4<Float>(
-                cursorRect.0 - Float(planned.x_px), cursorRect.1 - Float(planned.y_px), cursorRect.2, cursorRect.3))
-            let chainDrawsCursor = chain.ownsCursor && state.cursor.current.z > 0 && state.cursor.current.w > 0
+            state.updateCursor(inside: cursorInside, rect: surfaceUniforms.iCurrentCursor,
+                               origin: (Float(planned.x_px), Float(planned.y_px)))
+            let chainDrawsCursor = chain.ownsCursor && state.cursor.current.2 > 0 && state.cursor.current.3 > 0
             // Only cursor vertices that belong to this grid are drawn here.
             if cursorInside, !surfaceChainDrawsCursor, chainDrawsCursor || f.cursorOwnerGridId == layer.gridId {
                 // The native cursor is part of what this chain reads, drawn

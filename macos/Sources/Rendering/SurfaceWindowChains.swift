@@ -34,10 +34,9 @@ final class SurfaceWindowChainState {
     let feedback = SurfaceFeedbackTextures()
     /// iRowOffset: this window's own cells, origin zero.
     let rowOffset = SurfaceRowOffsetTexture()
-    /// iCurrentCursor / iPreviousCursor in this window's pixels, and whether
-    /// the cursor was on this window in the last frame drawn. The rects keep
-    /// their last values while it is elsewhere.
-    var cursor: (current: SIMD4<Float>, previous: SIMD4<Float>, inside: Bool) = (.zero, .zero, false)
+    /// iCurrentCursor / iPreviousCursor in this window's pixels
+    /// (zonvie_shader_window_cursor_step).
+    private(set) var cursor = zonvie_window_cursor()
     var chainKey: (name: String, generation: UInt32)?
     /// The chain of `chainKey`, held so a frame looks nothing up.
     fileprivate(set) var chain = CompiledShaderChain.empty
@@ -48,25 +47,12 @@ final class SurfaceWindowChainState {
         self.gridId = gridId
     }
 
-    /// This frame's cursor: `local` is the surface's cursor rect in this
-    /// window's pixels, read only while `inside`.
-    func updateCursor(inside: Bool, local: SIMD4<Float>) {
-        guard inside else {
-            cursor.inside = false
-            return
-        }
-        if !cursor.inside {
-            // No trail from the window the cursor came from.
-            cursor = (local, local, true)
-            return
-        }
-        // Sub-pixel movement is an ease sliding the cursor along, as for the
-        // surface's rect.
-        let d = local - cursor.current
-        if abs(d.x) >= 0.5 || abs(d.y) >= 0.5 || abs(d.z) >= 0.5 || abs(d.w) >= 0.5 {
-            cursor.previous = cursor.current
-        }
-        cursor.current = local
+    /// This frame's cursor: `rect` is the surface's cursor rect in the space
+    /// `origin` (where this window's input starts) is in, read only while
+    /// `inside`.
+    func updateCursor(inside: Bool, rect: (Float, Float, Float, Float), origin: (Float, Float)) {
+        cursor = zonvie_shader_window_cursor_step(
+            &cursor, inside, rect.0, rect.1, rect.2, rect.3, origin.0, origin.1)
     }
 
     /// Run the chain on `input`, in the window's own coordinates, and leave
@@ -97,17 +83,9 @@ final class SurfaceWindowChainState {
               let sampler = shared.bilinearSampler else { return false }
         let size = CGSize(width: sizePx.width, height: sizePx.height)
         var u = surfaceUniforms
-        u.iResolution = (Float(sizePx.width), Float(sizePx.height), 1)
-        u.iWindowOffset = (0, 0)
-        u.iWindowSize = (Float(sizePx.width), Float(sizePx.height))
-        u.iGridOrigin = (0, 0)
-        u.iCellSize = (cellPx.width, cellPx.height)
-        u.iCursorCellSize = (cellPx.width, cellPx.height)
-        u.iLayerCount = 0
-        u.iRootRows = Int32(clamping: rootRows)
-        u.iCursorVisible = cursor.inside ? surfaceUniforms.iCursorVisible : 0
-        u.iCurrentCursor = (cursor.current.x, cursor.current.y, cursor.current.z, cursor.current.w)
-        u.iPreviousCursor = (cursor.previous.x, cursor.previous.y, cursor.previous.z, cursor.previous.w)
+        zonvie_shader_fill_window_uniforms(
+            &u, UInt32(clamping: sizePx.width), UInt32(clamping: sizePx.height),
+            cellPx.width, cellPx.height, UInt32(clamping: rootRows), &cursor)
         var cellAge: MTLTexture? = nil
         var rowOffsetTexture: MTLTexture? = nil
         if chain.usesEditInputs {

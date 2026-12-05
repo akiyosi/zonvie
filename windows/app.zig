@@ -6241,7 +6241,7 @@ fn drawWindowChainStage(
         // while the whole-surface chain draws it.
         const inside = in.cursor_grid == layer.grid_id;
         const c_rect = g.shader_cursor_current;
-        st.updateCursor(inside, .{ c_rect[0] - @as(f32, @floatFromInt(rect.x_px)), c_rect[1] - @as(f32, @floatFromInt(rect.y_px)), c_rect[2], c_rect[3] });
+        st.cursor = core.windowCursorStep(st.cursor, inside, c_rect, .{ @floatFromInt(rect.x_px), @floatFromInt(rect.y_px) });
         if (inside and !g.windowChainOwnsCursor(idx)) {
             const shown = render_pipeline_helpers.cursorVertsForFrame(Vertex, in.cursor_verts, in.blink_visible);
             if (shown.len != 0) if (surface.cursor_vb.*) |cvb| {

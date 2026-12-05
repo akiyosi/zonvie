@@ -1378,6 +1378,42 @@ ZONVIE_API void zonvie_shader_fill_layers(zonvie_shader_uniforms *u,
 ZONVIE_API bool zonvie_shader_fill_window_layer(zonvie_shader_uniforms *u,
     const zonvie_shader_layer *layers, size_t n, uint32_t root_rows, int64_t grid_id);
 
+/* A window chain's cursor: iCurrentCursor / iPreviousCursor in the window's
+   pixels, and whether the cursor was on the window in the last frame drawn.
+   Zero-initialise one per window chain; the frontend keeps it and passes it
+   back each frame. */
+typedef struct zonvie_window_cursor {
+    float current[4];   /* x, y, w, h */
+    float previous[4];
+    bool  inside;
+} zonvie_window_cursor;
+
+/* This frame's window cursor from the last frame's `*prev`. (x, y, w, h)_px
+   is the surface's cursor rect in the space origin_px is in (where the
+   window's input starts), read only while `inside`.
+   Post: !inside -> *prev with inside false (rects kept).
+         inside && !prev->inside -> current == previous == rect - origin
+           (entering: no trail from the window the cursor came from).
+         inside && prev->inside -> current == rect - origin; previous ==
+           prev->current when any component moved by >= 0.5 px, else
+           prev->previous (sub-pixel ease movement is not a change).
+   The rect is translated, never clipped to the window. Pure. */
+ZONVIE_API zonvie_window_cursor zonvie_shader_window_cursor_step(const zonvie_window_cursor *prev,
+    bool inside, float x_px, float y_px, float w_px, float h_px, float origin_x_px, float origin_y_px);
+
+/* Make the surface uniform block `u` a window chain's: iResolution =
+   (w_px, h_px, 1), iWindowSize = (w_px, h_px), iWindowOffset = iGridOrigin =
+   0, iCellSize = iCursorCellSize = (cell_w_px, cell_h_px), iLayerCount = 0,
+   iRootRows = rows (clamped to INT32_MAX), iCurrentCursor / iPreviousCursor
+   = cursor's, iCursorVisible = 0 when !cursor->inside (kept otherwise).
+   Every other field (time, frame, colours, cursor colours, iTimeCursorChange,
+   iTimeLastEdit) is left as the caller set it. Call before
+   zonvie_shader_fill_window_layer. Pure.
+   Pre: u and cursor non-NULL. */
+ZONVIE_API void zonvie_shader_fill_window_uniforms(zonvie_shader_uniforms *u,
+    uint32_t w_px, uint32_t h_px, float cell_w_px, float cell_h_px, uint32_t rows,
+    const zonvie_window_cursor *cursor);
+
 typedef struct zonvie_window_chain_layer {
     int64_t  grid_id;
     int32_t  x_px, y_px, w_px, h_px;  /* where this frame draws it, surface px */
