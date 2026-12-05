@@ -1406,6 +1406,15 @@ typedef struct zonvie_window_chain_step {
 ZONVIE_API size_t zonvie_shader_window_plan(const zonvie_window_chain_layer *layers, size_t n,
     int32_t z_limit, zonvie_window_chain_step *out, size_t cap);
 
+/* The key of a set of grids whose layer carries ZONVIE_LAYER_SHADER_CHAIN
+   but which zonvie_core_shader_window_chains did not list (the names are
+   older than the layout): 0 for none, otherwise the same key for the same
+   set in any order (frontend_rules.windowChainUnnamedKey). A frontend reads
+   the names again only when the key differs from the one it last read them
+   for, so a window still unnamed after that read costs no read per frame.
+   Pure. Pre: grid_ids may be NULL only when n == 0. */
+ZONVIE_API uint64_t zonvie_window_chain_unnamed_key(const int64_t *grid_ids, size_t n);
+
 /* The ZONVIE_SHADER_LAYER_* flags a frontend passes in zonvie_shader_layer
    for a zonvie_layer with `layer_flags`. Pure.
    Post: FLOAT exactly when ZONVIE_LAYER_FLOAT is set and ZONVIE_LAYER_MSG is

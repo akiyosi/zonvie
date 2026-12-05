@@ -2651,6 +2651,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// layout, the shared chains and the surface cell. Draw thread only.
     private var windowChainSignature: (layout: UInt64, chains: UInt64, cellWidthPx: Int, cellHeightPx: Int) =
         (.max, .max, 0, 0)
+    /// A window's chain textures and its draw size disagreed on the last
+    /// frame that had a state for it; logged once per run. Draw thread only.
+    private var windowChainSizeMismatchLogged = false
     /// Advances with every replacement of `committedSurfaceLayers`. Under `lock`.
     private var committedLayoutRevision: UInt64 = 0
     /// Last cursor rect handed to a shader, so the log fires on change only.
@@ -5248,10 +5251,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let changed = windowChains.reconcile(
             layers: layerSnapshot, cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
             shared: shared, pixelFormat: pixelFormat)
-        if windowChains.hasUnnamedLayer {
+        if windowChains.takeUnnamedReread() {
             // The layout flags a window the names read from the core do not
-            // list yet. The read takes the core's grid lock, so it is not
-            // made from a draw.
+            // list yet; once per such set of windows. The read takes the
+            // core's grid lock, so it is not made from a draw.
             DispatchQueue.main.async { [shared] in shared.syncShaderChainsFromCore() }
         }
         return changed
@@ -5294,6 +5297,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
 
         // planLayers[i] is layerSnapshot[i + 1]: the root has no chain and
         // lies under every layer, so it takes no step.
+        assert(layerSnapshot.first?.layer.gridId == Self.rootGridId,
+               "layerSnapshot must start with the root for planLayers[i] == layerSnapshot[i + 1]")
         windowChains.planLayers.removeAll(keepingCapacity: true)
         var sizeMismatch = false
         for entry in layerSnapshot.dropFirst() {
@@ -5312,7 +5317,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 // changed under an unchanged layout) is drawn plain for this
                 // frame and reconciled before the next.
                 chained = state.sizePx.width == widthPx && state.sizePx.height == heightPx
-                if !chained { sizeMismatch = true }
+                if !chained {
+                    sizeMismatch = true
+                    // Logged once per run of mismatches, so that a lasting one shows.
+                    if !windowChainSizeMismatchLogged {
+                        windowChainSizeMismatchLogged = true
+                        ZonvieCore.appLog("[WindowChain] grid=\(layer.gridId) size mismatch: textures \(state.sizePx.width)x\(state.sizePx.height), layer \(widthPx)x\(heightPx)")
+                    }
+                }
             }
             windowChains.planLayers.append(zonvie_window_chain_layer(
                 grid_id: layer.gridId,
@@ -5326,6 +5338,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if sizeMismatch {
             windowChainSignature.layout = .max
             (view as? MetalTerminalView)?.requestRedraw()
+        } else {
+            windowChainSizeMismatchLogged = false
         }
 
         // The step array grows to the largest plan seen and is then reused.

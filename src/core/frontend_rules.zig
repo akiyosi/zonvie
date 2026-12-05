@@ -1499,10 +1499,32 @@ pub fn windowChainUnnamedKey(layers: []const WindowChainCandidate, names: []cons
             if (nm.grid_id == l.grid_id) break true;
         } else false;
         if (named) continue;
-        // Order-independent; `| 1` keeps a non-empty set off 0.
-        key +%= (@as(u64, @bitCast(l.grid_id)) *% 0x9E3779B97F4A7C15) | 1;
+        key +%= unnamedGridTerm(l.grid_id);
     }
     return key;
+}
+
+/// windowChainUnnamedKey for a caller that already has the unnamed flagged
+/// grids (zonvie_window_chain_unnamed_key). Same key for the same set.
+pub fn windowChainUnnamedKeyOfGrids(grid_ids: []const i64) u64 {
+    var key: u64 = 0;
+    for (grid_ids) |id| key +%= unnamedGridTerm(id);
+    return key;
+}
+
+/// Order-independent sum term; `| 1` keeps a non-empty set off 0.
+fn unnamedGridTerm(grid_id: i64) u64 {
+    return (@as(u64, @bitCast(grid_id)) *% 0x9E3779B97F4A7C15) | 1;
+}
+
+test "window chain unnamed key: the grid-list form agrees with the layer form" {
+    const layers = [_]WindowChainCandidate{
+        .{ .grid_id = 2, .z = 1, .w_px = 4, .h_px = 4, .flagged = true },
+        .{ .grid_id = 3, .z = 2, .w_px = 4, .h_px = 4, .flagged = true },
+        .{ .grid_id = 4, .z = 3, .w_px = 4, .h_px = 4, .flagged = false },
+    };
+    try std.testing.expectEqual(windowChainUnnamedKey(&layers, &.{}), windowChainUnnamedKeyOfGrids(&.{ 3, 2 }));
+    try std.testing.expectEqual(@as(u64, 0), windowChainUnnamedKeyOfGrids(&.{}));
 }
 
 test "window chain unnamed key: 0 when every flagged layer is named, stable per set" {

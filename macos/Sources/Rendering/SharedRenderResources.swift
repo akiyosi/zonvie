@@ -1410,6 +1410,7 @@ extension SharedRenderResources {
     /// Main thread. Compiles every (name, generation) not cached yet, reports
     /// each result to the core, then applies the active chain.
     func syncShaderChainsFromCore() {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard shaderPipelinesBuilt, let core = shaderCorePointer() else { return }
         var state = zonvie_shader_state()
         zonvie_core_shader_state(core, &state)
@@ -1517,6 +1518,7 @@ extension SharedRenderResources {
     /// assignments and returns whether they changed. With no assignment
     /// before or after, it allocates nothing.
     private func readWindowChainNames(core: OpaquePointer) -> Bool {
+        dispatchPrecondition(condition: .onQueue(.main))
         let cap = Int(ZONVIE_SHADER_WINDOW_CHAINS_MAX)
         return withUnsafeTemporaryAllocation(of: zonvie_shader_window_chain.self, capacity: cap) { buf in
             buf.initialize(repeating: zonvie_shader_window_chain())
@@ -1580,6 +1582,7 @@ extension SharedRenderResources {
     /// Main thread. Points customShaderPipelines / customShaderPipelinesDecorated
     /// and the aggregate flags at the active chain. No compile, no core call.
     func applyActiveShaderChain() {
+        dispatchPrecondition(condition: .onQueue(.main))
         let chain: CompiledShaderChain
         let label: String
         switch activeShaderSelection {

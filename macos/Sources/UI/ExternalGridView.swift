@@ -3771,10 +3771,10 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         let changed = windowChains.reconcile(
             root: f.rootLayer.map { (layer: $0, widthPx: widthPx, heightPx: heightPx) },
             layers: [], cellWidthPx: 1, cellHeightPx: 1, shared: shared, pixelFormat: pixelFormat)
-        if windowChains.hasUnnamedLayer {
+        if windowChains.takeUnnamedReread() {
             // The layout flags this window and the names read from the core
-            // do not list it yet. The read takes the core's grid lock, so it
-            // is not made from a draw.
+            // do not list it yet; once per such set. The read takes the
+            // core's grid lock, so it is not made from a draw.
             DispatchQueue.main.async { [shared] in shared.syncShaderChainsFromCore() }
         }
         // The window gained, lost or changed its chain: the frame is owed
