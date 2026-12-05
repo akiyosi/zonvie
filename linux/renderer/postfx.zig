@@ -1481,7 +1481,8 @@ const stage_max_steps = 256;
 ///   `p.wcomp` (pasteWindow), and of the whole-surface iBelowFloats when the
 ///   window is not a float.
 /// - REDRAW: a layer over a chained one, where the frame drew it, clipped to
-///   the overlap, its cursor included, over the pasted result.
+///   the overlap, its cursor included, over the pasted result; and over the
+///   whole-surface iBelowFloats, without the cursor, when it is not a float.
 /// Then the scrollbar and ext UI overlays the scene left out
 /// (`t.defer_chrome`), over everything. True when `p.wcomp` holds the
 /// composed frame; false when no window runs this frame, with the scrollbar
@@ -1576,6 +1577,14 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
             t.skip_cursor = surface_owns_cursor;
             gl_renderer.redrawLayerClippedLocked(app, t, surface_id, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px }, .{ 0, 0 });
+            // The whole-surface iBelowFloats holds every layer that is not
+            // a float, without the cursor: the paste covered this one there
+            // too.
+            if (below_ok and !shader_inputs.layerIsFloat(l.flags)) {
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.below.fbo);
+                t.skip_cursor = true;
+                gl_renderer.redrawLayerClippedLocked(app, t, surface_id, l.grid_id, .{ step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px }, .{ 0, 0 });
+            }
             continue;
         }
         const e = &p.win[entry_of[step.layer].?];

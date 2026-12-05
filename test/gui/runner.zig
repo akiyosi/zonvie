@@ -449,6 +449,10 @@ test "gui:visual_shader_window_float_chain" {
     try gated(can_capture, @import("scenarios/visual/shader_window_float_chain.zig"));
 }
 
+test "gui:visual_shader_window_below_msg" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_below_msg.zig"));
+}
+
 test "gui:visual_shader_window_translucent" {
     try gated(can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
 }
