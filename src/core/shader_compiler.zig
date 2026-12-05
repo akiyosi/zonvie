@@ -86,6 +86,36 @@ fn ensureGlslangInit() void {
 /// `iChannel0` with a wrapper type and provide a `texture()` overload
 /// that remaps screen-space UV back into the local backTex UV before
 /// sampling. Shadertoy code is unchanged.
+///
+/// The bindings the preamble declares. GL 3.3 output carries none, so the
+/// Linux frontend binds texture units and the uniform block by these.
+pub const bindings = struct {
+    pub const channel0 = 0;
+    pub const uniforms = 1;
+    pub const prev_frame = 2;
+    pub const cell_age = 3;
+    pub const cell_text = 4;
+    pub const row_offset = 5;
+    pub const below_floats = 6;
+};
+
+test "the preamble declares each input at its `bindings` constant" {
+    const decls = .{
+        .{ bindings.channel0, "sampler2D zonvie_iChannel0Tex;" },
+        .{ bindings.prev_frame, "sampler2D zonvie_iPrevFrameTex;" },
+        .{ bindings.cell_age, "sampler2D iCellAge;" },
+        .{ bindings.cell_text, "usampler2D iCellText;" },
+        .{ bindings.row_offset, "sampler2D iRowOffset;" },
+        .{ bindings.below_floats, "sampler2D zonvie_iBelowFloatsTex;" },
+    };
+    inline for (decls) |d| {
+        const line = std.fmt.comptimePrint("layout(binding = {d}) uniform {s}", .{ d[0], d[1] });
+        try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, line) != null);
+    }
+    const ubo = std.fmt.comptimePrint("layout(std140, binding = {d}) uniform ZonvieShaderUniforms", .{bindings.uniforms});
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, ubo) != null);
+}
+
 const shadertoy_preamble =
     \\#version 450
     \\

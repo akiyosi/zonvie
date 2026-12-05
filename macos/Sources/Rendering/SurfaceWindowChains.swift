@@ -257,9 +257,25 @@ final class SurfaceWindowChains {
     /// Grids whose chain is assigned but not compiled, with the name the
     /// `waiting` line was logged for.
     private var waiting: [Int64: String] = [:]
-    /// Set by `reconcile` when a layer is flagged and the names read from
-    /// the core do not list its grid: the names are older than the layout.
-    private(set) var hasUnnamedLayer = false
+    /// The flagged layers of the last `reconcile` whose grid the names read
+    /// from the core do not list (the names are older than the layout), as
+    /// zonvie_window_chain_unnamed_key keys them; 0 when there is none.
+    private var unnamedKey: UInt64 = 0
+    /// `unnamedKey` as of the last time `takeUnnamedReread` said yes.
+    private var rereadUnnamedKey: UInt64 = 0
+    /// Scratch for `unnamedKey`, reused across reconciles.
+    private var unnamedGrids: [Int64] = []
+
+    /// True when the names must be read again for the last `reconcile`:
+    /// once per distinct set of unnamed flagged layers
+    /// (frontend_rules.windowChainUnnamedKey, as Linux and Windows apply
+    /// it), so a window the core still lists no name for after that read
+    /// does not cause a read on every reconcile.
+    func takeUnnamedReread() -> Bool {
+        guard unnamedKey != rereadUnnamedKey else { return false }
+        rereadUnnamedKey = unnamedKey
+        return unnamedKey != 0
+    }
 
     /// zonvie_shader_window_plan input and output, reused frame to frame.
     var planLayers: [zonvie_window_chain_layer] = []
@@ -286,7 +302,12 @@ final class SurfaceWindowChains {
         layers: [SurfaceLayerFrame], cellWidthPx: Int, cellHeightPx: Int,
         shared: SharedRenderResources, pixelFormat: MTLPixelFormat
     ) -> Bool {
-        hasUnnamedLayer = false
+        unnamedGrids.removeAll(keepingCapacity: true)
+        defer {
+            unnamedKey = unnamedGrids.withUnsafeBufferPointer {
+                zonvie_window_chain_unnamed_key($0.baseAddress, $0.count)
+            }
+        }
         // A surface with no assignment, before and now, does no more than
         // look at its layers' flags.
         if states.isEmpty, waiting.isEmpty, root?.layer.hasShaderChain != true,
@@ -306,7 +327,7 @@ final class SurfaceWindowChains {
                         ZonvieCore.appLog("[WindowChain] grid=\(gridId) waiting for chain '\(name)'")
                     }
                 } else {
-                    hasUnnamedLayer = true
+                    unnamedGrids.append(gridId)
                 }
                 return
             }

@@ -4526,6 +4526,9 @@ pub export fn zonvie_shader_fill_window_layer(
     return fillWindowLayer(u, if (layers) |p| p[0..n] else &.{}, root_rows, grid_id);
 }
 
+/// The shader preamble's texture and uniform-block bindings.
+pub const shader_binding = shader_compiler.bindings;
+
 pub const zonvie_window_chain_layer = frontend_rules.WindowChainLayer;
 pub const zonvie_window_chain_step = frontend_rules.WindowChainStep;
 pub const WINDOW_CHAIN_STEP_RUN = frontend_rules.WINDOW_CHAIN_STEP_RUN;
@@ -4543,6 +4546,11 @@ pub export fn zonvie_shader_window_plan(
         z_limit,
         if (out) |p| p[0..cap] else &.{},
     );
+}
+
+/// frontend_rules.windowChainUnnamedKeyOfGrids; see include/zonvie_frontend.h.
+pub export fn zonvie_window_chain_unnamed_key(grid_ids: ?[*]const i64, n: usize) callconv(.c) u64 {
+    return frontend_rules.windowChainUnnamedKeyOfGrids(if (grid_ids) |p| p[0..n] else &.{});
 }
 
 /// The SHADER_LAYER_* a frontend passes for a zonvie_layer: FLOAT for a

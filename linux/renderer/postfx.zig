@@ -5,8 +5,20 @@
 //! bloom is added onto it, then each custom shader reads the previous
 //! output and the last one writes the window's framebuffer. Same passes as
 //! the D3D11 renderer (windows/shaders/main.hlsl, PSKawase*); the chain's
-//! geometry is the core's (glow_chain.zig). Each PostFx belongs to one GL
-//! context and is used only with it current, on the main thread.
+//! geometry is the core's (glow_chain.zig). Each PostFx is used only on the
+//! main thread with its surface's GL context current. That context may be
+//! shared with other surfaces' (objects are shared, binding state is per
+//! context), so a PostFx never relies on a binding another one left.
+//!
+//! Texture units and the uniform block binding are the preamble's
+//! (core.shader_binding). Before a chain draws, every unit its program can
+//! sample is bound here, to a fallback (`black`, `zero_text`) when the input
+//! is absent: iPrevFrame, iCellAge and iRowOffset always (the preamble's
+//! zonvieRowOffset reads iRowOffset without the source naming an edit
+//! input), iCellText and iBelowFloats when the chain's source reads them
+//! (uses_cell_text / uses_below, which every reader of those sets). A unit
+//! left unbound keeps another PostFx's texture on a shared context, and no
+//! program that could sample it runs then.
 
 const std = @import("std");
 const core = @import("zonvie_core");
@@ -20,6 +32,12 @@ const layer_geom = @import("../layer_geom.zig");
 
 const glow_chain = core.glow_chain;
 const Uniforms = core.zonvie_shader_uniforms;
+const binding = core.shader_binding;
+
+/// The GL texture unit of a preamble binding.
+fn texUnit(comptime b: comptime_int) gl.GLenum {
+    return gl.GL_TEXTURE0 + b;
+}
 
 /// A colour target: a texture and the framebuffer that renders into it.
 const Rt = struct {
@@ -1090,19 +1108,19 @@ fn loadCustom(app: *App, path: []const u8, src: []const u8, preserve_alpha: bool
         return null;
     };
     const block = gl.glGetUniformBlockIndex(pass.prog, "ZonvieShaderUniforms");
-    if (block != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(pass.prog, block, 1);
+    if (block != gl.GL_INVALID_INDEX) gl.glUniformBlockBinding(pass.prog, block, binding.uniforms);
     gl.glUseProgram(pass.prog);
-    gl.glUniform1i(gl.glGetUniformLocation(pass.prog, "zonvie_iChannel0Tex"), 0);
+    gl.glUniform1i(gl.glGetUniformLocation(pass.prog, "zonvie_iChannel0Tex"), binding.channel0);
     const u_prev = gl.glGetUniformLocation(pass.prog, "zonvie_iPrevFrameTex");
     const u_age = gl.glGetUniformLocation(pass.prog, "iCellAge");
     const u_text = gl.glGetUniformLocation(pass.prog, "iCellText");
     const u_row = gl.glGetUniformLocation(pass.prog, "iRowOffset");
-    if (u_prev >= 0) gl.glUniform1i(u_prev, 2);
-    if (u_age >= 0) gl.glUniform1i(u_age, 3);
-    if (u_text >= 0) gl.glUniform1i(u_text, 4);
-    if (u_row >= 0) gl.glUniform1i(u_row, 5);
+    if (u_prev >= 0) gl.glUniform1i(u_prev, binding.prev_frame);
+    if (u_age >= 0) gl.glUniform1i(u_age, binding.cell_age);
+    if (u_text >= 0) gl.glUniform1i(u_text, binding.cell_text);
+    if (u_row >= 0) gl.glUniform1i(u_row, binding.row_offset);
     const u_below = gl.glGetUniformLocation(pass.prog, "zonvie_iBelowFloatsTex");
-    if (u_below >= 0) gl.glUniform1i(u_below, 6);
+    if (u_below >= 0) gl.glUniform1i(u_below, binding.below_floats);
     applog.appLog("[postfx] loaded shader {s}\n", .{path});
     return .{
         .pass = pass,
@@ -1242,9 +1260,16 @@ fn cursorState(app: *App, surface_id: i64) ?CursorState {
 }
 
 /// What a shaded frame reads of App state, taken under the App.mu hold that
-/// drew the scene, so a frame never pairs one flush's rows with another's
-/// inputs. iLayers is written into `uniforms` and iRowOffset into
-/// `row_offsets` in that hold too.
+/// drew the scene, so the whole-surface chain never pairs one flush's rows
+/// with another's inputs. iLayers is written into `uniforms` and iRowOffset
+/// into `row_offsets` in that hold too.
+/// The window stage is a second hold (windowStage takes App.mu again after
+/// the bloom): it re-reads the layout and the rows, and runs a window only
+/// when runnableEntry finds its entry still matching that layout (size,
+/// cells, kind), so a window chain's own rows and layout agree. A commit
+/// between the two holds can make the rows it draws one commit newer than
+/// this snapshot's cursor, lattice and iCellText for that one frame; the
+/// next frame takes both from the same commit again.
 const Snapshot = struct {
     cursor: ?CursorState = null,
     lattice: [2]u32 = .{ 0, 0 },
@@ -1418,22 +1443,25 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         p.uniforms.iTimeLastEdit = if (p.uses_edit) p.age_cache.last_edit else 0;
     }
     gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
+    // Restores the whole-surface block: the window stage left the last
+    // window's in `p.ubo` (windowStage's postcondition).
     gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &p.uniforms);
-    gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, 1, p.ubo);
-    gl.glActiveTexture(gl.GL_TEXTURE2);
+    gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding.uniforms, p.ubo);
+    gl.glActiveTexture(texUnit(binding.prev_frame));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (p.uses_prev) p.prev.tex else p.black);
-    gl.glActiveTexture(gl.GL_TEXTURE3);
+    gl.glActiveTexture(texUnit(binding.cell_age));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (age != 0) age else p.black);
     if (p.uses_cell_text) {
-        gl.glActiveTexture(gl.GL_TEXTURE4);
+        gl.glActiveTexture(texUnit(binding.cell_text));
         gl.glBindTexture(gl.GL_TEXTURE_2D, if (text != 0) text else p.zero_text);
     }
-    if (p.uses_edit) {
-        gl.glActiveTexture(gl.GL_TEXTURE5);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, if (rows != 0) rows else p.black);
-    }
+    // Always: zonvieRowOffset and iRowOffset read it without making
+    // uses_edit true, and on a shared context the unit may hold another
+    // PostFx's texture.
+    gl.glActiveTexture(texUnit(binding.row_offset));
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (p.uses_edit and rows != 0) rows else p.black);
     if (p.uses_below) {
-        gl.glActiveTexture(gl.GL_TEXTURE6);
+        gl.glActiveTexture(texUnit(binding.below_floats));
         gl.glBindTexture(gl.GL_TEXTURE_2D, if (below_ok) p.below.tex else p.black);
     }
     var src = if (composed) p.wcomp.tex else p.scene.tex;
@@ -1486,6 +1514,9 @@ const stage_max_steps = 256;
 /// and overlays drawn into `p.scene` instead, so it is the frame as without
 /// window chains. One App.mu hold, after the bloom's: this frame's eases are
 /// reused, not planned again. Leaves the scissor test and blending off.
+/// Postcondition: when a window ran, `p.ubo` holds the last window's
+/// uniform block (runWindowChain uploads each window's); renderFrame
+/// uploads the whole-surface block again before the surface chain draws.
 fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, snap: *const Snapshot, below_ok: bool) bool {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
@@ -1776,18 +1807,18 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
 
     gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
     gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &u);
-    gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, 1, p.ubo);
-    gl.glActiveTexture(gl.GL_TEXTURE2);
+    gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding.uniforms, p.ubo);
+    gl.glActiveTexture(texUnit(binding.prev_frame));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (chain.uses_prev and e.prev.tex != 0) e.prev.tex else p.black);
-    gl.glActiveTexture(gl.GL_TEXTURE3);
+    gl.glActiveTexture(texUnit(binding.cell_age));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (age != 0) age else p.black);
     if (chain.uses_cell_text) {
-        gl.glActiveTexture(gl.GL_TEXTURE4);
+        gl.glActiveTexture(texUnit(binding.cell_text));
         gl.glBindTexture(gl.GL_TEXTURE_2D, if (text != 0) text else p.zero_text);
     }
-    gl.glActiveTexture(gl.GL_TEXTURE5);
+    gl.glActiveTexture(texUnit(binding.row_offset));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (rows != 0) rows else p.black);
-    gl.glActiveTexture(gl.GL_TEXTURE6);
+    gl.glActiveTexture(texUnit(binding.below_floats));
     const below = if (!chain.uses_below) p.black else if (e.float) e.below.tex else p.win_bg;
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (below != 0) below else p.black);
 

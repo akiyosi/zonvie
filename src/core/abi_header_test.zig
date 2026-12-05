@@ -198,6 +198,12 @@ test "the window chain list entry is 72 bytes with the name at 8, and the cap is
     try std.testing.expectEqual(@as(usize, shader_registry.max_window_chains), c.ZONVIE_SHADER_WINDOW_CHAINS_MAX);
 }
 
+test "zonvie_window_chain_unnamed_key through the header keys as frontend_rules does" {
+    const ids = [_]i64{ 5, 9 };
+    try std.testing.expectEqual(c_api.frontend_rules.windowChainUnnamedKeyOfGrids(&ids), c.zonvie_window_chain_unnamed_key(&ids, ids.len));
+    try std.testing.expectEqual(@as(u64, 0), c.zonvie_window_chain_unnamed_key(null, 0));
+}
+
 test "the header's Ghostty colour uniforms sit at 976/992/1008/1024 in 1040 bytes" {
     const U = c.zonvie_shader_uniforms;
     try std.testing.expectEqual(@as(usize, 1040), @sizeOf(U));
