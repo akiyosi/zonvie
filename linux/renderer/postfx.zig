@@ -1487,8 +1487,9 @@ const stage_max_steps = 256;
 /// Then the scrollbar and ext UI overlays the scene left out
 /// (`t.defer_chrome`), over everything. True when `p.wcomp` holds the
 /// composed frame; false when no window runs this frame, with the scrollbar
-/// and overlays drawn into `p.scene` instead, so it is the frame as without
-/// window chains. One App.mu hold, after the bloom's: this frame's eases are
+/// and overlays drawn into `p.scene` instead: the frame as without window
+/// chains, but for the scrollbar and overlays lying over the bloom's glow
+/// rather than under it, here as in the composed frame. One App.mu hold, after the bloom's: this frame's eases are
 /// reused, not planned again. Leaves the scissor test and blending off.
 fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, snap: *const Snapshot, below_ok: bool) bool {
     app.mu.lockUncancelable(clock.io());
