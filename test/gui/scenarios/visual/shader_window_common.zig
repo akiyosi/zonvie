@@ -28,9 +28,16 @@ pub fn open(alloc: std.mem.Allocator, log_path: []const u8) !*driver.Gui {
     std.Io.Dir.cwd().deleteFile(gui_io.io(), log_path) catch {};
     var g = try fixture.openWithLogAndConfig(alloc, log_path, config_dir);
     errdefer g.deinit();
+    // A frontend whose launch already settled on no chain (no [shaders] chain
+    // to fall back to) logs nothing for this use(false).
+    const already_none = blk: {
+        const last = lastLine(alloc, log_path, "[CustomShader] active chain -> ") catch break :blk false;
+        defer alloc.free(last);
+        break :blk std.mem.endsWith(u8, std.mem.trimEnd(u8, last, "\r"), "-> none");
+    };
     const mark = try app_log.lineMark(alloc, log_path);
     try g.exec("execute('lua zonvie.shader.use(false)')");
-    try app_log.waitAfter(alloc, log_path, "[CustomShader] active chain -> none", mark, 10_000);
+    if (!already_none) try app_log.waitAfter(alloc, log_path, "[CustomShader] active chain -> none", mark, 10_000);
     try g.exec("execute('set nocursorline noruler noshowcmd guicursor+=a:blinkon0 scrolloff=0 nowrap noswapfile')");
     return g;
 }
@@ -156,6 +163,8 @@ pub fn countChainLines(alloc: std.mem.Allocator, log_path: []const u8, what: []c
 /// capture is the whole OS window at drawable resolution with the editor
 /// view at its bottom, so a drawable row is `top` rows down the capture.
 pub const Geometry = struct {
+    /// Capture column of the editor view's first pixel column.
+    left: usize = 0,
     /// Capture row of the editor view's first pixel row.
     top: usize,
     /// The assigned window's size.
@@ -164,7 +173,13 @@ pub const Geometry = struct {
     cell_w: f64,
     cell_h: f64,
 
+    /// Capture column of cell column `c` of a window at the view's left edge.
     pub fn col(self: Geometry, c: f64) usize {
+        return self.left + self.widthPx(c);
+    }
+
+    /// The width of `c` cell columns.
+    pub fn widthPx(self: Geometry, c: f64) usize {
         return @intFromFloat(@round(c * self.cell_w));
     }
 
@@ -200,7 +215,15 @@ pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_
     const textures = try lastLine(alloc, log_path, " textures ");
     defer alloc.free(textures);
     const tex = pairAfter(textures, " textures ", "x") orelse return error.TexturesLineUnparsable;
-    const view_top: usize = if (builtin.os.tag == .linux) blk: {
+    var view_left: usize = 0;
+    const view_top: usize = if (builtin.os.tag == .windows) blk: {
+        // The Windows capture is the client area and the app logs the
+        // grid's place in it, in physical px.
+        const insets = try lastLine(alloc, log_path, "[grid_insets]");
+        defer alloc.free(insets);
+        view_left = @intFromFloat(app_log.field(insets, "left") orelse return error.NoGridInsets);
+        break :blk @intFromFloat(app_log.field(insets, "top") orelse return error.NoGridInsets);
+    } else if (builtin.os.tag == .linux) blk: {
         // The Linux app logs the view's place in the window instead of a
         // drawable size; viewInsets returns logical px.
         const v = try app_log.viewInsets(alloc, log_path);
@@ -215,6 +238,7 @@ pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_
     };
     if (view_top > img.h or win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
     const geo: Geometry = .{
+        .left = view_left,
         .top = view_top,
         .win_w = @intFromFloat(tex[0]),
         .win_h = @intFromFloat(tex[1]),

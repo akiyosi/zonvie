@@ -128,9 +128,9 @@ fn runSpotlight(alloc: std.mem.Allocator) !void {
     defer plain_float.deinit(alloc);
 
     const float_rect: common.Rect = .{
-        .x0 = right.x0 + geo.col(float_col),
+        .x0 = right.x0 + geo.widthPx(float_col),
         .y0 = right.y0 + @as(usize, @intFromFloat(@round(@as(f64, float_row) * geo.cell_h))),
-        .x1 = right.x0 + geo.col(float_col + float_w),
+        .x1 = right.x0 + geo.widthPx(float_col + float_w),
         .y1 = right.y0 + @as(usize, @intFromFloat(@round(@as(f64, float_row + float_h) * geo.cell_h))),
     };
     // The float has to be drawn, and has to cover marks.
@@ -228,10 +228,10 @@ fn runScroll(alloc: std.mem.Allocator) !void {
     // Columns well inside each window. Rows clear of the window's ends: a
     // row easing in from past the top is a row the window no longer holds,
     // so it has no cell for the helpers to name.
-    const lx0 = left.x0 + geo.col(8);
-    const lx1 = left.x0 + geo.col(20);
-    const rx0 = right.x0 + geo.col(8);
-    const rx1 = right.x0 + geo.col(20);
+    const lx0 = left.x0 + geo.widthPx(8);
+    const lx1 = left.x0 + geo.widthPx(20);
+    const rx0 = right.x0 + geo.widthPx(8);
+    const rx1 = right.x0 + geo.widthPx(20);
     const y0 = right.y0 + 3 * cell_h;
     const y1 = right.y1 - cell_h;
 

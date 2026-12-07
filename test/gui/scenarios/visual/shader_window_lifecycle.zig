@@ -7,6 +7,7 @@
 // `[WindowChain] ... textures` line.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const app_log = @import("../../app_log.zig");
 const gui_io = @import("../../gui_io.zig");
 const common = @import("shader_window_common.zig");
@@ -175,7 +176,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
 fn killPid(alloc: std.mem.Allocator, pid: i64) void {
     var buf: [24]u8 = undefined;
     const pid_str = std.fmt.bufPrint(&buf, "{d}", .{pid}) catch return;
-    const result = std.process.run(alloc, gui_io.io(), .{ .argv = &.{ "kill", "-9", pid_str } }) catch return;
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "taskkill", "/F", "/PID", pid_str } else &.{ "kill", "-9", pid_str };
+    const result = std.process.run(alloc, gui_io.io(), .{ .argv = argv }) catch return;
     alloc.free(result.stdout);
     alloc.free(result.stderr);
 }
