@@ -454,7 +454,8 @@ test "gui:visual_shader_window_below_msg" {
 }
 
 test "gui:visual_shader_window_translucent" {
-    try gated(can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
+    // The Windows frontend draws a translucent window without its chain.
+    try gated(!is_windows and can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
 }
 
 test "gui:shader_window_extwin" {
