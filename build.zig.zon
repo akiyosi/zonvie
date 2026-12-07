@@ -28,6 +28,12 @@
         .spirv_cross = .{
             .path = "pkg/spirv_cross",
         },
+        // FreeType + HarfBuzz + libpng built from source for the macOS app,
+        // linked statically so the app runs without Homebrew.
+        .hbft = .{
+            .path = "pkg/hbft",
+            .lazy = true,
+        },
     },
 
     .paths = .{""},

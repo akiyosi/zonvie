@@ -42,9 +42,6 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_26.2.app
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Install dependencies (Homebrew)
-        run: brew install freetype harfbuzz
-
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
@@ -63,6 +60,16 @@ jobs:
             ARCHS="${{ matrix.arch }}" \
             ONLY_ACTIVE_ARCH=YES \
             build
+
+      # Users have no Homebrew: the app may load only what macOS provides.
+      - name: Check the app links only system libraries
+        run: |
+          EXE="macos/.derived/Build/Products/Release/zonvie.app/Contents/MacOS/zonvie"
+          otool -L "$EXE"
+          if otool -L "$EXE" | tail -n +2 | grep -v -E '^\s+(/usr/lib/|/System/)'; then
+            echo "error: the app links libraries outside the OS (listed above)"
+            exit 1
+          fi
 
       - name: Create macOS DMG
         run: |

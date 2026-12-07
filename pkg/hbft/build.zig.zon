@@ -1,0 +1,30 @@
+.{
+    .name = .hbft,
+    .version = "0.0.0",
+
+    .fingerprint = 0xf04a66ba253e8cf0,
+
+    .minimum_zig_version = "0.16.0",
+
+    .dependencies = .{
+        // Upstream sources pinned to release tags, fetched by the Zig
+        // package manager; no git submodule.
+        .freetype = .{
+            .url = "git+https://github.com/freetype/freetype?ref=VER-2-14-3#0a0221a1347e2f1e07c395263540026e9a0aa7c7",
+            .hash = "N-V-__8AAGJsqgDtM-7hGxs3GiSanZStnUfFiuHmioYRK3hN",
+        },
+        .harfbuzz = .{
+            .url = "git+https://github.com/harfbuzz/harfbuzz?ref=12.2.0#0426759f2b03e479495e987608f10e0866e70180",
+            .hash = "N-V-__8AAMMxjgU2rdxXzOEfJ2EOYeDuqCKlh1zh6VN6XtD7",
+        },
+        .libpng = .{
+            .url = "git+https://github.com/pnggroup/libpng?ref=v1.6.58#3061454d980de7d53608f594194cfac722721d2a",
+            .hash = "N-V-__8AAJexYAClrDiJ2R-eT-rfMNK2Qd3--2FRhY7e5nvn",
+        },
+    },
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+    },
+}

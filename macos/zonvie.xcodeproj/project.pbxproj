@@ -496,10 +496,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/../include",
-					/opt/homebrew/include,
-					/opt/homebrew/include/freetype2,
-					/usr/local/include,
-					/usr/local/include/freetype2,
+					"$(SRCROOT)/../zig-out/include",
 				);
 				INFOPLIST_FILE = Sources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -511,13 +508,10 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(SRCROOT)/../zig-out/lib",
 					"$(PROJECT_DIR)",
-					/opt/homebrew/lib,
-					/usr/local/lib,
 				);
 				MARKETING_VERSION = 1.0;
 				OTHER_LDFLAGS = (
-					"-lfreetype",
-					"-lharfbuzz",
+					"-lz",
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.zonvie.zonvie;
@@ -545,10 +539,7 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				HEADER_SEARCH_PATHS = (
 					"$(SRCROOT)/../include",
-					/opt/homebrew/include,
-					/opt/homebrew/include/freetype2,
-					/usr/local/include,
-					/usr/local/include/freetype2,
+					"$(SRCROOT)/../zig-out/include",
 				);
 				INFOPLIST_FILE = Sources/Info.plist;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -560,13 +551,10 @@
 				LIBRARY_SEARCH_PATHS = (
 					"$(SRCROOT)/../zig-out/lib",
 					"$(PROJECT_DIR)",
-					/opt/homebrew/lib,
-					/usr/local/lib,
 				);
 				MARKETING_VERSION = 1.0;
 				OTHER_LDFLAGS = (
-					"-lfreetype",
-					"-lharfbuzz",
+					"-lz",
 					"-lc++",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = dev.zonvie.zonvie;
