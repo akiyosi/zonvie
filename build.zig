@@ -143,6 +143,21 @@ pub fn build(b: *std.Build) !void {
         core_step.dependOn(&install_step.step);
     }
 
+    // FreeType/HarfBuzz/libpng for the macOS app (and its shaping test),
+    // with their headers. Release-built for the same UBSan reason as the
+    // shader deps above.
+    const hbft_dep = if (target.result.os.tag == .macos)
+        b.lazyDependency("hbft", .{ .target = target, .optimize = shader_dep_optimize })
+    else
+        null;
+    if (hbft_dep) |dep| {
+        for ([_][]const u8{ "freetype", "harfbuzz", "png" }) |name| {
+            const install_step = b.addInstallArtifact(dep.artifact(name), .{});
+            b.getInstallStep().dependOn(&install_step.step);
+            core_step.dependOn(&install_step.step);
+        }
+    }
+
     const win_mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -804,7 +819,7 @@ pub fn build(b: *std.Build) !void {
 
     // OpenType features reach the macOS shaper (HBFTBridge.c + HarfBuzz).
     // Needs a ligature font already on the system; skips without one.
-    if (host_os == .macos and target.result.os.tag == .macos) {
+    if (host_os == .macos and target.result.os.tag == .macos and hbft_dep != null) {
         const shaping_test_mod = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -816,9 +831,10 @@ pub fn build(b: *std.Build) !void {
             },
         });
         shaping_test_mod.addCSourceFile(.{ .file = b.path("macos/Sources/Font/HBFTBridge.c") });
-        // Include and library paths come from pkg-config, as for the app.
-        shaping_test_mod.linkSystemLibrary("freetype", .{});
-        shaping_test_mod.linkSystemLibrary("harfbuzz", .{});
+        // The same static FreeType/HarfBuzz the app links.
+        shaping_test_mod.linkLibrary(hbft_dep.?.artifact("freetype"));
+        shaping_test_mod.linkLibrary(hbft_dep.?.artifact("harfbuzz"));
+        shaping_test_mod.linkSystemLibrary("z", .{});
         const shaping_tests = b.addTest(.{
             .root_module = shaping_test_mod,
         });

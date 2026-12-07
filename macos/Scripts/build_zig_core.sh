@@ -59,12 +59,19 @@ SHADER_LIBS="
     libspirv_cross.a
 "
 
+# FreeType/HarfBuzz/libpng, built from source so the app needs no Homebrew.
+FONT_LIBS="
+    libfreetype.a
+    libharfbuzz.a
+    libpng.a
+"
+
 for ARCH in arm64 x64; do
     ARCH_LIB_DIR="${ROOT}/zig-out-${ARCH}/lib"
     MERGED="${ARCH_LIB_DIR}/libzonvie_core_merged.a"
     rm -f "${MERGED}"
     LIB_LIST="${ARCH_LIB_DIR}/libzonvie_core.a"
-    for L in ${SHADER_LIBS}; do
+    for L in ${SHADER_LIBS} ${FONT_LIBS}; do
         LIB_LIST="${LIB_LIST} ${ARCH_LIB_DIR}/${L}"
     done
     # shellcheck disable=SC2086
@@ -76,3 +83,7 @@ lipo -create \
     "${ROOT}/zig-out-arm64/lib/libzonvie_core_merged.a" \
     "${ROOT}/zig-out-x64/lib/libzonvie_core_merged.a" \
     -output "${OUT}/libzonvie_core.a"
+
+# FreeType/HarfBuzz headers for HBFTBridge.c (identical for both arches).
+rm -rf "${ROOT}/zig-out/include"
+cp -R "${ROOT}/zig-out-arm64/include" "${ROOT}/zig-out/include"
