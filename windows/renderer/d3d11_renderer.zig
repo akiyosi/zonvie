@@ -2301,6 +2301,13 @@ pub const Renderer = struct {
     }
 
     /// bindContentViewport with the whole viewport as the scissor.
+    /// The viewport alone, at a corner that may lie outside the target.
+    pub fn setViewportPx(self: *Renderer, x: i32, y: i32, w: u32, h: u32) void {
+        const ctx = self.ctx orelse return;
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(x), .TopLeftY = @floatFromInt(y), .Width = @floatFromInt(w), .Height = @floatFromInt(h), .MinDepth = 0, .MaxDepth = 1 };
+        if (ctx.*.lpVtbl.*.RSSetViewports) |f| f(ctx, 1, &vp);
+    }
+
     pub fn setContentViewport(self: *Renderer, x: u32, y: u32, w: u32, h: u32) void {
         const ctx = self.ctx orelse return;
         bindContentViewport(ctx, x, y, w, h, null);
@@ -4679,6 +4686,7 @@ pub const Renderer = struct {
         if (src.device != dev) return false;
 
         if (!self.installPipelines(src.custom_shader_pipelines.items, null)) return false;
+        if (!self.adoptNamedChainsFrom(src)) return false;
 
         inline for (.{ "vs_custom_post", "vs_fullscreen", "ps_glow_extract", "ps_glow_occlude", "ps_kawase_down", "ps_kawase_up", "ps_glow_composite" }) |name| {
             if (@field(self, name) == null) {
@@ -4688,6 +4696,58 @@ pub const Renderer = struct {
                 }
             }
         }
+        return true;
+    }
+
+    /// Hold the chains `src` compiled from Neovim's definitions, sharing the
+    /// COM references: what an external window's window-chain states run.
+    /// No compile. Nothing changes when this renderer already holds the same
+    /// shaders. False when the two renderers are on different devices or on
+    /// OOM, with this renderer's chains as they were.
+    pub fn adoptNamedChainsFrom(self: *Renderer, src: *const Renderer) bool {
+        const dev = self.device orelse return false;
+        if (src.device != dev) return false;
+        const theirs = src.named_chains.items;
+        if (theirs.len == self.named_chains.items.len) {
+            const same = for (theirs, self.named_chains.items) |a, b| {
+                if (a.generation != b.generation or !std.mem.eql(u8, a.name, b.name) or a.pipelines.items.len != b.pipelines.items.len) break false;
+                const same_shaders = for (a.pipelines.items, b.pipelines.items) |pa, pb| {
+                    if (pa.pixel_shader != pb.pixel_shader) break false;
+                } else true;
+                if (!same_shaders) break false;
+            } else true;
+            if (same) return true;
+        }
+        var next: std.ArrayListUnmanaged(CompiledChain) = .empty;
+        const fail = struct {
+            fn drop(list: *std.ArrayListUnmanaged(CompiledChain), alloc: std.mem.Allocator) bool {
+                for (list.items) |*ch| ch.deinit(alloc);
+                list.deinit(alloc);
+                return false;
+            }
+        }.drop;
+        next.ensureTotalCapacity(self.alloc, theirs.len) catch return false;
+        for (theirs) |*chain| {
+            var copy: CompiledChain = .{ .generation = chain.generation };
+            copy.name = self.alloc.dupe(u8, chain.name) catch return fail(&next, self.alloc);
+            for (chain.pipelines.items) |sp| {
+                var p = sp;
+                p.alloc = self.alloc;
+                p.source_path = self.alloc.dupe(u8, sp.source_path) catch {
+                    copy.deinit(self.alloc);
+                    return fail(&next, self.alloc);
+                };
+                if (sp.pixel_shader) |ps| addRef(ps);
+                copy.append(self.alloc, p) catch {
+                    p.deinit();
+                    copy.deinit(self.alloc);
+                    return fail(&next, self.alloc);
+                };
+            }
+            next.appendAssumeCapacity(copy);
+        }
+        std.mem.swap(std.ArrayListUnmanaged(CompiledChain), &self.named_chains, &next);
+        _ = fail(&next, self.alloc);
         return true;
     }
 

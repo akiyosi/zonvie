@@ -616,17 +616,21 @@ pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32
     r.shader_layers = u.iLayers;
 }
 
-/// UI thread, ctx_mu held, before the main surface's row frame: make the
+/// UI thread, ctx_mu held, before a surface's row frame: make the
 /// renderer's window-chain states match the committed layout `layers` and
-/// the names last read (app.window_chain_names). A surface with no flagged
-/// layer and no state does nothing more than look at the flags.
-pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const SurfaceLayer) void {
+/// the names last read (app.window_chain_names). `root_is_window`: the
+/// surface is an external window, whose root grid is a window that can hold
+/// a chain; the main surface's root is not. `unnamed_key` is the surface's
+/// own (see below). A surface with no flagged layer and no state does
+/// nothing more than look at the flags.
+pub fn reconcileSurfaceWindowChains(app: *App, g: *d3d11.Renderer, all_layers: []const SurfaceLayer, root_is_window: bool, unnamed_key: *u64) void {
+    const layers = if (root_is_window) all_layers else if (all_layers.len > 1) all_layers[1..] else all_layers[0..0];
     if (g.window_chain_count == 0) {
         const any = for (layers) |l| {
             if (l.has_shader_chain) break true;
         } else false;
         if (!any) {
-            app.window_chain_unnamed_key = 0;
+            unnamed_key.* = 0;
             return;
         }
     }
@@ -635,7 +639,7 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     const names = app.window_chain_names[0..app.window_chain_name_count];
     var cands: [d3d11.max_window_chains * 2]core.frontend_rules.WindowChainCandidate = undefined;
     var n: usize = 0;
-    if (layers.len > 1) for (layers[1..]) |l| {
+    for (layers) |l| {
         if (!l.has_shader_chain) continue;
         if (n == cands.len) break;
         cands[n] = .{
@@ -648,12 +652,12 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
             .rows = l.rows,
         };
         n += 1;
-    };
+    }
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
     var kinds: [d3d11.max_window_chains]d3d11.WindowChainKind = undefined;
     for (wants[0..k], kinds[0..k]) |w, *kind| {
-        kind.* = for (layers[1..]) |l| {
+        kind.* = for (layers) |l| {
             if (l.grid_id == w.grid_id) break .{ .is_float = l.is_float and !l.is_msg, .translucent = l.is_translucent };
         } else .{ .is_float = false, .translucent = false };
     }
@@ -663,8 +667,8 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     // so WM_APP_SHADER_CHAINS makes it; once per set of such windows, so a
     // window the core still lists no name for does not post every paint.
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], names);
-    if (unnamed != app.window_chain_unnamed_key) {
-        app.window_chain_unnamed_key = unnamed;
+    if (unnamed != unnamed_key.*) {
+        unnamed_key.* = unnamed;
         if (unnamed != 0) if (app.hwnd) |hwnd| {
             if (app.shader_chains_posted.cmpxchgStrong(false, true, .release, .monotonic) == null and
                 c.PostMessageW(hwnd, WM_APP_SHADER_CHAINS, 0, 0) == 0)
@@ -3150,6 +3154,8 @@ pub const ExternalWindow = struct {
 
     /// The state every window's surface keeps; see WindowSurface.
     surf: WindowSurface = .{},
+    /// This surface's windowChainUnnamedKey as of its last reconcile.
+    window_chain_unnamed_key: u64 = 0,
 
     needs_renderer_resize: bool = false, // Deferred renderer resize (to avoid deadlock)
     needs_window_resize: bool = false, // Deferred window resize (to avoid deadlock with WM_SIZE)
@@ -5620,6 +5626,10 @@ pub const RowFrameInput = struct {
     /// The pinned set's layer rows and their paint state. Null when the
     /// surface places no layers.
     layer_src: ?LayerFrameSource = null,
+    /// What the window stage reads: `layer_src`, or the same source with
+    /// no layer planned for a surface whose root alone holds a window chain
+    /// (an external window without floats).
+    window_stage_src: ?LayerFrameSource = null,
     row_map: []const RowMapping,
     rows_to_draw: []const u32,
     cursor_verts: []const Vertex,
@@ -6096,7 +6106,7 @@ pub fn drawSurfaceRowFrame(
 
     // Window shader chains run on the finished frame, glow included, into a
     // copy of it (window_composite); back_tex keeps the retained rows.
-    if (g.window_chain_count != 0 and !out.incomplete()) if (in.layer_src) |src| {
+    if (g.window_chain_count != 0 and !out.incomplete()) if (in.window_stage_src) |src| {
         drawWindowChainStage(g, src, surface, in, out.rows.ctx_ptr, out.rows.rs_set_sc_fn, layer_row_h_px, cell_w_px, cursor_ease);
     };
     return out;
@@ -6136,9 +6146,12 @@ fn drawWindowChainStage(
     const p = in.draw_params;
     const sc_fn = rs_set_sc_fn orelse return;
     const ctx = ctx_ptr orelse return;
-    if (in.layers.len <= 1 or layer_row_h_px <= 0) return;
-    const placed = in.layers[1..];
-    if (placed.len > window_stage_max_layers) return;
+    if (in.layers.len == 0 or layer_row_h_px <= 0) return;
+    // The main surface's root has no chain and lies under every layer; an
+    // external window's root is a window.
+    const root_is_window = in.root_grid_id != 1;
+    const placed = if (root_is_window) in.layers else in.layers[1..];
+    if (placed.len == 0 or placed.len > window_stage_max_layers) return;
     if (!g.beginWindowComposite()) return;
     const vp = p.bloomViewport(g.width);
     var ok = true;
@@ -6250,43 +6263,67 @@ fn drawWindowChainStage(
         }
         const w: f32 = @floatFromInt(st.w);
         const h: f32 = @floatFromInt(st.h);
-        // The layer at the input's origin: its own rows, at their own scroll
-        // offsets, nothing else's.
-        var alone = layer;
-        alone.x_px = 0;
-        alone.y_px = 0;
-        const d = LayerRowDrawCtx{
-            .layer = alone,
-            .layer_w_px = @intCast(st.w),
-            .origin_x = 0,
-            .origin_y = 0,
-            .base_vp = .{ .x = 0, .y = 0, .w = w, .h = h },
-            .x_offset = 0,
-            .y_offset = 0,
-            .content_right = @intCast(st.w),
-            .row_h_px = layer.rowHeightPx(layer_row_h_px),
-            .ctx_ptr = ctx,
-            .rs_set_sc_fn = sc_fn,
-        };
-        if (!drawLayerWhole(g, src, d, null)) ok = false;
-
-        // The cursor, when it is on this window: drawn into the input
-        // (so it goes through the chain and is hidden by a float over its
-        // cell) unless a chain draws it. in.blink_visible already says no
-        // while the whole-surface chain draws it.
         const inside = in.cursor_grid == layer.grid_id;
-        const c_rect = g.shader_cursor_current;
+        // The surface's px: an external window's cursor is kept in the main
+        // window's.
+        const c_rect: [4]f32 = .{
+            g.shader_cursor_current[0] - g.shader_window_offset_x,
+            g.shader_cursor_current[1] - g.shader_window_offset_y,
+            g.shader_cursor_current[2],
+            g.shader_cursor_current[3],
+        };
         st.cursor = core.windowCursorStep(st.cursor, inside, c_rect, .{ @floatFromInt(rect.x_px), @floatFromInt(rect.y_px) });
-        if (inside and !g.windowChainOwnsCursor(idx)) {
-            const shown = render_pipeline_helpers.cursorVertsForFrame(Vertex, in.cursor_verts, in.blink_visible);
-            if (shown.len != 0) if (surface.cursor_vb.*) |cvb| {
+        const cursor_shown = if (inside and !g.windowChainOwnsCursor(idx)) render_pipeline_helpers.cursorVertsForFrame(Vertex, in.cursor_verts, in.blink_visible) else &.{};
+        if (root_is_window and step.layer == 0) {
+            // The root's rows are the row frame's own: drawn as the frame
+            // draws them, the viewport moved so the window's corner is the
+            // input's.
+            g.setViewportPx(@as(i32, @intCast(vp.x)) - rect.x_px, @as(i32, @intCast(vp.y)) - rect.y_px, vp.w, vp.h);
+            if (!drawRootRowsWhole(g, surface, in, ctx, sc_fn, rect.x_px, rect.y_px, vp_w, vp_h)) ok = false;
+            if (cursor_shown.len != 0) if (surface.cursor_vb.*) |cvb| {
+                var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
+                sc_fn(ctx, 1, &sc);
+                const ease_px: f32 = if (cursor_ease) |e| e.offset_px else 0;
+                g.setLayerTransformScrolled(in.cursor_layer_origin[0], in.cursor_layer_origin[1], vp_w, vp_h, ease_px) catch {
+                    ok = false;
+                };
+                g.drawVB(cvb, cursor_shown.len) catch {
+                    ok = false;
+                };
+            };
+        } else {
+            // The layer at the input's origin: its own rows, at their own scroll
+            // offsets, nothing else's.
+            var alone = layer;
+            alone.x_px = 0;
+            alone.y_px = 0;
+            const d = LayerRowDrawCtx{
+                .layer = alone,
+                .layer_w_px = @intCast(st.w),
+                .origin_x = 0,
+                .origin_y = 0,
+                .base_vp = .{ .x = 0, .y = 0, .w = w, .h = h },
+                .x_offset = 0,
+                .y_offset = 0,
+                .content_right = @intCast(st.w),
+                .row_h_px = layer.rowHeightPx(layer_row_h_px),
+                .ctx_ptr = ctx,
+                .rs_set_sc_fn = sc_fn,
+            };
+            if (!drawLayerWhole(g, src, d, null)) ok = false;
+
+            // The cursor, when it is on this window: drawn into the input
+            // (so it goes through the chain and is hidden by a float over its
+            // cell) unless a chain draws it. in.blink_visible already says no
+            // while the whole-surface chain draws it.
+            if (cursor_shown.len != 0) if (surface.cursor_vb.*) |cvb| {
                 var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
                 sc_fn(ctx, 1, &sc);
                 const ease_px: f32 = if (cursor_ease) |e| e.offset_px else 0;
                 g.setLayerTransformScrolled(0, 0, w, h, ease_px) catch {
                     ok = false;
                 };
-                g.drawVB(cvb, shown.len) catch {
+                g.drawVB(cvb, cursor_shown.len) catch {
                     ok = false;
                 };
             };
@@ -6602,6 +6639,14 @@ pub fn drawSurfaceRowPass(
 
     in.frame.layers = drawn_layers;
     in.frame.layer_src = layer_src;
+    in.frame.window_stage_src = layer_src orelse if (g.window_chain_count != 0) LayerFrameSource{
+        .set = &surface.tbs.sets[in.snapshot.committed_index],
+        .pool = &surface.tbs.pool,
+        .damage = in.snapshot.layer_damage,
+        .paint = paint,
+        .alloc = app.alloc,
+        .budget = &app.row_vb_budget,
+    } else null;
     in.frame.rows_to_draw = rows_to_draw.items;
     const frame = drawSurfaceRowFrame(g, app, .{
         .row_vbs = paint.row_vbs.items,
@@ -6831,6 +6876,10 @@ pub const App = struct {
     // windowChainUnnamedKey of the last main paint: a re-read of the names
     // is posted when it changes to non-zero. UI thread only.
     window_chain_unnamed_key: u64 = 0,
+    /// An external window's renderer holds a window chain that animates
+    /// (as of the last WM_APP_SHADER_CHAINS or animation tick): the
+    /// animation timer runs for it too.
+    ext_window_chains_animate: bool = false,
     // Set by the tray menu's "Quit" so the next WM_CLOSE runs the real
     // graceful-quit path instead of hiding back to the tray (close_to_tray).
     tray_quit_requested: bool = false,

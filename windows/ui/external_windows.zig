@@ -869,6 +869,27 @@ fn drawNormalExternalSurfaceRowMode(
         render_pipeline_helpers.presentRectCapacity(ext_rows, ext_rows, tbs_snap.layers.len, 6),
     );
 
+    // Window shader chains, as the main driver reconciles them before its
+    // frame; here the root grid is a window too. The uniforms a first state
+    // reads were synced before it existed, and the animation timer is the
+    // main window's: one more paint, and a WM_APP_SHADER_CHAINS, follow.
+    {
+        const had_chains = g.window_chain_count != 0;
+        const animated = g.window_chains_need_animation;
+        app_mod.reconcileSurfaceWindowChains(app, g, tbs_snap.layers.slice(), true, &ext_win.window_chain_unnamed_key);
+        if (!had_chains and g.window_chain_count != 0) {
+            app_mod.requestSurfaceFullPaint(app, &ext_win.surf);
+            _ = c.InvalidateRect(g.hwnd, null, c.FALSE);
+        }
+        if (g.window_chains_need_animation != animated) if (app.hwnd) |main_hwnd| {
+            if (app.shader_chains_posted.cmpxchgStrong(false, true, .release, .monotonic) == null and
+                c.PostMessageW(main_hwnd, app_mod.WM_APP_SHADER_CHAINS, 0, 0) == 0)
+            {
+                app.shader_chains_posted.store(false, .release);
+            }
+        };
+    }
+
     // Shared with the main window. An external window's back_tex is always
     // valid, so preserving it is exactly "not a full redraw".
     const pass = try app_mod.drawSurfaceRowPass(g, app, .of(&ext_win.surf), .{
@@ -961,7 +982,12 @@ fn drawNormalExternalSurfaceRowMode(
     // bloom so restoring it on the next fade tick does not punch a no-glow
     // seam through the right edge.
     // Before the scrollbar, whose underlay capture then holds the buttons.
-    present.addOpt(try drawCaptionOverlay(g, app, ext_win, grid_id));
+    {
+        const caption_rect = try drawCaptionOverlay(g, app, ext_win, grid_id);
+        // Drawn after the window stage: into the frame copy as well.
+        if (caption_rect) |rc| if (g.window_chain_count != 0) g.syncWindowCompositeRect(rc);
+        present.addOpt(caption_rect);
+    }
     present.addOpt(try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes));
 
     // The producers above can name rows past the surface -- a stale
@@ -3657,7 +3683,7 @@ pub const ShaderCursorForward = struct {
 /// presents without a paint and used to keep the offset and cursor of the
 /// window's last paint.
 pub fn syncExternalShaderFrame(app: *App, hwnd: c.HWND, g_sh: *d3d11.Renderer, cursor: ?ShaderCursorForward) void {
-    if (g_sh.custom_shader_pipelines.items.len == 0) return;
+    if (g_sh.custom_shader_pipelines.items.len == 0 and g_sh.window_chain_count == 0) return;
     var screen_w: u32 = g_sh.width;
     var screen_h: u32 = g_sh.height;
     var off_x: f32 = 0;

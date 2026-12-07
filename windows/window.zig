@@ -962,7 +962,8 @@ fn syncShaderInputsEnabled(app: *App, force: bool) void {
 /// chain reads a time-varying uniform. External windows animate from the
 /// same tick and install the same chain. SetTimer on a running id re-arms it.
 fn updateShaderAnimTimer(hwnd: c.HWND, app: *App) void {
-    const animate = if (app.renderer) |*r| r.any_custom_shader_needs_animation or r.window_chains_need_animation else false;
+    const animate = (if (app.renderer) |*r| r.any_custom_shader_needs_animation or r.window_chains_need_animation else false) or
+        app.ext_window_chains_animate;
     if (animate) {
         const tr = c.SetTimer(
             hwnd,
@@ -1015,6 +1016,47 @@ fn syncShaderChainsOnUiThread(hwnd: c.HWND, app: *App) void {
     if (names_changed or app.window_chain_name_count != 0) {
         if (!names_changed) app_mod.requestSurfaceFullPaint(app, &app.surf);
         _ = c.InvalidateRect(hwnd, null, c.FALSE);
+    }
+    syncExternalWindowChains(hwnd, app, names_changed or app.window_chain_name_count != 0);
+}
+
+/// The external windows' share of a WM_APP_SHADER_CHAINS: with `chains`
+/// (a window chain is assigned somewhere, or one just went away) each
+/// takes the named chains the main renderer compiled (or compiles its own,
+/// on another device), which its own paint reconciles its states against,
+/// and repaints whole; and the animation
+/// timer follows whether one of their window chains animates. A window's
+/// paint posts WM_APP_SHADER_CHAINS when that changed for it. Runs inside
+/// syncShaderChainsOnUiThread's operation guard: the compile can pump
+/// messages.
+fn syncExternalWindowChains(hwnd: c.HWND, app: *App, chains: bool) void {
+    if (!chains and !app.ext_window_chains_animate) return;
+    var grids: std.ArrayListUnmanaged(i64) = .empty;
+    defer grids.deinit(app.alloc);
+    var renderers: std.ArrayListUnmanaged(*d3d11.Renderer) = .empty;
+    defer renderers.deinit(app.alloc);
+    var animate = false;
+    if (pinLiveExternalWindows(app, &grids, &renderers)) {
+        for (renderers.items, grids.items) |renderer, grid_id| {
+            animate = animate or renderer.window_chains_need_animation;
+            if (chains) {
+                // No core-thread reader sees an external renderer's shader
+                // state: no lock.
+                const adopted = if (app.renderer) |*main_r| renderer.adoptNamedChainsFrom(main_r) else false;
+                if (!adopted) _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+                app.mu.lockUncancelable(core.clock.io());
+                const ext_win = app.external_windows.get(grid_id);
+                app.mu.unlock(core.clock.io());
+                // Pinned above, so the window outlives this use.
+                if (ext_win) |ew| app_mod.requestSurfaceFullPaint(app, &ew.surf);
+                _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
+            }
+            external_windows.finishExternalWindowPaint(app, grid_id);
+        }
+    }
+    if (animate != app.ext_window_chains_animate) {
+        app.ext_window_chains_animate = animate;
+        updateShaderAnimTimer(hwnd, app);
     }
 }
 
@@ -2535,7 +2577,7 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
     // draws (textures are created here only for a new state or size). The
     // animation timer follows a change of whether one of them animates.
     const window_chains_animated = g.window_chains_need_animation;
-    app_mod.reconcileMainWindowChains(app, g, in.tbs_snapshot.layers.slice());
+    app_mod.reconcileSurfaceWindowChains(app, g, in.tbs_snapshot.layers.slice(), false, &app.window_chain_unnamed_key);
     if (g.window_chains_need_animation != window_chains_animated) updateShaderAnimTimer(hwnd, app);
 
     if (!in.snap.row_mode) return drawMainFlatFrame(hwnd, app, g, in, geom);
@@ -4919,14 +4961,27 @@ pub export fn WndProc(
                         _ = pinLiveExternalWindows(app, &app.shader_anim_external_grids, &app.shader_anim_external_renderers);
 
                         var anim_dev_lost = false;
+                        var ext_chains_animate = false;
                         var i: usize = 0;
                         while (i < app.shader_anim_external_renderers.items.len) : (i += 1) {
                             const renderer = app.shader_anim_external_renderers.items[i];
+                            ext_chains_animate = ext_chains_animate or renderer.window_chains_need_animation;
                             // A minimized external window sits near
                             // (-32000,-32000): syncing it would re-anchor the
                             // main renderer's cursor there, and nothing shows
                             // the frame (paintExternalWindow returns too).
                             if (c.IsIconic(renderer.hwnd) != 0) continue;
+                            if (renderer.window_chains_need_animation) {
+                                // As for the main surface below: a window
+                                // chain runs on rows only a row frame draws.
+                                app.mu.lockUncancelable(core.clock.io());
+                                const ext_win = app.external_windows.get(app.shader_anim_external_grids.items[i]);
+                                app.mu.unlock(core.clock.io());
+                                // Pinned above, so the window outlives this use.
+                                if (ext_win) |ew| app_mod.requestSurfaceFullPaint(app, &ew.surf);
+                                _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
+                                continue;
+                            }
                             external_windows.syncExternalShaderFrame(app, renderer.hwnd, renderer, null);
                             renderer.presentShaderAnimationFrame();
                             anim_dev_lost = anim_dev_lost or renderer.device_lost;
@@ -4940,6 +4995,11 @@ pub export fn WndProc(
                         // afterwards; retain only their allocation capacity.
                         app.shader_anim_external_grids.clearRetainingCapacity();
                         app.shader_anim_external_renderers.clearRetainingCapacity();
+                        // A window closed while its chain animated.
+                        if (ext_chains_animate != app.ext_window_chains_animate) {
+                            app.ext_window_chains_animate = ext_chains_animate;
+                            updateShaderAnimTimer(hwnd, app);
+                        }
 
                         // After the externals: their sync re-anchors the main
                         // renderer's shader cursor when a window moved, and the

@@ -10,7 +10,7 @@
 // The second part moves a window that has a chain from the main window to an
 // external one: the main surface drops its state, the new surface makes one.
 //
-// macOS and Linux: captures the external window by its window number.
+// Captures the external window by its window number.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -44,10 +44,11 @@ fn whole(img: common.Image) common.Rect {
 
 /// The rows of an external window's capture that hold its grid of `grid_h`
 /// px. macOS: the grid's view is at the bottom of the OS window, under a
-/// title bar that holds red of its own. Linux: the window has no title bar
-/// and the grid starts at its top; rows the grid does not fill are below it.
+/// title bar that holds red of its own. Linux and Windows: the capture has no
+/// title bar and the grid starts at its top; rows the grid does not fill are
+/// below it.
 fn gridRows(img: common.Image, grid_h: usize) [2]usize {
-    if (builtin.os.tag == .linux) return .{ 0, grid_h };
+    if (builtin.os.tag != .macos) return .{ 0, grid_h };
     return .{ img.h - grid_h, img.h };
 }
 
