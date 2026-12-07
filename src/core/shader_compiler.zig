@@ -207,6 +207,9 @@ const shadertoy_preamble =
     \\// The wrappers sample LOD 0 explicitly: the textures have no mips, and
     \\// an implicit-gradient sample inside a loop with divergent control
     \\// flow forces D3DCompile to unroll it, which can hang for minutes.
+    \\// Each wrapper struct has its own member count: D3DCompile converts
+    \\// structs of one layout into each other implicitly, so a call to
+    \\// overloads on two such structs is ambiguous there.
     \\struct zonvie_iChannel0_t { int _d; };
     \\const zonvie_iChannel0_t iChannel0 = zonvie_iChannel0_t(0);
     \\vec4 texture(zonvie_iChannel0_t _ch, vec2 screen_uv) {
@@ -222,16 +225,16 @@ const shadertoy_preamble =
     \\
     \\// iPrevFrame gets the same screen-space wrapper as iChannel0 so a
     \\// shader can sample both with one UV.
-    \\struct zonvie_iPrevFrame_t { int _d; };
-    \\const zonvie_iPrevFrame_t iPrevFrame = zonvie_iPrevFrame_t(0);
+    \\struct zonvie_iPrevFrame_t { int _d; int _e; };
+    \\const zonvie_iPrevFrame_t iPrevFrame = zonvie_iPrevFrame_t(0, 0);
     \\vec4 texture(zonvie_iPrevFrame_t _ch, vec2 screen_uv) {
     \\    vec2 local_px = screen_uv * iResolution.xy - iWindowOffset;
     \\    vec2 local_uv = local_px / iWindowSize;
     \\    return textureLod(zonvie_iPrevFrameTex, local_uv, 0.0);
     \\}
     \\
-    \\struct zonvie_iBelowFloats_t { int _d; };
-    \\const zonvie_iBelowFloats_t iBelowFloats = zonvie_iBelowFloats_t(0);
+    \\struct zonvie_iBelowFloats_t { int _d; int _e; int _f; };
+    \\const zonvie_iBelowFloats_t iBelowFloats = zonvie_iBelowFloats_t(0, 0, 0);
     \\vec4 texture(zonvie_iBelowFloats_t _ch, vec2 screen_uv) {
     \\    vec2 local_px = screen_uv * iResolution.xy - iWindowOffset;
     \\    vec2 local_uv = local_px / iWindowSize;
