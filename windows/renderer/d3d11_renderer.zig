@@ -357,6 +357,10 @@ pub const WindowChain = struct {
     row_offset: Tex2D = .{},
     row_offsets_px: []f32 = &.{},
     row_offsets_dirty: bool = false,
+    /// The frame under the window, as its chain's iBelowFloats: held while
+    /// the window is a float whose chain reads it (a split's is the
+    /// background texel).
+    below: Tex2D = .{},
     /// What this frame's run wrote (`output` or the feedback slot): what
     /// the paste reads. Null until the first run at this size.
     result: ?*c.ID3D11Texture2D = null,
@@ -367,6 +371,7 @@ pub const WindowChain = struct {
 
     fn releaseSized(self: *WindowChain) void {
         self.input.release();
+        self.below.release();
         self.output.release();
         for (&self.pong) |*t| t.release();
         for (&self.feedback) |*t| t.release();
@@ -3243,8 +3248,10 @@ pub const Renderer = struct {
     /// began to read iPrevFrame or the edit inputs, and the frame copy and
     /// background texel for the first state. A want whose textures cannot be
     /// made gets no state: that window is drawn as it is without a chain.
+    /// `wanted_is_float[i]`: `wanted[i]` is a win_float_pos float, whose chain
+    /// gets the frame under the window as iBelowFloats when it reads it.
     /// With no state before and none wanted it does nothing.
-    pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant) void {
+    pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant, wanted_is_float: []const bool) void {
         if (self.window_chain_count == 0 and wanted.len == 0) return;
         const dev = self.device orelse return;
         const back = self.back_tex orelse return;
@@ -3259,7 +3266,7 @@ pub const Renderer = struct {
         var taken: [max_window_chains]bool = @splat(false);
         var any_below = false;
         var animate = false;
-        for (wanted) |want| {
+        for (wanted, wanted_is_float) |want, want_is_float| {
             if (n == max_window_chains) break;
             const ci = self.findNamedChain(want.name) orelse continue;
             const chain = &self.named_chains.items[ci];
@@ -3298,6 +3305,12 @@ pub const Renderer = struct {
                 st.feedback_primed = false;
                 created = true;
             }
+            if (!want_is_float or !chain.uses_below_floats) {
+                st.below.release();
+            } else if (st.below.tex == null) {
+                st.below = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
+                created = true;
+            }
             if (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0) {
                 st.releaseCells(self.alloc);
             } else if (st.cell_age.tex == null or st.cell_cols != want.cols or st.cell_rows != want.rows) {
@@ -3318,6 +3331,7 @@ pub const Renderer = struct {
             const ready = st.input.rtv != null and st.output.rtv != null and
                 (passes < 2 or (st.pong[0].rtv != null and st.pong[1].rtv != null)) and
                 (!chain.uses_prev_frame or (st.feedback[0].rtv != null and st.feedback[1].rtv != null)) and
+                (!want_is_float or !chain.uses_below_floats or st.below.rtv != null) and
                 (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0 or (st.cell_age.srv != null and st.row_offset.srv != null));
             if (created) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ st.grid_id, st.w, st.h });
             if (!ready) {
@@ -3402,12 +3416,6 @@ pub const Renderer = struct {
             if (s.grid_id == grid_id) return i;
         }
         return null;
-    }
-
-    /// The compiled chain `name` reads iBelowFloats.
-    pub fn namedChainUsesBelowFloats(self: *const Renderer, name: []const u8) bool {
-        const i = self.findNamedChain(name) orelse return false;
-        return self.named_chains.items[i].uses_below_floats;
     }
 
     /// The chain of state `idx`, when the cache still holds the generation
@@ -3530,6 +3538,73 @@ pub const Renderer = struct {
         return true;
     }
 
+    /// State `idx` holds the frame under its window (a float whose chain
+    /// reads iBelowFloats): the stage draws it before the run.
+    pub fn windowChainNeedsUnder(self: *const Renderer, idx: usize) bool {
+        return self.window_chains[idx].below.rtv != null;
+    }
+
+    /// Point the row pipeline at state `idx`'s under-frame with the viewport
+    /// given (the row frame's content viewport moved so the window's corner
+    /// is the texture's), and clear it to the surface's clear colour. The
+    /// caller then draws what lies under the window. False when that could
+    /// not be done.
+    pub fn beginWindowUnder(self: *Renderer, idx: usize, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+        const st = &self.window_chains[idx];
+        const rtv = st.below.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(vp_x), .TopLeftY = @floatFromInt(vp_y), .Width = @floatFromInt(vp_w), .Height = @floatFromInt(vp_h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
+        var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
+        if (vt.*.RSSetScissorRects) |f| f(ctx, 1, &sc);
+        self.drawClearRowOverwrite() catch return false;
+        return true;
+    }
+
+    /// Lay state `src_idx`'s result of this frame on state `idx`'s
+    /// under-frame with its corner at (`x_px`, `y_px`) of that texture: a
+    /// lower window's chain is seen through the upper one's iBelowFloats.
+    /// Clipped to the texture. Leaves no render target bound.
+    pub fn pasteWindowChainUnder(self: *Renderer, idx: usize, src_idx: usize, x_px: i32, y_px: i32) void {
+        const st = &self.window_chains[idx];
+        const from = &self.window_chains[src_idx];
+        const dst = st.below.tex orelse return;
+        const src = from.result orelse return;
+        const ctx = self.ctx orelse return;
+        const vt = ctx.*.lpVtbl;
+        const copy_sub = vt.*.CopySubresourceRegion orelse return;
+        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 0, null, null);
+        const x0 = @max(x_px, 0);
+        const y0 = @max(y_px, 0);
+        const x1 = @min(x_px + @as(i32, @intCast(from.w)), @as(i32, @intCast(st.w)));
+        const y1 = @min(y_px + @as(i32, @intCast(from.h)), @as(i32, @intCast(st.h)));
+        if (x1 <= x0 or y1 <= y0) return;
+        const box: c.D3D11_BOX = .{
+            .left = @intCast(x0 - x_px),
+            .top = @intCast(y0 - y_px),
+            .front = 0,
+            .right = @intCast(x1 - x_px),
+            .bottom = @intCast(y1 - y_px),
+            .back = 1,
+        };
+        copy_sub(ctx, @ptrCast(dst), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+    }
+
+    /// Bind state `idx`'s under-frame again after a paste into it, keeping
+    /// the viewport and scissor.
+    pub fn rebindWindowUnder(self: *Renderer, idx: usize) bool {
+        const rtv = self.window_chains[idx].below.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const set_rtvs = ctx.*.lpVtbl.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        return true;
+    }
+
     /// This frame's iRowOffset of state `idx`: rows [region[0], region[1])
     /// are drawn `offset_px` down, every other cell at rest. No-op while
     /// the chain does not read the edit inputs.
@@ -3553,7 +3628,9 @@ pub const Renderer = struct {
     /// SurfaceWindowChainState.run). Call after the input is drawn and
     /// updateCursor. The uniforms are this frame's surface block with the
     /// geometry and the cursor made the window's. Binds an input only when
-    /// the chain reads it; iBelowFloats is the background texel. Leaves the
+    /// the chain reads it; iBelowFloats is the frame under a float (its
+    /// under-frame, drawn by the stage) and the background texel for any
+    /// other window. Leaves the
     /// row pipeline bound, with no render target. False when nothing ran.
     pub fn runWindowChain(self: *Renderer, idx: usize, f: WindowChainFrame) bool {
         const st = &self.window_chains[idx];
@@ -3607,8 +3684,9 @@ pub const Renderer = struct {
             u.iTimeLastEdit = 0;
         }
         const cell_text_srv: ?*c.ID3D11ShaderResourceView = if (chain.uses_cell_text) self.ensureCellTextTexture(ctx, vt) else null;
-        var below_srv: ?*c.ID3D11ShaderResourceView = null;
-        if (chain.uses_below_floats) if (self.window_chain_bg.tex) |bg_tex| {
+        // A float's is the frame under it, which the stage drew this frame.
+        var below_srv: ?*c.ID3D11ShaderResourceView = st.below.srv;
+        if (chain.uses_below_floats and below_srv == null) if (self.window_chain_bg.tex) |bg_tex| {
             const rgb = self.default_bg_rgb.load(.acquire);
             var rgba: [4]f32 = .{ 0, 0, 0, self.opacity };
             if (rgb != 0xFFFFFFFF) {

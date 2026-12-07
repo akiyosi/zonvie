@@ -620,9 +620,8 @@ pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32
 /// renderer's window-chain states match the committed layout `layers` and
 /// the names last read (app.window_chain_names). A window whose case this
 /// renderer does not run a chain for is left out and drawn as it is without
-/// one: a translucent window (its paste would need the frame under it), and
-/// a float whose chain reads iBelowFloats (the frame under it is not drawn
-/// here). A surface with no flagged layer and no state does nothing more
+/// one: a translucent window (its paste would need the frame under it). A
+/// surface with no flagged layer and no state does nothing more
 /// than look at the flags.
 pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const SurfaceLayer) void {
     if (g.window_chain_count == 0) {
@@ -642,20 +641,12 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     if (layers.len > 1) for (layers[1..]) |l| {
         if (!l.has_shader_chain) continue;
         if (n == cands.len) break;
-        var flagged = !l.is_translucent;
-        if (flagged and l.is_float and !l.is_msg) {
-            for (names) |*nm| {
-                if (nm.grid_id != l.grid_id) continue;
-                if (g.namedChainUsesBelowFloats(std.mem.sliceTo(&nm.name, 0))) flagged = false;
-                break;
-            }
-        }
         cands[n] = .{
             .grid_id = l.grid_id,
             .z = l.z,
             .w_px = @intCast(@max(0, l.widthPx(cell_w_px))),
             .h_px = @intCast(@max(0, l.rowsBandPx(0, l.rows, row_h_px)[1])),
-            .flagged = flagged,
+            .flagged = !l.is_translucent,
             .cols = l.cols,
             .rows = l.rows,
         };
@@ -663,7 +654,13 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     };
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
-    g.reconcileWindowChains(wants[0..k]);
+    var is_float: [d3d11.max_window_chains]bool = undefined;
+    for (wants[0..k], is_float[0..k]) |w, *f| {
+        f.* = for (layers[1..]) |l| {
+            if (l.grid_id == w.grid_id) break l.is_float and !l.is_msg;
+        } else false;
+    }
+    g.reconcileWindowChains(wants[0..k], is_float[0..k]);
     // A flagged window the names do not list got its grid after they were
     // read. The read takes the core's grid lock, which this paint must not,
     // so WM_APP_SHADER_CHAINS makes it; once per set of such windows, so a
@@ -5665,6 +5662,59 @@ pub const RowFrameOutcome = struct {
     }
 };
 
+/// Every root row from the pinned set, without the cursor: an eased region
+/// under one scissor at the ease offset, with the rows it retained, as
+/// drawRowModeSetupAndRowsFromSlots does. The target's origin is
+/// (`shift_x_px`, `shift_y_px`) of the surface, which the bound viewport is
+/// moved by and the scissors here follow. False when a row could not be
+/// drawn. Leaves the scissor and transform of its last draw.
+fn drawRootRowsWhole(
+    g: *d3d11.Renderer,
+    surface: RowFrameSurface,
+    in: RowFrameInput,
+    ctx: *c.ID3D11DeviceContext,
+    sc_fn: RSSetScissorRectsFn,
+    shift_x_px: i32,
+    shift_y_px: i32,
+    vp_w: f32,
+    vp_h: f32,
+) bool {
+    const p = in.draw_params;
+    var ok = true;
+    const left = p.x_offset - shift_x_px;
+    const right = p.content_right - shift_x_px;
+    const top = p.y_offset - shift_y_px;
+    const root_region: [2]u32 = if (p.root_ease) |e| e.region(in.row_map.len) else .{ 0, 0 };
+    const root_n = @min(in.row_map.len, surface.row_vbs.len);
+    for (0..root_n) |ri| {
+        if (ri >= root_region[0] and ri < root_region[1]) continue;
+        const band = rootRowBandPx(@intCast(ri), in.row_map.len, p.row_h_px, p.root_extent_h_px);
+        var sc: c.D3D11_RECT = .{ .left = left, .top = top + band[0], .right = right, .bottom = top + band[1] };
+        if (sc.bottom <= sc.top) continue;
+        sc_fn(ctx, 1, &sc);
+        drawBelowRow(g, &surface.row_vbs[ri], in.row_map[ri], surface.pool, ri, p.layer_origin_x_px, p.layer_origin_y_px, p.row_h_px, vp_w, vp_h, null) catch {
+            ok = false;
+        };
+    }
+    if (root_region[1] > root_region[0]) {
+        const e = p.root_ease.?;
+        var sc: c.D3D11_RECT = .{
+            .left = left,
+            .top = top + @as(i32, @intCast(root_region[0])) * p.row_h_px,
+            .right = right,
+            .bottom = top + @as(i32, @intCast(root_region[1])) * p.row_h_px,
+        };
+        sc_fn(ctx, 1, &sc);
+        for (root_region[0]..@min(root_region[1], root_n)) |ri| {
+            drawBelowRow(g, &surface.row_vbs[ri], in.row_map[ri], surface.pool, ri, p.layer_origin_x_px, p.layer_origin_y_px, p.row_h_px, vp_w, vp_h, e.offset_px) catch {
+                ok = false;
+            };
+        }
+        if (e.drawRetained(g, p.layer_origin_x_px, p.layer_origin_y_px, vp_w, vp_h, p.row_h_px) != 0) ok = false;
+    }
+    return ok;
+}
+
 /// iBelowFloats (Renderer.beginBelowFloats): every root row and every row of
 /// each layer that is not a win_float_pos float, without the cursor, at the
 /// same scroll-ease offsets the normal pass drew. Reads the pinned set only:
@@ -5696,36 +5746,7 @@ fn drawBelowFloats(
     const vp_w: f32 = @floatFromInt(rowModeViewportWidth(g, p));
     const vp_h: f32 = @floatFromInt(p.content_height);
 
-    // Root rows; an eased region under one scissor at the ease offset, with
-    // the rows it retained, as drawRowModeSetupAndRowsFromSlots does.
-    const root_region: [2]u32 = if (p.root_ease) |e| e.region(in.row_map.len) else .{ 0, 0 };
-    const root_n = @min(in.row_map.len, surface.row_vbs.len);
-    for (0..root_n) |ri| {
-        if (ri >= root_region[0] and ri < root_region[1]) continue;
-        const band = rootRowBandPx(@intCast(ri), in.row_map.len, p.row_h_px, p.root_extent_h_px);
-        var sc: c.D3D11_RECT = .{ .left = p.x_offset, .top = p.y_offset + band[0], .right = p.content_right, .bottom = p.y_offset + band[1] };
-        if (sc.bottom <= sc.top) continue;
-        sc_fn(ctx, 1, &sc);
-        drawBelowRow(g, &surface.row_vbs[ri], in.row_map[ri], surface.pool, ri, p.layer_origin_x_px, p.layer_origin_y_px, p.row_h_px, vp_w, vp_h, null) catch {
-            ok = false;
-        };
-    }
-    if (root_region[1] > root_region[0]) {
-        const e = p.root_ease.?;
-        var sc: c.D3D11_RECT = .{
-            .left = p.x_offset,
-            .top = p.y_offset + @as(i32, @intCast(root_region[0])) * p.row_h_px,
-            .right = p.content_right,
-            .bottom = p.y_offset + @as(i32, @intCast(root_region[1])) * p.row_h_px,
-        };
-        sc_fn(ctx, 1, &sc);
-        for (root_region[0]..@min(root_region[1], root_n)) |ri| {
-            drawBelowRow(g, &surface.row_vbs[ri], in.row_map[ri], surface.pool, ri, p.layer_origin_x_px, p.layer_origin_y_px, p.row_h_px, vp_w, vp_h, e.offset_px) catch {
-                ok = false;
-            };
-        }
-        if (e.drawRetained(g, p.layer_origin_x_px, p.layer_origin_y_px, vp_w, vp_h, p.row_h_px) != 0) ok = false;
-    }
+    if (!drawRootRowsWhole(g, surface, in, ctx, sc_fn, 0, 0, vp_w, vp_h)) ok = false;
 
     if (in.layer_src) |src| if (in.layers.len > 1 and layer_row_h_px > 0) for (in.layers[1..]) |layer| {
         if (layer.is_float and !layer.is_msg) continue;
@@ -6091,7 +6112,9 @@ const window_stage_max_steps = 256;
 
 /// The window stage of a row frame (macOS GridSurfaceRenderer
 /// encodeWindowChainStage), in zonvie_shader_window_plan's order:
-/// - RUN: the layer alone, whole, at the origin of its state's input over
+/// - RUN: for a float whose chain reads iBelowFloats, the frame under it
+///   first (drawWindowUnder); the layer alone, whole, at the origin of its
+///   state's input over
 ///   the surface's clear colour, the cursor in it when it is on this window
 ///   and no chain draws it; the chain on it with window-local uniforms; the
 ///   result pasted over the window's rect of the frame copy, and of the
@@ -6158,7 +6181,7 @@ fn drawWindowChainStage(
     var rects: [256]core.zonvie_shader_layer = undefined;
     const rect_count = shaderLayerRects(in.layers, g.shader_grid_origin, @intCast(cell_w_px), @intCast(layer_row_h_px), &rects);
 
-    for (steps[0..step_count]) |step| {
+    for (steps[0..step_count], 0..) |step, step_index| {
         const layer = placed[step.layer];
         const rect = plan_layers[step.layer];
         if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
@@ -6215,6 +6238,13 @@ fn drawWindowChainStage(
 
         // RUN.
         const idx = g.windowChainIndex(layer.grid_id) orelse continue;
+        // The frame under a float whose chain reads iBelowFloats.
+        if (g.windowChainNeedsUnder(idx) and
+            !drawWindowUnder(g, src, surface, in, ctx, sc_fn, idx, rect, steps[0..step_index], placed, plan_layers[0..placed.len], layer_row_h_px, cell_w_px))
+        {
+            ok = false;
+            return;
+        }
         const st = &g.window_chains[idx];
         if (!g.beginWindowInput(idx)) {
             ok = false;
@@ -6284,6 +6314,78 @@ fn drawWindowChainStage(
         }
         g.pasteWindowChain(idx, rect.x_px, rect.y_px, !layer.is_float or layer.is_msg);
     }
+}
+
+/// The frame under the window of state `idx` into that state's under-frame
+/// (Linux postfx drawUnder): the root rows and every layer below it, whole,
+/// over the surface's clear colour, with the window's corner `r` at the
+/// texture's; then the plan steps before the window's own (`before`: the
+/// plan walks by ascending z, so they are the plan of the layers under it),
+/// each lower chain's result of this frame pasted rather than run again. No
+/// cursor. Reads only the pinned set. False when something could not be
+/// drawn.
+fn drawWindowUnder(
+    g: *d3d11.Renderer,
+    src: LayerFrameSource,
+    surface: RowFrameSurface,
+    in: RowFrameInput,
+    ctx: *c.ID3D11DeviceContext,
+    sc_fn: RSSetScissorRectsFn,
+    idx: usize,
+    r: core.zonvie_window_chain_layer,
+    before: []const core.zonvie_window_chain_step,
+    placed: []const SurfaceLayer,
+    plan_layers: []const core.zonvie_window_chain_layer,
+    layer_row_h_px: i32,
+    cell_w_px: i32,
+) bool {
+    const p = in.draw_params;
+    const vp = p.bloomViewport(g.width);
+    const vp_w: f32 = @floatFromInt(rowModeViewportWidth(g, p));
+    const vp_h: f32 = @floatFromInt(p.content_height);
+    if (!g.beginWindowUnder(idx, @as(i32, @intCast(vp.x)) - r.x_px, @as(i32, @intCast(vp.y)) - r.y_px, vp.w, vp.h)) return false;
+    var ok = drawRootRowsWhole(g, surface, in, ctx, sc_fn, r.x_px, r.y_px, vp_w, vp_h);
+    const st = &g.window_chains[idx];
+    const Ctx = struct {
+        fn of(layer: SurfaceLayer, pp: RowModeDrawParams, rr: core.zonvie_window_chain_layer, w: f32, h: f32, row_h: i32, cell_w: i32, cx: *c.ID3D11DeviceContext, sf: RSSetScissorRectsFn) LayerRowDrawCtx {
+            return .{
+                .layer = layer,
+                .layer_w_px = layer.widthPx(cell_w),
+                .origin_x = @floatFromInt(layer.x_px),
+                .origin_y = @floatFromInt(layer.y_px),
+                .base_vp = .{ .x = 0, .y = 0, .w = w, .h = h },
+                .x_offset = pp.x_offset - rr.x_px,
+                .y_offset = pp.y_offset - rr.y_px,
+                .content_right = pp.content_right - rr.x_px,
+                .row_h_px = layer.rowHeightPx(row_h),
+                .ctx_ptr = cx,
+                .rs_set_sc_fn = sf,
+            };
+        }
+    };
+    for (placed, plan_layers) |layer, pl| {
+        if (pl.z >= r.z) continue;
+        if (!drawLayerWhole(g, src, Ctx.of(layer, p, r, vp_w, vp_h, layer_row_h_px, cell_w_px, ctx, sc_fn), null)) ok = false;
+    }
+    for (before) |step| {
+        const lower = plan_layers[step.layer];
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+            // The clip in the texture's px, cut to it.
+            const clip: c.D3D11_RECT = .{
+                .left = @max(0, step.clip_x_px - r.x_px),
+                .top = @max(0, step.clip_y_px - r.y_px),
+                .right = @min(@as(i32, @intCast(st.w)), step.clip_x_px + step.clip_w_px - r.x_px),
+                .bottom = @min(@as(i32, @intCast(st.h)), step.clip_y_px + step.clip_h_px - r.y_px),
+            };
+            if (clip.right <= clip.left or clip.bottom <= clip.top) continue;
+            if (!drawLayerWhole(g, src, Ctx.of(placed[step.layer], p, r, vp_w, vp_h, layer_row_h_px, cell_w_px, ctx, sc_fn), clip)) ok = false;
+            continue;
+        }
+        const lower_idx = g.windowChainIndex(lower.grid_id) orelse continue;
+        g.pasteWindowChainUnder(idx, lower_idx, lower.x_px - r.x_px, lower.y_px - r.y_px);
+        if (!g.rebindWindowUnder(idx)) return false;
+    }
+    return ok;
 }
 
 /// What a surface owns across paints for its row pass: the row-frame state
