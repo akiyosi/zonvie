@@ -3473,6 +3473,23 @@ pub const Renderer = struct {
         return true;
     }
 
+    /// Point the row pipeline at the whole-surface below-floats target with
+    /// the row frame's content viewport, for a REDRAW step of a layer that
+    /// target holds. False, with nothing bound, when it is not current.
+    pub fn bindWindowBelowFloats(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+        if (!self.shader_wants_below_floats or !self.below_floats_valid or
+            self.below_floats_w != self.width or self.below_floats_h != self.height) return false;
+        const rtv = self.below_floats.rtv orelse return false;
+        const ctx = self.ctx orelse return false;
+        const vt = ctx.*.lpVtbl;
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return false;
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(vp_x), .TopLeftY = @floatFromInt(vp_y), .Width = @floatFromInt(vp_w), .Height = @floatFromInt(vp_h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
+        return true;
+    }
+
     /// Make window_composite the render target, when this row frame's
     /// window stage finished it (an overlay drawn after the stage goes over
     /// the window results there). False, with nothing bound, otherwise.

@@ -6097,7 +6097,8 @@ const window_stage_max_steps = 256;
 ///   result pasted over the window's rect of the frame copy, and of the
 ///   whole-surface below-floats target when the window is not a float.
 /// - REDRAW: a layer over a chained one, whole at its frame position,
-///   clipped to the overlap, over the pasted result.
+///   clipped to the overlap, over the pasted result; and over the
+///   whole-surface below-floats target when it is not a float.
 /// The whole-surface chain and the present then read the copy. Any failure
 /// leaves the copy unused, so the frame presents as it would without window
 /// chains. Reads only the pinned set.
@@ -6202,6 +6203,12 @@ fn drawWindowChainStage(
                         ok = false;
                     };
                 };
+            }
+            // The whole-surface iBelowFloats holds every layer that is not a
+            // float (message rows are not), without the cursor: the paste
+            // covered this one there too.
+            if ((!layer.is_float or layer.is_msg) and g.bindWindowBelowFloats(@intCast(vp.x), @intCast(vp.y), vp.w, vp.h)) {
+                if (!drawLayerWhole(g, src, d, clip)) ok = false;
             }
             continue;
         }
