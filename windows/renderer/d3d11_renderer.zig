@@ -309,6 +309,8 @@ pub const CompiledChain = struct {
 };
 
 pub const WindowChainWant = core.frontend_rules.WindowChainWant;
+/// What the window of a WindowChainWant is, for the textures its state holds.
+pub const WindowChainKind = struct { is_float: bool, translucent: bool };
 pub const max_window_chains = 16;
 comptime {
     // One state per window the core can assign a chain to.
@@ -330,7 +332,14 @@ pub const WindowChain = struct {
     name_len: usize = 0,
     generation: u32 = 0,
     format: c.DXGI_FORMAT = 0,
-    /// The layer alone, over the surface's clear colour.
+    /// The window is a win_float_pos float: its chain's iBelowFloats is the
+    /// frame under it.
+    is_float: bool = false,
+    /// The layer lets the frame under it show (blended cells): its input
+    /// is drawn over nothing and its result laid over the frame under it.
+    translucent: bool = false,
+    /// The layer alone, over the surface's clear colour (over nothing
+    /// while `translucent`).
     input: Tex2D = .{},
     /// The chain's last pass, unless the chain reads iPrevFrame.
     output: Tex2D = .{},
@@ -357,13 +366,14 @@ pub const WindowChain = struct {
     row_offset: Tex2D = .{},
     row_offsets_px: []f32 = &.{},
     row_offsets_dirty: bool = false,
-    /// The frame under the window, as its chain's iBelowFloats: held while
-    /// the window is a float whose chain reads it (a split's is the
-    /// background texel).
+    /// The frame under the window: held while the window is translucent
+    /// (the paste lays the result over it) or a float whose chain reads
+    /// iBelowFloats (a split's is the background texel).
     below: Tex2D = .{},
     /// What this frame's run wrote (`output` or the feedback slot): what
     /// the paste reads. Null until the first run at this size.
     result: ?*c.ID3D11Texture2D = null,
+    result_srv: ?*c.ID3D11ShaderResourceView = null,
 
     pub fn name(self: *const WindowChain) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -378,6 +388,7 @@ pub const WindowChain = struct {
         self.feedback_index = 0;
         self.feedback_primed = false;
         self.result = null;
+        self.result_srv = null;
     }
 
     fn releaseCells(self: *WindowChain, alloc: std.mem.Allocator) void {
@@ -534,6 +545,9 @@ pub const Renderer = struct {
     /// output struct field name is `vUV` so it matches the PS input name
     /// that SPIRV-Cross generates for `layout(location=0) in vec2 vUV`.
     vs_custom_post: ?*c.ID3D11VertexShader = null,
+    /// A translucent window chain's paste: the result's colour with the
+    /// input's alpha. Compiled when the first such window gets a state.
+    ps_window_paste: ?*c.ID3D11PixelShader = null,
     ps_glow_extract: ?*c.ID3D11PixelShader = null,
     /// One-shot latch for the per-frame bloom gates, which would otherwise
     /// repeat their reason every frame.
@@ -1029,6 +1043,7 @@ pub const Renderer = struct {
         for (&self.glow_mip_tex) |*t| safeRelease(t);
         safeRelease(&self.vs_fullscreen);
         safeRelease(&self.vs_custom_post);
+        safeRelease(&self.ps_window_paste);
         safeRelease(&self.ps_glow_extract);
         safeRelease(&self.ps_glow_occlude);
         safeRelease(&self.occlude_blend);
@@ -3248,10 +3263,11 @@ pub const Renderer = struct {
     /// began to read iPrevFrame or the edit inputs, and the frame copy and
     /// background texel for the first state. A want whose textures cannot be
     /// made gets no state: that window is drawn as it is without a chain.
-    /// `wanted_is_float[i]`: `wanted[i]` is a win_float_pos float, whose chain
-    /// gets the frame under the window as iBelowFloats when it reads it.
+    /// `kinds[i]` says what `wanted[i]`'s window is: a float's chain gets the
+    /// frame under the window as iBelowFloats when it reads it, and a
+    /// translucent window's result is laid over that frame.
     /// With no state before and none wanted it does nothing.
-    pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant, wanted_is_float: []const bool) void {
+    pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant, kinds: []const WindowChainKind) void {
         if (self.window_chain_count == 0 and wanted.len == 0) return;
         const dev = self.device orelse return;
         const back = self.back_tex orelse return;
@@ -3266,7 +3282,7 @@ pub const Renderer = struct {
         var taken: [max_window_chains]bool = @splat(false);
         var any_below = false;
         var animate = false;
-        for (wanted, wanted_is_float) |want, want_is_float| {
+        for (wanted, kinds) |want, kind| {
             if (n == max_window_chains) break;
             const ci = self.findNamedChain(want.name) orelse continue;
             const chain = &self.named_chains.items[ci];
@@ -3305,7 +3321,11 @@ pub const Renderer = struct {
                 st.feedback_primed = false;
                 created = true;
             }
-            if (!want_is_float or !chain.uses_below_floats) {
+            st.is_float = kind.is_float;
+            st.translucent = kind.translucent;
+            const wants_under = kind.translucent or (kind.is_float and chain.uses_below_floats);
+            if (kind.translucent) self.ensureWindowPastePs(dev);
+            if (!wants_under) {
                 st.below.release();
             } else if (st.below.tex == null) {
                 st.below = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
@@ -3331,7 +3351,8 @@ pub const Renderer = struct {
             const ready = st.input.rtv != null and st.output.rtv != null and
                 (passes < 2 or (st.pong[0].rtv != null and st.pong[1].rtv != null)) and
                 (!chain.uses_prev_frame or (st.feedback[0].rtv != null and st.feedback[1].rtv != null)) and
-                (!want_is_float or !chain.uses_below_floats or st.below.rtv != null) and
+                (!wants_under or st.below.rtv != null) and
+                (!kind.translucent or self.ps_window_paste != null) and
                 (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0 or (st.cell_age.srv != null and st.row_offset.srv != null));
             if (created) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ st.grid_id, st.w, st.h });
             if (!ready) {
@@ -3520,8 +3541,9 @@ pub const Renderer = struct {
     }
 
     /// Point the row pipeline at state `idx`'s input, whole, and clear it to
-    /// the surface's clear colour (drawClearRowOverwrite). The caller then
-    /// draws the layer at the origin. False when that could not be done.
+    /// the surface's clear colour (drawClearRowOverwrite), or to nothing for
+    /// a translucent window. The caller then draws the layer at the origin.
+    /// False when that could not be done.
     pub fn beginWindowInput(self: *Renderer, idx: usize) bool {
         const st = &self.window_chains[idx];
         const rtv = st.input.rtv orelse return false;
@@ -3534,12 +3556,19 @@ pub const Renderer = struct {
         if (vt.*.RSSetViewports) |f| f(ctx, 1, &vp);
         var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(st.w), .bottom = @intCast(st.h) };
         if (vt.*.RSSetScissorRects) |f| f(ctx, 1, &sc);
+        if (st.translucent) {
+            const clear = vt.*.ClearRenderTargetView orelse return false;
+            const zero: [4]f32 = .{ 0, 0, 0, 0 };
+            clear(ctx, rtv, &zero);
+            return true;
+        }
         self.drawClearRowOverwrite() catch return false;
         return true;
     }
 
-    /// State `idx` holds the frame under its window (a float whose chain
-    /// reads iBelowFloats): the stage draws it before the run.
+    /// State `idx` holds the frame under its window (a translucent window,
+    /// or a float whose chain reads iBelowFloats): the stage draws it before
+    /// the run.
     pub fn windowChainNeedsUnder(self: *const Renderer, idx: usize) bool {
         return self.window_chains[idx].below.rtv != null;
     }
@@ -3571,17 +3600,31 @@ pub const Renderer = struct {
     /// Clipped to the texture. Leaves no render target bound.
     pub fn pasteWindowChainUnder(self: *Renderer, idx: usize, src_idx: usize, x_px: i32, y_px: i32) void {
         const st = &self.window_chains[idx];
-        const from = &self.window_chains[src_idx];
-        const dst = st.below.tex orelse return;
+        self.pasteWindowResult(&st.below, st.w, st.h, &self.window_chains[src_idx], x_px, y_px);
+    }
+
+    /// `from`'s result of this frame over `dst` (`dst_w` x `dst_h`) with the
+    /// window's corner at (`x_px`, `y_px`), clipped to `dst` (Linux postfx
+    /// pasteWindow); nothing when the chain has not run this frame. An
+    /// opaque window's replaces its rect, alpha included. A translucent
+    /// window's rect becomes the frame under it (`from.below`) with the
+    /// result over it: result.rgb + below * (1 - input alpha), the input's
+    /// alpha over the frame's; so the alpha the chain wrote is ignored and
+    /// its colour is taken as premultiplied by the window's alpha, as its
+    /// input is. Leaves the row pipeline bound, with no render target, and
+    /// the viewport as it was.
+    fn pasteWindowResult(self: *Renderer, dst: *const Tex2D, dst_w: u32, dst_h: u32, from: *const WindowChain, x_px: i32, y_px: i32) void {
+        const dst_tex = dst.tex orelse return;
         const src = from.result orelse return;
         const ctx = self.ctx orelse return;
         const vt = ctx.*.lpVtbl;
         const copy_sub = vt.*.CopySubresourceRegion orelse return;
-        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 0, null, null);
+        const set_rtvs = vt.*.OMSetRenderTargets orelse return;
+        set_rtvs(ctx, 0, null, null);
         const x0 = @max(x_px, 0);
         const y0 = @max(y_px, 0);
-        const x1 = @min(x_px + @as(i32, @intCast(from.w)), @as(i32, @intCast(st.w)));
-        const y1 = @min(y_px + @as(i32, @intCast(from.h)), @as(i32, @intCast(st.h)));
+        const x1 = @min(x_px + @as(i32, @intCast(from.w)), @as(i32, @intCast(dst_w)));
+        const y1 = @min(y_px + @as(i32, @intCast(from.h)), @as(i32, @intCast(dst_h)));
         if (x1 <= x0 or y1 <= y0) return;
         const box: c.D3D11_BOX = .{
             .left = @intCast(x0 - x_px),
@@ -3591,7 +3634,78 @@ pub const Renderer = struct {
             .bottom = @intCast(y1 - y_px),
             .back = 1,
         };
-        copy_sub(ctx, @ptrCast(dst), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+        if (!from.translucent) {
+            copy_sub(ctx, @ptrCast(dst_tex), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+            return;
+        }
+        const below = from.below.tex orelse return;
+        const dst_rtv = dst.rtv orelse return;
+        const ps = self.ps_window_paste orelse return;
+        const vs_fs = self.vs_custom_post orelse self.vs_fullscreen orelse return;
+        const set_srvs = vt.*.PSSetShaderResources orelse return;
+        const draw_fn = vt.*.Draw orelse return;
+        copy_sub(ctx, @ptrCast(dst_tex), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(below), 0, &box);
+
+        var saved_vp: c.D3D11_VIEWPORT = undefined;
+        var saved_vp_n: c.UINT = 1;
+        if (vt.*.RSGetViewports) |get_vp| get_vp(ctx, &saved_vp_n, &saved_vp);
+        var rtvs: [1]?*c.ID3D11RenderTargetView = .{dst_rtv};
+        set_rtvs(ctx, 1, &rtvs[0], null);
+        // The whole window as the viewport, so the UVs are the window's; the
+        // target clips what falls outside it.
+        var vp: c.D3D11_VIEWPORT = .{ .TopLeftX = @floatFromInt(x_px), .TopLeftY = @floatFromInt(y_px), .Width = @floatFromInt(from.w), .Height = @floatFromInt(from.h), .MinDepth = 0, .MaxDepth = 1 };
+        if (vt.*.RSSetViewports) |set_vp| set_vp(ctx, 1, &vp);
+        var sc: c.D3D11_RECT = .{ .left = 0, .top = 0, .right = @intCast(dst_w), .bottom = @intCast(dst_h) };
+        if (vt.*.RSSetScissorRects) |set_sc| set_sc(ctx, 1, &sc);
+        if (vt.*.IASetPrimitiveTopology) |set_topo| set_topo(ctx, c.D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        if (vt.*.IASetInputLayout) |set_il| set_il(ctx, null);
+        if (vt.*.VSSetShader) |set_vs| set_vs(ctx, vs_fs, null, 0);
+        if (vt.*.PSSetShader) |set_ps| set_ps(ctx, ps, null, 0);
+        if (vt.*.PSSetSamplers) |set_samplers| {
+            var samps: [1]?*c.ID3D11SamplerState = .{self.bilinear_sampler orelse self.sampler};
+            set_samplers(ctx, 0, 1, &samps[0]);
+        }
+        // The premultiplied blend the rows use: (ONE, INV_SRC_ALPHA).
+        if (vt.*.OMSetBlendState) |set_blend| if (self.blend) |bl| {
+            var blend_factor: [4]f32 = .{ 0, 0, 0, 0 };
+            set_blend(ctx, bl, &blend_factor, 0xFFFFFFFF);
+        };
+        var srvs: [2]?*c.ID3D11ShaderResourceView = .{ from.result_srv, from.input.srv };
+        set_srvs(ctx, 0, 2, &srvs[0]);
+        draw_fn(ctx, 3, 0);
+        var nulls: [2]?*c.ID3D11ShaderResourceView = .{ null, null };
+        set_srvs(ctx, 0, 2, &nulls[0]);
+        set_rtvs(ctx, 0, null, null);
+        if (saved_vp_n == 1) if (vt.*.RSSetViewports) |set_vp| set_vp(ctx, 1, &saved_vp);
+        self.restoreRowPipeline();
+    }
+
+    /// Compile the translucent paste's pixel shader the first time a
+    /// translucent window gets a chain state. No-op when already built.
+    fn ensureWindowPastePs(self: *Renderer, dev: *c.ID3D11Device) void {
+        if (self.ps_window_paste != null) return;
+        const create_ps = dev.*.lpVtbl.*.CreatePixelShader orelse return;
+        const hlsl =
+            \\Texture2D t_result : register(t0);
+            \\Texture2D t_input : register(t1);
+            \\SamplerState s0 : register(s0);
+            \\float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            \\    return float4(t_result.Sample(s0, uv).rgb, t_input.Sample(s0, uv).a);
+            \\}
+        ;
+        var blob: ?*ID3DBlob = null;
+        var err: ?*ID3DBlob = null;
+        defer blobRelease(blob);
+        defer blobRelease(err);
+        const hr = D3DCompile(hlsl.ptr, hlsl.len, null, null, null, "main", "ps_5_0", 0, 0, &blob, &err);
+        const code = blobPtr(blob);
+        if (hr != 0 or code == null) {
+            dumpBlobAsText("[WindowChain] paste shader: ", err);
+            return;
+        }
+        var ps: ?*c.ID3D11PixelShader = null;
+        if (c.FAILED(create_ps(dev, code, blobSize(blob), null, &ps))) return;
+        self.ps_window_paste = ps;
     }
 
     /// Bind state `idx`'s under-frame again after a paste into it, keeping
@@ -3685,7 +3799,7 @@ pub const Renderer = struct {
         }
         const cell_text_srv: ?*c.ID3D11ShaderResourceView = if (chain.uses_cell_text) self.ensureCellTextTexture(ctx, vt) else null;
         // A float's is the frame under it, which the stage drew this frame.
-        var below_srv: ?*c.ID3D11ShaderResourceView = st.below.srv;
+        var below_srv: ?*c.ID3D11ShaderResourceView = if (st.is_float) st.below.srv else null;
         if (chain.uses_below_floats and below_srv == null) if (self.window_chain_bg.tex) |bg_tex| {
             const rgb = self.default_bg_rgb.load(.acquire);
             var rgba: [4]f32 = .{ 0, 0, 0, self.opacity };
@@ -3767,9 +3881,13 @@ pub const Renderer = struct {
         if (ran) {
             if (feedback_write) |fw| {
                 st.result = fw.tex;
+                st.result_srv = fw.srv;
                 st.feedback_index = 1 - st.feedback_index;
                 st.feedback_primed = true;
-            } else st.result = st.output.tex;
+            } else {
+                st.result = st.output.tex;
+                st.result_srv = st.output.srv;
+            }
         }
         self.restoreRowPipeline();
         return ran;
@@ -3800,38 +3918,17 @@ pub const Renderer = struct {
     }
 
     /// Lay state `idx`'s result of this frame on window_composite with the
-    /// window's corner at (`x_px`, `y_px`), overwriting the rect, alpha
-    /// included; and on the whole-surface below-floats target too when
-    /// `into_below` (a window that is not a float) and that target is
-    /// current. Clipped to the frame. Nothing when the state has not run.
+    /// window's corner at (`x_px`, `y_px`) (pasteWindowResult); and on the
+    /// whole-surface below-floats target too when `into_below` (a window
+    /// that is not a float) and that target is current. Clipped to the
+    /// frame. Nothing when the state has not run.
     pub fn pasteWindowChain(self: *Renderer, idx: usize, x_px: i32, y_px: i32, into_below: bool) void {
         const st = &self.window_chains[idx];
-        const src = st.result orelse return;
-        const comp = self.window_composite.tex orelse return;
-        const ctx = self.ctx orelse return;
-        const vt = ctx.*.lpVtbl;
-        const copy_sub = vt.*.CopySubresourceRegion orelse return;
-        if (vt.*.OMSetRenderTargets) |set_rtvs| set_rtvs(ctx, 0, null, null);
-        const w: i32 = @intCast(self.window_composite_w);
-        const h: i32 = @intCast(self.window_composite_h);
-        const x0 = @max(x_px, 0);
-        const y0 = @max(y_px, 0);
-        const x1 = @min(x_px + @as(i32, @intCast(st.w)), w);
-        const y1 = @min(y_px + @as(i32, @intCast(st.h)), h);
-        if (x1 <= x0 or y1 <= y0) return;
-        const box: c.D3D11_BOX = .{
-            .left = @intCast(x0 - x_px),
-            .top = @intCast(y0 - y_px),
-            .front = 0,
-            .right = @intCast(x1 - x_px),
-            .bottom = @intCast(y1 - y_px),
-            .back = 1,
-        };
-        copy_sub(ctx, @ptrCast(comp), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+        self.pasteWindowResult(&self.window_composite, self.window_composite_w, self.window_composite_h, st, x_px, y_px);
         if (into_below and self.shader_wants_below_floats and self.below_floats_valid and
             self.below_floats_w == self.width and self.below_floats_h == self.height)
         {
-            if (self.below_floats.tex) |below| copy_sub(ctx, @ptrCast(below), 0, @intCast(x0), @intCast(y0), 0, @ptrCast(src), 0, &box);
+            self.pasteWindowResult(&self.below_floats, self.below_floats_w, self.below_floats_h, st, x_px, y_px);
         }
     }
 

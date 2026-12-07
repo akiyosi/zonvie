@@ -618,11 +618,8 @@ pub fn fillShaderLayers(r: anytype, layers: []const SurfaceLayer, origin: [2]f32
 
 /// UI thread, ctx_mu held, before the main surface's row frame: make the
 /// renderer's window-chain states match the committed layout `layers` and
-/// the names last read (app.window_chain_names). A window whose case this
-/// renderer does not run a chain for is left out and drawn as it is without
-/// one: a translucent window (its paste would need the frame under it). A
-/// surface with no flagged layer and no state does nothing more
-/// than look at the flags.
+/// the names last read (app.window_chain_names). A surface with no flagged
+/// layer and no state does nothing more than look at the flags.
 pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const SurfaceLayer) void {
     if (g.window_chain_count == 0) {
         const any = for (layers) |l| {
@@ -646,7 +643,7 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
             .z = l.z,
             .w_px = @intCast(@max(0, l.widthPx(cell_w_px))),
             .h_px = @intCast(@max(0, l.rowsBandPx(0, l.rows, row_h_px)[1])),
-            .flagged = !l.is_translucent,
+            .flagged = true,
             .cols = l.cols,
             .rows = l.rows,
         };
@@ -654,13 +651,13 @@ pub fn reconcileMainWindowChains(app: *App, g: *d3d11.Renderer, layers: []const 
     };
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
-    var is_float: [d3d11.max_window_chains]bool = undefined;
-    for (wants[0..k], is_float[0..k]) |w, *f| {
-        f.* = for (layers[1..]) |l| {
-            if (l.grid_id == w.grid_id) break l.is_float and !l.is_msg;
-        } else false;
+    var kinds: [d3d11.max_window_chains]d3d11.WindowChainKind = undefined;
+    for (wants[0..k], kinds[0..k]) |w, *kind| {
+        kind.* = for (layers[1..]) |l| {
+            if (l.grid_id == w.grid_id) break .{ .is_float = l.is_float and !l.is_msg, .translucent = l.is_translucent };
+        } else .{ .is_float = false, .translucent = false };
     }
-    g.reconcileWindowChains(wants[0..k], is_float[0..k]);
+    g.reconcileWindowChains(wants[0..k], kinds[0..k]);
     // A flagged window the names do not list got its grid after they were
     // read. The read takes the core's grid lock, which this paint must not,
     // so WM_APP_SHADER_CHAINS makes it; once per set of such windows, so a
@@ -6112,10 +6109,10 @@ const window_stage_max_steps = 256;
 
 /// The window stage of a row frame (macOS GridSurfaceRenderer
 /// encodeWindowChainStage), in zonvie_shader_window_plan's order:
-/// - RUN: for a float whose chain reads iBelowFloats, the frame under it
-///   first (drawWindowUnder); the layer alone, whole, at the origin of its
-///   state's input over
-///   the surface's clear colour, the cursor in it when it is on this window
+/// - RUN: for a translucent window, and for a float whose chain reads
+///   iBelowFloats, the frame under it first (drawWindowUnder); the layer
+///   alone, whole, at the origin of its state's input over the surface's
+///   clear colour (a translucent one over nothing), the cursor in it when it is on this window
 ///   and no chain draws it; the chain on it with window-local uniforms; the
 ///   result pasted over the window's rect of the frame copy, and of the
 ///   whole-surface below-floats target when the window is not a float.
@@ -6238,7 +6235,8 @@ fn drawWindowChainStage(
 
         // RUN.
         const idx = g.windowChainIndex(layer.grid_id) orelse continue;
-        // The frame under a float whose chain reads iBelowFloats.
+        // The frame under a translucent window, or under a float whose chain
+        // reads iBelowFloats.
         if (g.windowChainNeedsUnder(idx) and
             !drawWindowUnder(g, src, surface, in, ctx, sc_fn, idx, rect, steps[0..step_index], placed, plan_layers[0..placed.len], layer_row_h_px, cell_w_px))
         {
