@@ -12,7 +12,8 @@
 //     runs the alpha-keeping passes and the paste writes alpha as it is;
 //   - the same shader defined without preserve_alpha: opaque everywhere.
 //
-// macOS-only: the two compiled variants of a chain are the macOS frontend's.
+// macOS and Linux: the frontends that compile a chain with and without
+// preserve_alpha.
 
 const std = @import("std");
 const gui_io = @import("../../gui_io.zig");

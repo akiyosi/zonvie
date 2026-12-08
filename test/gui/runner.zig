@@ -467,8 +467,9 @@ test "gui:shader_window_animation_stops" {
 }
 
 test "gui:shader_window_preserves_alpha" {
-    // macOS only: the two compiled variants of a chain are the macOS frontend's.
-    try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_preserves_alpha.zig"));
+    // macOS and Linux: the frontends that compile a chain with and without
+    // preserve_alpha.
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_window_preserves_alpha.zig"));
 }
 
 test "gui:shader_dynamic_animation_stops" {

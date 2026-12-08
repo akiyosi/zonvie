@@ -75,12 +75,14 @@ pub fn layerRects(layers: []const core.Layer, fonts: anytype, cell_w_px: u32, ro
 }
 
 /// Whether a window chain's layer lets the frame under it show: a layer
-/// with blended cells, and every layer of a translucent window (`opacity`
-/// below 1, where default-background cells carry that alpha). Its chain's
-/// input is then drawn over nothing and its result laid over the frame
-/// under it.
-pub fn layerIsTranslucent(flags: u32, opacity: f32) bool {
-    return flags & core.LAYER_TRANSLUCENT != 0 or opacity < 1.0;
+/// with blended cells (a winblend float), whatever the window's opacity.
+/// Its chain's input is then drawn over nothing and its result laid over
+/// the frame under it. Any other layer's input is drawn over the editor's
+/// background at the window's opacity and its result replaces the
+/// window's rect, alpha included, so the chain's alpha is the window's
+/// (macOS SurfaceWindowChains, Windows drawWindowChainStage).
+pub fn layerIsTranslucent(flags: u32) bool {
+    return flags & core.LAYER_TRANSLUCENT != 0;
 }
 
 /// Whether a layer is a win_float_pos float: the message grid carries FLOAT
@@ -89,11 +91,11 @@ pub fn layerIsFloat(flags: u32) bool {
     return flags & core.LAYER_FLOAT != 0 and flags & core.LAYER_MSG == 0;
 }
 
-test "layer is translucent: blended cells, or any layer of a translucent window" {
-    try std.testing.expect(!layerIsTranslucent(core.LAYER_SHADER_CHAIN, 1.0));
-    try std.testing.expect(layerIsTranslucent(core.LAYER_SHADER_CHAIN | core.LAYER_TRANSLUCENT, 1.0));
-    try std.testing.expect(layerIsTranslucent(core.LAYER_SHADER_CHAIN, 0.9));
-    try std.testing.expect(layerIsTranslucent(core.LAYER_FLOAT, 0.0));
+test "layer is translucent: blended cells only" {
+    try std.testing.expect(!layerIsTranslucent(core.LAYER_SHADER_CHAIN));
+    try std.testing.expect(layerIsTranslucent(core.LAYER_SHADER_CHAIN | core.LAYER_TRANSLUCENT));
+    try std.testing.expect(!layerIsTranslucent(core.LAYER_FLOAT));
+    try std.testing.expect(layerIsTranslucent(core.LAYER_FLOAT | core.LAYER_TRANSLUCENT));
 }
 
 test "layer is float: a win_float_pos float, not the message grid or a split" {

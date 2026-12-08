@@ -707,14 +707,13 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
     if (!p.ready) return;
     var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
     var flags: [max_win * 2]u32 = undefined;
-    var opacity: f32 = 1;
-    var n = scanWindows(app, surface_id, &cands, &flags, &opacity);
+    var n = scanWindows(app, surface_id, &cands, &flags);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, surface_id, &cands, &flags, &opacity);
+            n = scanWindows(app, surface_id, &cands, &flags);
         };
     }
     const names = p.win_names[0..p.win_names_len];
@@ -727,22 +726,20 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
         } else 0;
     }
     if (k == 0 and p.win_len == 0) return;
-    reconcileEntries(app, p, surface_id, wants[0..k], want_flags[0..k], opacity);
+    reconcileEntries(app, p, surface_id, wants[0..k], want_flags[0..k]);
 }
 
 /// The flagged layers of surface `surface_id` that can have a window chain,
 /// as candidates, and each one's layer flags, under App.mu: the main
 /// surface's windows above its root, or an external window's root (a layer
-/// hosted on an external window gets no chain of its own). `opacity` gets
-/// the window's, read in the same hold. Returns how many of `cands` were
-/// written.
-fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32, opacity: *f32) usize {
+/// hosted on an external window gets no chain of its own). Returns how many
+/// of `cands` were written.
+fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
         const layers = gl_renderer.surfaceLayers(app, surface_id);
-        opacity.* = app.window_cfg.opacity;
         const windows = if (surface_id != 1) layers[0..@min(1, layers.len)] else if (layers.len > 1) layers[1..] else layers[0..0];
         for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
@@ -765,9 +762,8 @@ fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_ru
 }
 
 /// Creates, resizes or deletes `p.win` entries to match `wants`;
-/// `layer_flags[i]` are the flags of `wants[i]`'s layer and `opacity` the
-/// window's.
-fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32, opacity: f32) void {
+/// `layer_flags[i]` are the flags of `wants[i]`'s layer.
+fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.frontend_rules.WindowChainWant, layer_flags: []const u32) void {
     // Rt.ensure binds its framebuffer and clears under the scissor:
     // renderFrame reads the binding on entry as the screen's.
     var bound_fbo: gl.GLint = 0;
@@ -795,7 +791,7 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
     }
     // New entries, and those whose size or chain changed.
     for (wants, layer_flags) |w, w_flags| {
-        const w_translucent = shader_inputs.layerIsTranslucent(w_flags, opacity);
+        const w_translucent = shader_inputs.layerIsTranslucent(w_flags);
         const w_float = shader_inputs.layerIsFloat(w_flags);
         const ni = findNamed(p, w.name) orelse continue;
         const chain = &p.named[ni].chain;
@@ -1520,7 +1516,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
         const at = gl_renderer.followed(app, l, layers);
         const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags, app.window_cfg.opacity);
+        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
         if (entry_of[i] != null) any = true;
         plan_layers[i] = .{
             .grid_id = l.grid_id,
@@ -1635,11 +1631,11 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
 /// layer's size and for its kind (translucent, float) now (a layout newer than the last
 /// reconcile is drawn plain until the next one), and its chain is compiled
 /// here at its generation.
-fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32, opacity: f32) ?usize {
+fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32) ?usize {
     for (p.win[0..p.win_len], 0..) |*e, i| {
         if (e.grid_id != grid_id) continue;
         if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
-        if (e.translucent != shader_inputs.layerIsTranslucent(layer_flags, opacity) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
+        if (e.translucent != shader_inputs.layerIsTranslucent(layer_flags) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
         const ni = findNamed(p, e.name()) orelse return null;
         const chain = &p.named[ni].chain;
         if (chain.generation != e.generation or chain.len == 0) return null;
@@ -1694,10 +1690,11 @@ fn drawUnder(
 
 /// `e`'s result of this frame over the top-down framebuffer `dst_fbo`, the
 /// window's corner at (x, y) (macOS encodeWindowChainPaste); nothing when
-/// the chain has not run this frame. An opaque window's replaces its rect,
-/// alpha included. A translucent window's rect becomes the frame under it
-/// (`e.below`) with the result over it: result.rgb + below * (1 - input
-/// alpha), the input's alpha over the frame's. So the alpha the chain wrote
+/// the chain has not run this frame. A window that is not translucent
+/// (shader_inputs.layerIsTranslucent: at any [window] opacity) replaces
+/// its rect, alpha included. A translucent window's rect becomes the frame
+/// under it (`e.below`) with the result over it: result.rgb + below * (1 -
+/// input alpha), the input's alpha over the frame's. So the alpha the chain wrote
 /// is ignored, and its colour is taken as premultiplied by the window's
 /// alpha, as its input is. Leaves blending off.
 fn pasteWindow(p: *PostFx, dst_fbo: u32, e: *const WinChain, x: i32, y: i32) void {
