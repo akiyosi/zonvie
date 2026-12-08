@@ -70,12 +70,24 @@ for ARCH in arm64 x64; do
     ARCH_LIB_DIR="${ROOT}/zig-out-${ARCH}/lib"
     MERGED="${ARCH_LIB_DIR}/libzonvie_core_merged.a"
     rm -f "${MERGED}"
-    LIB_LIST="${ARCH_LIB_DIR}/libzonvie_core.a"
-    for L in ${SHADER_LIBS} ${FONT_LIBS}; do
-        LIB_LIST="${LIB_LIST} ${ARCH_LIB_DIR}/${L}"
+    # Xcode 27's libtool silently drops archive members that are not
+    # 8-byte aligned ("64-bit mach-o not 8-byte aligned"), which Zig's
+    # archiver produces. Extract every archive into its own directory and
+    # hand libtool the loose .o files instead of the archives.
+    EXTRACT_DIR="${ARCH_LIB_DIR}/.merge-objs"
+    rm -rf "${EXTRACT_DIR}"
+    mkdir -p "${EXTRACT_DIR}"
+    OBJ_LIST="${EXTRACT_DIR}/objs.txt"
+    : > "${OBJ_LIST}"
+    for L in libzonvie_core.a ${SHADER_LIBS} ${FONT_LIBS}; do
+        D="${EXTRACT_DIR}/${L%.a}"
+        mkdir -p "${D}"
+        (cd "${D}" && xcrun ar x "${ARCH_LIB_DIR}/${L}")
+        chmod -R u+rw "${D}"
+        find "${D}" -name '*.o' -type f >> "${OBJ_LIST}"
     done
-    # shellcheck disable=SC2086
-    xcrun libtool -static -o "${MERGED}" ${LIB_LIST}
+    xcrun libtool -static -o "${MERGED}" -filelist "${OBJ_LIST}"
+    rm -rf "${EXTRACT_DIR}"
 done
 
 # Universal static lib containing core + all shader-compile deps.
