@@ -12,6 +12,7 @@
 // default chain, not keep drawing a chain the core no longer knows.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const fixture = @import("fixture.zig");
 const driver = @import("../../driver.zig");
 const app_log = @import("../../app_log.zig");
@@ -103,7 +104,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
 fn killPid(alloc: std.mem.Allocator, pid: i64) void {
     var buf: [24]u8 = undefined;
     const pid_str = std.fmt.bufPrint(&buf, "{d}", .{pid}) catch return;
-    const result = std.process.run(alloc, gui_io.io(), .{ .argv = &.{ "kill", "-9", pid_str } }) catch return;
+    // A Windows pid is not one `kill` knows. The server must not outlive the
+    // scenario: it holds the handles it inherited from the test process, the
+    // build runner's pipes among them, and the runner waits on those.
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "taskkill", "/F", "/PID", pid_str } else &.{ "kill", "-9", pid_str };
+    const result = std.process.run(alloc, gui_io.io(), .{ .argv = argv }) catch return;
     alloc.free(result.stdout);
     alloc.free(result.stderr);
 }
