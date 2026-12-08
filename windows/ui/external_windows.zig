@@ -876,7 +876,7 @@ fn drawNormalExternalSurfaceRowMode(
     {
         const had_chains = g.window_chain_count != 0;
         const animated = g.window_chains_need_animation;
-        app_mod.reconcileSurfaceWindowChains(app, g, tbs_snap.layers.slice(), true, &ext_win.window_chain_unnamed_key);
+        app_mod.reconcileSurfaceWindowChains(app, g, tbs_snap.layers.slice(), grid_id, &ext_win.window_chain_unnamed_key);
         if (!had_chains and g.window_chain_count != 0) {
             app_mod.requestSurfaceFullPaint(app, &ext_win.surf);
             _ = c.InvalidateRect(g.hwnd, null, c.FALSE);

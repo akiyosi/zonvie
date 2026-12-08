@@ -2577,7 +2577,7 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
     // draws (textures are created here only for a new state or size). The
     // animation timer follows a change of whether one of them animates.
     const window_chains_animated = g.window_chains_need_animation;
-    app_mod.reconcileSurfaceWindowChains(app, g, in.tbs_snapshot.layers.slice(), false, &app.window_chain_unnamed_key);
+    app_mod.reconcileSurfaceWindowChains(app, g, in.tbs_snapshot.layers.slice(), 1, &app.window_chain_unnamed_key);
     if (g.window_chains_need_animation != window_chains_animated) updateShaderAnimTimer(hwnd, app);
 
     if (!in.snap.row_mode) return drawMainFlatFrame(hwnd, app, g, in, geom);

@@ -325,8 +325,11 @@ pub const WindowChain = struct {
     grid_id: i64 = 0,
     w: u32 = 0,
     h: u32 = 0,
-    /// Index into named_chains as of the last reconcile; the run checks it
-    /// still names `name()` at `generation`.
+    /// Index into named_chains as of the last reconcile. named_chains can be
+    /// rebuilt between a reconcile and a run, so the index alone proves
+    /// nothing: every use goes through windowChainOf, which takes the entry
+    /// only while it still names `name()` at `generation`. A stale index is
+    /// therefore a chain that does not run, never another chain's shaders.
     chain_index: ?usize = null,
     name_buf: [core.SHADER_NAME_MAX + 1]u8 = @splat(0),
     name_len: usize = 0,
@@ -374,6 +377,13 @@ pub const WindowChain = struct {
     /// the paste reads. Null until the first run at this size.
     result: ?*c.ID3D11Texture2D = null,
     result_srv: ?*c.ID3D11ShaderResourceView = null,
+    /// How far this state is in the window stage being drawn. The stage
+    /// resets it to `.idle` when it starts and moves it one way only:
+    /// idle -> under (only a state that holds `below`) -> input -> ran ->
+    /// pasted. Each stage function asserts the step it must follow.
+    step: Step = .idle,
+
+    pub const Step = enum(u8) { idle, under, input, ran, pasted };
 
     pub fn name(self: *const WindowChain) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -419,6 +429,72 @@ pub const WindowChainFrame = struct {
     /// for zonvie_shader_fill_window_layer's band row.
     layer_rects: []const core.zonvie_shader_layer,
     root_rows: u32,
+};
+
+/// The most layers and steps the window stage plans on the stack. A surface
+/// past either presents without its window chains that frame.
+pub const window_stage_max_layers = 128;
+const window_stage_max_steps = 256;
+
+/// What the host says about a layer whose chain is about to run.
+pub const WindowChainRun = struct {
+    frame: WindowChainFrame,
+    /// iRowOffset: rows [region[0], region[1]) were drawn `offset_px` down.
+    /// Null leaves the state's offsets as they are.
+    row_offsets: ?struct { region: [2]u32, offset_px: f32 } = null,
+};
+
+/// One drawing pass the window stage asks of the surface that owns the rows.
+/// `layer` and `over` index WindowStageInput.layers. The stage has bound the
+/// target, its viewport and (where it says so) cleared it; the host draws
+/// with the row pipeline and may change the scissor, the layer transform and
+/// the viewport, nothing else.
+pub const WindowStageDraw = union(enum) {
+    /// The layer whole at its frame position, inside `clip` (target px);
+    /// the content viewport is bound. With `cursor`, the cursor over it in
+    /// the same clip, when it is shown this frame.
+    redraw: struct { layer: usize, clip: c.D3D11_RECT, cursor: bool },
+    /// The layer alone with its corner at the origin of its `w` x `h`
+    /// input, bound whole and cleared. With `cursor`, the cursor in it, when
+    /// it is shown this frame.
+    input: struct { layer: usize, w: u32, h: u32, cursor: bool },
+    /// The surface's root rows, no cursor, into the under-frame of `over`:
+    /// the content viewport moved so `over`'s corner is the texture's.
+    under_root: struct { over: usize },
+    /// The layer whole into the under-frame of `over`, same viewport;
+    /// inside `clip` (texture px) when there is one.
+    under_layer: struct { layer: usize, over: usize, clip: ?c.D3D11_RECT },
+};
+
+/// The surface side of the window stage (macOS WindowChainStageHost): the
+/// renderer decides what is drawn where and in which order, the host draws
+/// its own rows. Both callbacks run inside drawWindowStage, on its thread.
+pub const WindowStageHost = struct {
+    ctx: *anyopaque,
+    /// False when something could not be drawn: the stage goes on, and the
+    /// frame then presents without window chains.
+    draw: *const fn (ctx: *anyopaque, op: WindowStageDraw) bool,
+    run: *const fn (ctx: *anyopaque, layer: usize) WindowChainRun,
+};
+
+/// A row frame as the window stage sees it.
+pub const WindowStageInput = struct {
+    /// Every layer of the surface that is a window, bottom to top, in
+    /// surface px. The stage sets `chained` from its own states.
+    layers: []core.zonvie_window_chain_layer,
+    /// Per layer: the whole-surface below-floats target holds it (it is not
+    /// a float; message rows are not).
+    in_below_floats: []const bool,
+    /// The layer the cursor is on, when it is on one of `layers`.
+    cursor_layer: ?usize,
+    /// The row frame's content viewport.
+    vp_x: u32,
+    vp_y: u32,
+    vp_w: u32,
+    vp_h: u32,
+    /// The extent the layer transform maps, which the stage restores.
+    content_w: f32,
+    content_h: f32,
 };
 
 /// The selection custom_shader_pipelines was last installed from.
@@ -761,6 +837,9 @@ pub const Renderer = struct {
     /// window stage and reused by the whole-surface chain.
     window_frame_uniforms: core.zonvie_shader_uniforms = .{},
     window_frame_uniforms_pending: bool = false,
+    /// Between beginWindowComposite and endWindowComposite. The states and
+    /// named_chains must not change while it is set.
+    window_stage_open: bool = false,
 
     // Sizing
     width: u32 = 1,
@@ -3275,6 +3354,8 @@ pub const Renderer = struct {
     /// translucent window's result is laid over that frame.
     /// With no state before and none wanted it does nothing.
     pub fn reconcileWindowChains(self: *Renderer, wanted: []const WindowChainWant, kinds: []const WindowChainKind) void {
+        std.debug.assert(wanted.len == kinds.len);
+        std.debug.assert(!self.window_stage_open);
         if (self.window_chain_count == 0 and wanted.len == 0) return;
         const dev = self.device orelse return;
         const back = self.back_tex orelse return;
@@ -3378,6 +3459,14 @@ pub const Renderer = struct {
                 applog.appLog("[WindowChain] grid={d} chain='{s}' gen={d} attached\n", .{ st.grid_id, want.name, chain.generation });
             }
             st.chain_index = ci;
+            // What a kept state holds, exactly: the run and the paste read
+            // these without asking the chain again.
+            std.debug.assert(st.w == want.w and st.h == want.h and st.format == fmt);
+            std.debug.assert(st.input.rtv != null and st.input.srv != null and st.output.rtv != null);
+            std.debug.assert((st.below.tex != null) == wants_under);
+            std.debug.assert((st.pong[0].tex != null) == (passes >= 2) and (st.pong[1].tex != null) == (passes >= 2));
+            std.debug.assert((st.feedback[0].tex != null) == chain.uses_prev_frame and (st.feedback[1].tex != null) == chain.uses_prev_frame);
+            std.debug.assert(!kind.translucent or self.ps_window_paste != null);
             any_below = any_below or chain.uses_below_floats;
             animate = animate or chain.needs_animation;
             next[n] = st;
@@ -3459,7 +3548,7 @@ pub const Renderer = struct {
     }
 
     /// State `idx`'s chain draws the cursor (`@zonvie-owns-cursor`).
-    pub fn windowChainOwnsCursor(self: *const Renderer, idx: usize) bool {
+    fn windowChainOwnsCursor(self: *const Renderer, idx: usize) bool {
         const chain = self.windowChainOf(idx) orelse return false;
         return chain.owns_cursor;
     }
@@ -3469,13 +3558,161 @@ pub const Renderer = struct {
         return self.window_composite.tex;
     }
 
+    /// The window stage of a row frame (macOS SurfaceWindowChains
+    /// encodeStage), the only way a window chain runs. In
+    /// zonvie_shader_window_plan's order:
+    /// - RUN: for a state that holds an under-frame (a translucent window,
+    ///   a float whose chain reads iBelowFloats), the frame under the window
+    ///   first (drawWindowUnder); the layer alone at the origin of the
+    ///   state's input, over the surface's clear colour (a translucent one
+    ///   over nothing), the cursor in it when it is on this window and no
+    ///   chain draws it; the chain on it with window-local uniforms; the
+    ///   result pasted over the window's rect of the frame copy, and of the
+    ///   whole-surface below-floats target when that holds the layer.
+    /// - REDRAW: a layer over a chained one, whole at its frame position,
+    ///   clipped to the overlap, over the pasted result; and over the
+    ///   whole-surface below-floats target when that holds the layer.
+    /// The whole-surface chain and the present then read the copy. Any
+    /// failure leaves the copy unused, so the frame presents as it would
+    /// without window chains. Call after the frame is complete in back_tex,
+    /// with window_chain_count != 0. Leaves back_rtv bound, the layer
+    /// transform at the origin and the content viewport set.
+    pub fn drawWindowStage(self: *Renderer, in: WindowStageInput, host: WindowStageHost) void {
+        std.debug.assert(in.layers.len == in.in_below_floats.len);
+        std.debug.assert(in.cursor_layer == null or in.cursor_layer.? < in.layers.len);
+        if (in.layers.len == 0 or in.layers.len > window_stage_max_layers) return;
+        if (!self.beginWindowComposite()) return;
+        var ok = true;
+        defer {
+            self.setLayerTransform(0, 0, in.content_w, in.content_h) catch {
+                ok = false;
+            };
+            self.endWindowComposite(ok);
+            self.setContentViewport(in.vp_x, in.vp_y, in.vp_w, in.vp_h);
+        }
+
+        for (in.layers) |*l| l.chained = @intFromBool(self.windowChainIndex(l.grid_id) != null);
+        var steps: [window_stage_max_steps]core.zonvie_window_chain_step = undefined;
+        const step_count = core.frontend_rules.windowChainPlan(in.layers, std.math.maxInt(i32), &steps);
+        if (step_count > steps.len) {
+            ok = false;
+            return;
+        }
+
+        const vp_x: i32 = @intCast(in.vp_x);
+        const vp_y: i32 = @intCast(in.vp_y);
+        for (steps[0..step_count], 0..) |step, step_index| {
+            const li: usize = step.layer;
+            std.debug.assert(li < in.layers.len);
+            const rect = in.layers[li];
+            if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+                if (!self.bindWindowComposite(vp_x, vp_y, in.vp_w, in.vp_h)) {
+                    ok = false;
+                    return;
+                }
+                const clip: c.D3D11_RECT = .{
+                    .left = step.clip_x_px,
+                    .top = step.clip_y_px,
+                    .right = step.clip_x_px + step.clip_w_px,
+                    .bottom = step.clip_y_px + step.clip_h_px,
+                };
+                // The paste under this layer covered the cursor the frame
+                // drew over it; the redraw puts it back, so exactly one
+                // cursor shows.
+                if (!host.draw(host.ctx, .{ .redraw = .{ .layer = li, .clip = clip, .cursor = in.cursor_layer == li } })) ok = false;
+                // The whole-surface iBelowFloats holds the layer without the
+                // cursor: the paste covered it there too.
+                if (in.in_below_floats[li] and self.bindWindowBelowFloats(vp_x, vp_y, in.vp_w, in.vp_h)) {
+                    if (!host.draw(host.ctx, .{ .redraw = .{ .layer = li, .clip = clip, .cursor = false } })) ok = false;
+                }
+                continue;
+            }
+
+            // RUN: the plan makes one only for a layer marked chained above.
+            std.debug.assert(rect.chained != 0);
+            const idx = self.windowChainIndex(rect.grid_id) orelse continue;
+            const st = &self.window_chains[idx];
+            if (st.below.rtv != null and !self.drawWindowUnder(in, host, idx, li, steps[0..step_index])) {
+                ok = false;
+                return;
+            }
+            if (!self.beginWindowInput(idx)) {
+                ok = false;
+                return;
+            }
+            const inside = in.cursor_layer == li;
+            st.cursor = core.windowCursorStep(st.cursor, inside, self.surfaceCursorRect(), .{ @floatFromInt(rect.x_px), @floatFromInt(rect.y_px) });
+            // In the input the cursor goes through the chain and is hidden by
+            // a float over its cell.
+            if (!host.draw(host.ctx, .{ .input = .{ .layer = li, .w = st.w, .h = st.h, .cursor = inside and !self.windowChainOwnsCursor(idx) } })) ok = false;
+            const run = host.run(host.ctx, li);
+            if (run.row_offsets) |ro| self.setWindowRowOffsets(idx, ro.region, ro.offset_px);
+            if (!self.runWindowChain(idx, run.frame)) {
+                ok = false;
+                return;
+            }
+            self.pasteWindowChain(idx, rect.x_px, rect.y_px, in.in_below_floats[li]);
+        }
+    }
+
+    /// The frame under the window of state `idx` (layer `li`) into that
+    /// state's under-frame (Linux postfx drawUnder): the root rows and every
+    /// layer below it, whole, over the surface's clear colour, with the
+    /// window's corner at the texture's; then the plan steps before the
+    /// window's own (`before`: the plan walks by ascending z, so they are
+    /// the plan of the layers under it), each lower chain's result of this
+    /// frame pasted rather than run again. No cursor. False when something
+    /// could not be drawn.
+    fn drawWindowUnder(self: *Renderer, in: WindowStageInput, host: WindowStageHost, idx: usize, li: usize, before: []const core.zonvie_window_chain_step) bool {
+        const r = in.layers[li];
+        if (!self.beginWindowUnder(idx, @as(i32, @intCast(in.vp_x)) - r.x_px, @as(i32, @intCast(in.vp_y)) - r.y_px, in.vp_w, in.vp_h)) return false;
+        var ok = host.draw(host.ctx, .{ .under_root = .{ .over = li } });
+        const st = &self.window_chains[idx];
+        for (in.layers, 0..) |lower, j| {
+            if (lower.z >= r.z) continue;
+            if (!host.draw(host.ctx, .{ .under_layer = .{ .layer = j, .over = li, .clip = null } })) ok = false;
+        }
+        for (before) |step| {
+            std.debug.assert(step.layer < in.layers.len);
+            const lower = in.layers[step.layer];
+            if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+                // The clip in the texture's px, cut to it.
+                const clip: c.D3D11_RECT = .{
+                    .left = @max(0, step.clip_x_px - r.x_px),
+                    .top = @max(0, step.clip_y_px - r.y_px),
+                    .right = @min(@as(i32, @intCast(st.w)), step.clip_x_px + step.clip_w_px - r.x_px),
+                    .bottom = @min(@as(i32, @intCast(st.h)), step.clip_y_px + step.clip_h_px - r.y_px),
+                };
+                if (clip.right <= clip.left or clip.bottom <= clip.top) continue;
+                if (!host.draw(host.ctx, .{ .under_layer = .{ .layer = step.layer, .over = li, .clip = clip } })) ok = false;
+                continue;
+            }
+            const lower_idx = self.windowChainIndex(lower.grid_id) orelse continue;
+            self.pasteWindowChainUnder(idx, lower_idx, lower.x_px - r.x_px, lower.y_px - r.y_px);
+            if (!self.rebindWindowUnder(idx)) return false;
+        }
+        return ok;
+    }
+
+    /// The cursor rect in this surface's px: an external window's is kept
+    /// in the main window's.
+    fn surfaceCursorRect(self: *const Renderer) [4]f32 {
+        return .{
+            self.shader_cursor_current[0] - self.shader_window_offset_x,
+            self.shader_cursor_current[1] - self.shader_window_offset_y,
+            self.shader_cursor_current[2],
+            self.shader_cursor_current[3],
+        };
+    }
+
     /// Start the window stage of a row frame: the frame (back_tex) is
     /// copied into window_composite, which the results are then pasted into
     /// and the layers over them redrawn on, and this frame's uniform block
     /// is made (the one clock and frame-counter advance of the frame). False
     /// when the copy is not available; the frame is then presented from
     /// back_tex, without window chains.
-    pub fn beginWindowComposite(self: *Renderer) bool {
+    fn beginWindowComposite(self: *Renderer) bool {
+        std.debug.assert(!self.window_stage_open);
         self.window_composite_valid = false;
         if (self.window_chain_count == 0) return false;
         const comp = self.window_composite.tex orelse return false;
@@ -3492,12 +3729,14 @@ pub const Renderer = struct {
         self.window_frame_uniforms = self.composeFrameUniforms();
         self.custom_shader_frame_index +%= 1;
         self.window_frame_uniforms_pending = true;
+        for (self.window_chains[0..self.window_chain_count]) |*s| s.step = .idle;
+        self.window_stage_open = true;
         return true;
     }
 
     /// Point the row pipeline at window_composite with the row frame's
     /// content viewport, for a REDRAW step.
-    pub fn bindWindowComposite(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+    fn bindWindowComposite(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
         const rtv = self.window_composite.rtv orelse return false;
         const ctx = self.ctx orelse return false;
         const vt = ctx.*.lpVtbl;
@@ -3512,7 +3751,7 @@ pub const Renderer = struct {
     /// Point the row pipeline at the whole-surface below-floats target with
     /// the row frame's content viewport, for a REDRAW step of a layer that
     /// target holds. False, with nothing bound, when it is not current.
-    pub fn bindWindowBelowFloats(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+    fn bindWindowBelowFloats(self: *Renderer, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
         if (!self.shader_wants_below_floats or !self.below_floats_valid or
             self.below_floats_w != self.width or self.below_floats_h != self.height) return false;
         const rtv = self.below_floats.rtv orelse return false;
@@ -3551,8 +3790,12 @@ pub const Renderer = struct {
     /// the surface's clear colour (drawClearRowOverwrite), or to nothing for
     /// a translucent window. The caller then draws the layer at the origin.
     /// False when that could not be done.
-    pub fn beginWindowInput(self: *Renderer, idx: usize) bool {
+    fn beginWindowInput(self: *Renderer, idx: usize) bool {
         const st = &self.window_chains[idx];
+        std.debug.assert(self.window_stage_open);
+        // The under-frame is drawn first, by exactly the states that hold one.
+        std.debug.assert(st.step == (if (st.below.rtv != null) WindowChain.Step.under else WindowChain.Step.idle));
+        st.step = .input;
         const rtv = st.input.rtv orelse return false;
         const ctx = self.ctx orelse return false;
         const vt = ctx.*.lpVtbl;
@@ -3573,20 +3816,15 @@ pub const Renderer = struct {
         return true;
     }
 
-    /// State `idx` holds the frame under its window (a translucent window,
-    /// or a float whose chain reads iBelowFloats): the stage draws it before
-    /// the run.
-    pub fn windowChainNeedsUnder(self: *const Renderer, idx: usize) bool {
-        return self.window_chains[idx].below.rtv != null;
-    }
-
     /// Point the row pipeline at state `idx`'s under-frame with the viewport
     /// given (the row frame's content viewport moved so the window's corner
     /// is the texture's), and clear it to the surface's clear colour. The
     /// caller then draws what lies under the window. False when that could
     /// not be done.
-    pub fn beginWindowUnder(self: *Renderer, idx: usize, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
+    fn beginWindowUnder(self: *Renderer, idx: usize, vp_x: i32, vp_y: i32, vp_w: u32, vp_h: u32) bool {
         const st = &self.window_chains[idx];
+        std.debug.assert(self.window_stage_open and st.step == .idle);
+        st.step = .under;
         const rtv = st.below.rtv orelse return false;
         const ctx = self.ctx orelse return false;
         const vt = ctx.*.lpVtbl;
@@ -3605,8 +3843,11 @@ pub const Renderer = struct {
     /// under-frame with its corner at (`x_px`, `y_px`) of that texture: a
     /// lower window's chain is seen through the upper one's iBelowFloats.
     /// Clipped to the texture. Leaves no render target bound.
-    pub fn pasteWindowChainUnder(self: *Renderer, idx: usize, src_idx: usize, x_px: i32, y_px: i32) void {
+    fn pasteWindowChainUnder(self: *Renderer, idx: usize, src_idx: usize, x_px: i32, y_px: i32) void {
         const st = &self.window_chains[idx];
+        // A lower window's step comes first in the plan: its result is this
+        // frame's.
+        std.debug.assert(st.step == .under and self.window_chains[src_idx].step == .pasted);
         self.pasteWindowResult(&st.below, st.w, st.h, &self.window_chains[src_idx], x_px, y_px);
     }
 
@@ -3717,7 +3958,8 @@ pub const Renderer = struct {
 
     /// Bind state `idx`'s under-frame again after a paste into it, keeping
     /// the viewport and scissor.
-    pub fn rebindWindowUnder(self: *Renderer, idx: usize) bool {
+    fn rebindWindowUnder(self: *Renderer, idx: usize) bool {
+        std.debug.assert(self.window_chains[idx].step == .under);
         const rtv = self.window_chains[idx].below.rtv orelse return false;
         const ctx = self.ctx orelse return false;
         const set_rtvs = ctx.*.lpVtbl.*.OMSetRenderTargets orelse return false;
@@ -3729,8 +3971,9 @@ pub const Renderer = struct {
     /// This frame's iRowOffset of state `idx`: rows [region[0], region[1])
     /// are drawn `offset_px` down, every other cell at rest. No-op while
     /// the chain does not read the edit inputs.
-    pub fn setWindowRowOffsets(self: *Renderer, idx: usize, region: [2]u32, offset_px: f32) void {
+    fn setWindowRowOffsets(self: *Renderer, idx: usize, region: [2]u32, offset_px: f32) void {
         const st = &self.window_chains[idx];
+        std.debug.assert(st.step == .input);
         if (st.row_offsets_px.len == 0 or st.cell_cols == 0) return;
         const cols: usize = st.cell_cols;
         for (0..st.cell_rows) |r| {
@@ -3753,8 +3996,9 @@ pub const Renderer = struct {
     /// under-frame, drawn by the stage) and the background texel for any
     /// other window. Leaves the
     /// row pipeline bound, with no render target. False when nothing ran.
-    pub fn runWindowChain(self: *Renderer, idx: usize, f: WindowChainFrame) bool {
+    fn runWindowChain(self: *Renderer, idx: usize, f: WindowChainFrame) bool {
         const st = &self.window_chains[idx];
+        std.debug.assert(self.window_stage_open and st.step == .input);
         const chain = self.windowChainOf(idx) orelse return false;
         const pipelines = chain.pipelines.items;
         const ctx = self.ctx orelse return false;
@@ -3895,6 +4139,7 @@ pub const Renderer = struct {
                 st.result = st.output.tex;
                 st.result_srv = st.output.srv;
             }
+            st.step = .ran;
         }
         self.restoreRowPipeline();
         return ran;
@@ -3929,8 +4174,10 @@ pub const Renderer = struct {
     /// whole-surface below-floats target too when `into_below` (a window
     /// that is not a float) and that target is current. Clipped to the
     /// frame. Nothing when the state has not run.
-    pub fn pasteWindowChain(self: *Renderer, idx: usize, x_px: i32, y_px: i32, into_below: bool) void {
+    fn pasteWindowChain(self: *Renderer, idx: usize, x_px: i32, y_px: i32, into_below: bool) void {
         const st = &self.window_chains[idx];
+        std.debug.assert(self.window_stage_open and st.step == .ran and st.result != null);
+        st.step = .pasted;
         self.pasteWindowResult(&self.window_composite, self.window_composite_w, self.window_composite_h, st, x_px, y_px);
         if (into_below and self.shader_wants_below_floats and self.below_floats_valid and
             self.below_floats_w == self.width and self.below_floats_h == self.height)
@@ -3965,7 +4212,9 @@ pub const Renderer = struct {
     /// End the window stage: back_rtv is the target again, and the copy is
     /// what the frame presents when `complete` (every RUN and REDRAW landed);
     /// otherwise the frame presents back_tex, without window chains.
-    pub fn endWindowComposite(self: *Renderer, complete: bool) void {
+    fn endWindowComposite(self: *Renderer, complete: bool) void {
+        std.debug.assert(self.window_stage_open);
+        self.window_stage_open = false;
         self.window_composite_valid = complete;
         const ctx = self.ctx orelse return;
         const vt = ctx.*.lpVtbl;
@@ -4703,8 +4952,11 @@ pub const Renderer = struct {
     /// COM references: what an external window's window-chain states run.
     /// No compile. Nothing changes when this renderer already holds the same
     /// shaders. False when the two renderers are on different devices or on
-    /// OOM, with this renderer's chains as they were.
+    /// OOM, with this renderer's chains as they were. A device mismatch is
+    /// refused here rather than asserted: the callers handle a refusal by
+    /// compiling the chains on their own device.
     pub fn adoptNamedChainsFrom(self: *Renderer, src: *const Renderer) bool {
+        std.debug.assert(!self.window_stage_open);
         const dev = self.device orelse return false;
         if (src.device != dev) return false;
         const theirs = src.named_chains.items;
