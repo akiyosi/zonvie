@@ -308,10 +308,96 @@ pub const CompiledChain = struct {
     }
 };
 
+/// The surface's ground as the frame holds it: `rgb` (0xRRGGBB) at
+/// `opacity`, premultiplied; black before the default colours are known
+/// (0xFFFFFFFF). What a frame is cleared to, and a window chain's
+/// iBelowFloats where nothing lies under the window.
+fn premultipliedBg(rgb: u32, opacity: f32) [4]f32 {
+    if (rgb == 0xFFFFFFFF) return .{ 0, 0, 0, opacity };
+    return .{
+        (@as(f32, @floatFromInt((rgb >> 16) & 0xFF)) / 255.0) * opacity,
+        (@as(f32, @floatFromInt((rgb >> 8) & 0xFF)) / 255.0) * opacity,
+        (@as(f32, @floatFromInt(rgb & 0xFF)) / 255.0) * opacity,
+        opacity,
+    };
+}
+
 pub const WindowChainWant = core.frontend_rules.WindowChainWant;
 /// What the window of a WindowChainWant is, for the textures its state holds.
 pub const WindowChainKind = struct { is_float: bool, translucent: bool };
 pub const max_window_chains = 16;
+
+/// The limits a surface's window chains can pass (noteWindowChainLimit).
+pub const WindowChainLimit = enum {
+    /// Layers flagged as having a chain, of which reconcile looks at
+    /// `max_window_chains * 2`.
+    flagged_layers,
+    /// Layers of the surface the stage plans (`window_stage_max_layers`).
+    stage_layers,
+    /// Steps of the stage's plan (`window_stage_max_steps`).
+    stage_steps,
+};
+
+/// What of a chain decides which textures a window's state holds.
+pub const WindowChainTraits = struct {
+    passes: usize,
+    uses_prev_frame: bool,
+    uses_below_floats: bool,
+    uses_edit_inputs: bool,
+};
+
+/// What a window-chain state holds besides its input and output, for one
+/// chain on one window (macOS SurfaceWindowChainState.ensureTextures).
+pub const WindowChainNeeds = struct {
+    /// The two textures the passes between the first and the last write.
+    pong: bool,
+    /// The two iPrevFrame slots.
+    feedback: bool,
+    /// The frame under the window: a translucent window's paste lays the
+    /// result over it, and a float's chain reads it as iBelowFloats (a
+    /// split's reads the background texel).
+    below: bool,
+    /// iCellAge and iRowOffset, one texel per cell.
+    cells: bool,
+    /// The translucent paste's pixel shader.
+    paste_ps: bool,
+};
+
+/// The plan reconcileWindowChains carries out for one window. Pure.
+pub fn windowChainNeeds(chain: WindowChainTraits, kind: WindowChainKind, cols: u32, rows: u32) WindowChainNeeds {
+    return .{
+        .pong = chain.passes >= 2,
+        .feedback = chain.uses_prev_frame,
+        .below = kind.translucent or (kind.is_float and chain.uses_below_floats),
+        .cells = chain.uses_edit_inputs and cols != 0 and rows != 0,
+        .paste_ps = kind.translucent,
+    };
+}
+
+test "windowChainNeeds: what each kind of window holds" {
+    const plain: WindowChainTraits = .{ .passes = 1, .uses_prev_frame = false, .uses_below_floats = false, .uses_edit_inputs = false };
+    const split: WindowChainKind = .{ .is_float = false, .translucent = false };
+    const float: WindowChainKind = .{ .is_float = true, .translucent = false };
+    const glass: WindowChainKind = .{ .is_float = true, .translucent = true };
+    try std.testing.expectEqual(WindowChainNeeds{ .pong = false, .feedback = false, .below = false, .cells = false, .paste_ps = false }, windowChainNeeds(plain, split, 80, 24));
+    // Only a float's chain reads the frame under it; a split's reads the
+    // background texel.
+    var below = plain;
+    below.uses_below_floats = true;
+    try std.testing.expect(!windowChainNeeds(below, split, 80, 24).below);
+    try std.testing.expect(windowChainNeeds(below, float, 80, 24).below);
+    // A translucent window holds it whatever its chain reads.
+    const g = windowChainNeeds(plain, glass, 80, 24);
+    try std.testing.expect(g.below and g.paste_ps);
+    var full = plain;
+    full.passes = 2;
+    full.uses_prev_frame = true;
+    full.uses_edit_inputs = true;
+    const f = windowChainNeeds(full, split, 80, 24);
+    try std.testing.expect(f.pong and f.feedback and f.cells);
+    // No cells, no cell textures.
+    try std.testing.expect(!windowChainNeeds(full, split, 0, 24).cells);
+}
 comptime {
     // One state per window the core can assign a chain to.
     std.debug.assert(max_window_chains == core.SHADER_WINDOW_CHAINS_MAX);
@@ -840,6 +926,9 @@ pub const Renderer = struct {
     /// Between beginWindowComposite and endWindowComposite. The states and
     /// named_chains must not change while it is set.
     window_stage_open: bool = false,
+    /// A limit of the window chains was passed and logged; cleared when the
+    /// surface is back under it, so the log has one line per time it is hit.
+    window_chain_limit_logged: [@typeInfo(WindowChainLimit).@"enum".fields.len]bool = @splat(false),
 
     // Sizing
     width: u32 = 1,
@@ -1605,16 +1694,7 @@ pub const Renderer = struct {
         const clear_rgb = if (opts.island) |card| card.ground_rgb else bg_rgb;
         const clear: [4]f32 = blk: {
             if (opts.clear_transparent) break :blk .{ 0, 0, 0, 0 };
-            if (clear_rgb == 0xFFFFFFFF) {
-                break :blk .{ 0, 0, 0, self.opacity };
-            }
-            const r_u: u32 = (clear_rgb >> 16) & 0xFF;
-            const g_u: u32 = (clear_rgb >> 8) & 0xFF;
-            const b_u: u32 = clear_rgb & 0xFF;
-            const r: f32 = (@as(f32, @floatFromInt(r_u)) / 255.0) * self.opacity;
-            const g: f32 = (@as(f32, @floatFromInt(g_u)) / 255.0) * self.opacity;
-            const b: f32 = (@as(f32, @floatFromInt(b_u)) / 255.0) * self.opacity;
-            break :blk .{ r, g, b, self.opacity };
+            break :blk premultipliedBg(clear_rgb, self.opacity);
         };
 
         if (should_clear) {
@@ -3342,6 +3422,23 @@ pub const Renderer = struct {
         if (vt.*.RSSetScissorRects) |set_sc| set_sc(ctx, self.below_floats_saved_sc_n, &self.below_floats_saved_sc);
     }
 
+    /// Whether this surface has to be drawn again without any change from
+    /// Neovim: its whole-surface chain or one of its window chains reads a
+    /// time-varying uniform.
+    pub fn needsAnimation(self: *const Renderer) bool {
+        return self.any_custom_shader_needs_animation or self.window_chains_need_animation;
+    }
+
+    /// Report that `count` is over the limit `max` (or back under it). The
+    /// windows past a limit are drawn without their chains; the log says so
+    /// once each time the limit is passed.
+    pub fn noteWindowChainLimit(self: *Renderer, limit: WindowChainLimit, count: usize, max: usize) void {
+        const over = count > max;
+        const logged = &self.window_chain_limit_logged[@intFromEnum(limit)];
+        if (over and !logged.*) applog.appLog("[WindowChain] {t}: {d} over the limit of {d}; drawn without window chains\n", .{ limit, count, max });
+        logged.* = over;
+    }
+
     /// UI thread, ctx_mu held. Makes, resizes and drops window-chain states
     /// so that there is exactly one per `wanted` entry whose chain is
     /// compiled (macOS SurfaceWindowChains.reconcile). Creates textures only
@@ -3370,6 +3467,9 @@ pub const Renderer = struct {
         var taken: [max_window_chains]bool = @splat(false);
         var any_below = false;
         var animate = false;
+        // The core assigns at most max_window_chains windows, so every want
+        // has a slot.
+        std.debug.assert(wanted.len <= max_window_chains);
         for (wanted, kinds) |want, kind| {
             if (n == max_window_chains) break;
             const ci = self.findNamedChain(want.name) orelse continue;
@@ -3393,14 +3493,19 @@ pub const Renderer = struct {
                 st.format = fmt;
                 created = true;
             }
-            const passes = chain.pipelines.items.len;
-            if (passes < 2) {
+            const needs = windowChainNeeds(.{
+                .passes = chain.pipelines.items.len,
+                .uses_prev_frame = chain.uses_prev_frame,
+                .uses_below_floats = chain.uses_below_floats,
+                .uses_edit_inputs = chain.uses_edit_inputs,
+            }, kind, want.cols, want.rows);
+            if (!needs.pong) {
                 for (&st.pong) |*t| t.release();
             } else if (st.pong[0].tex == null or st.pong[1].tex == null) {
                 for (&st.pong) |*t| t.* = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
                 created = true;
             }
-            if (!chain.uses_prev_frame) {
+            if (!needs.feedback) {
                 for (&st.feedback) |*t| t.release();
                 st.feedback_primed = false;
             } else if (st.feedback[0].tex == null or st.feedback[1].tex == null) {
@@ -3411,15 +3516,14 @@ pub const Renderer = struct {
             }
             st.is_float = kind.is_float;
             st.translucent = kind.translucent;
-            const wants_under = kind.translucent or (kind.is_float and chain.uses_below_floats);
-            if (kind.translucent) self.ensureWindowPastePs(dev);
-            if (!wants_under) {
+            if (needs.paste_ps) self.ensureWindowPastePs(dev);
+            if (!needs.below) {
                 st.below.release();
             } else if (st.below.tex == null) {
                 st.below = createTex2D(dev, st.w, st.h, fmt, rt_sr) orelse .{};
                 created = true;
             }
-            if (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0) {
+            if (!needs.cells) {
                 st.releaseCells(self.alloc);
             } else if (st.cell_age.tex == null or st.cell_cols != want.cols or st.cell_rows != want.rows) {
                 st.releaseCells(self.alloc);
@@ -3437,11 +3541,11 @@ pub const Renderer = struct {
                 created = true;
             }
             const ready = st.input.rtv != null and st.output.rtv != null and
-                (passes < 2 or (st.pong[0].rtv != null and st.pong[1].rtv != null)) and
-                (!chain.uses_prev_frame or (st.feedback[0].rtv != null and st.feedback[1].rtv != null)) and
-                (!wants_under or st.below.rtv != null) and
-                (!kind.translucent or self.ps_window_paste != null) and
-                (!chain.uses_edit_inputs or want.cols == 0 or want.rows == 0 or (st.cell_age.srv != null and st.row_offset.srv != null));
+                (!needs.pong or (st.pong[0].rtv != null and st.pong[1].rtv != null)) and
+                (!needs.feedback or (st.feedback[0].rtv != null and st.feedback[1].rtv != null)) and
+                (!needs.below or st.below.rtv != null) and
+                (!needs.paste_ps or self.ps_window_paste != null) and
+                (!needs.cells or (st.cell_age.srv != null and st.row_offset.srv != null));
             if (created) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ st.grid_id, st.w, st.h });
             if (!ready) {
                 // Without its textures the window is drawn as it is without
@@ -3463,10 +3567,11 @@ pub const Renderer = struct {
             // these without asking the chain again.
             std.debug.assert(st.w == want.w and st.h == want.h and st.format == fmt);
             std.debug.assert(st.input.rtv != null and st.input.srv != null and st.output.rtv != null);
-            std.debug.assert((st.below.tex != null) == wants_under);
-            std.debug.assert((st.pong[0].tex != null) == (passes >= 2) and (st.pong[1].tex != null) == (passes >= 2));
-            std.debug.assert((st.feedback[0].tex != null) == chain.uses_prev_frame and (st.feedback[1].tex != null) == chain.uses_prev_frame);
-            std.debug.assert(!kind.translucent or self.ps_window_paste != null);
+            std.debug.assert((st.below.tex != null) == needs.below);
+            std.debug.assert((st.pong[0].tex != null) == needs.pong and (st.pong[1].tex != null) == needs.pong);
+            std.debug.assert((st.feedback[0].tex != null) == needs.feedback and (st.feedback[1].tex != null) == needs.feedback);
+            std.debug.assert((st.cell_age.tex != null) == needs.cells);
+            std.debug.assert(!needs.paste_ps or self.ps_window_paste != null);
             any_below = any_below or chain.uses_below_floats;
             animate = animate or chain.needs_animation;
             next[n] = st;
@@ -3594,6 +3699,7 @@ pub const Renderer = struct {
         for (in.layers) |*l| l.chained = @intFromBool(self.windowChainIndex(l.grid_id) != null);
         var steps: [window_stage_max_steps]core.zonvie_window_chain_step = undefined;
         const step_count = core.frontend_rules.windowChainPlan(in.layers, std.math.maxInt(i32), &steps);
+        self.noteWindowChainLimit(.stage_steps, step_count, steps.len);
         if (step_count > steps.len) {
             ok = false;
             return;
@@ -4052,13 +4158,7 @@ pub const Renderer = struct {
         // A float's is the frame under it, which the stage drew this frame.
         var below_srv: ?*c.ID3D11ShaderResourceView = if (st.is_float) st.below.srv else null;
         if (chain.uses_below_floats and below_srv == null) if (self.window_chain_bg.tex) |bg_tex| {
-            const rgb = self.default_bg_rgb.load(.acquire);
-            var rgba: [4]f32 = .{ 0, 0, 0, self.opacity };
-            if (rgb != 0xFFFFFFFF) {
-                rgba[0] = @as(f32, @floatFromInt((rgb >> 16) & 0xFF)) / 255.0 * self.opacity;
-                rgba[1] = @as(f32, @floatFromInt((rgb >> 8) & 0xFF)) / 255.0 * self.opacity;
-                rgba[2] = @as(f32, @floatFromInt(rgb & 0xFF)) / 255.0 * self.opacity;
-            }
+            const rgba = premultipliedBg(self.default_bg_rgb.load(.acquire), self.opacity);
             if (!std.mem.eql(f32, &rgba, &self.window_chain_bg_rgba)) {
                 if (vt.*.UpdateSubresource) |update| {
                     update(ctx, @ptrCast(bg_tex), 0, null, @ptrCast(&rgba), @sizeOf([4]f32), 0);

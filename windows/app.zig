@@ -503,6 +503,13 @@ pub const SurfaceLayer = struct {
     font_extent_w_px: u32 = 0,
     font_extent_h_px: u32 = 0,
 
+    /// Whether the layer is a win_float_pos float: the message grid carries
+    /// `is_float` too and is none (Linux shader_inputs.layerIsFloat). What
+    /// iBelowFloats leaves out, and what a window chain treats as a float.
+    pub fn isWinFloat(self: SurfaceLayer) bool {
+        return self.is_float and !self.is_msg;
+    }
+
     pub fn rowHeightPx(self: SurfaceLayer, surface_row_h_px: i32) i32 {
         return if (self.font_cell_h_px > 0) @intCast(self.font_cell_h_px) else surface_row_h_px;
     }
@@ -640,9 +647,11 @@ pub fn reconcileSurfaceWindowChains(app: *App, g: *d3d11.Renderer, all_layers: [
     const names = app.window_chain_names[0..app.window_chain_name_count];
     var cands: [d3d11.max_window_chains * 2]core.frontend_rules.WindowChainCandidate = undefined;
     var n: usize = 0;
+    var flagged: usize = 0;
     for (layers) |l| {
         if (!l.has_shader_chain) continue;
-        if (n == cands.len) break;
+        flagged += 1;
+        if (n == cands.len) continue;
         cands[n] = .{
             .grid_id = l.grid_id,
             .z = l.z,
@@ -654,12 +663,13 @@ pub fn reconcileSurfaceWindowChains(app: *App, g: *d3d11.Renderer, all_layers: [
         };
         n += 1;
     }
+    g.noteWindowChainLimit(.flagged_layers, flagged, cands.len);
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
     var kinds: [d3d11.max_window_chains]d3d11.WindowChainKind = undefined;
     for (wants[0..k], kinds[0..k]) |w, *kind| {
         kind.* = for (layers) |l| {
-            if (l.grid_id == w.grid_id) break .{ .is_float = l.is_float and !l.is_msg, .translucent = l.is_translucent };
+            if (l.grid_id == w.grid_id) break .{ .is_float = l.isWinFloat(), .translucent = l.is_translucent };
         } else .{ .is_float = false, .translucent = false };
     }
     g.reconcileWindowChains(wants[0..k], kinds[0..k]);
@@ -5629,10 +5639,6 @@ pub const RowFrameInput = struct {
     /// The pinned set's layer rows and their paint state. Null when the
     /// surface places no layers.
     layer_src: ?LayerFrameSource = null,
-    /// What the window stage reads: `layer_src`, or the same source with
-    /// no layer planned for a surface whose root alone holds a window chain
-    /// (an external window without floats).
-    window_stage_src: ?LayerFrameSource = null,
     row_map: []const RowMapping,
     rows_to_draw: []const u32,
     cursor_verts: []const Vertex,
@@ -5759,7 +5765,7 @@ fn drawBelowFloats(
     if (!drawRootRowsWhole(g, surface, in, ctx, sc_fn, 0, 0, vp_w, vp_h)) ok = false;
 
     if (in.layer_src) |src| if (in.layers.len > 1 and layer_row_h_px > 0) for (in.layers[1..]) |layer| {
-        if (layer.is_float and !layer.is_msg) continue;
+        if (layer.isWinFloat()) continue;
         const d = LayerRowDrawCtx{
             .layer = layer,
             .layer_w_px = layer.widthPx(cell_w_px),
@@ -6109,9 +6115,9 @@ pub fn drawSurfaceRowFrame(
 
     // Window shader chains run on the finished frame, glow included, into a
     // copy of it (window_composite); back_tex keeps the retained rows.
-    if (g.window_chain_count != 0 and !out.incomplete()) if (in.window_stage_src) |src| {
-        drawWindowChainStage(g, src, surface, in, out.rows.ctx_ptr, out.rows.rs_set_sc_fn, layer_row_h_px, cell_w_px, cursor_ease);
-    };
+    if (g.window_chain_count != 0 and !out.incomplete()) {
+        drawWindowChainStage(g, in.layer_src, surface, in, out.rows.ctx_ptr, out.rows.rs_set_sc_fn, layer_row_h_px, cell_w_px, cursor_ease);
+    }
     return out;
 }
 
@@ -6135,7 +6141,7 @@ fn surfaceWindowLayers(all_layers: []const SurfaceLayer, root_grid_id: i64) []co
 /// Reads only the pinned set.
 fn drawWindowChainStage(
     g: *d3d11.Renderer,
-    src: LayerFrameSource,
+    src: ?LayerFrameSource,
     surface: RowFrameSurface,
     in: RowFrameInput,
     ctx_ptr: ?*c.ID3D11DeviceContext,
@@ -6149,6 +6155,7 @@ fn drawWindowChainStage(
     const ctx = ctx_ptr orelse return;
     if (in.layers.len == 0 or layer_row_h_px <= 0) return;
     const placed = surfaceWindowLayers(in.layers, in.root_grid_id);
+    g.noteWindowChainLimit(.stage_layers, placed.len, d3d11.window_stage_max_layers);
     if (placed.len == 0 or placed.len > d3d11.window_stage_max_layers) return;
     // The reconcile chose its windows with the same rule: a root that is
     // not a window holds no state.
@@ -6168,7 +6175,7 @@ fn drawWindowChainStage(
             .z = layer.z,
             .chained = 0,
         };
-        in_below_floats[i] = !layer.is_float or layer.is_msg;
+        in_below_floats[i] = !layer.isWinFloat();
         if (cursor_layer == null and in.cursor_grid == layer.grid_id) cursor_layer = i;
     }
 
@@ -6212,7 +6219,10 @@ fn drawWindowChainStage(
 /// drawWindowStage call.
 const WindowStageHost = struct {
     g: *d3d11.Renderer,
-    src: LayerFrameSource,
+    /// The pinned set's layer rows. Null on a surface that places no layer:
+    /// its root alone is a window (an external window without floats), and
+    /// the root's rows are the row frame's own, which need no source.
+    src: ?LayerFrameSource,
     surface: RowFrameSurface,
     in: RowFrameInput,
     ctx: *c.ID3D11DeviceContext,
@@ -6233,7 +6243,8 @@ const WindowStageHost = struct {
         const g = self.g;
         switch (op) {
             .redraw => |o| {
-                var ok = drawLayerWhole(g, self.src, self.frameCtx(o.layer, 0, 0), o.clip);
+                const src = self.src orelse return false;
+                var ok = drawLayerWhole(g, src, self.frameCtx(o.layer, 0, 0), o.clip);
                 // in.blink_visible already says no while the whole-surface
                 // chain draws the cursor.
                 if (o.cursor) {
@@ -6277,7 +6288,8 @@ const WindowStageHost = struct {
                     .ctx_ptr = self.ctx,
                     .rs_set_sc_fn = self.sc_fn,
                 };
-                if (!drawLayerWhole(g, self.src, d, null)) ok = false;
+                const src = self.src orelse return false;
+                if (!drawLayerWhole(g, src, d, null)) ok = false;
                 if (o.cursor and !self.drawCursor(&sc, 0, 0, w, h)) ok = false;
                 return ok;
             },
@@ -6287,7 +6299,8 @@ const WindowStageHost = struct {
             },
             .under_layer => |o| {
                 const r = self.rects[o.over];
-                return drawLayerWhole(g, self.src, self.frameCtx(o.layer, r.x_px, r.y_px), o.clip);
+                const src = self.src orelse return false;
+                return drawLayerWhole(g, src, self.frameCtx(o.layer, r.x_px, r.y_px), o.clip);
             },
         }
     }
@@ -6304,12 +6317,13 @@ const WindowStageHost = struct {
             .root_rows = self.in.layers[0].rows,
         } };
         // iRowOffset: the offset this window's rows were drawn with.
-        if (self.src.paint.layerState(layer.grid_id)) |ls| {
+        // A root that is a window has no layer state: its offsets stay.
+        if (self.src) |src| if (src.paint.layerState(layer.grid_id)) |ls| {
             out.row_offsets = if (ls.ease.easing)
                 .{ .region = ls.ease.region(layer.rows), .offset_px = ls.ease.offset_px }
             else
                 .{ .region = .{ 0, 0 }, .offset_px = 0 };
-        }
+        };
         return out;
     }
 
@@ -6568,14 +6582,6 @@ pub fn drawSurfaceRowPass(
 
     in.frame.layers = drawn_layers;
     in.frame.layer_src = layer_src;
-    in.frame.window_stage_src = layer_src orelse if (g.window_chain_count != 0) LayerFrameSource{
-        .set = &surface.tbs.sets[in.snapshot.committed_index],
-        .pool = &surface.tbs.pool,
-        .damage = in.snapshot.layer_damage,
-        .paint = paint,
-        .alloc = app.alloc,
-        .budget = &app.row_vb_budget,
-    } else null;
     in.frame.rows_to_draw = rows_to_draw.items;
     const frame = drawSurfaceRowFrame(g, app, .{
         .row_vbs = paint.row_vbs.items,

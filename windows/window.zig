@@ -962,8 +962,7 @@ fn syncShaderInputsEnabled(app: *App, force: bool) void {
 /// chain reads a time-varying uniform. External windows animate from the
 /// same tick and install the same chain. SetTimer on a running id re-arms it.
 fn updateShaderAnimTimer(hwnd: c.HWND, app: *App) void {
-    const animate = (if (app.renderer) |*r| r.any_custom_shader_needs_animation or r.window_chains_need_animation else false) or
-        app.ext_window_chains_animate;
+    const animate = (if (app.renderer) |*r| r.needsAnimation() else false) or app.ext_window_chains_animate;
     if (animate) {
         const tr = c.SetTimer(
             hwnd,
@@ -1054,10 +1053,15 @@ fn syncExternalWindowChains(hwnd: c.HWND, app: *App, chains: bool) void {
             external_windows.finishExternalWindowPaint(app, grid_id);
         }
     }
-    if (animate != app.ext_window_chains_animate) {
-        app.ext_window_chains_animate = animate;
-        updateShaderAnimTimer(hwnd, app);
-    }
+    setExtWindowChainsAnimate(hwnd, app, animate);
+}
+
+/// Record whether any external window's window chain animates, and make the
+/// timer follow a change (updateShaderAnimTimer reads the flag).
+fn setExtWindowChainsAnimate(hwnd: c.HWND, app: *App, animate: bool) void {
+    if (animate == app.ext_window_chains_animate) return;
+    app.ext_window_chains_animate = animate;
+    updateShaderAnimTimer(hwnd, app);
 }
 
 /// After the main renderer installed another chain: each external window
@@ -4996,10 +5000,7 @@ pub export fn WndProc(
                         app.shader_anim_external_grids.clearRetainingCapacity();
                         app.shader_anim_external_renderers.clearRetainingCapacity();
                         // A window closed while its chain animated.
-                        if (ext_chains_animate != app.ext_window_chains_animate) {
-                            app.ext_window_chains_animate = ext_chains_animate;
-                            updateShaderAnimTimer(hwnd, app);
-                        }
+                        setExtWindowChainsAnimate(hwnd, app, ext_chains_animate);
 
                         // After the externals: their sync re-anchors the main
                         // renderer's shader cursor when a window moved, and the
