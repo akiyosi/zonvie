@@ -599,10 +599,26 @@ pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
             const fg = rgb3(in.fg);
             b.rect(band, .{ fg[0] * 0.12, fg[1] * 0.12, fg[2] * 0.12, 0.12 });
             b.hit(band, @intFromEnum(Id.drag_area), 0);
-            const x = windowButtons(app, b, in, &pal, band);
+            // From the band's outer edge inward: the window buttons, the app
+            // menu, then the sidebar toggle. A right sidebar mirrors them to
+            // the top left, clear of the sidebar's first tab.
             const box = button_pt * scale;
-            button(app, b, in, &pal, .{ .x = x - box, .y = @divTrunc(band.h - box, 2), .w = box, .h = box }, "\u{2261}", .menu_app, 0);
-            if (sidebarStyle(app) and tabs_shown) button(app, b, in, &pal, .{ .x = band.x + 4 * scale, .y = @divTrunc(band.h - box, 2), .w = box, .h = box }, "\u{25e7}", .sidebar_toggle, 0);
+            const y = @divTrunc(band.h - box, 2);
+            const at_start = sidebarStyle(app) and sidebarRight(app);
+            const step: i32 = if (at_start) box else -box;
+            var x = if (at_start) band.x + 2 * scale else band.x + band.w - box - 2 * scale;
+            const row = [_]struct { l: []const u8, id: Id }{
+                .{ .l = "\u{00d7}", .id = .win_close },
+                .{ .l = if (seam.window.isMaximized()) "\u{29c9}" else "\u{25a1}", .id = .win_max },
+                .{ .l = "\u{2212}", .id = .win_min },
+                .{ .l = "\u{2261}", .id = .menu_app },
+                .{ .l = "\u{25e7}", .id = .sidebar_toggle },
+            };
+            for (row) |r| {
+                if (r.id == .sidebar_toggle and !(sidebarStyle(app) and tabs_shown)) break;
+                button(app, b, in, &pal, .{ .x = x, .y = y, .w = box, .h = box }, r.l, r.id, 0);
+                x += step;
+            }
         }
     }
 
