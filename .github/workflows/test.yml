@@ -17,9 +17,13 @@ jobs:
   # The e2e runner skips every scenario when it finds no nvim;
   # ZONVIE_REQUIRE_NVIM turns that into a failure.
   e2e:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # Zig 0.16's bundled clang headers cannot build libc++ against the
+      # macOS 27 SDK (INFINITY undeclared), so the SDK is pinned to Xcode 26.
+      - name: Select Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app
       - name: Install Neovim
         run: |
           curl -sSfL -o "$RUNNER_TEMP/nvim.tar.gz" "https://github.com/neovim/neovim/releases/download/${NVIM_VERSION}/nvim-macos-arm64.tar.gz"
@@ -126,9 +130,13 @@ jobs:
   # fonts are installed at pinned versions, and ZONVIE_REQUIRE_TEST_FONTS turns
   # a missing test font into a failure instead of a silent skip.
   unit-tests-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      # Zig 0.16's bundled clang headers cannot build libc++ against the
+      # macOS 27 SDK (INFINITY undeclared), so the SDK is pinned to Xcode 26.
+      - name: Select Xcode 26
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app
       - name: Install dependencies (Homebrew)
         run: brew install freetype harfbuzz pkgconf
       - name: Install test fonts
