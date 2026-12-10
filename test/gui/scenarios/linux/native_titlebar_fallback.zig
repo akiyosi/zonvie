@@ -22,8 +22,9 @@ const reveal_ms = 2000;
 
 const log_path = "tmp/gui_native_titlebar_fallback.log";
 /// The toggle's centre, logical px from the window edge the buttons sit
-/// at: past the close and menu buttons, in a band chrome.band_pt high.
-const toggle_from_edge = 105;
+/// at: past the edge margin (2), the close, maximize, minimize and menu
+/// buttons (4 x chrome.button_pt 30), in a band chrome.band_pt high.
+const toggle_from_edge = 137;
 const toggle_y = 18;
 const sidebar_w = 200;
 
