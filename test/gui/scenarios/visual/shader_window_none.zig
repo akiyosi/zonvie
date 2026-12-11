@@ -32,8 +32,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.assign(g, alloc, log_path, "win_tint_red", left_win);
     var tinted = try g.captureStable(null, 8000);
     defer tinted.deinit(alloc);
-    const title = before.h / 8;
-    if (try common.regionDiff(before, tinted, 0, title, common.fx(before, 0.45), before.h) == 0) return error.WindowNotTinted;
+    const f = common.frameRect(before, try common.view(alloc, log_path, before));
+    if (try common.regionDiff(before, tinted, f.x0, f.y0, common.fx(before, 0.45), f.y1) == 0) return error.WindowNotTinted;
 
     try common.unassign(g, alloc, log_path, left_win);
     var after = try g.captureStable(null, 8000);
@@ -41,12 +41,12 @@ pub fn run(alloc: std.mem.Allocator) !void {
 
     const detached = try common.countChainLines(alloc, log_path, " detached");
     const textures = try common.countChainLines(alloc, log_path, " textures ");
-    const left_over = try common.regionDiff(before, after, 0, title, common.frameRight(before), before.h);
+    const left_over = try common.regionDiff(before, after, f.x0, f.y0, f.x1, f.y1);
     std.debug.print("[gui] window chain removed: detached={d} textures={d}; {d} px differ from before the assignment\n", .{ detached, textures, left_over });
     if (detached != 1) return error.DetachedLineCount;
     if (textures != 1) return error.TextureCreationCount;
     if (left_over != 0) {
-        common.printDiffBox("frame not restored", before, after, 0, title, common.frameRight(before), before.h);
+        common.printDiffBox("frame not restored", before, after, f.x0, f.y0, f.x1, f.y1);
         return error.FrameNotRestored;
     }
 }

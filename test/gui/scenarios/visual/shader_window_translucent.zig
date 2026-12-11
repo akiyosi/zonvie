@@ -73,7 +73,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
         .x1 = geo.col(float_col + float_w),
         .y1 = geo.row(float_row + float_h),
     };
-    const frame = common.frameRect(shaded);
+    const frame = common.frameRect(shaded, try common.view(alloc, log_path, shaded));
 
     // The float is there, and the text under it shows through it.
     const float_px = try common.regionDiff(no_float, blended, rect.x0, rect.y0, rect.x1, rect.y1);

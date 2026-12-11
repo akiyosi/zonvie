@@ -209,45 +209,69 @@ fn pairAfter(line: []const u8, key: []const u8, sep: []const u8) ?[2]f64 {
     return .{ a, b };
 }
 
+/// Where the editor view sits in a capture, in capture pixels: the part the
+/// grid is drawn in, without the margins the app keeps around it (a card
+/// layout's insets, a title bar). A chain draws nothing outside it.
+pub fn view(alloc: std.mem.Allocator, log_path: []const u8, img: Image) !Rect {
+    const r: Rect = if (builtin.os.tag == .windows) blk: {
+        // The Windows capture is the client area and the app logs the
+        // grid's place in it, in physical px.
+        const insets = try lastLine(alloc, log_path, "[grid_insets]");
+        defer alloc.free(insets);
+        const l: usize = @intFromFloat(app_log.field(insets, "left") orelse return error.NoGridInsets);
+        const t: usize = @intFromFloat(app_log.field(insets, "top") orelse return error.NoGridInsets);
+        const rt: usize = @intFromFloat(app_log.field(insets, "right") orelse return error.NoGridInsets);
+        const b: usize = @intFromFloat(app_log.field(insets, "bottom") orelse return error.NoGridInsets);
+        break :blk .{ .x0 = l, .y0 = t, .x1 = img.w -| rt, .y1 = img.h -| b };
+    } else if (builtin.os.tag == .linux) blk: {
+        // The Linux app logs the view's place in the window instead of a
+        // drawable size; viewInsets returns logical px.
+        const v = try app_log.viewInsets(alloc, log_path);
+        const px = struct {
+            fn f(logical: f64, scale: f64) usize {
+                return @intFromFloat(@round(logical * scale));
+            }
+        }.f;
+        break :blk .{
+            .x0 = px(v.left, v.scale),
+            .y0 = px(v.top, v.scale),
+            .x1 = img.w -| px(v.right, v.scale),
+            .y1 = img.h -| px(v.bottom, v.scale),
+        };
+    } else blk: {
+        // The macOS capture is the whole window with the drawable at its
+        // bottom left.
+        const fetch = try lastLine(alloc, log_path, "drawableSize=(");
+        defer alloc.free(fetch);
+        const drawable = pairAfter(fetch, "drawableSize=(", ", ") orelse return error.DrawableSizeUnparsable;
+        const drawable_w: usize = @intFromFloat(drawable[0]);
+        const drawable_h: usize = @intFromFloat(drawable[1]);
+        if (drawable_h > img.h) return error.GeometryUnusable;
+        break :blk .{ .x0 = 0, .y0 = img.h - drawable_h, .x1 = @min(drawable_w, img.w), .y1 = img.h };
+    };
+    if (r.x1 <= r.x0 or r.y1 <= r.y0) return error.GeometryUnusable;
+    return r;
+}
+
 /// The geometry of the window the app last made chain textures for, which
 /// has `win_cols` x `win_rows` cells (`winwidth()`, `winheight()`).
 pub fn geometry(alloc: std.mem.Allocator, log_path: []const u8, img: Image, win_cols: i64, win_rows: i64) !Geometry {
     const textures = try lastLine(alloc, log_path, " textures ");
     defer alloc.free(textures);
     const tex = pairAfter(textures, " textures ", "x") orelse return error.TexturesLineUnparsable;
-    var view_left: usize = 0;
-    const view_top: usize = if (builtin.os.tag == .windows) blk: {
-        // The Windows capture is the client area and the app logs the
-        // grid's place in it, in physical px.
-        const insets = try lastLine(alloc, log_path, "[grid_insets]");
-        defer alloc.free(insets);
-        view_left = @intFromFloat(app_log.field(insets, "left") orelse return error.NoGridInsets);
-        break :blk @intFromFloat(app_log.field(insets, "top") orelse return error.NoGridInsets);
-    } else if (builtin.os.tag == .linux) blk: {
-        // The Linux app logs the view's place in the window instead of a
-        // drawable size; viewInsets returns logical px.
-        const v = try app_log.viewInsets(alloc, log_path);
-        break :blk @intFromFloat(@round(v.top * v.scale));
-    } else blk: {
-        const fetch = try lastLine(alloc, log_path, "drawableSize=(");
-        defer alloc.free(fetch);
-        const drawable = pairAfter(fetch, "drawableSize=(", ", ") orelse return error.DrawableSizeUnparsable;
-        const drawable_h: usize = @intFromFloat(drawable[1]);
-        if (drawable_h > img.h) return error.GeometryUnusable;
-        break :blk img.h - drawable_h;
-    };
-    if (view_top > img.h or win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
+    const v = try view(alloc, log_path, img);
+    if (win_cols <= 0 or win_rows <= 0) return error.GeometryUnusable;
     const geo: Geometry = .{
-        .left = view_left,
-        .top = view_top,
+        .left = v.x0,
+        .top = v.y0,
         .win_w = @intFromFloat(tex[0]),
         .win_h = @intFromFloat(tex[1]),
         .cell_w = tex[0] / @as(f64, @floatFromInt(win_cols)),
         .cell_h = tex[1] / @as(f64, @floatFromInt(win_rows)),
     };
     std.debug.print(
-        "[gui] window chain geometry: capture {d}x{d}, view top {d}, window {d}x{d} px, cell {d:.1}x{d:.1}\n",
-        .{ img.w, img.h, geo.top, geo.win_w, geo.win_h, geo.cell_w, geo.cell_h },
+        "[gui] window chain geometry: capture {d}x{d}, view ({d},{d})-({d},{d}), window {d}x{d} px, cell {d:.1}x{d:.1}\n",
+        .{ img.w, img.h, v.x0, v.y0, v.x1, v.y1, geo.win_w, geo.win_h, geo.cell_w, geo.cell_h },
     );
     return geo;
 }
@@ -452,9 +476,10 @@ pub fn changed(a: Image, b: Image, rect: Rect, threshold: u32) Found {
     return out;
 }
 
-/// The capture below the title bar, left of the scrollbar strip.
-pub fn frameRect(img: Image) Rect {
-    return .{ .x0 = 0, .y0 = img.h / 8, .x1 = frameRight(img), .y1 = img.h };
+/// The view `v` below the title bar, left of the scrollbar strip. The
+/// margins around the view are left out: no chain draws there.
+pub fn frameRect(img: Image, v: Rect) Rect {
+    return .{ .x0 = v.x0, .y0 = @max(v.y0, img.h / 8), .x1 = @min(v.x1, frameRight(img)), .y1 = v.y1 };
 }
 
 /// The right edge of what a whole-frame comparison covers. The strip past it

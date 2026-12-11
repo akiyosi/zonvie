@@ -31,12 +31,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var chained = try g.captureStable(null, 8000);
     defer chained.deinit(alloc);
 
-    const title = plain.h / 8;
-    const right = common.frameRight(plain);
-    const at_rest = try common.regionDiff(plain, chained, 0, title, right, plain.h);
+    const f = common.frameRect(plain, try common.view(alloc, log_path, plain));
+    const at_rest = try common.regionDiff(plain, chained, f.x0, f.y0, f.x1, f.y1);
     std.debug.print("[gui] window identity at rest: {d} px differ\n", .{at_rest});
     if (at_rest != 0) {
-        common.printDiffBox("frame at rest", plain, chained, 0, title, right, plain.h);
+        common.printDiffBox("frame at rest", plain, chained, f.x0, f.y0, f.x1, f.y1);
         return error.IdentityChainChangedFrame;
     }
 
@@ -46,17 +45,17 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var scrolled_chained = try g.captureStable(null, 8000);
     defer scrolled_chained.deinit(alloc);
     // A scroll the capture never saw would make the last comparison vacuous.
-    const moved = try common.regionDiff(chained, scrolled_chained, 0, title, common.fx(plain, 0.45), plain.h);
+    const moved = try common.regionDiff(chained, scrolled_chained, f.x0, f.y0, common.fx(plain, 0.45), f.y1);
     if (moved == 0) return error.ScrollDidNotRender;
 
     try common.unassign(g, alloc, log_path, left_win);
     var scrolled_plain = try g.captureStable(null, 8000);
     defer scrolled_plain.deinit(alloc);
 
-    const after_scroll = try common.regionDiff(scrolled_chained, scrolled_plain, 0, title, right, plain.h);
+    const after_scroll = try common.regionDiff(scrolled_chained, scrolled_plain, f.x0, f.y0, f.x1, f.y1);
     std.debug.print("[gui] window identity after 10 scrolled rows: {d} px differ ({d} px moved by the scroll)\n", .{ after_scroll, moved });
     if (after_scroll != 0) {
-        common.printDiffBox("scrolled frame", scrolled_chained, scrolled_plain, 0, title, right, plain.h);
+        common.printDiffBox("scrolled frame", scrolled_chained, scrolled_plain, f.x0, f.y0, f.x1, f.y1);
         return error.IdentityChainChangedScrolledFrame;
     }
 }

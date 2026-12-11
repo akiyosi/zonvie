@@ -121,7 +121,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
         .x1 = geo.col(float_col + float_w),
         .y1 = geo.row(float_row + float_h),
     };
-    const frame = common.frameRect(probe);
+    const frame = common.frameRect(probe, try common.view(alloc, log_path, probe));
     const float_ink = try diff(no_float, plain, rect);
     const through = try diff(no_float, probe, rect);
     const elsewhere = try diff(no_float, probe, frame);

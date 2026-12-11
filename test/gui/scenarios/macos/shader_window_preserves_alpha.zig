@@ -56,7 +56,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.useWhole(g, alloc, log_path, "alpha_view");
     var unassigned = try g.captureStable(null, 8000);
     defer unassigned.deinit(alloc);
-    const frame = common.frameRect(unassigned);
+    const frame = common.frameRect(unassigned, try common.view(alloc, log_path, unassigned));
     const opaque_share = share(unassigned, frame, isWhite);
 
     try common.assign(g, alloc, log_path, "ident", left_win);

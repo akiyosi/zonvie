@@ -44,7 +44,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const geo = try common.geometry(alloc, log_path, stacked, try g.evalInt("winwidth(1)"), try g.evalInt("winheight(1)"));
     const left = (try common.winRect(g, geo, 1)).inset(1);
     const right = try common.winRect(g, geo, 2);
-    const frame = common.frameRect(stacked);
+    const frame = common.frameRect(stacked, try common.view(alloc, log_path, stacked));
 
     const blue_before = share(swapped, left);
     const blue = share(stacked, left);

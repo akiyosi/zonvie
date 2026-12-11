@@ -64,7 +64,7 @@ const Seen = struct { red: common.Found, blue: common.Found, green: common.Found
 fn look(g: *driver.Gui, alloc: std.mem.Allocator, label: []const u8) !Seen {
     var img: Image = try g.captureStable(null, 8000);
     defer img.deinit(alloc);
-    const frame = common.frameRect(img);
+    const frame = common.frameRect(img, try common.view(alloc, log_path, img));
     const seen: Seen = .{
         .red = common.find(img, frame, common.isRed),
         .blue = common.find(img, frame, common.isBlue),
@@ -168,7 +168,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
         var img = try g.captureStable(null, 8000);
         defer img.deinit(alloc);
         const green = common.find(img, probe, common.isGreen).n;
-        const red = common.find(img, common.frameRect(img), common.isRed);
+        const red = common.find(img, common.frameRect(img, try common.view(alloc, log_path, img)), common.isRed);
         std.debug.print("[gui] cursor in the window: probe green {d} of {d} px; red {d} px\n", .{ green, probe_area, red.n });
         if (green != probe_area) return error.CursorVisibleNotSetInWindow;
         if (!isOneCell(red, cell)) return error.NotOneCursor;
@@ -179,7 +179,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
         var img = try g.captureStable(null, 8000);
         defer img.deinit(alloc);
         const blue = common.find(img, probe, common.isBlue).n;
-        const red = common.find(img, common.frameRect(img), common.isRed);
+        const red = common.find(img, common.frameRect(img, try common.view(alloc, log_path, img)), common.isRed);
         std.debug.print(
             "[gui] cursor in another split: probe blue {d} of {d} px; red {d} px in {d}x{d} at x={d} (assigned window starts at {d})\n",
             .{ blue, probe_area, red.n, red.width(), red.height(), red.x0, win.x0 },
@@ -204,11 +204,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.assign(g, alloc, log_path, "win_identity", assigned_win);
     var covered = try g.captureStable(null, 8000);
     defer covered.deinit(alloc);
-    const red_covered = common.find(covered, common.frameRect(covered), common.isRed).n;
+    const red_covered = common.find(covered, common.frameRect(covered, try common.view(alloc, log_path, covered)), common.isRed).n;
     try g.exec("execute('normal! 3G5|')");
     var elsewhere = try g.captureStable(null, 8000);
     defer elsewhere.deinit(alloc);
-    const red_elsewhere = common.find(elsewhere, common.frameRect(elsewhere), common.isRed);
+    const red_elsewhere = common.find(elsewhere, common.frameRect(elsewhere, try common.view(alloc, log_path, elsewhere)), common.isRed);
     const float_diff = try common.regionDiff(covered, elsewhere, cursor_cell.x0, cursor_cell.y0, cursor_cell.x1, cursor_cell.y1);
     // The float has to be what lies over the cell: it is not the black page.
     const float_px = common.find(elsewhere, cursor_cell, isFloatGrey).n;

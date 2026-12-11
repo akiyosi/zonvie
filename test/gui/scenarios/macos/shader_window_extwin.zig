@@ -117,7 +117,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const red = try expectLeftHalfRed("external window", shaded, tex);
     const float_diff = try common.regionDiff(hosted, shaded, float_rect.x0, float_rect.y0, float_rect.x1, float_rect.y1);
     const float_in_red = float_rect.x0 >= red.x0 and float_rect.x1 <= red.x1 and float_rect.y0 >= red.y0 and float_rect.y1 <= red.y1;
-    const frame = common.frameRect(main_after);
+    const frame = common.frameRect(main_after, try common.view(alloc, log_path, main_after));
     const main_diff = try common.regionDiff(main_before, main_after, frame.x0, frame.y0, frame.x1, frame.y1);
     std.debug.print(
         "[gui] hosted float ({d},{d})-({d},{d}), inside the red half: {}; {d} px of it differ with the chain; the main window differs by {d} px\n",
@@ -165,7 +165,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     if (not_red.n != 0) return error.CursorDrawnOverExternalChain;
     var main_moved = try g.captureStable(null, 8000);
     defer main_moved.deinit(alloc);
-    const stale = common.find(main_moved, common.frameRect(main_moved), common.isRed);
+    const stale = common.find(main_moved, common.frameRect(main_moved, try common.view(alloc, log_path, main_moved)), common.isRed);
     std.debug.print("[gui] main window after the move: {d} red px\n", .{stale.n});
     if (stale.n != 0) return error.MainWindowKeptMovedChain;
 }

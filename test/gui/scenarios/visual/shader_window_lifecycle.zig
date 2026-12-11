@@ -130,7 +130,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.waitChain(alloc, log_path, "grid=", " detached", mark);
     var closed = try g.captureStable(null, 8000);
     defer closed.deinit(alloc);
-    const red_after_close = common.find(closed, common.frameRect(closed), common.isRed).n;
+    const red_after_close = common.find(closed, common.frameRect(closed, try common.view(alloc, log_path, closed)), common.isRed).n;
     std.debug.print("[gui] window closed: {d} pure red px\n", .{red_after_close});
     if (red_after_close != 0) return error.ChainDrawnAfterClose;
 
@@ -168,7 +168,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     defer if (new_pid != old_pid) killPid(alloc, new_pid);
     var restarted = try g.captureStable(null, 8000);
     defer restarted.deinit(alloc);
-    const marks_after_restart = common.find(restarted, common.frameRect(restarted), common.isMagenta).n;
+    const marks_after_restart = common.find(restarted, common.frameRect(restarted, try common.view(alloc, log_path, restarted)), common.isMagenta).n;
     std.debug.print("[gui] server restarted: {d} magenta px\n", .{marks_after_restart});
     if (marks_after_restart != 0) return error.ChainDrawnAfterRestart;
 }

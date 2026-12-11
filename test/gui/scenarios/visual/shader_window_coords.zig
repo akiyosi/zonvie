@@ -27,9 +27,10 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const y0 = @max(img.h / 8, geo.top);
     const y1 = geo.top + geo.win_h;
 
-    const left = try common.redFraction(img, 0, y0, common.fx(img, 0.20), y1);
+    const v = try common.view(alloc, log_path, img);
+    const left = try common.redFraction(img, v.x0, y0, common.fx(img, 0.20), y1);
     const middle = try common.redFraction(img, common.fx(img, 0.30), y0, common.fx(img, 0.45), y1);
-    const right = try common.redFraction(img, common.fx(img, 0.50), y0, img.w, y1);
+    const right = try common.redFraction(img, common.fx(img, 0.50), y0, v.x1, y1);
     std.debug.print("[gui] window coords: red share 0-20% {d:.4}, 30-45% {d:.4}, right half {d:.4}\n", .{ left, middle, right });
     if (left <= 0.95) return error.RedMissingFromWindowLeftHalf;
     if (middle != 0) return error.RedPastWindowMiddle;
