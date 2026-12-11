@@ -50,7 +50,7 @@ fn expectLeftTinted(g: anytype, alloc: std.mem.Allocator, arm: []const u8) !void
     const left = (try common.winRect(g, geo, 1)).inset(2);
     const right = (try common.winRect(g, geo, 2)).inset(2);
     const left_red = try common.redChannelFraction(img, left.x0, left.y0, left.x1, left.y1);
-    const right_red = try common.redFraction(img, right.x0, right.y0, @min(right.x1, common.frameRight(img)), right.y1);
+    const right_red = try common.redFraction(img, right.x0, right.y0, @min(right.x1, common.frameRight(img, try common.view(alloc, log_path, img))), right.y1);
     std.debug.print("[gui] before grid ({s}): red-heavy share left={d:.4} right={d:.4}\n", .{ arm, left_red, right_red });
     if (left_red < 0.95) return error.WindowNotTinted;
     if (right_red > 0.05) return error.OtherWindowTinted;

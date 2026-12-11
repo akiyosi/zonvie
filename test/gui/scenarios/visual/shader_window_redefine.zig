@@ -82,7 +82,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     defer after_failure.deinit(alloc);
     // Both windows and what lies between them; the command line below
     // them holds the failure's message.
-    const frame: common.Rect = .{ .x0 = wins[0].x0, .y0 = wins[0].y0, .x1 = @min(wins[1].x1, common.frameRight(redefined)), .y1 = wins[0].y1 };
+    const frame: common.Rect = .{ .x0 = wins[0].x0, .y0 = wins[0].y0, .x1 = @min(wins[1].x1, common.frameRight(redefined, try common.view(alloc, log_path, redefined))), .y1 = wins[0].y1 };
     const failure_diff = try common.regionDiff(redefined, after_failure, frame.x0, frame.y0, frame.x1, frame.y1);
     const detached = try common.countChainLines(alloc, log_path, " detached");
     std.debug.print("[gui] failed redefinition: frame differs by {d} px; detached lines {d}\n", .{ failure_diff, detached });

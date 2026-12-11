@@ -479,14 +479,15 @@ pub fn changed(a: Image, b: Image, rect: Rect, threshold: u32) Found {
 /// The view `v` below the title bar, left of the scrollbar strip. The
 /// margins around the view are left out: no chain draws there.
 pub fn frameRect(img: Image, v: Rect) Rect {
-    return .{ .x0 = v.x0, .y0 = @max(v.y0, img.h / 8), .x1 = @min(v.x1, frameRight(img)), .y1 = v.y1 };
+    return .{ .x0 = v.x0, .y0 = @max(v.y0, img.h / 8), .x1 = frameRight(img, v), .y1 = v.y1 };
 }
 
-/// The right edge of what a whole-frame comparison covers. The strip past it
-/// holds the rightmost window's scrollbar, which shows and hides on a timer
-/// of its own and is not drawn by the pass under test.
-pub fn frameRight(img: Image) usize {
-    return fx(img, 0.97);
+/// The right edge of what a whole-frame comparison covers in view `v`. The
+/// strip past it, at the view's right edge, holds the rightmost window's
+/// scrollbar, which shows and hides on a timer of its own and is not drawn
+/// by the pass under test.
+pub fn frameRight(img: Image, v: Rect) usize {
+    return v.x1 -| (img.w - fx(img, 0.97));
 }
 
 /// `frac` of the capture's width, in pixels.
