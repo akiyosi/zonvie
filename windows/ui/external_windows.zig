@@ -3971,6 +3971,10 @@ pub fn paintExternalWindow(hwnd: c.HWND, app: *App) void {
 
     // Scroll state is now bundled in tbs_snap (atomically consistent with committed set).
 
+    // Before the unlock: the cell inputs must come from the flush whose
+    // rows this paint pinned.
+    g.snapshotCellInputs();
+
     app.mu.unlock(core.clock.io());
 
     // Ensure paint_ref_count is decremented when we exit (handles all return paths)

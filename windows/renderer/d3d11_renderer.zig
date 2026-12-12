@@ -452,6 +452,12 @@ pub const WindowChain = struct {
     cell_age_cache: core.cell_age_store.SyncCache = .{},
     /// cell_age holds no upload yet.
     cell_age_fresh: bool = false,
+    /// The store's mirror as snapshotCellInputs copied it, `cell_cols` x
+    /// `cell_rows`; valid once `cell_age_snapped`, owed to the texture
+    /// while `cell_age_snap_dirty`.
+    cell_age_snap: []f32 = &.{},
+    cell_age_snapped: bool = false,
+    cell_age_snap_dirty: bool = false,
     row_offset: Tex2D = .{},
     row_offsets_px: []f32 = &.{},
     row_offsets_dirty: bool = false,
@@ -492,6 +498,10 @@ pub const WindowChain = struct {
         self.row_offset.release();
         alloc.free(self.row_offsets_px);
         self.row_offsets_px = &.{};
+        alloc.free(self.cell_age_snap);
+        self.cell_age_snap = &.{};
+        self.cell_age_snapped = false;
+        self.cell_age_snap_dirty = false;
         self.cell_cols = 0;
         self.cell_rows = 0;
         self.cell_age_cache = .{};
@@ -862,10 +872,21 @@ pub const Renderer = struct {
     feedback_primed: bool = false,
     /// The app's shared cell-age stores and the stamp grid this renderer's
     /// texture holds: 1 for the main window, otherwise the external
-    /// window's grid id. The store's lock is taken INSIDE ctx_mu.
+    /// window's grid id. The draw runs without the lock a flush commits
+    /// under, so it does not read a store: snapshotCellInputs copies each
+    /// mirror in the locked section that pins the paint's rows, and the
+    /// draw uploads the copy. The one exception is the frame that makes a
+    /// window chain's state (runWindowChain), where the store's lock is
+    /// taken INSIDE ctx_mu.
     cell_age: ?*core.cell_age_store.Stores = null,
     cell_age_grid: i64 = 1,
     cell_age_cache: core.cell_age_store.SyncCache = .{},
+    /// The surface's cell-age mirror as of the snapshot, `cell_age_snap_cols`
+    /// x `cell_age_snap_rows` (0 = none); owed to the texture while dirty.
+    cell_age_snap: std.ArrayListUnmanaged(f32) = .empty,
+    cell_age_snap_cols: u32 = 0,
+    cell_age_snap_rows: u32 = 0,
+    cell_age_snap_dirty: bool = false,
     cell_age_tex: ?*c.ID3D11Texture2D = null,
     cell_age_srv: ?*c.ID3D11ShaderResourceView = null,
     cell_age_tex_cols: u32 = 0,
@@ -874,6 +895,11 @@ pub const Renderer = struct {
     /// texture's size follows the rows delivered, not the surface.
     cell_text: ?*core.cell_text_store.Stores = null,
     cell_text_cache: core.cell_text_store.SyncCache = .{},
+    /// The cell-text mirror as of the snapshot, like `cell_age_snap`.
+    cell_text_snap: std.ArrayListUnmanaged(u32) = .empty,
+    cell_text_snap_cols: u32 = 0,
+    cell_text_snap_rows: u32 = 0,
+    cell_text_snap_dirty: bool = false,
     cell_text_tex: ?*c.ID3D11Texture2D = null,
     cell_text_srv: ?*c.ID3D11ShaderResourceView = null,
     cell_text_tex_cols: u32 = 0,
@@ -1245,6 +1271,8 @@ pub const Renderer = struct {
         safeRelease(&self.row_offset_srv);
         safeRelease(&self.row_offset_tex);
         self.row_offsets_px.deinit(self.alloc);
+        self.cell_age_snap.deinit(self.alloc);
+        self.cell_text_snap.deinit(self.alloc);
         self.releaseWindowChains();
 
         safeRelease(&self.vb);
@@ -3531,6 +3559,8 @@ pub const Renderer = struct {
                 if (self.alloc.alloc(f32, cells)) |buf| {
                     @memset(buf, 0);
                     st.row_offsets_px = buf;
+                    // Without it the state keeps reading the store at draw.
+                    st.cell_age_snap = self.alloc.alloc(f32, cells) catch &.{};
                     st.cell_age = createTex2D(dev, want.cols, want.rows, c.DXGI_FORMAT_R32_FLOAT, c.D3D11_BIND_SHADER_RESOURCE) orelse .{};
                     st.row_offset = createTex2D(dev, want.cols, want.rows, c.DXGI_FORMAT_R32_FLOAT, c.D3D11_BIND_SHADER_RESOURCE) orelse .{};
                     st.cell_cols = want.cols;
@@ -4128,7 +4158,18 @@ pub const Renderer = struct {
         var row_offset_srv: ?*c.ID3D11ShaderResourceView = null;
         if (chain.uses_edit_inputs and st.cell_age.tex != null) {
             if (!core.fillWindowLayer(&u, f.layer_rects, f.root_rows, st.grid_id)) u.iRootRows = @intCast(f.rows);
-            if (self.cell_age) |stores| {
+            if (st.cell_age_snapped) {
+                if (st.cell_age_snap_dirty or st.cell_age_fresh) {
+                    if (vt.*.UpdateSubresource) |update| {
+                        update(ctx, @ptrCast(st.cell_age.tex.?), 0, null, @ptrCast(st.cell_age_snap.ptr), st.cell_cols * @sizeOf(f32), 0);
+                        st.cell_age_snap_dirty = false;
+                        st.cell_age_fresh = false;
+                    }
+                }
+                if (!st.cell_age_fresh) cell_age_srv = st.cell_age.srv;
+            } else if (self.cell_age) |stores| {
+                // The frame that made this state: its textures did not exist
+                // at the snapshot, so nothing was copied for it.
                 var values: []const f32 = &.{};
                 switch (stores.sync(st.grid_id, st.cell_cols, st.cell_rows, st.cell_age_fresh, &st.cell_age_cache, &values)) {
                     .unavailable => {},
@@ -4334,11 +4375,12 @@ pub const Renderer = struct {
         self.feedback_primed = false;
     }
 
-    /// Size this grid's store to cols x rows, (re)create the texture to
-    /// match, and upload the mirror when it changed. The store's lock is held
-    /// only across the UpdateSubresource copy.
+    /// (Re)create the cell-age texture at cols x rows and upload the
+    /// snapshot's mirror when it changed. Nil when the snapshot was taken
+    /// for another cell grid (the surface resized since): the store starts
+    /// blank at the new size, which an unbound texture reads as too.
     fn ensureCellAgeTexture(self: *Renderer, ctx: *c.ID3D11DeviceContext, ctx_vtbl: anytype, cols: u32, rows: u32) ?*c.ID3D11ShaderResourceView {
-        const stores = self.cell_age orelse return null;
+        if (self.cell_age_snap_cols != cols or self.cell_age_snap_rows != rows) return null;
         const dev = self.device orelse return null;
         var created = false;
         if (self.cell_age_tex == null or self.cell_age_tex_cols != cols or self.cell_age_tex_rows != rows) {
@@ -4371,19 +4413,88 @@ pub const Renderer = struct {
             self.cell_age_tex_rows = rows;
             created = true;
         }
-        var values: []const f32 = &.{};
         // A fresh texture holds garbage until the first upload.
-        switch (stores.sync(self.cell_age_grid, cols, rows, created, &self.cell_age_cache, &values)) {
-            .unavailable => return null,
-            .clean => {},
-            .dirty => {
-                defer stores.endUpload();
-                if (ctx_vtbl.*.UpdateSubresource) |update| {
-                    update(ctx, @ptrCast(self.cell_age_tex.?), 0, null, @ptrCast(values.ptr), cols * @sizeOf(f32), 0);
-                }
-            },
+        if (created or self.cell_age_snap_dirty) {
+            if (ctx_vtbl.*.UpdateSubresource) |update| {
+                update(ctx, @ptrCast(self.cell_age_tex.?), 0, null, @ptrCast(self.cell_age_snap.items.ptr), cols * @sizeOf(f32), 0);
+            }
+            self.cell_age_snap_dirty = false;
         }
         return self.cell_age_srv;
+    }
+
+    /// Copy the cell inputs this paint's chains read out of their stores.
+    /// The caller holds the lock a flush commits under, in the section that
+    /// pins the paint's rows, so the copies and those rows come from one
+    /// flush; the draw uploads them after the lock is gone. Copies only what
+    /// changed since the last paint, and allocates only when a cell grid
+    /// changes size. No D3D call: creating a texture can pump messages.
+    pub fn snapshotCellInputs(self: *Renderer) void {
+        if (self.cell_text) |stores| if (self.readsCellText()) {
+            var values: []const u32 = &.{};
+            switch (stores.sync(self.cell_age_grid, self.cell_text_snap_cols == 0, &self.cell_text_cache, &values)) {
+                .unavailable => self.cell_text_snap_cols = 0,
+                .clean => {},
+                .dirty => {
+                    defer stores.endUpload();
+                    self.cell_text_snap_cols = 0;
+                    if (self.cell_text_snap.resize(self.alloc, values.len)) |_| {
+                        @memcpy(self.cell_text_snap.items, values);
+                        self.cell_text_snap_cols = self.cell_text_cache.cols;
+                        self.cell_text_snap_rows = self.cell_text_cache.rows;
+                        self.cell_text_snap_dirty = true;
+                    } else |_| {}
+                },
+            }
+        };
+        const stores = self.cell_age orelse return;
+        if (self.shader_wants_edit_inputs) {
+            const g = core.cell_age_store.surfaceGrid(
+                @floatFromInt(self.width),
+                @floatFromInt(self.height),
+                @floatFromInt(self.cell_w_px),
+                @floatFromInt(self.cell_h_px),
+            );
+            // A resized store starts blank and clean; force copies it.
+            const resized = self.cell_age_snap_cols != g.cols or self.cell_age_snap_rows != g.rows;
+            var values: []const f32 = &.{};
+            switch (stores.sync(self.cell_age_grid, g.cols, g.rows, resized, &self.cell_age_cache, &values)) {
+                .unavailable => self.cell_age_snap_cols = 0,
+                .clean => {},
+                .dirty => {
+                    defer stores.endUpload();
+                    self.cell_age_snap_cols = 0;
+                    if (self.cell_age_snap.resize(self.alloc, values.len)) |_| {
+                        @memcpy(self.cell_age_snap.items, values);
+                        self.cell_age_snap_cols = g.cols;
+                        self.cell_age_snap_rows = g.rows;
+                        self.cell_age_snap_dirty = true;
+                    } else |_| {}
+                },
+            }
+        }
+        for (self.window_chains[0..self.window_chain_count]) |*st| {
+            if (st.cell_age.tex == null or st.cell_age_snap.len == 0) continue;
+            var values: []const f32 = &.{};
+            switch (stores.sync(st.grid_id, st.cell_cols, st.cell_rows, !st.cell_age_snapped, &st.cell_age_cache, &values)) {
+                .unavailable => st.cell_age_snapped = false,
+                .clean => {},
+                .dirty => {
+                    defer stores.endUpload();
+                    @memcpy(st.cell_age_snap, values);
+                    st.cell_age_snapped = true;
+                    st.cell_age_snap_dirty = true;
+                },
+            }
+        }
+    }
+
+    /// Some chain this renderer can run reads iCellText: the surface's, or
+    /// a named one a window may be assigned.
+    fn readsCellText(self: *const Renderer) bool {
+        if (self.shader_wants_cell_text) return true;
+        for (self.named_chains.items) |*chain| if (chain.uses_cell_text) return true;
+        return false;
     }
 
     /// Start this frame's cell offsets at rest for cols x rows cells. UI
@@ -4465,21 +4576,15 @@ pub const Renderer = struct {
         return self.row_offset_srv;
     }
 
-    /// Upload this grid's cell text, (re)creating the texture when the
-    /// store's cell grid changed; nil until a row has arrived. The store's
-    /// lock is held only across the UpdateSubresource copy.
+    /// Upload the snapshot's cell text, (re)creating the texture when its
+    /// cell grid changed; nil until a snapshot has copied a committed row.
     fn ensureCellTextTexture(self: *Renderer, ctx: *c.ID3D11DeviceContext, ctx_vtbl: anytype) ?*c.ID3D11ShaderResourceView {
-        const stores = self.cell_text orelse return null;
         const dev = self.device orelse return null;
-        var values: []const u32 = &.{};
-        switch (stores.sync(self.cell_age_grid, self.cell_text_tex == null, &self.cell_text_cache, &values)) {
-            .unavailable => return null,
-            .clean => return self.cell_text_srv,
-            .dirty => {},
-        }
-        defer stores.endUpload();
-        const cols = self.cell_text_cache.cols;
-        const rows = self.cell_text_cache.rows;
+        const cols = self.cell_text_snap_cols;
+        const rows = self.cell_text_snap_rows;
+        if (cols == 0) return null;
+        const values = self.cell_text_snap.items;
+        var created = false;
         if (self.cell_text_tex == null or self.cell_text_tex_cols != cols or self.cell_text_tex_rows != rows) {
             safeRelease(&self.cell_text_srv);
             safeRelease(&self.cell_text_tex);
@@ -4508,12 +4613,15 @@ pub const Renderer = struct {
             self.cell_text_srv = srv;
             self.cell_text_tex_cols = cols;
             self.cell_text_tex_rows = rows;
+            created = true;
         }
+        if (!created and !self.cell_text_snap_dirty) return self.cell_text_srv;
         const stride = core.cell_text_store.texel_stride;
         std.debug.assert(values.len == @as(usize, cols) * rows * stride);
         if (ctx_vtbl.*.UpdateSubresource) |update| {
             update(ctx, @ptrCast(self.cell_text_tex.?), 0, null, @ptrCast(values.ptr), cols * @as(u32, stride * @sizeOf(u32)), 0);
         }
+        self.cell_text_snap_dirty = false;
         return self.cell_text_srv;
     }
 

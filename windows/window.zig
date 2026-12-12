@@ -2030,7 +2030,13 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
 
     // TBS acquire (rotation_mu short lock).
     // Captures committed_index, paint_full, and copies pending_dirty → paint_dirty_snapshot.
+    // Under app.mu, which a flush commits its rows and their cell text
+    // under: the set pinned here and the cell inputs copied for the draw
+    // come from the same flush.
+    app.mu.lockUncancelable(core.clock.io());
     const tbs_snapshot = app.surf.tbs.acquireForPaint(app.alloc);
+    if (app.renderer) |*r| r.snapshotCellInputs();
+    app.mu.unlock(core.clock.io());
     defer if (app_mod.releasePaintSnapshot(
         &app.surf.tbs,
         tbs_snapshot,
