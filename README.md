@@ -606,7 +606,8 @@ shaders work unchanged.
   `iBelowFloats` contains non-float windows' results and never a float's.
 - An external window can have a chain. Cells under a float hosted on that
   window are read from the float (pixels are not mixed). A float hosted on an
-  external window does not get its own chain; the assignment has no effect.
+  external window can have a chain of its own, like a float on the main
+  window.
 
 Re-assign on `BufWinEnter` to follow the buffer in a window. A repeat of the
 current assignment sends nothing:
@@ -667,15 +668,12 @@ Costs:
   compile. These are measurements on one machine, not guarantees. `use` does
   not compile.
 
-Platform status: whole-surface chains: macOS, Linux: tested (GUI tests;
-Linux on Wayland under Hyprland); Windows: implemented, not yet verified on
-a real machine.
-
-Window chains: macOS, Linux: implemented and tested (GUI tests). Windows:
-cross-compiled, never run. On Windows only the main window is covered
-(opaque splits and floats). Not implemented there, and the window is drawn
-without the chain: a chain on a translucent window, a float's chain reading
-`iBelowFloats`, and a chain on an external window.
+Platform status: whole-surface chains and window chains are implemented and
+tested (GUI tests) on macOS, Linux (Wayland, under Hyprland and sway) and
+Windows. Window chains cover splits, floats (a float's chain reads
+`iBelowFloats`), translucent windows and external windows on all three.
+The GUI test of `preserve_alpha` on a window chain runs on macOS and Linux
+only.
 
 ### zonvie_option_as_meta (RPC notification)
 
