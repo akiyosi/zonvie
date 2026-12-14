@@ -267,7 +267,7 @@ comptime {
 }
 
 /// One window that draws through a shader chain of its own: a window of the
-/// main surface, or an external window's root (macOS
+/// main surface, or an external window's root or a float hosted on it (macOS
 /// SurfaceWindowChainState, windows d3d11 WindowChain). Every colour target
 /// is exactly `w` x `h`, the layer's draw size, top-down like every
 /// offscreen target here. Main thread, its surface's context current.
@@ -731,16 +731,16 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
 
 /// The flagged layers of surface `surface_id` that can have a window chain,
 /// as candidates, and each one's layer flags, under App.mu: the main
-/// surface's windows above its root, or an external window's root (a layer
-/// hosted on an external window gets no chain of its own). Returns how many
-/// of `cands` were written.
+/// surface's windows above its root, or every layer of an external window,
+/// its root and the floats hosted on it, as windowStage places them.
+/// Returns how many of `cands` were written.
 fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
     var n: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
         const layers = gl_renderer.surfaceLayers(app, surface_id);
-        const windows = if (surface_id != 1) layers[0..@min(1, layers.len)] else if (layers.len > 1) layers[1..] else layers[0..0];
+        const windows = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
         for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
             if (n == cands.len) break;
@@ -802,7 +802,10 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
             const x = &p.win[p.win_len];
             p.win_len += 1;
             x.grid_id = w.grid_id;
-            x.root = surface_id != 1;
+            // An external surface's id is its root grid's (ext_window.open):
+            // only that grid shares the surface's iCellAge store; a float
+            // hosted on it keeps a store of its own, as on the main surface.
+            x.root = surface_id != 1 and w.grid_id == surface_id;
             break :blk x;
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
