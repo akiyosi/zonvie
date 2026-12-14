@@ -6057,12 +6057,31 @@ pub const Core = struct {
         self.notifyShaderChainsChanged();
     }
 
-    /// `zonvie_shader_use`. Bit ranges do not move, so grid_mu is not taken.
+    /// `zonvie_shader_use`. A selection that changes takes grid_mu then
+    /// shader_registry_mu: a chain selected for the first time turns its
+    /// inputs on (refreshShaderInputsLocked), which later selections of it
+    /// do not repeat. The selection already in place takes
+    /// shader_registry_mu alone.
     /// An unknown name changes nothing and is reported to Neovim. A chain
     /// that failed with no good generation behind it is still selected (the
     /// frontends keep drawing the current chain) and Neovim is warned; no
     /// other use sends anything to Neovim.
     pub fn shaderUse(self: *Core, active: shader_registry.Active) void {
+        // The selection it already has: nothing changes, and grid_mu, which
+        // a flush holds, is not taken. A use() from an autocmd repeats on
+        // every event. A selection that changes after this check is handled
+        // below, where setActive decides again.
+        {
+            self.shader_registry_mu.lockUncancelable(clock.io());
+            defer self.shader_registry_mu.unlock(clock.io());
+            const same = switch (self.shader_registry.activeNow()) {
+                .default => active == .default,
+                .none => active == .none,
+                .named => |now| active == .named and std.mem.eql(u8, now, active.named),
+            };
+            if (same) return;
+        }
+        self.grid_mu.lockUncancelable(clock.io());
         self.shader_registry_mu.lockUncancelable(clock.io());
         const rev = self.shader_registry.revision();
         const known = self.shader_registry.setActive(active);
@@ -6078,7 +6097,10 @@ pub const Core = struct {
             }
         }
         self.shader_registry_mu.unlock(clock.io());
+        const inputs_grew = changed and self.refreshShaderInputsLocked();
+        self.grid_mu.unlock(clock.io());
         self.sendShaderResults();
+        if (inputs_grew) self.flushForShaderInputs();
         if (changed) self.notifyShaderChainsChanged();
     }
 
@@ -6146,8 +6168,11 @@ pub const Core = struct {
             .unchanged => {},
         }
         self.shader_registry_mu.unlock(clock.io());
+        // A chain assigned for the first time turns its inputs on.
+        const inputs_grew = outcome == .changed and self.refreshShaderInputsLocked();
         self.grid_mu.unlock(clock.io());
         self.sendShaderResults();
+        if (inputs_grew) self.flushForShaderInputs();
         if (outcome == .changed) self.notifyShaderChainsChanged();
     }
 
@@ -6840,8 +6865,8 @@ pub const Core = struct {
     /// stamps recorded for the flush in flight; either way the next flush
     /// finds every text plane new and resends it all, since a frontend that
     /// turns them on starts its texture empty.
-    /// `flags` are the frontend's (the config chain's); the inputs defined
-    /// chains read are enabled on top of them.
+    /// `flags` are the frontend's (the config chain's); the inputs read by
+    /// the defined chains that were used are enabled on top of them.
     pub fn setShaderInputsEnabledLocked(self: *Core, flags: u32) void {
         std.debug.assert(flags & ~(c_api.SHADER_INPUT_CELL_AGE | c_api.SHADER_INPUT_CELL_TEXT) == 0);
         self.shader_default_input_flags = flags;
@@ -6866,8 +6891,8 @@ pub const Core = struct {
         return flags;
     }
 
-    /// grid_mu held, shader_registry_mu not. After the registry's chains
-    /// changed: re-derive the enabled inputs (the frontend's flags ORed with
+    /// grid_mu held, shader_registry_mu not. After the registry's chains, or
+    /// which of them were used, changed: re-derive the enabled inputs (the frontend's flags ORed with
     /// the registry's) when they differ, which makes the next flush resend
     /// every row (setShaderInputsEnabledLocked). Returns whether an input
     /// that was off is now on; the caller then runs that flush
@@ -11494,6 +11519,11 @@ test "shader inputs: the effective flags are the frontend's ORed with the regist
     defer core.deinitForTest();
     try core.grid.resizeGrid(1, 2, 4);
     _ = try core.shader_registry.define("a", &.{"void mainImage(){ uint t = zonvieCellText; }"}, .from_config);
+    // A chain that is only defined costs no input.
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(!core.grid.shader_inputs_enabled);
+    try std.testing.expect(core.shader_registry.setActive(.{ .named = "a" }));
     core.setShaderInputsEnabledLocked(0);
     try std.testing.expect(core.grid.cell_text_enabled);
     // A shader that reads cell text also reads cell ages.
@@ -11571,7 +11601,7 @@ fn sentContains(core: *const Core, needle: []const u8) bool {
     return std.mem.indexOf(u8, core.shader_nvim_out.items, needle) != null;
 }
 
-test "shader inputs: a define that turns cell text on resends every row once, by itself" {
+test "shader inputs: the first use of a chain that reads cell text resends every row once, by itself" {
     const Probe = struct {
         rows: usize = 0,
         fires: usize = 0,
@@ -11606,13 +11636,26 @@ test "shader inputs: a define that turns cell text on resends every row once, by
     const src = "void mainImage(){ uint t = zonvieCellText; }";
     shaderNotifyDefine(&core, "a", &.{src});
     try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    // Defined only: the input stays off and nothing is resent.
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expectEqual(@as(usize, 0), probe.rows);
+
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
     try std.testing.expect(core.grid.cell_text_enabled);
     // The core ran the flush itself: both rows, once.
     try std.testing.expectEqual(@as(usize, 2), probe.rows);
 
+    // Leaving the chain and selecting it again resends nothing.
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+    try std.testing.expect(core.grid.cell_text_enabled);
+    try std.testing.expectEqual(@as(usize, 2), probe.rows);
+
     // The same definition again changes nothing and resends nothing.
     shaderNotifyDefine(&core, "a", &.{src});
-    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
     try std.testing.expectEqual(@as(usize, 2), probe.rows);
 
     // Undefined, the input turns off without a flush.

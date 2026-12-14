@@ -494,6 +494,14 @@ pub fn runUseSwitchSendsNothing(alloc: std.mem.Allocator) !void {
         }
     }.check, h.opts.timeout_ms);
 
+    // A chain's first use turns its inputs on, once ('a' reads cell text and
+    // so cell ages too); that is behind the baseline.
+    const before_first_use = switchCounters(h);
+    try h.command("lua zonvie.shader.use('a')");
+    try waitActive(h, .{ .kind = .named, .name = "a" });
+    try h.waitLua("1", "1", h.opts.timeout_ms);
+    try std.testing.expectEqual(before_first_use.input_resets + 1, switchCounters(h).input_resets);
+
     const base = switchCounters(h);
     for (0..20) |_| {
         try h.command("lua zonvie.shader.use('a')");
@@ -562,6 +570,11 @@ pub fn runWindowLuaErrors(alloc: std.mem.Allocator) !void {
     try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 'x' })", p ++ "win must be a window id");
     try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 1.5 })", p ++ "win must be a window id");
     try expectLuaError(h, alloc, "zonvie.shader.use(1, { win = 0 })", p ++ "name must be a string, nil or false");
+    // A window id that is nil must not select the whole-surface chain.
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = vim.g.no_such_window })", p ++ "opts needs 'win', a window id");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', {})", p ++ "opts needs 'win', a window id");
+    try expectLuaError(h, alloc, "zonvie.shader.use('a', 0)", p ++ "opts must be a table");
+    try waitActive(h, .{ .kind = .default });
     // Lua raised before sending: the core's table stays empty.
     try std.testing.expectEqual(@as(usize, 0), windowCount(h));
 }

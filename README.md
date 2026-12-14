@@ -583,7 +583,9 @@ shaders work unchanged.
   can have its own chain, and reads what is under it through `iBelowFloats`.
 - Lifetime: the assignment belongs to the window id. It survives buffer
   changes and tab switches, and ends when the window closes and on
-  `:restart`. `win = 0` is the current window at the time of the call.
+  `:restart`. `win = 0` is the current window at the time of the call. A
+  second argument without `win` (a window id that is `nil`) is an error; it
+  does not fall back to the whole-surface chain.
   `undefine(name)` removes that chain from every window it was assigned to.
 - Errors: `use` raises for an undefined name, an invalid window, and a 17th
   window. A chain that never compiled leaves the window plain and warns once.

@@ -1330,8 +1330,13 @@ ZONVIE_API void zonvie_core_set_ext_windows(zonvie_core *core, int enabled);
    this when a shader that reads the inputs is loaded or unloaded.
    `flags` are the frontend's own (its config.toml chain's). The core
    produces those ORed with the inputs of every chain defined from Neovim
-   (zonvie_shader_state.registry_input_flags), and keeps that union itself:
-   when a define, undefine or session reset changes it, the core switches
+   that was used: selected as the whole-surface chain or assigned to a
+   window at least once since its name was defined
+   (zonvie_shader_state.registry_input_flags). A chain that is only defined
+   costs nothing; one that was used keeps its inputs on, so switching
+   between chains does not switch them off and on. The core keeps that
+   union itself:
+   when a define, a first use, undefine or session reset changes it, the core switches
    its callbacks on or off, and when an input turns on it resends every row
    of every surface in a flush it runs itself on its RPC thread (no core
    lock held by the caller; the usual flush callbacks, grid lock held),

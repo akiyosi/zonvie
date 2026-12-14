@@ -34,6 +34,11 @@ pub const Chain = struct {
     hl_shift: u8,
     hl_names: [][]u8,
     input_flags: u32,
+    /// Selected as the whole-surface chain or assigned to a window at least
+    /// once since the name was defined; a redefinition keeps it. Only a used
+    /// chain's inputs are produced (inputFlags). It never goes back to
+    /// false, so switching between chains does not switch inputs off and on.
+    used: bool = false,
 };
 
 pub const DefineOutcome = enum { unchanged, changed };
@@ -197,10 +202,12 @@ pub const Registry = struct {
         if (index) |i| {
             if (std.mem.eql(u8, self.windows[i].name(), chain.name)) return .unchanged;
             setEntryName(&self.windows[i], chain.name);
+            chain.used = true;
             self.rev +%= 1;
             return .changed;
         }
         if (self.window_count >= max_window_chains) return .full;
+        chain.used = true;
         const e = &self.windows[self.window_count];
         e.win = win;
         setEntryName(e, chain.name);
@@ -270,6 +277,7 @@ pub const Registry = struct {
                 if (self.active_kind == .named and std.mem.eql(u8, self.active_name.?, name)) return true;
                 // Copy from the chain's name: `name` may alias the old active_name, which is freed below.
                 const copy = self.alloc.dupe(u8, chain.name) catch return false;
+                chain.used = true;
                 self.clearActiveName();
                 self.active_name = copy;
                 self.active_kind = .named;
@@ -322,10 +330,14 @@ pub const Registry = struct {
         return @intCast(self.default_names.len);
     }
 
-    /// OR of input_flags over every defined chain (the default chain's flags are the frontend's).
+    /// OR of input_flags over every chain that has been used (Chain.used); the
+    /// default chain's flags are the frontend's. A chain that is only defined
+    /// costs no input.
     pub fn inputFlags(self: *const Registry) u32 {
         var flags: u32 = 0;
-        for (self.chains.items) |c| flags |= c.input_flags;
+        for (self.chains.items) |c| {
+            if (c.used) flags |= c.input_flags;
+        }
         return flags;
     }
 
@@ -697,16 +709,45 @@ test "shader_registry: setActive refuses an unknown name; undefine of the active
     try std.testing.expect(r.activeNow() == .default);
 }
 
-test "shader_registry: inputFlags is the union over defined chains" {
+test "shader_registry: inputFlags is the union over the chains that were used" {
+    const age = frontend_rules.SHADER_INPUT_CELL_AGE;
+    const text = frontend_rules.SHADER_INPUT_CELL_TEXT;
     var r = Registry.init(std.testing.allocator);
     defer r.deinit();
     try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
     _ = try r.define("a", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
-    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE, r.inputFlags());
     _ = try r.define("b", &.{"void mainImage(){ uint t = zonvieCellText; }"}, .on);
-    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE | frontend_rules.SHADER_INPUT_CELL_TEXT, r.inputFlags());
+    // Defined only: nothing is produced for them.
+    try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
+    try std.testing.expect(r.setActive(.{ .named = "a" }));
+    try std.testing.expectEqual(age, r.inputFlags());
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(7, "b"));
+    const both = r.inputFlags();
+    try std.testing.expect(both & text != 0 and both & age != 0);
+    // Leaving a chain keeps its inputs on: a switch back costs no resend.
+    try std.testing.expect(r.setActive(.none));
+    try std.testing.expectEqual(WindowUse.changed, r.setWindowChain(7, null));
+    try std.testing.expectEqual(both, r.inputFlags());
+    // A redefinition is still the used chain, with its new inputs.
     try std.testing.expect(r.undefine("b"));
-    try std.testing.expectEqual(frontend_rules.SHADER_INPUT_CELL_AGE, r.inputFlags());
+    try std.testing.expectEqual(age, r.inputFlags());
+    _ = try r.define("a", &.{"void mainImage(){}"}, .on);
+    try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
+    try std.testing.expect(r.undefine("a"));
+    // Defined again, the name starts unused.
+    _ = try r.define("a", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
+    try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
+}
+
+test "shader_registry: a refused assignment does not mark its chain used" {
+    var r = Registry.init(std.testing.allocator);
+    defer r.deinit();
+    _ = try r.define("a", &.{"x"}, .on);
+    _ = try r.define("b", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
+    var w: i64 = 1;
+    while (w <= max_window_chains) : (w += 1) _ = r.setWindowChain(w, "a");
+    try std.testing.expectEqual(WindowUse.full, r.setWindowChain(99, "b"));
+    try std.testing.expectEqual(@as(u32, 0), r.inputFlags());
 }
 
 test "shader_registry: the default declaration takes a range like any chain and fails when none fits" {
@@ -898,19 +939,16 @@ test "shader_registry: resetSession and clear empty the table and count it as a 
     try std.testing.expect(r.revision() != rev);
 }
 
-test "shader_registry: assignments leave inputFlags and the active selection alone" {
+test "shader_registry: assignments leave the active selection alone" {
     var r = Registry.init(std.testing.allocator);
     defer r.deinit();
     _ = try r.define("a", &.{"void mainImage(){ float t = iCellAge; }"}, .on);
     _ = try r.define("b", &.{"y"}, .on);
     try std.testing.expect(r.setActive(.{ .named = "b" }));
-    const flags = r.inputFlags();
     _ = r.setWindowChain(1, "a");
     _ = r.setWindowChain(2, "b");
-    try std.testing.expectEqual(flags, r.inputFlags());
     try std.testing.expectEqualStrings("b", r.activeNow().named);
     _ = r.setWindowChain(1, null);
-    try std.testing.expectEqual(flags, r.inputFlags());
     try std.testing.expectEqualStrings("b", r.activeNow().named);
 }
 

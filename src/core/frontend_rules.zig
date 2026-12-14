@@ -1444,7 +1444,8 @@ pub const ShaderWindowChain = extern struct {
 /// `w_px` / `h_px`: the layer's draw size (a grid in its own font: its
 /// extent), which is the size of every texture of its state. `cols` /
 /// `rows`: its cell grid, the size of its iCellAge and iRowOffset.
-pub const WindowChainCandidate = struct { grid_id: i64, z: i32, w_px: u32, h_px: u32, flagged: bool, cols: u32 = 0, rows: u32 = 0 };
+/// C ABI layout (zonvie_window_chain_candidate); it must not change.
+pub const WindowChainCandidate = extern struct { grid_id: i64, z: i32, w_px: u32, h_px: u32, flagged: bool, cols: u32 = 0, rows: u32 = 0 };
 
 /// A layer that gets a window-chain state: its grid, texture size, cell
 /// grid and the chain name, which points into the `names` it was made from.
@@ -1462,26 +1463,273 @@ pub fn windowChainWants(layers: []const WindowChainCandidate, names: []const Sha
     var n: usize = 0;
     var above: ?i32 = null;
     while (n < out.len) {
-        var pick: ?usize = null;
-        var pick_name: usize = 0;
-        for (layers, 0..) |l, i| {
-            if (!l.flagged or l.w_px == 0 or l.h_px == 0) continue;
-            if (above) |a| if (l.z <= a) continue;
-            if (pick != null and l.z >= layers[pick.?].z) continue;
-            const ni = for (names, 0..) |nm, k| {
-                if (nm.grid_id == l.grid_id) break k;
-            } else continue;
-            pick = i;
-            pick_name = ni;
-        }
-        const i = pick orelse break;
-        const l = layers[i];
+        const pick = nextWindowChainWant(layers, above, names) orelse break;
+        const l = layers[pick.layer];
         above = l.z;
-        const raw = &names[pick_name].name;
+        const raw = &names[pick.name].name;
         out[n] = .{ .grid_id = l.grid_id, .w = l.w_px, .h = l.h_px, .name = std.mem.sliceTo(raw, 0), .cols = l.cols, .rows = l.rows };
         n += 1;
     }
     return n;
+}
+
+/// windowChainWants for a caller that keeps the names itself
+/// (zonvie_window_chain_wants): `named` are the grids
+/// zonvie_core_shader_window_chains listed, and `out` gets the indices into
+/// `layers` of those that get a state, by the same rule and in the same
+/// order. Returns how many of `out` were written. Pure; no allocation.
+pub fn windowChainWantIndices(layers: []const WindowChainCandidate, named: []const i64, out: []u32) usize {
+    var n: usize = 0;
+    var above: ?i32 = null;
+    while (n < out.len) {
+        const pick = nextWindowChainWant(layers, above, named) orelse break;
+        above = layers[pick.layer].z;
+        out[n] = @intCast(pick.layer);
+        n += 1;
+    }
+    return n;
+}
+
+/// The layer with the lowest z above `above` that gets a state, and where
+/// `names` lists its grid. `names` is a slice of ShaderWindowChain or of
+/// grid ids.
+fn nextWindowChainWant(layers: []const WindowChainCandidate, above: ?i32, names: anytype) ?struct { layer: usize, name: usize } {
+    var pick: ?usize = null;
+    var pick_name: usize = 0;
+    for (layers, 0..) |l, i| {
+        if (!l.flagged or l.w_px == 0 or l.h_px == 0) continue;
+        if (above) |a| if (l.z <= a) continue;
+        if (pick != null and l.z >= layers[pick.?].z) continue;
+        const ni = for (names, 0..) |nm, k| {
+            const id: i64 = if (@TypeOf(nm) == i64) nm else nm.grid_id;
+            if (id == l.grid_id) break k;
+        } else continue;
+        pick = i;
+        pick_name = ni;
+    }
+    return .{ .layer = pick orelse return null, .name = pick_name };
+}
+
+/// What of a chain decides which textures a window's state holds.
+pub const WindowChainTraits = struct {
+    passes: usize,
+    uses_prev_frame: bool,
+    uses_below_floats: bool,
+    /// The chain reads iCellAge, iRowOffset or iCellText.
+    uses_edit_inputs: bool,
+};
+
+/// What the window of a WindowChainWant is, for the textures its state holds.
+pub const WindowChainKind = struct { is_float: bool, translucent: bool };
+
+/// What a window-chain state holds besides its input and output, for one
+/// chain on one window. The same on every frontend.
+pub const WindowChainNeeds = struct {
+    /// The two textures the passes between the first and the last write.
+    pong: bool,
+    /// iPrevFrame.
+    feedback: bool,
+    /// The frame under the window: a translucent window's paste lays the
+    /// result over it, and a float's chain reads it as iBelowFloats (a
+    /// split's reads the background texel).
+    below: bool,
+    /// iCellAge and iRowOffset, one texel per cell.
+    cells: bool,
+    /// The translucent paste: the result laid over `below`.
+    paste_over_below: bool,
+};
+
+/// WindowChainNeeds as bits (zonvie_window_chain_needs). C ABI values; they
+/// must not change.
+pub const WINDOW_CHAIN_NEED_PONG: u32 = 1 << 0;
+pub const WINDOW_CHAIN_NEED_FEEDBACK: u32 = 1 << 1;
+pub const WINDOW_CHAIN_NEED_BELOW: u32 = 1 << 2;
+pub const WINDOW_CHAIN_NEED_CELLS: u32 = 1 << 3;
+pub const WINDOW_CHAIN_NEED_PASTE_OVER_BELOW: u32 = 1 << 4;
+
+/// What one window's state holds for `chain`. Pure.
+pub fn windowChainNeeds(chain: WindowChainTraits, kind: WindowChainKind, cols: u32, rows: u32) WindowChainNeeds {
+    return .{
+        .pong = chain.passes >= 2,
+        .feedback = chain.uses_prev_frame,
+        .below = kind.translucent or (kind.is_float and chain.uses_below_floats),
+        .cells = chain.uses_edit_inputs and cols != 0 and rows != 0,
+        .paste_over_below = kind.translucent,
+    };
+}
+
+pub fn windowChainNeedBits(needs: WindowChainNeeds) u32 {
+    return (if (needs.pong) WINDOW_CHAIN_NEED_PONG else 0) |
+        (if (needs.feedback) WINDOW_CHAIN_NEED_FEEDBACK else 0) |
+        (if (needs.below) WINDOW_CHAIN_NEED_BELOW else 0) |
+        (if (needs.cells) WINDOW_CHAIN_NEED_CELLS else 0) |
+        (if (needs.paste_over_below) WINDOW_CHAIN_NEED_PASTE_OVER_BELOW else 0);
+}
+
+test "windowChainNeeds: what each kind of window holds" {
+    const plain: WindowChainTraits = .{ .passes = 1, .uses_prev_frame = false, .uses_below_floats = false, .uses_edit_inputs = false };
+    const split: WindowChainKind = .{ .is_float = false, .translucent = false };
+    const float: WindowChainKind = .{ .is_float = true, .translucent = false };
+    const glass: WindowChainKind = .{ .is_float = true, .translucent = true };
+    try std.testing.expectEqual(WindowChainNeeds{ .pong = false, .feedback = false, .below = false, .cells = false, .paste_over_below = false }, windowChainNeeds(plain, split, 80, 24));
+    try std.testing.expectEqual(@as(u32, 0), windowChainNeedBits(windowChainNeeds(plain, split, 80, 24)));
+    // Only a float's chain reads the frame under it; a split's reads the
+    // background texel.
+    var below = plain;
+    below.uses_below_floats = true;
+    try std.testing.expect(!windowChainNeeds(below, split, 80, 24).below);
+    try std.testing.expect(windowChainNeeds(below, float, 80, 24).below);
+    // A translucent window holds it whatever its chain reads.
+    const g = windowChainNeeds(plain, glass, 80, 24);
+    try std.testing.expect(g.below and g.paste_over_below);
+    try std.testing.expectEqual(WINDOW_CHAIN_NEED_BELOW | WINDOW_CHAIN_NEED_PASTE_OVER_BELOW, windowChainNeedBits(g));
+    var full = plain;
+    full.passes = 2;
+    full.uses_prev_frame = true;
+    full.uses_edit_inputs = true;
+    const f = windowChainNeeds(full, split, 80, 24);
+    try std.testing.expect(f.pong and f.feedback and f.cells);
+    try std.testing.expectEqual(WINDOW_CHAIN_NEED_PONG | WINDOW_CHAIN_NEED_FEEDBACK | WINDOW_CHAIN_NEED_CELLS, windowChainNeedBits(f));
+    // No cells, no cell textures.
+    try std.testing.expect(!windowChainNeeds(full, split, 0, 24).cells);
+}
+
+/// Where the native cursor goes when it may be on a window with a chain.
+pub const WindowChainCursor = struct {
+    /// Draw the native cursor into the window chain's input, after the
+    /// layer, so it goes through the chain and a layer redrawn above the
+    /// window covers it.
+    draw_native: bool,
+    /// The window's chain has the cursor this frame: the surface draws it
+    /// nowhere else.
+    taken: bool,
+};
+
+/// zonvie_window_chain_cursor bits. C ABI values; they must not change.
+pub const WINDOW_CHAIN_CURSOR_DRAW_NATIVE: u32 = 1 << 0;
+pub const WINDOW_CHAIN_CURSOR_TAKEN: u32 = 1 << 1;
+
+/// The cursor rule of a window chain's RUN step, the same on every frontend.
+/// - `inside`: the cursor is on this window.
+/// - `owns_vertices`: the surface's native cursor belongs to this window.
+/// - `chain_draws_cursor`: the window's chain draws a cursor itself
+///   (`@zonvie-owns-cursor`) and has a rect to draw.
+/// - `surface_chain_draws_cursor`: the whole-surface chain draws it.
+/// A cursor elsewhere, or one the whole-surface chain draws, is left to the
+/// surface. Otherwise the window's chain has it: drawn by the chain when it
+/// draws one, natively into its input when not. Pure.
+pub fn windowChainCursor(inside: bool, owns_vertices: bool, chain_draws_cursor: bool, surface_chain_draws_cursor: bool) WindowChainCursor {
+    const taken = inside and !surface_chain_draws_cursor and (chain_draws_cursor or owns_vertices);
+    return .{ .draw_native = taken and !chain_draws_cursor, .taken = taken };
+}
+
+test "windowChainCursor: native into the input unless a chain draws the cursor" {
+    // On the window, no chain draws it: native, into the input.
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = true, .taken = true }, windowChainCursor(true, true, false, false));
+    // The window's chain draws it.
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = true }, windowChainCursor(true, true, true, false));
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = true }, windowChainCursor(true, false, true, false));
+    // The whole-surface chain draws it: the window leaves it alone.
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = false }, windowChainCursor(true, true, false, true));
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = false }, windowChainCursor(true, true, true, true));
+    // Elsewhere, or with no native cursor of this window to draw.
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = false }, windowChainCursor(false, false, true, false));
+    try std.testing.expectEqual(WindowChainCursor{ .draw_native = false, .taken = false }, windowChainCursor(true, false, false, false));
+}
+
+/// The limits a surface's window chains can pass. A surface past one draws
+/// without its window chains (flagged_layers: without those past the
+/// limit), the same on every frontend, and says so in the log
+/// (windowChainLimitNote). C ABI values; they must not change.
+pub const WindowChainLimit = enum(u32) {
+    /// Layers flagged as having a chain that a reconcile looks at.
+    flagged_layers = 0,
+    /// Layers of the surface the stage plans.
+    stage_layers = 1,
+    /// Steps of the stage's plan.
+    stage_steps = 2,
+};
+
+pub const window_chain_flagged_layers_max: usize = 32;
+pub const window_stage_layers_max: usize = 128;
+pub const window_stage_steps_max: usize = 256;
+
+pub fn windowChainLimitMax(limit: WindowChainLimit) usize {
+    return switch (limit) {
+        .flagged_layers => window_chain_flagged_layers_max,
+        .stage_layers => window_stage_layers_max,
+        .stage_steps => window_stage_steps_max,
+    };
+}
+
+/// Record that a surface has `count` of what `limit` bounds. `logged` is the
+/// surface's own, zero at first: one bit per limit, set while the surface
+/// is over it. Returns the line to log, in `buf`, the first time the count
+/// is over the limit since it was last within it; null otherwise. So a
+/// surface that stays over a limit logs once. A `buf` too small for the
+/// line (128 bytes hold any) returns null and leaves the bit clear. Pure.
+pub fn windowChainLimitNote(logged: *u32, limit: WindowChainLimit, count: usize, buf: []u8) ?[]const u8 {
+    const bit = @as(u32, 1) << @intCast(@intFromEnum(limit));
+    const max = windowChainLimitMax(limit);
+    if (count <= max) {
+        logged.* &= ~bit;
+        return null;
+    }
+    if (logged.* & bit != 0) return null;
+    const effect = switch (limit) {
+        .flagged_layers => "the windows past it are drawn without their chains",
+        .stage_layers, .stage_steps => "drawn without window chains",
+    };
+    const line = std.fmt.bufPrint(buf, "[WindowChain] {t}: {d} over the limit of {d}; {s}", .{ limit, count, max, effect }) catch return null;
+    logged.* |= bit;
+    return line;
+}
+
+test "windowChainLimitNote: one line each time a limit is passed" {
+    var logged: u32 = 0;
+    var buf: [128]u8 = undefined;
+    try std.testing.expect(windowChainLimitNote(&logged, .stage_layers, 128, &buf) == null);
+    try std.testing.expectEqualStrings(
+        "[WindowChain] stage_layers: 129 over the limit of 128; drawn without window chains",
+        windowChainLimitNote(&logged, .stage_layers, 129, &buf).?,
+    );
+    // Still over: nothing more.
+    try std.testing.expect(windowChainLimitNote(&logged, .stage_layers, 200, &buf) == null);
+    // Another limit has its own bit.
+    try std.testing.expect(windowChainLimitNote(&logged, .stage_steps, 257, &buf) != null);
+    // Back within it and over again: a new line.
+    try std.testing.expect(windowChainLimitNote(&logged, .stage_layers, 3, &buf) == null);
+    try std.testing.expect(windowChainLimitNote(&logged, .stage_layers, 129, &buf) != null);
+    try std.testing.expectEqualStrings(
+        "[WindowChain] flagged_layers: 33 over the limit of 32; the windows past it are drawn without their chains",
+        windowChainLimitNote(&logged, .flagged_layers, 33, &buf).?,
+    );
+    // A buffer too small for the line logs nothing and does not count as logged.
+    var fresh: u32 = 0;
+    var small: [8]u8 = undefined;
+    try std.testing.expect(windowChainLimitNote(&fresh, .stage_steps, 257, &small) == null);
+    try std.testing.expectEqual(@as(u32, 0), fresh);
+    try std.testing.expect(windowChainLimitNote(&fresh, .stage_steps, 257, &buf) != null);
+}
+
+test "window chain want indices: the same picks as windowChainWants" {
+    var layers: [20]WindowChainCandidate = undefined;
+    var names: [20]ShaderWindowChain = undefined;
+    var named: [20]i64 = undefined;
+    for (0..20) |i| {
+        const g: i64 = @intCast(100 + i);
+        layers[i] = .{ .grid_id = g, .z = @intCast(40 - i), .w_px = 10, .h_px = if (i == 19) 0 else 10, .flagged = i != 18 };
+        names[i] = wname(g, "x");
+        named[i] = g;
+    }
+    var wants: [16]WindowChainWant = undefined;
+    var idx: [16]u32 = undefined;
+    // Grid 100 is not named.
+    const n = windowChainWants(&layers, names[1..], &wants);
+    try std.testing.expectEqual(n, windowChainWantIndices(&layers, named[1..], &idx));
+    try std.testing.expectEqual(@as(usize, 16), n);
+    for (wants[0..n], idx[0..n]) |w, i| try std.testing.expectEqual(w.grid_id, layers[i].grid_id);
+    try std.testing.expectEqual(@as(usize, 0), windowChainWantIndices(&layers, &.{}, &idx));
 }
 
 /// The flagged layers of `layers` whose grid `names` does not list: 0 when

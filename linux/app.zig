@@ -225,6 +225,9 @@ pub const App = struct {
     /// Bumped by on_shader_chains_changed (any thread); each PostFx syncs
     /// with the core's chains when it differs from what it last saw.
     shader_chains_rev: std.atomic.Value(u32) = .init(0),
+    /// The compiled chains defined from Neovim, shared by every window's
+    /// PostFx (postfx.NamedCache). Main thread only.
+    shader_named: postfx.NamedCache = .{},
     /// ZONVIE_SHADER_INPUT_* the [shaders] chain reads (postfx
     /// compileConfigChain), and the flags last told to the core (whose
     /// own start is 0). Main thread only.

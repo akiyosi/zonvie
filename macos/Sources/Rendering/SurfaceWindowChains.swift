@@ -125,20 +125,22 @@ final class SurfaceWindowChainState {
         return true
     }
 
-    /// True when every texture `chain` needs exists.
-    fileprivate func texturesReady(for chain: CompiledShaderChain, needsBelow: Bool) -> Bool {
-        input != nil && output != nil && (chain.pipelines.count < 2 || pong.ready)
-            && (!chain.usesPrevFrame || feedback.ready) && (!needsBelow || below != nil)
+    /// True when every texture `needs` names exists.
+    fileprivate func texturesReady(needs: WindowChainNeeds) -> Bool {
+        input != nil && output != nil && (!needs.pong || pong.ready)
+            && (!needs.feedback || feedback.ready) && (!needs.below || below != nil)
     }
 
-    /// Makes the textures for a new size, the ping-pong pair once the chain
-    /// has a second pass, the feedback pair while it reads iPrevFrame, and
-    /// `below` while `needsBelow`. Returns whether it created any.
+    /// Makes the textures for a new size, and what `needs` names: the
+    /// ping-pong pair, the feedback pair, `below`. Returns whether it
+    /// created any, and whether it made the input and output (`sized`: a
+    /// new state, a new size or a new pixel format).
     fileprivate func ensureTextures(
         device: MTLDevice, width: Int, height: Int, pixelFormat: MTLPixelFormat,
-        for chain: CompiledShaderChain, needsBelow: Bool
-    ) -> Bool {
+        needs: WindowChainNeeds
+    ) -> (created: Bool, sized: Bool) {
         var created = false
+        var sized = false
         let size = CGSize(width: width, height: height)
         if input == nil || output == nil || sizePx.width != width || sizePx.height != height
             || input?.pixelFormat != pixelFormat {
@@ -154,8 +156,9 @@ final class SurfaceWindowChainState {
             below = nil
             result = nil
             created = true
+            sized = true
         }
-        if !needsBelow {
+        if !needs.below {
             below = nil
         } else if below == nil {
             below = device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
@@ -163,17 +166,38 @@ final class SurfaceWindowChainState {
             below?.label = "WindowChain.below"
             created = true
         }
-        if chain.pipelines.count > 1, !pong.ready || pong.size != size {
+        if needs.pong, !pong.ready || pong.size != size {
             pong.ensure(device: device, size: size, pixelFormat: pixelFormat)
             created = true
         }
-        if !chain.usesPrevFrame {
+        if !needs.feedback {
             feedback.invalidate()
         } else if !feedback.ready || feedback.size != size {
             feedback.ensure(device: device, size: size, pixelFormat: pixelFormat)
             created = true
         }
-        return created
+        return (created, sized)
+    }
+}
+
+/// What a window-chain state holds besides its input and output
+/// (zonvie_window_chain_needs, the rule every frontend applies). The cell
+/// textures are made by their holders when a frame first binds them.
+struct WindowChainNeeds {
+    let bits: UInt32
+    var pong: Bool { bits & UInt32(ZONVIE_WINDOW_CHAIN_NEED_PONG) != 0 }
+    var feedback: Bool { bits & UInt32(ZONVIE_WINDOW_CHAIN_NEED_FEEDBACK) != 0 }
+    var below: Bool { bits & UInt32(ZONVIE_WINDOW_CHAIN_NEED_BELOW) != 0 }
+    var pasteOverBelow: Bool { bits & UInt32(ZONVIE_WINDOW_CHAIN_NEED_PASTE_OVER_BELOW) != 0 }
+
+    /// `isFloat`: a win_float_pos float. A surface's root is neither a
+    /// float nor translucent here: it is drawn over the surface's clear
+    /// colour and has no frame under it.
+    init(chain: CompiledShaderChain, isFloat: Bool, isTranslucent: Bool, cols: Int, rows: Int) {
+        bits = zonvie_window_chain_needs(
+            UInt32(clamping: chain.pipelines.count), chain.usesPrevFrame, chain.usesBelowFloats,
+            chain.usesEditInputs || chain.usesCellText, isFloat, isTranslucent,
+            UInt32(clamping: cols), UInt32(clamping: rows))
     }
 }
 
@@ -243,6 +267,30 @@ final class SurfaceWindowChains {
     private var rereadUnnamedKey: UInt64 = 0
     /// Scratch for `unnamedKey`, reused across reconciles.
     private var unnamedGrids: [Int64] = []
+    /// Scratch for `reconcile`'s call of zonvie_window_chain_wants, reused
+    /// across reconciles: the flagged layers (`candidateLayers[i]` is the
+    /// layer of `candidates[i]`), the grids the names list, and the picks.
+    private var candidates: [zonvie_window_chain_candidate] = []
+    private var candidateLayers: [SurfaceLayer] = []
+    private var namedGrids: [Int64] = []
+    private var wantIndices = [UInt32](repeating: 0, count: Int(ZONVIE_SHADER_WINDOW_CHAINS_MAX))
+    /// zonvie_window_chain_limit_note's state for this surface.
+    private var limitLogged: UInt32 = 0
+
+    /// Logs that this surface has `count` of what `limit` bounds, once each
+    /// time the limit is passed; the line is the core's, the same on every
+    /// frontend.
+    private func noteLimit(_ limit: UInt32, count: Int) {
+        var buf = (
+            UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0),
+            UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0), UInt64(0))
+        let line: String? = withUnsafeMutableBytes(of: &buf) { raw in
+            let chars = raw.bindMemory(to: CChar.self)
+            let len = zonvie_window_chain_limit_note(&limitLogged, limit, count, chars.baseAddress, chars.count)
+            return len == 0 ? nil : String(decoding: UnsafeRawBufferPointer(rebasing: raw[..<len]), as: UTF8.self)
+        }
+        if let line { ZonvieCore.appLog(line) }
+    }
 
     /// True when the names must be read again for the last `reconcile`:
     /// once per distinct set of unnamed flagged layers
@@ -272,7 +320,8 @@ final class SurfaceWindowChains {
     private(set) var needsAnimation = false
 
     /// Makes, resizes and drops states so that there is exactly one per layer
-    /// that has hasShaderChain and a compiled chain. Creates textures only
+    /// the core's rule picks (zonvie_window_chain_wants: flagged, named, not
+    /// empty, within its limits) whose chain is compiled. Creates textures only
     /// for a new state, a changed size, or a chain that gained a second pass
     /// or began to read iPrevFrame.
     ///
@@ -301,11 +350,15 @@ final class SurfaceWindowChains {
         // look at its layers' flags.
         if states.isEmpty, waiting.isEmpty, root?.layer.hasShaderChain != true,
            !layers.contains(where: { $0.layer.hasShaderChain }) {
+            // Within every limit: the next time one is passed is logged.
+            limitLogged = 0
             return false
         }
         var changed = false
         for state in states.values { state.live = false }
         var stillWaiting: [Int64] = []
+        // A layer the rule picked: it is flagged, the names list its grid,
+        // and its draw size is not empty.
         func visit(_ layer: SurfaceLayer, width: Int, height: Int, isSurfaceRoot: Bool) {
             let gridId = layer.gridId
             guard let assigned = shared.windowChain(forGrid: gridId) else {
@@ -315,27 +368,29 @@ final class SurfaceWindowChains {
                         waiting[gridId] = name
                         ZonvieCore.appLog("[WindowChain] grid=\(gridId) waiting for chain '\(name)'")
                     }
-                } else {
-                    unnamedGrids.append(gridId)
                 }
                 return
             }
-            guard width > 0, height > 0 else { return }
             // A float's chain that reads iBelowFloats gets the frame under
             // the float; a translucent window's result is laid over it.
-            let needsBelow = !isSurfaceRoot
-                && (layer.isTranslucent || (layer.isFloat && !layer.isMsg && assigned.chain.usesBelowFloats))
+            let needs = WindowChainNeeds(
+                chain: assigned.chain,
+                isFloat: !isSurfaceRoot && layer.isFloat && !layer.isMsg,
+                isTranslucent: !isSurfaceRoot && layer.isTranslucent,
+                cols: layer.cols, rows: layer.rows)
             let state = states[gridId] ?? SurfaceWindowChainState(gridId: gridId)
-            if state.ensureTextures(
+            let made = state.ensureTextures(
                 device: shared.device, width: width, height: height,
-                pixelFormat: pixelFormat, for: assigned.chain, needsBelow: needsBelow
-            ) {
-                changed = true
+                pixelFormat: pixelFormat, needs: needs)
+            if made.created { changed = true }
+            // One line each time the window's input and output are made, on
+            // every frontend; the textures a chain's needs add log nothing.
+            if made.sized {
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) textures \(width)x\(height)")
             }
-            if layer.isTranslucent { shared.ensureWindowChainBlendPipelines() }
+            if needs.pasteOverBelow { shared.ensureWindowChainBlendPipelines() }
             // Without its textures the window is drawn as it is without a chain.
-            guard state.texturesReady(for: assigned.chain, needsBelow: needsBelow) else { return }
+            guard state.texturesReady(needs: needs) else { return }
             state.live = true
             state.isSurfaceRoot = isSurfaceRoot
             states[gridId] = state
@@ -348,16 +403,53 @@ final class SurfaceWindowChains {
                 ZonvieCore.appLog("[WindowChain] grid=\(gridId) chain='\(assigned.name)' gen=\(assigned.chain.generation) attached")
             }
         }
+        // The flagged layers, as the core's rule takes them.
+        candidates.removeAll(keepingCapacity: true)
+        candidateLayers.removeAll(keepingCapacity: true)
+        var flagged = 0
+        func offer(_ layer: SurfaceLayer, width: Int, height: Int) {
+            flagged += 1
+            guard candidates.count < Int(ZONVIE_WINDOW_CHAIN_FLAGGED_LAYERS_MAX) else { return }
+            candidates.append(zonvie_window_chain_candidate(
+                grid_id: layer.gridId, z: Int32(clamping: layer.z),
+                w_px: UInt32(clamping: width), h_px: UInt32(clamping: height), flagged: true,
+                cols: UInt32(clamping: layer.cols), rows: UInt32(clamping: layer.rows)))
+            candidateLayers.append(layer)
+        }
+        var rootIndex: Int? = nil
         if let root, root.layer.hasShaderChain {
-            visit(root.layer, width: root.widthPx, height: root.heightPx, isSurfaceRoot: true)
+            offer(root.layer, width: root.widthPx, height: root.heightPx)
+            if !candidates.isEmpty { rootIndex = 0 }
         }
         for entry in layers where entry.layer.hasShaderChain {
             let layer = entry.layer
-            visit(
+            offer(
                 layer,
                 width: layer.drawWidthPx(surfaceCellWidthPx: cellWidthPx),
-                height: layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: cellHeightPx),
-                isSurfaceRoot: false)
+                height: layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: cellHeightPx))
+        }
+        noteLimit(UInt32(ZONVIE_WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS), count: flagged)
+        namedGrids.removeAll(keepingCapacity: true)
+        namedGrids.append(contentsOf: shared.windowChainNames.keys)
+        for candidate in candidates where shared.windowChainNames[candidate.grid_id] == nil {
+            unnamedGrids.append(candidate.grid_id)
+        }
+        // Which of them get a state (zonvie_window_chain_wants, the rule
+        // Linux and Windows apply), in ascending z.
+        let wantCount = candidates.withUnsafeBufferPointer { cands in
+            namedGrids.withUnsafeBufferPointer { named in
+                wantIndices.withUnsafeMutableBufferPointer { out in
+                    zonvie_window_chain_wants(
+                        cands.baseAddress, cands.count, named.baseAddress, named.count,
+                        out.baseAddress, out.count)
+                }
+            }
+        }
+        for k in 0..<wantCount {
+            let i = Int(wantIndices[k])
+            visit(
+                candidateLayers[i], width: Int(candidates[i].w_px), height: Int(candidates[i].h_px),
+                isSurfaceRoot: i == rootIndex)
         }
         for (gridId, state) in states where !state.live {
             states.removeValue(forKey: gridId)
@@ -402,7 +494,7 @@ final class SurfaceWindowChains {
                 planSizeMismatch = true
                 if !sizeMismatchLogged {
                     sizeMismatchLogged = true
-                    ZonvieCore.appLog("[WindowChain] grid=\(gridId) size mismatch: textures \(state.sizePx.width)x\(state.sizePx.height), layer \(drawWidthPx)x\(drawHeightPx)")
+                    ZonvieCore.appLog("[WindowChain] grid=\(gridId) size mismatch: state \(state.sizePx.width)x\(state.sizePx.height), layer \(drawWidthPx)x\(drawHeightPx)")
                 }
             }
         }
@@ -416,20 +508,28 @@ final class SurfaceWindowChains {
     /// Makes the plan of the layers appended since `beginPlan`. Returns true
     /// when a layer was left plain for a size mismatch: the caller then
     /// reconciles before the next frame and asks for it.
+    ///
+    /// A surface with more layers or plan steps than the stage's limits
+    /// (ZONVIE_WINDOW_STAGE_LAYERS_MAX / _STEPS_MAX, the same on every
+    /// frontend) gets an empty plan: that frame is drawn without its window
+    /// chains, and the log says so once.
     func endPlan() -> Bool {
         if !planSizeMismatch { sizeMismatchLogged = false }
-        // The step array grows to the largest plan seen and is then reused.
-        var stepCount = 0
-        for _ in 0..<2 {
-            stepCount = planLayers.withUnsafeBufferPointer { layers in
-                planSteps.withUnsafeMutableBufferPointer { steps in
-                    zonvie_shader_window_plan(layers.baseAddress, layers.count, Int32.max, steps.baseAddress, steps.count)
-                }
-            }
-            if stepCount <= planSteps.count { break }
-            planSteps = [zonvie_window_chain_step](repeating: zonvie_window_chain_step(), count: stepCount)
+        planStepCount = 0
+        noteLimit(UInt32(ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS), count: planLayers.count)
+        guard planLayers.count <= Int(ZONVIE_WINDOW_STAGE_LAYERS_MAX) else { return planSizeMismatch }
+        if planSteps.isEmpty {
+            // Made once, at the most steps a plan may have.
+            planSteps = [zonvie_window_chain_step](
+                repeating: zonvie_window_chain_step(), count: Int(ZONVIE_WINDOW_STAGE_STEPS_MAX))
         }
-        planStepCount = stepCount
+        let stepCount = planLayers.withUnsafeBufferPointer { layers in
+            planSteps.withUnsafeMutableBufferPointer { steps in
+                zonvie_shader_window_plan(layers.baseAddress, layers.count, Int32.max, steps.baseAddress, steps.count)
+            }
+        }
+        noteLimit(UInt32(ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_STEPS), count: stepCount)
+        if stepCount <= planSteps.count { planStepCount = stepCount }
         return planSizeMismatch
     }
     private var planStepCount = 0
@@ -447,7 +547,8 @@ final class SurfaceWindowChains {
 
     /// Whether the native cursor goes into a window chain's input this frame
     /// and whether that chain then has the cursor (the caller draws it
-    /// nowhere else). Pure.
+    /// nowhere else): zonvie_window_chain_cursor, the rule every frontend
+    /// applies. Pure.
     /// - `inside`: the uniforms' cursor rect is this window's.
     /// - `ownsVertices`: the surface's cursor vertices belong to this window.
     /// - `chainDrawsCursor`: the window's chain draws a cursor and the rect
@@ -455,8 +556,10 @@ final class SurfaceWindowChains {
     static func cursorDecision(
         inside: Bool, ownsVertices: Bool, chainDrawsCursor: Bool, surfaceChainDrawsCursor: Bool
     ) -> (drawNative: Bool, taken: Bool) {
-        let taken = inside && !surfaceChainDrawsCursor && (chainDrawsCursor || ownsVertices)
-        return (taken && !chainDrawsCursor, taken)
+        let bits = zonvie_window_chain_cursor(inside, ownsVertices, chainDrawsCursor, surfaceChainDrawsCursor)
+        return (
+            bits & UInt32(ZONVIE_WINDOW_CHAIN_CURSOR_DRAW_NATIVE) != 0,
+            bits & UInt32(ZONVIE_WINDOW_CHAIN_CURSOR_TAKEN) != 0)
     }
 
     /// The window chains of this frame, composed into `pad`, the copy of the

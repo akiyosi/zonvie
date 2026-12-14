@@ -4699,6 +4699,71 @@ pub export fn zonvie_window_chain_unnamed_key(grid_ids: ?[*]const i64, n: usize)
     return frontend_rules.windowChainUnnamedKeyOfGrids(if (grid_ids) |p| p[0..n] else &.{});
 }
 
+pub const zonvie_window_chain_candidate = frontend_rules.WindowChainCandidate;
+pub const WINDOW_CHAIN_NEED_PONG = frontend_rules.WINDOW_CHAIN_NEED_PONG;
+pub const WINDOW_CHAIN_NEED_FEEDBACK = frontend_rules.WINDOW_CHAIN_NEED_FEEDBACK;
+pub const WINDOW_CHAIN_NEED_BELOW = frontend_rules.WINDOW_CHAIN_NEED_BELOW;
+pub const WINDOW_CHAIN_NEED_CELLS = frontend_rules.WINDOW_CHAIN_NEED_CELLS;
+pub const WINDOW_CHAIN_NEED_PASTE_OVER_BELOW = frontend_rules.WINDOW_CHAIN_NEED_PASTE_OVER_BELOW;
+pub const WINDOW_CHAIN_CURSOR_DRAW_NATIVE = frontend_rules.WINDOW_CHAIN_CURSOR_DRAW_NATIVE;
+pub const WINDOW_CHAIN_CURSOR_TAKEN = frontend_rules.WINDOW_CHAIN_CURSOR_TAKEN;
+pub const WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.flagged_layers);
+pub const WINDOW_CHAIN_LIMIT_STAGE_LAYERS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.stage_layers);
+pub const WINDOW_CHAIN_LIMIT_STAGE_STEPS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.stage_steps);
+pub const WINDOW_CHAIN_FLAGGED_LAYERS_MAX: usize = frontend_rules.window_chain_flagged_layers_max;
+pub const WINDOW_STAGE_LAYERS_MAX: usize = frontend_rules.window_stage_layers_max;
+pub const WINDOW_STAGE_STEPS_MAX: usize = frontend_rules.window_stage_steps_max;
+
+/// frontend_rules.windowChainWantIndices; see include/zonvie_frontend.h.
+pub export fn zonvie_window_chain_wants(
+    layers: ?[*]const zonvie_window_chain_candidate,
+    n: usize,
+    named_grid_ids: ?[*]const i64,
+    named_count: usize,
+    out: ?[*]u32,
+    cap: usize,
+) callconv(.c) usize {
+    return frontend_rules.windowChainWantIndices(
+        if (layers) |p| p[0..n] else &.{},
+        if (named_grid_ids) |p| p[0..named_count] else &.{},
+        if (out) |p| p[0..cap] else &.{},
+    );
+}
+
+/// frontend_rules.windowChainNeeds as WINDOW_CHAIN_NEED_* bits.
+pub export fn zonvie_window_chain_needs(
+    passes: u32,
+    uses_prev_frame: bool,
+    uses_below_floats: bool,
+    uses_edit_inputs: bool,
+    is_float: bool,
+    translucent: bool,
+    cols: u32,
+    rows: u32,
+) callconv(.c) u32 {
+    return frontend_rules.windowChainNeedBits(frontend_rules.windowChainNeeds(.{
+        .passes = passes,
+        .uses_prev_frame = uses_prev_frame,
+        .uses_below_floats = uses_below_floats,
+        .uses_edit_inputs = uses_edit_inputs,
+    }, .{ .is_float = is_float, .translucent = translucent }, cols, rows));
+}
+
+/// frontend_rules.windowChainCursor as WINDOW_CHAIN_CURSOR_* bits.
+pub export fn zonvie_window_chain_cursor(inside: bool, owns_vertices: bool, chain_draws_cursor: bool, surface_chain_draws_cursor: bool) callconv(.c) u32 {
+    const d = frontend_rules.windowChainCursor(inside, owns_vertices, chain_draws_cursor, surface_chain_draws_cursor);
+    return (if (d.draw_native) WINDOW_CHAIN_CURSOR_DRAW_NATIVE else 0) | (if (d.taken) WINDOW_CHAIN_CURSOR_TAKEN else 0);
+}
+
+/// frontend_rules.windowChainLimitNote: the line's length in `buf` (not
+/// NUL-terminated), 0 when there is nothing to log or `limit` is unknown.
+pub export fn zonvie_window_chain_limit_note(logged: ?*u32, limit: u32, count: usize, buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const state = logged orelse return 0;
+    const which = std.enums.fromInt(frontend_rules.WindowChainLimit, limit) orelse return 0;
+    const line = frontend_rules.windowChainLimitNote(state, which, count, if (buf) |p| p[0..cap] else &.{}) orelse return 0;
+    return line.len;
+}
+
 /// The SHADER_LAYER_* a frontend passes for a zonvie_layer: FLOAT for a
 /// win_float_pos float only (the msg grid is placed with a zindex but is not
 /// one), FOCUSABLE from MOUSE_ENABLED.

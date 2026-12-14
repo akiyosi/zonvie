@@ -1540,6 +1540,7 @@ fn releaseSurfaceRecoveryBuffers(app: *App, ws: *app_mod.WindowSurface, grid_id:
 
 const TRAY_INIT_DELAY_MS = app_mod.TRAY_INIT_DELAY_MS;
 const test_full_redraw_env = std.unicode.utf8ToUtf16LeStringLiteral("ZONVIE_TEST_FULL_REDRAW");
+const test_device_loss_env = std.unicode.utf8ToUtf16LeStringLiteral("ZONVIE_TEST_DEVICE_LOSS");
 const QUIT_TIMEOUT_MS = app_mod.QUIT_TIMEOUT_MS;
 const SCROLLBAR_FADE_INTERVAL = app_mod.SCROLLBAR_FADE_INTERVAL;
 const SCROLLBAR_REPEAT_DELAY = app_mod.SCROLLBAR_REPEAT_DELAY;
@@ -5185,6 +5186,16 @@ pub export fn WndProc(
                 app_mod.requestSurfaceFullPaint(app, &app.surf);
                 app_mod.requestMainFullPaint(app);
                 _ = c.InvalidateRect(hwnd, null, c.FALSE);
+            }
+            return 0;
+        },
+
+        app_mod.WM_APP_TEST_DEVICE_LOST => {
+            var env_buf: [2]u16 = undefined;
+            if (c.GetEnvironmentVariableW(test_device_loss_env, &env_buf, env_buf.len) == 0) return 0;
+            if (getApp(hwnd)) |app| {
+                if (app.renderer) |*r| r.device_lost = true;
+                postDeviceLostRecovery(hwnd, app);
             }
             return 0;
         },

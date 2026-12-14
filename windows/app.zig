@@ -228,6 +228,10 @@ pub const WM_APP_TEST_FULL_REDRAW: c.UINT = c.WM_APP + 43;
 /// inside zonvie_core_shader_chain_result). The UI-thread handler compiles
 /// new shader chains and installs the active one.
 pub const WM_APP_SHADER_CHAINS: c.UINT = c.WM_APP + 45;
+/// Test only (ZONVIE_TEST_DEVICE_LOSS=1): treat the main renderer's device
+/// as lost and start the recovery, so a gui-test can check what a recovery
+/// rebuilds. The device itself is healthy; the recovery replaces it anyway.
+pub const WM_APP_TEST_DEVICE_LOST: c.UINT = c.WM_APP + 46;
 
 // =========================================================================
 // Timer IDs and timing constants
@@ -639,13 +643,15 @@ pub fn reconcileSurfaceWindowChains(app: *App, g: *d3d11.Renderer, all_layers: [
         } else false;
         if (!any) {
             unnamed_key.* = 0;
+            // Within every limit: the next time one is passed is logged.
+            g.window_chain_limit_logged = 0;
             return;
         }
     }
     const cell_w_px: i32 = @intCast(@max(1, app.cell_w_px));
     const row_h_px: i32 = @intCast(app.rowHeightPx());
     const names = app.window_chain_names[0..app.window_chain_name_count];
-    var cands: [d3d11.max_window_chains * 2]core.frontend_rules.WindowChainCandidate = undefined;
+    var cands: [core.frontend_rules.window_chain_flagged_layers_max]core.frontend_rules.WindowChainCandidate = undefined;
     var n: usize = 0;
     var flagged: usize = 0;
     for (layers) |l| {
@@ -663,7 +669,7 @@ pub fn reconcileSurfaceWindowChains(app: *App, g: *d3d11.Renderer, all_layers: [
         };
         n += 1;
     }
-    g.noteWindowChainLimit(.flagged_layers, flagged, cands.len);
+    g.noteWindowChainLimit(.flagged_layers, flagged);
     var wants: [d3d11.max_window_chains]d3d11.WindowChainWant = undefined;
     const k = core.frontend_rules.windowChainWants(cands[0..n], names, &wants);
     var kinds: [d3d11.max_window_chains]d3d11.WindowChainKind = undefined;
@@ -6155,7 +6161,7 @@ fn drawWindowChainStage(
     const ctx = ctx_ptr orelse return;
     if (in.layers.len == 0 or layer_row_h_px <= 0) return;
     const placed = surfaceWindowLayers(in.layers, in.root_grid_id);
-    g.noteWindowChainLimit(.stage_layers, placed.len, d3d11.window_stage_max_layers);
+    g.noteWindowChainLimit(.stage_layers, placed.len);
     if (placed.len == 0 or placed.len > d3d11.window_stage_max_layers) return;
     // The reconcile chose its windows with the same rule: a root that is
     // not a window holds no state.

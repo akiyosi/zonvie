@@ -59,8 +59,8 @@ const Rt = struct {
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, self.fbo);
         gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, self.tex, 0);
-        // A new texture holds garbage; iPrevFrame reads it before any pass
-        // has written it.
+        // A new texture holds garbage, and a target is sampled before every
+        // pixel of it is drawn.
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         self.w = w;
@@ -148,6 +148,20 @@ const Named = struct {
     }
 };
 
+/// The chains defined from Neovim, compiled (App.shader_named). One cache
+/// for every PostFx: all surfaces draw on the one GL context
+/// (linux/wl/window.c), so a program compiled for one window is the same
+/// object in all, and a chain is compiled once however many windows show
+/// it. Main thread, a context current. Whichever PostFx syncs first after a
+/// change compiles, replaces or drops an entry; every other PostFx has that
+/// change still unseen (App.shader_chains_rev) and syncs before it draws
+/// again, where syncChains drops the passes it copied from an entry that
+/// is gone or replaced.
+pub const NamedCache = struct {
+    named: [max_named]Named = @splat(.{}),
+    len: usize = 0,
+};
+
 /// Which chain `PostFx.custom` holds; `unset` until the first apply.
 const Applied = struct {
     kind: enum { unset, none, default, named } = .unset,
@@ -171,13 +185,12 @@ pub const PostFx = struct {
     extract: Rt = .{},
     mips: [glow_chain.mip_count]Rt = @splat(.{}),
     ping: [2]Rt = @splat(.{}),
-    /// The applied chain's passes, copied from `default_chain` or a `named`
-    /// entry (which own the programs); the flags below are that chain's.
+    /// The applied chain's passes, copied from `default_chain` or an
+    /// App.shader_named entry (which own the programs); the flags below are
+    /// that chain's.
     custom: [max_custom]Custom = @splat(.{}),
     custom_len: usize = 0,
     default_chain: Chain = .{},
-    named: [max_named]Named = @splat(.{}),
-    named_len: usize = 0,
     applied: Applied = .{},
     /// App.shader_chains_rev as of this PostFx's last syncChains.
     chains_seen: u32 = 0,
@@ -258,10 +271,36 @@ pub const PostFx = struct {
     win_bg: u32 = 0,
     win_bg_rgb: u32 = 0,
     win_bg_opacity: f32 = 1,
+    /// frontend_rules.windowChainLimitNote's state for this surface.
+    win_limit_logged: u32 = 0,
+    /// `prev` holds a frame the whole-surface chain wrote at this size.
+    /// While false, iPrevFrame reads the chain's input.
+    prev_primed: bool = false,
 };
 
 /// The core's limit on window assignments (SHADER_WINDOW_CHAINS_MAX).
 const max_win = 16;
+/// The flagged layers a reconcile looks at.
+const max_flagged = core.frontend_rules.window_chain_flagged_layers_max;
+
+/// Log that surface `p` has `count` of what `limit` bounds, once each time
+/// the limit is passed (frontend_rules.windowChainLimitNote).
+fn noteWindowLimit(p: *PostFx, limit: core.frontend_rules.WindowChainLimit, count: usize) void {
+    var buf: [128]u8 = undefined;
+    if (core.frontend_rules.windowChainLimitNote(&p.win_limit_logged, limit, count, &buf)) |line| {
+        applog.appLog("{s}\n", .{line});
+    }
+}
+
+/// What `e`'s window holds for `chain` (frontend_rules.windowChainNeeds).
+fn winNeeds(e: *const WinChain, chain: *const Chain, cols: u32, rows: u32) core.frontend_rules.WindowChainNeeds {
+    return core.frontend_rules.windowChainNeeds(.{
+        .passes = chain.len,
+        .uses_prev_frame = chain.uses_prev,
+        .uses_below_floats = chain.uses_below,
+        .uses_edit_inputs = chain.uses_edit or chain.uses_cell_text,
+    }, .{ .is_float = e.float, .translucent = e.translucent }, cols, rows);
+}
 comptime {
     std.debug.assert(max_win == core.SHADER_WINDOW_CHAINS_MAX);
 }
@@ -292,6 +331,9 @@ pub const WinChain = struct {
     /// iPrevFrame, held while the chain reads it; swapped with `output`
     /// after the paste.
     prev: Rt = .{},
+    /// `prev` holds a frame this chain wrote at this size. While false,
+    /// iPrevFrame reads the input.
+    prev_primed: bool = false,
     /// The layer is translucent: its input is drawn over nothing and its
     /// result laid over the frame under it. `float`: it is a win_float_pos
     /// float. Both as of the last reconcile; a layer that differs now is
@@ -568,10 +610,10 @@ const ErrText = struct {
 };
 
 /// Main thread, context current. Compile every (name, generation) the core
-/// lists that this PostFx has not cached, report each first compile of a
+/// lists that the cache (App.shader_named, every window's) does not hold, report each first compile of a
 /// generation, drop chains the core no longer lists, then apply the active
 /// chain. Each chain is built aside and enters the cache only once whole;
-/// `p.custom` changes only in applyActive. Also tells the core the config
+/// `p.custom` changes in install and uninstall only. Also tells the core the config
 /// chain's inputs when they changed (syncInputs).
 pub fn syncChains(app: *App, p: *PostFx) void {
     // Taken first: a notification during the sync (our own report fires one)
@@ -582,6 +624,13 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     core.zonvie_core_shader_state(cp, &state);
     syncInputs(app, cp);
     syncWindowNames(cp, p);
+    // The cache is every PostFx's: another one's sync may have replaced or
+    // dropped the chain this one applied, and `p.custom` would then hold
+    // deleted programs. The apply below installs what is active now.
+    if (p.applied.kind == .named) {
+        const still = if (findNamed(app, p.applied.name())) |i| app.shader_named.named[i].chain.generation == p.applied.generation else false;
+        if (!still) uninstall(p);
+    }
 
     var listed: [max_named][core.SHADER_NAME_MAX + 1]u8 = undefined;
     var listed_count: usize = 0;
@@ -601,10 +650,10 @@ pub fn syncChains(app: *App, p: *PostFx) void {
             listed_count += 1;
         } else listed_complete = false;
 
-        const cached_index = findNamed(p, name);
-        const cached_gen: ?u32 = if (cached_index) |i| p.named[i].chain.generation else null;
+        const cached_index = findNamed(app, name);
+        const cached_gen: ?u32 = if (cached_index) |i| app.shader_named.named[i].chain.generation else null;
         const target = shader_inputs.chainCompileTarget(info.state, info.generation, info.good_generation, cached_gen) orelse continue;
-        if (cached_index == null and p.named_len == max_named) continue;
+        if (cached_index == null and app.shader_named.len == max_named) continue;
 
         var err: ErrText = .{};
         const compiled = compileNamedChain(app, cp, name, target.generation, info.hl_shift, info.hl_count, &err) catch {
@@ -619,8 +668,8 @@ pub fn syncChains(app: *App, p: *PostFx) void {
         const chain = compiled orelse continue;
         if (cached_index) |i| {
             const was_applied = p.applied.kind == .named and std.mem.eql(u8, p.applied.name(), name);
-            p.named[i].chain.deinit();
-            p.named[i].chain = chain;
+            app.shader_named.named[i].chain.deinit();
+            app.shader_named.named[i].chain = chain;
             if (was_applied) {
                 // `p.custom` held the deleted programs. The redefinition
                 // takes their place even when the apply below keeps the
@@ -628,13 +677,13 @@ pub fn syncChains(app: *App, p: *PostFx) void {
                 // `applied` keeps the old generation, so with this name
                 // still active the apply below logs the switch as the other
                 // frontends do.
-                install(p, &p.named[i].chain);
+                install(p, &app.shader_named.named[i].chain);
             }
         } else {
-            const n = &p.named[p.named_len];
+            const n = &app.shader_named.named[app.shader_named.len];
             n.* = .{ .name_len = name.len, .chain = chain };
             @memcpy(n.name_buf[0..name.len], name);
-            p.named_len += 1;
+            app.shader_named.len += 1;
         }
         applog.appLog("[CustomShader] chain '{s}' gen {d} compiled ({d} passes)\n", .{ name, target.generation, chain.len });
         if (target.report) core.zonvie_core_shader_chain_result(cp, name.ptr, name.len, target.generation, true, null, 0);
@@ -650,8 +699,8 @@ pub fn syncChains(app: *App, p: *PostFx) void {
     var dropped_applied = false;
     if (core.frontend_rules.shaderChainsPrunable(state.revision, after.revision, listed_complete)) {
         var i: usize = 0;
-        while (i < p.named_len) {
-            const cached = p.named[i].name();
+        while (i < app.shader_named.len) {
+            const cached = app.shader_named.named[i].name();
             const still_listed = for (listed[0..listed_count]) |*n| {
                 if (std.mem.eql(u8, std.mem.sliceTo(n, 0), cached)) break true;
             } else false;
@@ -661,9 +710,9 @@ pub fn syncChains(app: *App, p: *PostFx) void {
             }
             applog.appLog("[CustomShader] chain '{s}' dropped\n", .{cached});
             if (p.applied.kind == .named and std.mem.eql(u8, p.applied.name(), cached)) dropped_applied = true;
-            p.named[i].chain.deinit();
-            p.named_len -= 1;
-            std.mem.copyForwards(Named, p.named[i..p.named_len], p.named[i + 1 .. p.named_len + 1]);
+            app.shader_named.named[i].chain.deinit();
+            app.shader_named.len -= 1;
+            std.mem.copyForwards(Named, app.shader_named.named[i..app.shader_named.len], app.shader_named.named[i + 1 .. app.shader_named.len + 1]);
         }
     }
     // `p.custom` must not keep pointing at deleted programs.
@@ -694,7 +743,7 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// committed layout and the names last read. Takes App.mu to read the
 /// layout, and creates, resizes or deletes GL objects outside it, only for
 /// an entry that is new, changed size, chain or kind (translucent, float).
-/// A window whose chain is not compiled here gets no entry and draws as
+/// A window whose chain is not compiled gets no entry and draws as
 /// without one.
 /// With no name listed, no entry and no flagged layer this returns at the
 /// first test. A flagged layer the names do not list belongs to a window
@@ -703,17 +752,21 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// windows (frontend_rules.windowChainUnnamedKey), and the layout scanned
 /// again with them.
 pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
-    if (p.win_names_len == 0 and p.win_len == 0 and !(surface_id == 1 and app.surface.main_has_shader_chain.load(.acquire))) return;
+    if (p.win_names_len == 0 and p.win_len == 0 and !(surface_id == 1 and app.surface.main_has_shader_chain.load(.acquire))) {
+        // Within every limit: the next time one is passed is logged.
+        p.win_limit_logged = 0;
+        return;
+    }
     if (!p.ready) return;
-    var cands: [max_win * 2]core.frontend_rules.WindowChainCandidate = undefined;
-    var flags: [max_win * 2]u32 = undefined;
-    var n = scanWindows(app, surface_id, &cands, &flags);
+    var cands: [max_flagged]core.frontend_rules.WindowChainCandidate = undefined;
+    var flags: [max_flagged]u32 = undefined;
+    var n = scanWindows(app, p, surface_id, &cands, &flags);
     const unnamed = core.frontend_rules.windowChainUnnamedKey(cands[0..n], p.win_names[0..p.win_names_len]);
     if (unnamed != p.win_unnamed_key) {
         p.win_unnamed_key = unnamed;
         if (unnamed != 0) if (app.corep) |cp| {
             syncWindowNames(cp, p);
-            n = scanWindows(app, surface_id, &cands, &flags);
+            n = scanWindows(app, p, surface_id, &cands, &flags);
         };
     }
     const names = p.win_names[0..p.win_names_len];
@@ -733,9 +786,11 @@ pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
 /// as candidates, and each one's layer flags, under App.mu: the main
 /// surface's windows above its root, or every layer of an external window,
 /// its root and the floats hosted on it, as windowStage places them.
-/// Returns how many of `cands` were written.
-fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_rules.WindowChainCandidate, flags: *[max_win * 2]u32) usize {
+/// Returns how many of `cands` were written; flagged layers past its
+/// capacity are left out and logged (noteWindowLimit).
+fn scanWindows(app: *App, p: *PostFx, surface_id: i64, cands: *[max_flagged]core.frontend_rules.WindowChainCandidate, flags: *[max_flagged]u32) usize {
     var n: usize = 0;
+    var flagged: usize = 0;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
@@ -743,7 +798,8 @@ fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_ru
         const windows = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
         for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
-            if (n == cands.len) break;
+            flagged += 1;
+            if (n == cands.len) continue;
             const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
             cands[n] = .{
                 .grid_id = l.grid_id,
@@ -758,6 +814,7 @@ fn scanWindows(app: *App, surface_id: i64, cands: *[max_win * 2]core.frontend_ru
             n += 1;
         }
     }
+    noteWindowLimit(p, .flagged_layers, flagged);
     return n;
 }
 
@@ -771,12 +828,12 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
     defer gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(bound_fbo));
     gl.glDisable(gl.GL_SCISSOR_TEST);
 
-    // Entries no longer wanted, or whose chain is not compiled here.
+    // Entries no longer wanted, or whose chain is not compiled.
     var i: usize = 0;
     while (i < p.win_len) {
         const e = &p.win[i];
         const keep = for (wants) |w| {
-            if (w.grid_id == e.grid_id) break findNamed(p, w.name) != null;
+            if (w.grid_id == e.grid_id) break findNamed(app, w.name) != null;
         } else false;
         if (keep) {
             i += 1;
@@ -793,8 +850,8 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
     for (wants, layer_flags) |w, w_flags| {
         const w_translucent = shader_inputs.layerIsTranslucent(w_flags);
         const w_float = shader_inputs.layerIsFloat(w_flags);
-        const ni = findNamed(p, w.name) orelse continue;
-        const chain = &p.named[ni].chain;
+        const ni = findNamed(app, w.name) orelse continue;
+        const chain = &app.shader_named.named[ni].chain;
         const e = for (p.win[0..p.win_len]) |*x| {
             if (x.grid_id == w.grid_id) break x;
         } else blk: {
@@ -813,18 +870,17 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
         if (same_size and same_chain and e.translucent == w_translucent and e.float == w_float) continue;
         e.translucent = w_translucent;
         e.float = w_float;
+        // One line each time the window's input and output are made, on
+        // every frontend; the textures a chain's needs add log nothing.
+        const sized = e.input.tex == 0 or e.w != w.w or e.h != w.h;
         ensureWinTextures(e, w, chain);
-        if (!same_size) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
+        if (sized) applog.appLog("[WindowChain] grid={d} textures {d}x{d}\n", .{ e.grid_id, e.w, e.h });
         if (!same_chain) {
             @memcpy(e.name_buf[0..w.name.len], w.name);
             e.name_len = w.name.len;
             e.generation = chain.generation;
             // The new chain's first frame must not read the old one's output.
-            if (e.prev.tex != 0) {
-                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.prev.fbo);
-                gl.glClearColor(0, 0, 0, 0);
-                gl.glClear(gl.GL_COLOR_BUFFER_BIT);
-            }
+            e.prev_primed = false;
             applog.appLog("[WindowChain] grid={d} chain='{s}' gen={d} attached\n", .{ e.grid_id, w.name, chain.generation });
         }
     }
@@ -833,8 +889,8 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
     var text = false;
     var below = false;
     for (p.win[0..p.win_len]) |*e| {
-        const ni = findNamed(p, e.name()) orelse continue;
-        const c = &p.named[ni].chain;
+        const ni = findNamed(app, e.name()) orelse continue;
+        const c = &app.shader_named.named[ni].chain;
         if (c.animating) animating = true;
         if (c.uses_cell_text) text = true;
         if (c.uses_below) below = true;
@@ -864,14 +920,16 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
 /// (cols x rows, storage only) while the chain reads the edit inputs.
 /// Context current; leaves some framebuffer bound.
 fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain: *const Chain) void {
+    const needs = winNeeds(e, chain, w.cols, w.rows);
     e.input.ensure(w.w, w.h);
     e.output.ensure(w.w, w.h);
     for (&e.ping) |*r| {
-        if (chain.len > 1) r.ensure(w.w, w.h) else r.deinit();
+        if (needs.pong) r.ensure(w.w, w.h) else r.deinit();
     }
-    if (chain.uses_prev) e.prev.ensure(w.w, w.h) else e.prev.deinit();
-    if (needsUnder(e, chain)) e.below.ensure(w.w, w.h) else e.below.deinit();
-    const edit = chain.uses_edit or chain.uses_cell_text;
+    if (e.prev.tex == 0 or e.prev.w != w.w or e.prev.h != w.h) e.prev_primed = false;
+    if (needs.feedback) e.prev.ensure(w.w, w.h) else e.prev.deinit();
+    if (needs.below) e.below.ensure(w.w, w.h) else e.below.deinit();
+    const edit = needs.cells;
     const cells_changed = e.cols != w.cols or e.rows != w.rows;
     if (edit and (cells_changed or e.row_tex == 0)) {
         for ([_]*u32{ &e.age_tex, &e.row_tex }) |tex| {
@@ -898,7 +956,7 @@ fn ensureWinTextures(e: *WinChain, w: core.frontend_rules.WindowChainWant, chain
 /// Whether the stage draws the frame under `e`'s window: for a translucent
 /// window's paste, and as the iBelowFloats of a float's chain that reads it.
 fn needsUnder(e: *const WinChain, chain: *const Chain) bool {
-    return e.translucent or (e.float and chain.uses_below);
+    return winNeeds(e, chain, e.cols, e.rows).below;
 }
 
 /// The 1x1 RGBA32UI zero texel an unsigned sampler reads while no
@@ -914,8 +972,8 @@ fn ensureZeroText(p: *PostFx) void {
     nearest();
 }
 
-fn findNamed(p: *const PostFx, name: []const u8) ?usize {
-    for (p.named[0..p.named_len], 0..) |*n, i| {
+fn findNamed(app: *const App, name: []const u8) ?usize {
+    for (app.shader_named.named[0..app.shader_named.len], 0..) |*n, i| {
         if (std.mem.eql(u8, n.name(), name)) return i;
     }
     return null;
@@ -958,16 +1016,16 @@ fn compileNamedChain(app: *App, cp: *core.zonvie_core, name: []const u8, generat
 
 /// Main thread. Point `p.custom` and the flags derived from it at the core's
 /// active chain. Compiles nothing and calls the core only to read its state.
-/// A named chain not compiled here (pending or failed) keeps the current
+/// A named chain not compiled (pending or failed) keeps the current
 /// chain; before the first apply the [shaders] chain stands in for it.
 pub fn applyActive(app: *App, p: *PostFx) void {
     var state = std.mem.zeroes(core.zonvie_shader_state);
     if (app.corep) |cp| core.zonvie_core_shader_state(cp, &state);
 
     var names: [max_named][]const u8 = undefined;
-    for (p.named[0..p.named_len], 0..) |*n, i| names[i] = n.name();
+    for (app.shader_named.named[0..app.shader_named.len], 0..) |*n, i| names[i] = n.name();
     const has_default = p.default_chain.len != 0;
-    var choice = core.frontend_rules.shaderActiveChoice(state.active_kind, std.mem.sliceTo(&state.active_name, 0), names[0..p.named_len], has_default);
+    var choice = core.frontend_rules.shaderActiveChoice(state.active_kind, std.mem.sliceTo(&state.active_name, 0), names[0..app.shader_named.len], has_default);
     if (choice == .keep_current) {
         if (p.applied.kind != .unset) return;
         choice = if (has_default) .default else .none;
@@ -982,7 +1040,7 @@ pub fn applyActive(app: *App, p: *PostFx) void {
             chain = &p.default_chain;
         },
         .named => |i| {
-            const n = &p.named[i];
+            const n = &app.shader_named.named[i];
             next.kind = .named;
             @memcpy(next.name_buf[0..n.name_len], n.name());
             next.name_len = n.name_len;
@@ -1016,7 +1074,7 @@ fn install(p: *PostFx, chain: ?*const Chain) void {
     p.owns_cursor = c.owns_cursor;
     p.uses_below = c.uses_below;
     // The new chain's first frame must not read the old chain's output as
-    // iPrevFrame: freed, renderFrame's Rt.ensure makes them again cleared,
+    // iPrevFrame: freed, so renderFrame makes them again and reads the input (prev_primed),
     // with no framebuffer binding changed here.
     p.prev.deinit();
     p.out.deinit();
@@ -1402,6 +1460,9 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     }
 
     if (p.uses_prev) {
+        // A new texture is not a previous frame: the chain's first frame
+        // at a size reads its input there, as on macOS and Windows.
+        if (p.prev.tex == 0 or p.prev.w != t.w_px or p.prev.h != t.h_px) p.prev_primed = false;
         p.prev.ensure(t.w_px, t.h_px);
         p.out.ensure(t.w_px, t.h_px);
     }
@@ -1421,7 +1482,8 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &p.uniforms);
     gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding.uniforms, p.ubo);
     gl.glActiveTexture(texUnit(binding.prev_frame));
-    gl.glBindTexture(gl.GL_TEXTURE_2D, if (p.uses_prev) p.prev.tex else p.black);
+    const chain_input = if (composed) p.wcomp.tex else p.scene.tex;
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (!p.uses_prev) p.black else if (p.prev_primed) p.prev.tex else chain_input);
     gl.glActiveTexture(texUnit(binding.cell_age));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (age != 0) age else p.black);
     if (p.uses_cell_text) {
@@ -1437,7 +1499,7 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         gl.glActiveTexture(texUnit(binding.below_floats));
         gl.glBindTexture(gl.GL_TEXTURE_2D, if (below_ok) p.below.tex else p.black);
     }
-    var src = if (composed) p.wcomp.tex else p.scene.tex;
+    var src = chain_input;
     for (p.custom[0..p.custom_len], 0..) |c, i| {
         const last = i + 1 == p.custom_len;
         if (last) {
@@ -1460,14 +1522,15 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
         gl.glUniform1f(p.copy.u_scale, 1);
         drawFullscreen(p.copy, p.out.tex, to_screen);
         std.mem.swap(Rt, &p.prev, &p.out);
+        p.prev_primed = true;
     }
     return f;
 }
 
 /// The most layers and steps the window stage plans on the stack. A
 /// surface past either draws that frame without its window chains.
-const stage_max_layers = 128;
-const stage_max_steps = 256;
+const stage_max_layers = core.frontend_rules.window_stage_layers_max;
+const stage_max_steps = core.frontend_rules.window_stage_steps_max;
 
 /// The window stage of the main surface (macOS encodeWindowChainStage,
 /// windows drawWindowChainStage), after the bloom, in
@@ -1516,10 +1579,11 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     var plan_layers: [stage_max_layers]core.zonvie_window_chain_layer = undefined;
     var entry_of: [stage_max_layers]?usize = undefined;
     var any = false;
+    noteWindowLimit(p, .stage_layers, placed.len);
     if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
         const at = gl_renderer.followed(app, l, layers);
         const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
+        entry_of[i] = runnableEntry(app, p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
         if (entry_of[i] != null) any = true;
         plan_layers[i] = .{
             .grid_id = l.grid_id,
@@ -1533,6 +1597,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     };
     var steps: [stage_max_steps]core.zonvie_window_chain_step = undefined;
     const step_count = if (any) core.frontend_rules.windowChainPlan(plan_layers[0..placed.len], std.math.maxInt(i32), &steps) else 0;
+    noteWindowLimit(p, .stage_steps, step_count);
     if (!any or step_count > steps.len) {
         // A layout that changed since reconcileWindows (sizes differ), or a
         // chain not compiled at the entry's generation: the next frame's
@@ -1588,7 +1653,7 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
             continue;
         }
         const e = &p.win[entry_of[step.layer].?];
-        const chain = &p.named[findNamed(p, e.name()).?].chain;
+        const chain = &app.shader_named.named[findNamed(app, e.name()).?].chain;
         const r = plan_layers[step.layer];
 
         // The frame under the window, for a translucent window's paste and
@@ -1610,7 +1675,10 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
         gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
         t.w_px = e.w;
         t.h_px = e.h;
-        t.skip_cursor = surface_owns_cursor or chain.owns_cursor;
+        // The renderer draws the cursor only when the committed cursor is
+        // on this layer, which it reads under this hold; `inside` is from
+        // the frame's earlier snapshot and may be a commit behind.
+        t.skip_cursor = !core.frontend_rules.windowChainCursor(true, true, chain.owns_cursor, surface_owns_cursor).draw_native;
         const drawn = gl_renderer.renderLayerAloneLocked(app, t, surface_id, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
         t.w_px = saved[0];
         t.h_px = saved[1];
@@ -1622,7 +1690,10 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
         pasteWindow(p, p.wcomp.fbo, e, r.x_px, r.y_px);
         if (below_ok and !e.float) pasteWindow(p, p.below.fbo, e, r.x_px, r.y_px);
         // The result is next frame's iPrevFrame.
-        if (chain.uses_prev) std.mem.swap(Rt, &e.prev, &e.output);
+        if (chain.uses_prev) {
+            std.mem.swap(Rt, &e.prev, &e.output);
+            e.prev_primed = true;
+        }
     }
     t.skip_cursor = surface_owns_cursor;
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
@@ -1634,13 +1705,13 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
 /// layer's size and for its kind (translucent, float) now (a layout newer than the last
 /// reconcile is drawn plain until the next one), and its chain is compiled
 /// here at its generation.
-fn runnableEntry(p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32) ?usize {
+fn runnableEntry(app: *const App, p: *const PostFx, grid_id: i64, w: u32, h: u32, cols: u32, rows: u32, layer_flags: u32) ?usize {
     for (p.win[0..p.win_len], 0..) |*e, i| {
         if (e.grid_id != grid_id) continue;
         if (e.w != w or e.h != h or e.cols != cols or e.rows != rows) return null;
         if (e.translucent != shader_inputs.layerIsTranslucent(layer_flags) or e.float != shader_inputs.layerIsFloat(layer_flags)) return null;
-        const ni = findNamed(p, e.name()) orelse return null;
-        const chain = &p.named[ni].chain;
+        const ni = findNamed(app, e.name()) orelse return null;
+        const chain = &app.shader_named.named[ni].chain;
         if (chain.generation != e.generation or chain.len == 0) return null;
         return i;
     }
@@ -1781,7 +1852,8 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
     gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &u);
     gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding.uniforms, p.ubo);
     gl.glActiveTexture(texUnit(binding.prev_frame));
-    gl.glBindTexture(gl.GL_TEXTURE_2D, if (chain.uses_prev and e.prev.tex != 0) e.prev.tex else p.black);
+    // The chain's first frame reads its input, as on macOS and Windows.
+    gl.glBindTexture(gl.GL_TEXTURE_2D, if (!chain.uses_prev) p.black else if (e.prev_primed and e.prev.tex != 0) e.prev.tex else e.input.tex);
     gl.glActiveTexture(texUnit(binding.cell_age));
     gl.glBindTexture(gl.GL_TEXTURE_2D, if (age != 0) age else p.black);
     if (chain.uses_cell_text) {
@@ -1939,9 +2011,9 @@ pub fn unrealize(p: *PostFx) void {
     if (p.text_tex != 0) gl.glDeleteTextures(1, &p.text_tex);
     if (p.zero_text != 0) gl.glDeleteTextures(1, &p.zero_text);
     if (p.row_tex != 0) gl.glDeleteTextures(1, &p.row_tex);
-    // `p.custom` only copies these chains' passes.
+    // `p.custom` only copies this chain's passes, and those of the named
+    // chains, which are every window's (App.shader_named) and stay.
     p.default_chain.deinit();
-    for (p.named[0..p.named_len]) |*n| n.chain.deinit();
     for ([_]Pass{ p.copy, p.down, p.up }) |pass| if (pass.prog != 0) gl.glDeleteProgram(pass.prog);
     if (p.ubo != 0) gl.glDeleteBuffers(1, &p.ubo);
     if (p.black != 0) gl.glDeleteTextures(1, &p.black);

@@ -1451,6 +1451,80 @@ ZONVIE_API size_t zonvie_shader_window_plan(const zonvie_window_chain_layer *lay
    Pure. Pre: grid_ids may be NULL only when n == 0. */
 ZONVIE_API uint64_t zonvie_window_chain_unnamed_key(const int64_t *grid_ids, size_t n);
 
+/* One layer of a surface as a window-chain state would be made for it.
+   w_px / h_px: the layer's draw size (a grid in its own font: its extent),
+   the size of every texture of its state. flagged: the layer carries
+   ZONVIE_LAYER_SHADER_CHAIN. cols / rows: its cell grid. */
+typedef struct zonvie_window_chain_candidate {
+    int64_t  grid_id;
+    int32_t  z;
+    uint32_t w_px, h_px;
+    bool     flagged;
+    uint32_t cols, rows;
+} zonvie_window_chain_candidate;
+
+/* Which layers of a surface get a window-chain state
+   (frontend_rules.windowChainWants, the rule every frontend applies): a
+   layer that is flagged, whose grid is one of `named_grid_ids` (the grids
+   zonvie_core_shader_window_chains listed), and whose draw size is not
+   empty. `out` gets their indices into `layers` in ascending z; when more
+   qualify than `cap`, the lowest z are kept. Returns how many were
+   written. Pure.
+   Pre: a pointer may be NULL only when its count is 0. */
+ZONVIE_API size_t zonvie_window_chain_wants(const zonvie_window_chain_candidate *layers, size_t n,
+    const int64_t *named_grid_ids, size_t named_count, uint32_t *out, size_t cap);
+
+#define ZONVIE_WINDOW_CHAIN_NEED_PONG             (1u << 0)  /* the two textures between passes */
+#define ZONVIE_WINDOW_CHAIN_NEED_FEEDBACK         (1u << 1)  /* iPrevFrame */
+#define ZONVIE_WINDOW_CHAIN_NEED_BELOW            (1u << 2)  /* the frame under the window */
+#define ZONVIE_WINDOW_CHAIN_NEED_CELLS            (1u << 3)  /* iCellAge and iRowOffset */
+#define ZONVIE_WINDOW_CHAIN_NEED_PASTE_OVER_BELOW (1u << 4)  /* the translucent paste */
+
+/* What one window's state holds besides its input and output, for a chain
+   of `passes` passes on a window of that kind
+   (frontend_rules.windowChainNeeds), as ZONVIE_WINDOW_CHAIN_NEED_* bits.
+   uses_edit_inputs: the chain reads iCellAge, iRowOffset or iCellText.
+   BELOW is set for a translucent window, and for a float whose chain reads
+   iBelowFloats. CELLS is set only when uses_edit_inputs and cols and rows
+   are both non-zero. Pure. */
+ZONVIE_API uint32_t zonvie_window_chain_needs(uint32_t passes, bool uses_prev_frame,
+    bool uses_below_floats, bool uses_edit_inputs, bool is_float, bool translucent,
+    uint32_t cols, uint32_t rows);
+
+#define ZONVIE_WINDOW_CHAIN_CURSOR_DRAW_NATIVE (1u << 0)  /* draw the native cursor into the chain's input */
+#define ZONVIE_WINDOW_CHAIN_CURSOR_TAKEN       (1u << 1)  /* the window's chain has the cursor this frame */
+
+/* The cursor rule of a window chain's RUN step
+   (frontend_rules.windowChainCursor). inside: the cursor is on this window.
+   owns_vertices: the surface's native cursor belongs to this window.
+   chain_draws_cursor: the window's chain draws a cursor itself and has a
+   rect to draw. surface_chain_draws_cursor: the whole-surface chain draws
+   it. Post: TAKEN exactly when inside, the whole-surface chain does not
+   draw it, and (chain_draws_cursor or owns_vertices); DRAW_NATIVE exactly
+   when TAKEN and not chain_draws_cursor. Pure. */
+ZONVIE_API uint32_t zonvie_window_chain_cursor(bool inside, bool owns_vertices,
+    bool chain_draws_cursor, bool surface_chain_draws_cursor);
+
+#define ZONVIE_WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS 0u  /* flagged layers a reconcile looks at */
+#define ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS   1u  /* layers the stage plans */
+#define ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_STEPS    2u  /* steps of the stage's plan */
+#define ZONVIE_WINDOW_CHAIN_FLAGGED_LAYERS_MAX 32
+#define ZONVIE_WINDOW_STAGE_LAYERS_MAX 128
+#define ZONVIE_WINDOW_STAGE_STEPS_MAX 256
+
+/* The limits are the same on every frontend: a surface with more layers or
+   plan steps than the stage's maximum draws that frame without its window
+   chains, and a reconcile looks at the first FLAGGED_LAYERS_MAX flagged
+   layers. Call this with each count a frame or reconcile has. `logged` is
+   the surface's own, zero at first. Returns the length of the line to log,
+   written to `buf` without a NUL (the same text on every frontend), the
+   first time the count is over the limit since it was last within it; 0
+   otherwise. A buf too small for the line returns 0 and the line is offered
+   again at the next call (128 bytes hold any line). Pure.
+   Pre: logged non-NULL; buf may be NULL only when cap == 0. */
+ZONVIE_API size_t zonvie_window_chain_limit_note(uint32_t *logged, uint32_t limit, size_t count,
+    char *buf, size_t cap);
+
 /* The ZONVIE_SHADER_LAYER_* flags a frontend passes in zonvie_shader_layer
    for a zonvie_layer with `layer_flags`. Pure.
    Post: FLOAT exactly when ZONVIE_LAYER_FLOAT is set and ZONVIE_LAYER_MSG is
@@ -1507,7 +1581,7 @@ typedef struct zonvie_shader_state {
     uint32_t active_kind;       /* ZONVIE_SHADER_ACTIVE_* */
     char     active_name[ZONVIE_SHADER_NAME_MAX + 1]; /* NUL-terminated; "" unless NAMED */
     uint32_t chain_count;
-    uint32_t registry_input_flags; /* OR of ZONVIE_SHADER_INPUT_* over defined chains */
+    uint32_t registry_input_flags; /* OR of ZONVIE_SHADER_INPUT_* over the defined chains that were used */
     uint8_t  default_hl_shift;  /* the [shaders] chain's bit range */
     uint8_t  default_hl_count;
 } zonvie_shader_state;

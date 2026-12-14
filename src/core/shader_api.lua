@@ -122,7 +122,10 @@ local function use_window(name, win)
 end
 
 function S.use(name, opts)
-  if type(opts) == 'table' and opts.win ~= nil then
+  if opts ~= nil then
+    if type(opts) ~= 'table' then fail('use', 'opts must be a table') end
+    -- A window id that turned out nil must not become a whole-surface use.
+    if opts.win == nil then fail('use', "opts needs 'win', a window id") end
     return use_window(name, opts.win)
   end
   if name == nil then

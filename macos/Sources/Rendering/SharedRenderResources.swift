@@ -1498,7 +1498,14 @@ extension SharedRenderResources {
             onWindowShaderChainsChanged?()
         }
 
-        updateShaderInputStores(registryFlags: state.registry_input_flags)
+        // Read again, after the window names: the compiles above take long
+        // enough for a first use() to land in between, and the core turns a
+        // chain's inputs on in the same step that assigns it. Flags older
+        // than the names would draw the newly assigned window without the
+        // rows the core has already sent for it, and nothing redraws it.
+        var latest = zonvie_shader_state()
+        zonvie_core_shader_state(core, &latest)
+        updateShaderInputStores(registryFlags: latest.registry_input_flags)
         switch state.active_kind {
         case UInt32(ZONVIE_SHADER_ACTIVE_NONE):
             activeShaderSelection = .noChain
