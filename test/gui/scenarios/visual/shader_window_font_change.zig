@@ -16,9 +16,14 @@ const Image = common.Image;
 const log_path = "tmp/gui_shader_window_font_change.log";
 const left_win = "vim.fn.win_getid(1)";
 
-/// fixture.guifont's family, at another size.
+/// A font the host has, larger than the one the scenario starts with:
+/// fixture.guifont's family on macOS and Windows. Linux refuses a family
+/// that is not installed (it has no Menlo, so the fixture's font is not
+/// applied there and the start is the default); `monospace` is fontconfig's
+/// alias, at a size well past the default's.
 const larger_font = switch (builtin.os.tag) {
     .windows => "Consolas:h18",
+    .linux => "monospace:h24",
     else => "Menlo:h18",
 };
 
