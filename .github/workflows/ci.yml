@@ -31,9 +31,8 @@ jobs:
           sudo xcode-select -s /Applications/Xcode_26.2.app
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
-      - name: Install dependencies (Homebrew)
-        run: brew install freetype harfbuzz
-
+      # No Homebrew libraries: FreeType, HarfBuzz and libpng are built from
+      # source by `zig build` and linked statically (build.zig.zon, hbft).
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
