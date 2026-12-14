@@ -457,6 +457,22 @@ test "gui:visual_shader_window_translucent" {
     try gated(can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
 }
 
+test "gui:visual_shader_window_tab_switch" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_tab_switch.zig"));
+}
+
+test "gui:visual_shader_window_font_change" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_font_change.zig"));
+}
+
+test "gui:visual_shader_window_over_limit" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_over_limit.zig"));
+}
+
+test "gui:shader_window_device_loss" {
+    try gated(is_windows and can_capture, @import("scenarios/windows/shader_window_device_loss.zig"));
+}
+
 test "gui:shader_window_extwin" {
     try gated(can_capture, @import("scenarios/macos/shader_window_extwin.zig"));
 }

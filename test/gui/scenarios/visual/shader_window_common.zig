@@ -24,9 +24,14 @@ const chain_marker = "[WindowChain]";
 /// whole-surface chain (the fixture's init.lua selects one), and with every
 /// part of the screen that follows the cursor switched off.
 pub fn open(alloc: std.mem.Allocator, log_path: []const u8) !*driver.Gui {
+    return openWithEnv(alloc, log_path, &.{});
+}
+
+/// open(), with `app_env` added to the app's environment.
+pub fn openWithEnv(alloc: std.mem.Allocator, log_path: []const u8, app_env: []const [2][]const u8) !*driver.Gui {
     std.Io.Dir.cwd().createDirPath(gui_io.io(), "tmp") catch {};
     std.Io.Dir.cwd().deleteFile(gui_io.io(), log_path) catch {};
-    var g = try fixture.openWithLogAndConfig(alloc, log_path, config_dir);
+    var g = try fixture.openWithLogConfigAndEnv(alloc, log_path, config_dir, app_env);
     errdefer g.deinit();
     // A frontend whose launch already settled on no chain (no [shaders] chain
     // to fall back to) logs nothing for this use(false).

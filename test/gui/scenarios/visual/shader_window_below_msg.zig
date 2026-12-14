@@ -40,21 +40,56 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try g.exec("execute('lua zonvie.shader.use(\"win_below_probe\")')");
     try app_log.waitAfter(alloc, log_path, "[CustomShader] active chain -> 'win_below_probe'", mark, 10_000);
 
+    // Where the two splits are, from Neovim and the app's own geometry, read
+    // while Neovim still answers: the columns of each, two cells in from
+    // its edges, down to the bottom of the view (the message rises from
+    // there).
+    const cols = try g.evalInt("winwidth(1)");
+    const rows = try g.evalInt("winheight(1)");
+    var before = try driver.capture.captureMainWindow(alloc, g.app_pid, null);
+    defer before.deinit(alloc);
+    const geo = try common.geometry(alloc, log_path, before, cols, rows);
+    const v = try common.view(alloc, log_path, before);
+    const tinted_win = try common.winRect(g, geo, 1);
+    const plain_win = try common.winRect(g, geo, 2);
+    const margin = geo.widthPx(2);
+    if (tinted_win.x1 <= tinted_win.x0 + 2 * margin or plain_win.x1 <= plain_win.x0 + 2 * margin) return error.GeometryUnusable;
+    const plain_cols: common.Rect = .{ .x0 = plain_win.x0 + margin, .y0 = v.y0, .x1 = @min(plain_win.x1 - margin, before.w), .y1 = v.y1 };
+
     try g.remoteSend(":echo \"m1\\nm2\\nm3\\nm4\\nm5\\nm6\"<CR>");
     // Leave the prompt whatever the checks below decide.
     defer g.remoteSend("<CR>") catch {};
-    gui_io.sleepNs(1500 * std.time.ns_per_ms);
+
+    // The message is drawn when two captures in a row show the same green
+    // rows over the plain split, at least four cell rows of them: the idle
+    // command line is one green row (MsgArea) before the message rises, and
+    // the message is six lines and a prompt. Neovim answers nothing at the
+    // prompt, so the captures are the only signal.
+    const message_min_h: usize = @intFromFloat(@round(4 * geo.cell_h));
     var img = try driver.capture.captureMainWindow(alloc, g.app_pid, null);
     defer img.deinit(alloc);
+    var over_plain = common.find(img, plain_cols, isMsgGreen);
+    var timer = gui_io.Timer.start();
+    while (true) {
+        gui_io.sleepNs(50 * std.time.ns_per_ms);
+        const next = try driver.capture.captureMainWindow(alloc, g.app_pid, null);
+        const found = common.find(next, plain_cols, isMsgGreen);
+        const settled = found.n != 0 and found.height() >= message_min_h and
+            found.n == over_plain.n and found.y0 == over_plain.y0 and found.y1 == over_plain.y1;
+        img.deinit(alloc);
+        img = next;
+        over_plain = found;
+        if (settled) break;
+        if (timer.read() / std.time.ns_per_ms >= 10_000) {
+            std.debug.print("[gui] no settled message over the plain split: {d} green px, {d} px high (at least {d} wanted)\n", .{ found.n, found.height(), message_min_h });
+            return error.MessageNotDrawn;
+        }
+    }
 
-    // The message's rows, from where it lies over the plain split.
-    const plain_cols: common.Rect = .{ .x0 = common.fx(img, 0.60), .y0 = img.h / 8, .x1 = common.fx(img, 0.90), .y1 = img.h };
-    const over_plain = common.find(img, plain_cols, isMsgGreen);
-    if (over_plain.n == 0 or over_plain.height() < 4) return error.MessageNotDrawn;
     // All but its last row, which is the command line under both windows.
     const rows_y1 = over_plain.y1 - over_plain.height() / 4;
     const plain: common.Rect = .{ .x0 = plain_cols.x0, .y0 = over_plain.y0, .x1 = plain_cols.x1, .y1 = rows_y1 };
-    const tinted: common.Rect = .{ .x0 = common.fx(img, 0.10), .y0 = over_plain.y0, .x1 = common.fx(img, 0.40), .y1 = rows_y1 };
+    const tinted: common.Rect = .{ .x0 = tinted_win.x0 + margin, .y0 = over_plain.y0, .x1 = tinted_win.x1 - margin, .y1 = rows_y1 };
     const green_plain = common.find(img, plain, isMsgGreen).n;
     const green_tinted = common.find(img, tinted, isMsgGreen).n;
     std.debug.print(
