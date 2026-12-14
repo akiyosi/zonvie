@@ -2910,7 +2910,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // lock, so the root origin must be copied out here rather than read
         // later in the frame.
         f.rootLayerOrigin = committedSurfaceLayers.first?.originPx ?? simd_float2(0, 0)
-        f.rootLayer = committedSurfaceLayers.first.flatMap { $0.gridId == gridId && $0.hasShaderChain ? $0 : nil }
+        f.rootLayer = committedSurfaceLayers.first.flatMap { $0.gridId == gridId ? $0 : nil }
         f.layoutRevision = committedLayoutRevision
         f.layoutDamage = pendingLayoutDamage
         pendingLayoutDamage = false
@@ -3311,20 +3311,45 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// given size, `scale` times the surface's. nil when it has no rows or
     /// nothing of it is on the target. Side-effect free.
     private func hostedLayerPlacement(
-        _ f: ExternalSurfaceFrame, entry: SurfaceLayerFrame, scale: Float, targetWidth: Int, targetHeight: Int
+        _ f: ExternalSurfaceFrame, entry: SurfaceLayerFrame, scale: Float, targetWidth: Int, targetHeight: Int,
+        /// Where the surface's viewport starts in the target; nil for the
+        /// surface's own targets, where it starts at the viewport origin.
+        viewportOriginPx: simd_float2? = nil
     ) -> (originPx: simd_float2, ownOffset: GridSurfaceRenderer.ScrollOffset?, rows: Int, scissor: MTLScissorRect)? {
         let layer = entry.layer
         guard let set = entry.set else { return nil }
         let rows = min(layer.rows, set.rowLogicalToSlot.count)
         guard rows > 0 else { return nil }
-        // The core places and bakes a hosted layer in global cells, whatever
-        // the root's own font (flush.zig collectSurfaceLayers).
-        let cellWi = Int(max(1, UInt32(Float(shared.cellWidthPx).rounded(.up))))
-        let surfaceCellHi = Int(max(1, UInt32(Float(shared.cellHeightPx).rounded(.up))))
-        // The shader displaces the rows of a layer with an offset of its
-        // own, clipped to its content bounds; a follower moves bodily — the
-        // main window's per-row offset vs `move_all` split. Either way clip
-        // and geometry share one space.
+        let cell = hostedLayerSurfaceCellPx()
+        let drawn = hostedLayerDrawOrigin(f, layer: layer)
+        guard let scissor = makeSurfaceLayerScissor(
+            originPx: drawn.originPx,
+            viewportOriginPx: viewportOriginPx ?? simd_float2(Float(f.vpOriginX), Float(f.vpOriginY)),
+            widthPx: layer.drawWidthPx(surfaceCellWidthPx: cell.width),
+            heightPx: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: cell.height),
+            scale: scale,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        ) else { return nil }
+        return (drawn.originPx, drawn.ownOffset, rows, scissor)
+    }
+
+    /// The cell a hosted layer without a font of its own is drawn in: the
+    /// core places and bakes a hosted layer in global cells, whatever the
+    /// root's own font (flush.zig collectSurfaceLayers).
+    private func hostedLayerSurfaceCellPx() -> (width: Int, height: Int) {
+        (Int(max(1, UInt32(Float(shared.cellWidthPx).rounded(.up)))),
+         Int(max(1, UInt32(Float(shared.cellHeightPx).rounded(.up)))))
+    }
+
+    /// Where hosted `layer` is drawn this frame, from the viewport's corner,
+    /// and its own scroll offset. The shader displaces the rows of a layer
+    /// with an offset of its own, clipped to its content bounds; a follower
+    /// moves bodily — the main window's per-row offset vs `move_all` split.
+    /// Either way clip and geometry share one space.
+    private func hostedLayerDrawOrigin(
+        _ f: ExternalSurfaceFrame, layer: SurfaceLayer
+    ) -> (originPx: simd_float2, ownOffset: GridSurfaceRenderer.ScrollOffset?) {
         let layerOffset = surfaceScrollOffset(gridId: layer.gridId, offsets: f.hostedScrollOffsets)
         let origin = hostedDrawOriginPx(
             originPx: layer.originPx,
@@ -3335,16 +3360,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             rootOffset: f.scrollOffset,
             viewportHeightPx: f.viewportMetrics.fragmentHeight
         )
-        guard let scissor = makeSurfaceLayerScissor(
-            originPx: origin,
-            viewportOriginPx: simd_float2(Float(f.vpOriginX), Float(f.vpOriginY)),
-            widthPx: layer.drawWidthPx(surfaceCellWidthPx: cellWi),
-            heightPx: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: surfaceCellHi),
-            scale: scale,
-            targetWidth: targetWidth,
-            targetHeight: targetHeight
-        ) else { return nil }
-        return (origin, layerOffset, rows, scissor)
+        return (origin, layerOffset)
     }
 
     private func encodeHostedLayers(
@@ -3359,28 +3375,46 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         /// this rect only.
         redrawClip: MTLScissorRect? = nil,
         /// With `redrawClip`: only this layer.
-        redrawGridId: Int64? = nil
+        redrawGridId: Int64? = nil,
+        /// With `redrawClip`, on a target of a window chain's own whose
+        /// viewport is the whole target: where the surface's viewport starts
+        /// in it, and, with `underZ`, only the layers under that z.
+        retarget: (surfaceOriginPx: simd_float2, underZ: Int?)? = nil
     ) {
         let glow = glowPipeline != nil
         let whole = belowFloats || redrawClip != nil
+        assert(retarget == nil || redrawClip != nil, "a retargeted pass draws its layers whole")
         guard f.fontIsCurrent else { return }
         let surfaceCellHi = Int(max(1, UInt32(Float(shared.cellHeightPx).rounded(.up))))
         for entry in layerSnapshot {
             let layer = entry.layer
             if belowFloats && layer.isFloat && !layer.isMsg { continue }
             if let redrawGridId, layer.gridId != redrawGridId { continue }
+            if let underZ = retarget?.underZ, layer.z >= underZ { continue }
             let cellHi = layer.rowHeightPx(surfaceCellHeightPx: surfaceCellHi)
             guard let set = entry.set,
                   let placed = hostedLayerPlacement(
                       f, entry: entry, scale: glow ? 0.5 : 1,
                       targetWidth: glow ? max(1, backTex.width / 2) : backTex.width,
-                      targetHeight: glow ? max(1, backTex.height / 2) : backTex.height)
+                      targetHeight: glow ? max(1, backTex.height / 2) : backTex.height,
+                      viewportOriginPx: retarget?.surfaceOriginPx)
             else { continue }
             let rows = placed.rows
-            let layerOffset = placed.ownOffset
-            let origin = placed.originPx
+            var layerOffset = placed.ownOffset
+            var origin = placed.originPx
             let scissor = placed.scissor
-            let extent = simd_float2(f.viewportMetrics.fragmentWidth, f.viewportMetrics.fragmentHeight)
+            var extent = simd_float2(f.viewportMetrics.fragmentWidth, f.viewportMetrics.fragmentHeight)
+            if let retarget {
+                // The pass's viewport is the target, not the surface's: the
+                // layer's corner and its offset are restated for it.
+                origin += retarget.surfaceOriginPx
+                extent = simd_float2(Float(backTex.width), Float(backTex.height))
+                layerOffset = layerOffset.map {
+                    carriedSurfaceScrollOffset(
+                        $0, surfaceHeightPx: f.viewportMetrics.fragmentHeight,
+                        shiftYPx: retarget.surfaceOriginPx.y, targetHeightPx: extent.y)
+                }
+            }
             if let redrawClip {
                 guard let clipped = clampScissor(
                     x: max(scissor.x, redrawClip.x), y: max(scissor.y, redrawClip.y),
@@ -3783,8 +3817,8 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
 
     /// Draw thread, from the committed snapshot. Brings `windowChains` in
     /// line with the layout this frame draws and the chains compiled; the
-    /// one place this window's chain textures are made. Only the root takes
-    /// a state here: a hosted layer that has a chain is drawn without it.
+    /// one place this window's chain textures are made. The root and every
+    /// hosted layer are windows and take a state each.
     private func reconcileWindowChains(
         _ f: inout ExternalSurfaceFrame, cols: UInt32, rows: UInt32, pixelFormat: MTLPixelFormat
     ) {
@@ -3797,21 +3831,25 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             layout: f.layoutRevision, chains: shared.windowChainRevision, widthPx: widthPx, heightPx: heightPx)
         guard signature != windowChainSignature else { return }
         windowChainSignature = signature
+        // A hosted layer's textures have the size hostedLayerPlacement draws
+        // it at.
+        let hostedCell = hostedLayerSurfaceCellPx()
         let changed = windowChains.reconcile(
             root: f.rootLayer.map { (layer: $0, widthPx: widthPx, heightPx: heightPx) },
-            layers: [], cellWidthPx: 1, cellHeightPx: 1, shared: shared, pixelFormat: pixelFormat)
+            layers: layerSnapshot, cellWidthPx: hostedCell.width, cellHeightPx: hostedCell.height,
+            shared: shared, pixelFormat: pixelFormat)
         // The window gained, lost or changed its chain: the frame is owed
         // even when no row is dirty.
         if changed { f.layoutDamage = true }
     }
 
-    /// This window's own chain, composed into `frame`, the copy of the back
-    /// buffer that is presented or handed to the whole-surface chain
+    /// This surface's window chains, composed into `frame`, the copy of the
+    /// back buffer that is presented or handed to the whole-surface chain
     /// (SurfaceWindowChains.encodeStage). Plan entry 0 is the root at its
-    /// viewport rect; entry i + 1 is layerSnapshot[i] at its scissor rect,
-    /// never chained (a hosted layer that has a chain is drawn without it).
-    /// So the hosted layers over the root are redrawn over its result.
-    /// `f.cursorInShaderInput` is set when this chain has the cursor, so the
+    /// viewport rect; entry i + 1 is layerSnapshot[i], at its draw rect when
+    /// it has a chain and at its scissor rect otherwise. So the hosted
+    /// layers over a window with a chain are redrawn over its result.
+    /// `f.cursorInShaderInput` is set when a chain has the cursor, so the
     /// caller draws it nowhere else.
     ///
     /// Returns false when an encoder could not be made; the caller abandons
@@ -3824,25 +3862,39 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         pipeline: MTLRenderPipelineState, sampler: MTLSamplerState, atlasTex: MTLTexture, view: MTKView,
         surfaceChainDrawsCursor: Bool
     ) -> Bool {
-        // Only the root takes a state (reconcileWindowChains).
-        guard let root = f.rootLayer, root.gridId == gridId, windowChains.state(gridId: gridId) != nil
-        else { return true }
+        guard let root = f.rootLayer, !windowChains.isEmpty else { return true }
         windowChains.beginPlan()
         windowChains.appendPlanLayer(
             gridId: gridId, xPx: Int(f.vpOriginX), yPx: Int(f.vpOriginY),
             wPx: Int(f.vpWidth), hPx: Int(f.vpHeight), z: root.z,
             drawWidthPx: Int(f.vpWidth), drawHeightPx: Int(f.vpHeight))
+        let hostedCell = hostedLayerSurfaceCellPx()
         for entry in layerSnapshot {
-            assert(entry.layer.z != root.z, "a hosted layer's z must differ from the root's")
+            let layer = entry.layer
+            assert(layer.z != root.z, "a hosted layer's z must differ from the root's")
+            if windowChains.state(gridId: layer.gridId) != nil {
+                // Where its result is pasted: its whole rect, at the size
+                // its textures were reconciled to, on the frame or not.
+                let originPx = hostedLayerDrawOrigin(f, layer: layer).originPx
+                let topPx = Float(f.vpOriginY) + originPx.y
+                let widthPx = layer.drawWidthPx(surfaceCellWidthPx: hostedCell.width)
+                let heightPx = layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: hostedCell.height)
+                windowChains.appendPlanLayer(
+                    gridId: layer.gridId,
+                    xPx: Int((Float(f.vpOriginX) + originPx.x).rounded(.down)), yPx: Int(topPx.rounded(.down)),
+                    wPx: widthPx, hPx: heightPx + surfaceLayerScissorPadY(topPx: topPx),
+                    z: layer.z, drawWidthPx: widthPx, drawHeightPx: heightPx)
+                continue
+            }
             // A layer with nothing on the frame takes an empty rect, so the
             // plan's indices stay layerSnapshot's.
             let scissor = hostedLayerPlacement(
                 f, entry: entry, scale: 1, targetWidth: frame.width, targetHeight: frame.height)?.scissor
             windowChains.appendPlanLayer(
-                gridId: entry.layer.gridId,
+                gridId: layer.gridId,
                 xPx: scissor?.x ?? 0, yPx: scissor?.y ?? 0,
                 wPx: scissor?.width ?? 0, hPx: scissor?.height ?? 0,
-                z: entry.layer.z, drawWidthPx: 0, drawHeightPx: 0)
+                z: layer.z, drawWidthPx: 0, drawHeightPx: 0)
         }
         if windowChains.endPlan() {
             // A size the textures do not have: drawn plain for this frame and
@@ -4439,8 +4491,7 @@ struct ExternalSurfaceFrame {
     var cursorShaderOffsetPx: Float?
     var retained: [RetainedScrollRow] = []
     var rootLayerOrigin = simd_float2(0, 0)
-    /// The root layer, held only while the layout flags it as drawing
-    /// through a chain of its own.
+    /// The root layer of the committed layout, nil before the first layout.
     var rootLayer: SurfaceLayer?
     var layoutRevision: UInt64 = 0
     var cursorOwner: Int64 = 0
@@ -4488,7 +4539,7 @@ struct ExternalSurfaceFrame {
 }
 
 /// This window's passes of the window-chain stage. Plan entry 0 is the root,
-/// entry i + 1 is layerSnapshot[i]. Draw thread only, while
+/// entry i + 1 is layerSnapshot[i]; either can run a chain. Draw thread only, while
 /// `windowChainContext` is set.
 extension ExternalGridView: WindowChainStageHost {
     func windowChainLayer(_ f: ExternalSurfaceFrame, at index: Int) -> SurfaceLayer {
@@ -4517,16 +4568,23 @@ extension ExternalGridView: WindowChainStageHost {
             assertionFailure("a hosted layer's redraw, inside encodeStage only")
             return false
         }
-        if case .under = into {
-            // Only a window that is not the surface's root has a `below`.
-            assertionFailure("an external surface's root has no below texture")
-            return false
-        }
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = target
         rpd.colorAttachments[0].loadAction = .load
         rpd.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        if case .under(let planned) = into {
+            // A hosted window's `below`, whose corner is the planned rect's.
+            enc.label = "WindowChain.below.redraw"
+            beginWindowChainTargetPass(
+                f, enc: enc, target: target, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
+            encodeHostedLayers(
+                &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
+                redrawClip: clip, redrawGridId: layerSnapshot[layerIndex - 1].layer.gridId,
+                retarget: (windowChainSurfaceOrigin(f, in: planned), nil))
+            enc.endEncoding()
+            return true
+        }
         enc.label = "WindowChain.redraw"
         beginSurfaceRowPass(
             encoder: enc,
@@ -4552,11 +4610,10 @@ extension ExternalGridView: WindowChainStageHost {
         _ f: inout ExternalSurfaceFrame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,
         clearColor: MTLClearColor
     ) -> Bool {
-        guard let ctx = windowChainContext, layerIndex == 0 else {
-            assertionFailure("only the root runs a chain, inside encodeStage only")
+        guard let ctx = windowChainContext else {
+            assertionFailure("window-chain pass outside encodeStage")
             return false
         }
-        // The root's rows alone, without any hosted layer.
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = input
         rpd.colorAttachments[0].loadAction = .clear
@@ -4564,6 +4621,20 @@ extension ExternalGridView: WindowChainStageHost {
         rpd.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
         enc.label = "WindowChain.input"
+        if layerIndex > 0 {
+            // The hosted layer alone, with its corner at the texture's.
+            let layer = layerSnapshot[layerIndex - 1].layer
+            beginWindowChainTargetPass(
+                f, enc: enc, target: input, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
+            encodeHostedLayers(
+                &f, encoder: enc, pipeline: ctx.pipeline, backTex: input,
+                redrawClip: MTLScissorRect(x: 0, y: 0, width: input.width, height: input.height),
+                redrawGridId: layer.gridId,
+                retarget: (-hostedLayerDrawOrigin(f, layer: layer).originPx, nil))
+            enc.endEncoding()
+            return true
+        }
+        // The root's rows alone, without any hosted layer.
         let surfaceMetrics = f.viewportMetrics
         f.viewportMetrics = windowChainRootMetrics(f)
         encodeBackBufferPass(
@@ -4584,9 +4655,102 @@ extension ExternalGridView: WindowChainStageHost {
         _ f: inout ExternalSurfaceFrame, cmd: MTLCommandBuffer, target: MTLTexture,
         planned: zonvie_window_chain_layer, layerIndex: Int, clearColor: MTLClearColor
     ) -> Bool {
-        // reconcile gives a surface's root no `below`, and only the root runs.
-        assertionFailure("an external surface's root has no below texture")
-        return false
+        // reconcile gives a surface's root no `below`.
+        guard let ctx = windowChainContext, layerIndex > 0 else {
+            assertionFailure("a hosted window's below texture, inside encodeStage only")
+            return false
+        }
+        let layer = layerSnapshot[layerIndex - 1].layer
+        let surfaceOriginPx = windowChainSurfaceOrigin(f, in: planned)
+        let extent = CGSize(width: target.width, height: target.height)
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = clearColor
+        rpd.colorAttachments[0].storeAction = .store
+        guard let rootEnc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        rootEnc.label = "WindowChain.below"
+        // The root's rows, with the viewport's corner at `surfaceOriginPx`
+        // of a viewport that is the whole target.
+        let surfaceMetrics = f.viewportMetrics
+        let surfaceScrollOffset = f.scrollOffset
+        f.viewportMetrics = SurfaceViewportMetrics(
+            viewportWidth: Double(extent.width), viewportHeight: Double(extent.height), drawableSize: extent,
+            layerOriginPx: surfaceOriginPx + f.rootLayerOrigin)
+        f.scrollOffset = surfaceScrollOffset.map {
+            carriedSurfaceScrollOffset(
+                $0, surfaceHeightPx: surfaceMetrics.fragmentHeight,
+                shiftYPx: surfaceOriginPx.y, targetHeightPx: Float(extent.height))
+        }
+        encodeBackBufferPass(
+            &f, enc: rootEnc,
+            plan: SurfaceFramePlan(
+                encodesSurfacePass: true, loadsPreviousContents: false,
+                encodesRootRows: f.rowMode, encodesHostedLayers: false,
+                rowPassPlan: .allRowsWithRetained),
+            committed: ctx.committed, rpd: rpd, pipeline: ctx.pipeline, sampler: ctx.sampler,
+            // belowFloats: a further pass over the root's rows that must not
+            // log the frame's row lines again.
+            atlasTex: ctx.atlasTex, backTex: target, view: ctx.view, belowFloats: true, masksFixedFloats: false)
+        f.viewportMetrics = surfaceMetrics
+        f.scrollOffset = surfaceScrollOffset
+
+        // Then the hosted layers under this one.
+        guard layerSnapshot.contains(where: { $0.layer.z < layer.z }) else { return true }
+        rpd.colorAttachments[0].loadAction = .load
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.label = "WindowChain.below.layers"
+        beginWindowChainTargetPass(
+            f, enc: enc, target: target, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
+        encodeHostedLayers(
+            &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
+            redrawClip: MTLScissorRect(x: 0, y: 0, width: target.width, height: target.height),
+            retarget: (surfaceOriginPx, layer.z))
+        enc.endEncoding()
+        return true
+    }
+
+    /// Where the surface's viewport starts in a target whose corner is the
+    /// corner of `planned`'s rect in the frame.
+    private func windowChainSurfaceOrigin(
+        _ f: ExternalSurfaceFrame, in planned: zonvie_window_chain_layer
+    ) -> simd_float2 {
+        simd_float2(Float(f.vpOriginX) - Float(planned.x_px), Float(f.vpOriginY) - Float(planned.y_px))
+    }
+
+    /// Opens a pass on a window chain's own `target` for hosted layers drawn
+    /// with `encodeHostedLayers(retarget:)`: the viewport is the whole
+    /// target, so a fragment's position is its position in the target.
+    private func beginWindowChainTargetPass(
+        _ f: ExternalSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture,
+        pipeline: MTLRenderPipelineState, sampler: MTLSamplerState, atlasTex: MTLTexture
+    ) {
+        let extent = CGSize(width: target.width, height: target.height)
+        beginSurfaceRowPass(
+            encoder: enc,
+            viewportMetrics: SurfaceViewportMetrics(
+                viewportWidth: Double(extent.width), viewportHeight: Double(extent.height), drawableSize: extent),
+            pipeline: pipeline,
+            atlasTexture: atlasTex,
+            sampler: sampler,
+            backgroundAlpha: f.backgroundAlpha,
+            fixedFloatBands: [],
+            fixedFloatIntervals: [],
+            bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: nil) }
+        )
+    }
+
+    /// The scroll offset hosted `layer`'s rows are drawn with in its chain's
+    /// input of `targetHeightPx`, where the layer's corner is the target's.
+    private func hostedChainScrollOffset(
+        _ f: ExternalSurfaceFrame, layer: SurfaceLayer, targetHeightPx: Float
+    ) -> GridSurfaceRenderer.ScrollOffset? {
+        let drawn = hostedLayerDrawOrigin(f, layer: layer)
+        return drawn.ownOffset.map {
+            carriedSurfaceScrollOffset(
+                $0, surfaceHeightPx: f.viewportMetrics.fragmentHeight,
+                shiftYPx: -drawn.originPx.y, targetHeightPx: targetHeightPx)
+        }
     }
 
     func encodeWindowChainCursor(
@@ -4599,6 +4763,29 @@ extension ExternalGridView: WindowChainStageHost {
         }
         guard f.fontIsCurrent, f.cursorBlink, ctx.committedCursor.vertexCount > 0,
               let cvb = ctx.committedCursor.vertexBuffer else { return true }
+        if layerIndex > 0 {
+            // A hosted layer's input has the layer's corner at its own, and
+            // the rows in it were drawn with the layer's own offset.
+            let layer = layerSnapshot[layerIndex - 1].layer
+            let sizePx = CGSize(width: state.sizePx.width, height: state.sizePx.height)
+            let offset = hostedChainScrollOffset(f, layer: layer, targetHeightPx: Float(state.sizePx.height))
+            return encodeSurfaceCursorOverlay(
+                cmd: cmd,
+                drawableTexture: input,
+                pipeline: ctx.pipeline,
+                atlasTexture: ctx.atlasTex,
+                sampler: ctx.sampler,
+                viewportMetrics: SurfaceViewportMetrics(
+                    viewportWidth: Double(sizePx.width), viewportHeight: Double(sizePx.height), drawableSize: sizePx),
+                cursorVertexBuffer: cvb,
+                cursorVertexCount: ctx.committedCursor.vertexCount,
+                layerOriginPx: simd_float2(0, 0),
+                backgroundAlpha: f.backgroundAlpha,
+                fixedFloatBands: [],
+                fixedFloatIntervals: [],
+                bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: offset) }
+            )
+        }
         return encodeSurfaceCursorOverlay(
             cmd: cmd,
             drawableTexture: input,
@@ -4624,7 +4811,28 @@ extension ExternalGridView: WindowChainStageHost {
         _ f: inout ExternalSurfaceFrame, cmd: MTLCommandBuffer, state: SurfaceWindowChainState, layerIndex: Int,
         surfaceUniforms: zonvie_shader_uniforms, isFloat: Bool, clearColor: MTLClearColor
     ) -> Bool {
-        assert(layerIndex == 0, "only the root runs a chain")
+        if layerIndex > 0 {
+            // A hosted window: its cells are the layer's own, and its text
+            // is a band of this surface's iCellText, which the one entry
+            // names. The list is the one the surface uniforms were filled
+            // from.
+            let layer = layerSnapshot[layerIndex - 1].layer
+            let hostedCell = hostedLayerSurfaceCellPx()
+            let cellWidthPx = Float(layer.cellWidthPx > 0 ? layer.cellWidthPx : hostedCell.width)
+            let cellHeightPx = Float(layer.rowHeightPx(surfaceCellHeightPx: hostedCell.height))
+            let rootRows = UInt32(clamping: Int(f.snapGridRows))
+            return state.run(
+                cmd: cmd, shared: shared, surfaceUniforms: surfaceUniforms,
+                cellPx: (cellWidthPx, cellHeightPx), cols: layer.cols, rows: layer.rows, rootRows: layer.rows,
+                scrollOffset: hostedChainScrollOffset(f, layer: layer, targetHeightPx: Float(state.sizePx.height)),
+                cellText: f.cellTextTexture,
+                isFloat: isFloat, clearColor: clearColor,
+                fillLayerTable: { u in
+                    shaderLayerScratch.withUnsafeBufferPointer {
+                        zonvie_shader_fill_window_layer(&u, $0.baseAddress, $0.count, rootRows, layer.gridId)
+                    }
+                })
+        }
         // The root has no band of the cell-text plane: its table is empty
         // and its cells are the lattice's. The cell is the root's own, as
         // the surface's uniforms have it; the cell textures are sized as

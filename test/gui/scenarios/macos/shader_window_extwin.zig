@@ -5,7 +5,8 @@
 // paints the left half of iResolution red paints the left half of the
 // external window's grid, whatever the main window's size. A float hosted on
 // the external window is not fed to the chain and keeps its pixels, and the
-// main window does not change.
+// main window does not change. The hosted float takes a chain of its own the
+// same way, in the float's coordinates.
 //
 // The second part moves a window that has a chain from the main window to an
 // external one: the main surface drops its state, the new surface makes one.
@@ -20,6 +21,7 @@ const common = @import("../visual/shader_window_common.zig");
 
 const log_path = "tmp/gui_shader_window_extwin.log";
 const ext_win = "vim.g.zonvie_test_ext";
+const float_win = "vim.g.zonvie_test_float";
 
 /// The two numbers of the last `[WindowChain] grid=<g> textures <w>x<h>` line.
 fn lastTextures(alloc: std.mem.Allocator) ![2]usize {
@@ -79,6 +81,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
 
     try g.exec("setline(1, map(range(1, 200), {_, i -> printf('%3d %s', i, repeat(nr2char(65 + i % 26), 30))}))");
     try common.define(g, alloc, "win_left_half_red");
+    try common.define(g, alloc, "win_below_probe");
 
     // 1) A window born external, with a float hosted on it.
     var before = driver.snapshotWindows(g.app_pid);
@@ -96,7 +99,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try g.exec(
         "luaeval('(function() local b = vim.api.nvim_create_buf(false, true) " ++
             "vim.api.nvim_buf_set_lines(b, 0, -1, true, {\"FLOAT A\", \"FLOAT B\"}) " ++
-            "vim.api.nvim_open_win(b, false, {relative=\"win\", win=vim.g.zonvie_test_ext, row=2, col=3, width=10, height=2, style=\"minimal\"}) return 1 end)()')",
+            "vim.g.zonvie_test_float = vim.api.nvim_open_win(b, false, {relative=\"win\", win=vim.g.zonvie_test_ext, row=2, col=3, width=10, height=2, style=\"minimal\"}) return 1 end)()')",
     );
     var hosted = try driver.captureWindowStable(alloc, win.number, 8000);
     defer hosted.deinit(alloc);
@@ -138,6 +141,64 @@ pub fn run(alloc: std.mem.Allocator) !void {
     std.debug.print("[gui] chain removed from the external window: {d} red px; {d} px differ from before the chain\n", .{ left.n, back });
     if (left.n != 0) return error.ExternalWindowStillShaded;
     if (back != 0) return error.ExternalWindowNotRestored;
+
+    // The float hosted on the external window takes a chain of its own: the
+    // left half of the float turns red and nothing outside the float changes.
+    try common.assign(g, alloc, log_path, "win_left_half_red", float_win);
+    var float_shaded = try driver.captureWindowStable(alloc, win.number, 8000);
+    defer float_shaded.deinit(alloc);
+    const float_tex = try lastTextures(alloc);
+    const float_red = common.find(float_shaded, .{ .x0 = 0, .y0 = grid_rows[0], .x1 = float_shaded.w, .y1 = grid_rows[1] }, common.isRed);
+    std.debug.print(
+        "[gui] hosted float with its own chain: chain textures {d}x{d}; red {d} px in {d}x{d} at ({d},{d})\n",
+        .{ float_tex[0], float_tex[1], float_red.n, float_red.width(), float_red.height(), if (float_red.n == 0) 0 else float_red.x0, if (float_red.n == 0) 0 else float_red.y0 },
+    );
+    if (float_red.n == 0) return error.HostedFloatNotShaded;
+    const float_half = float_tex[0] / 2;
+    if (float_red.width() + 2 < float_half or float_red.width() > float_half + 2) return error.RedNotHalfTheFloat;
+    if (float_red.height() + 2 < float_tex[1] or float_red.height() > float_tex[1] + 2) return error.RedNotTheFloatHeight;
+    // The float's own box, from where the red starts; what the float drew
+    // before the chain lies inside it.
+    const float_own: common.Rect = .{
+        .x0 = float_red.x0,
+        .y0 = float_red.y0,
+        .x1 = @min(float_shaded.w, float_red.x0 + float_tex[0]),
+        .y1 = @min(float_shaded.h, float_red.y0 + float_tex[1]),
+    };
+    if (float_rect.x0 + 2 < float_own.x0 or float_rect.x1 > float_own.x1 + 2 or
+        float_rect.y0 + 2 < float_own.y0 or float_rect.y1 > float_own.y1 + 2) return error.RedNotOnTheHostedFloat;
+    const all_diff = try common.regionDiff(hosted, float_shaded, 0, 0, float_shaded.w, float_shaded.h);
+    const own_diff = try common.regionDiff(hosted, float_shaded, float_own.x0, float_own.y0, float_own.x1, float_own.y1);
+    std.debug.print("[gui] hosted float's chain: {d} px differ in the float, {d} px in the whole window\n", .{ own_diff, all_diff });
+    if (all_diff != own_diff) return error.HostedFloatChainLeftTheFloat;
+
+    try common.unassign(g, alloc, log_path, float_win);
+    var float_cleared = try driver.captureWindowStable(alloc, win.number, 8000);
+    defer float_cleared.deinit(alloc);
+    const float_back = try common.regionDiff(hosted, float_cleared, 0, 0, float_cleared.w, float_cleared.h);
+    std.debug.print("[gui] chain removed from the hosted float: {d} px differ from before the chain\n", .{float_back});
+    if (float_back != 0) return error.HostedFloatNotRestored;
+
+    // The hosted float's chain reads the frame under the float as
+    // iBelowFloats. Returning only that, the window is as it was before the
+    // float opened; with a chain on the external window too, the float shows
+    // that window's shaded picture.
+    try common.assign(g, alloc, log_path, "win_below_probe", float_win);
+    var probe = try driver.captureWindowStable(alloc, win.number, 8000);
+    defer probe.deinit(alloc);
+    const probe_diff = try common.regionDiff(bare, probe, 0, 0, probe.w, probe.h);
+    try common.assign(g, alloc, log_path, "win_left_half_red", ext_win);
+    var probe_shaded = try driver.captureWindowStable(alloc, win.number, 8000);
+    defer probe_shaded.deinit(alloc);
+    const probe_not_red = common.find(probe_shaded, float_rect, isNotRed);
+    std.debug.print(
+        "[gui] hosted float returning iBelowFloats: {d} px differ from the window without the float; over the shaded window {d} px of the float are not red\n",
+        .{ probe_diff, probe_not_red.n },
+    );
+    if (probe_diff != 0) return error.HostedFloatBelowNotTheFrameUnder;
+    if (probe_not_red.n != 0) return error.HostedFloatBelowMissedRootChain;
+    try common.unassign(g, alloc, log_path, float_win);
+    try common.unassign(g, alloc, log_path, ext_win);
 
     // 2) A split with a chain becomes an external window.
     try g.exec("execute('vsplit')");

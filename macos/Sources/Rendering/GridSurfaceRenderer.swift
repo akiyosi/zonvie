@@ -6341,16 +6341,9 @@ struct MainSurfaceFrame {
     func carriedScrollOffset(
         _ offset: GridSurfaceRenderer.ScrollOffset, shiftYPx: Float, targetHeightPx: Float
     ) -> GridSurfaceRenderer.ScrollOffset {
-        var o = offset
-        let surfaceHeightPx = viewportMetrics.fragmentHeight
-        // NDC y runs +1 (top) to -1: px from the top is (1 - y) * h / 2.
-        func carried(_ ndcY: Float) -> Float {
-            1 - ((1 - ndcY) * surfaceHeightPx / 2 + shiftYPx) * 2 / targetHeightPx
-        }
-        o.offset_y *= surfaceHeightPx / targetHeightPx
-        o.content_top_y = carried(o.content_top_y)
-        o.content_bottom_y = carried(o.content_bottom_y)
-        return o
+        carriedSurfaceScrollOffset(
+            offset, surfaceHeightPx: viewportMetrics.fragmentHeight,
+            shiftYPx: shiftYPx, targetHeightPx: targetHeightPx)
     }
 
     /// The scroll offset a window chain's own passes bind for `layer`: its

@@ -616,6 +616,23 @@ final class SurfaceWindowChains {
     }
 }
 
+/// A per-row scroll offset of a surface whose viewport is `surfaceHeightPx`
+/// high, restated for a target of `targetHeightPx` on which the viewport's
+/// row y lies at y + `shiftYPx`.
+func carriedSurfaceScrollOffset(
+    _ offset: GridSurfaceRenderer.ScrollOffset, surfaceHeightPx: Float, shiftYPx: Float, targetHeightPx: Float
+) -> GridSurfaceRenderer.ScrollOffset {
+    var o = offset
+    // NDC y runs +1 (top) to -1: px from the top is (1 - y) * h / 2.
+    func carried(_ ndcY: Float) -> Float {
+        1 - ((1 - ndcY) * surfaceHeightPx / 2 + shiftYPx) * 2 / targetHeightPx
+    }
+    o.offset_y *= surfaceHeightPx / targetHeightPx
+    o.content_top_y = carried(o.content_top_y)
+    o.content_bottom_y = carried(o.content_bottom_y)
+    return o
+}
+
 /// The target of a window-chain REDRAW step.
 enum WindowChainRedrawTarget {
     /// The pad, in the surface's pixels.
