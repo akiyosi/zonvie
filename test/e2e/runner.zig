@@ -641,6 +641,11 @@ test "e2e:shader_dynamic_api_rejected_first_define_forgets_name" {
     try @import("scenarios/shader_dynamic_api.zig").runRejectedFirstDefineForgetsName(testing.allocator);
 }
 
+test "e2e:shader_dynamic_api_rejected_first_define_forgets_window" {
+    try requireNvim();
+    try @import("scenarios/shader_dynamic_api.zig").runRejectedFirstDefineForgetsWindow(testing.allocator);
+}
+
 test "e2e:shader_dynamic_api_use_switch_sends_nothing" {
     try requireNvim();
     try @import("scenarios/shader_dynamic_api.zig").runUseSwitchSendsNothing(testing.allocator);

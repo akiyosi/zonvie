@@ -187,6 +187,10 @@ function S._result(name, generation, ok, msg, rep)
   if generation == 0 and not ok and not redefine[name] then
     defined[name] = nil
     on_result[name] = nil
+    -- The core has no chain of this name, so no window of its table has it.
+    for w, n in pairs(win_chain) do
+      if n == name then win_chain[w] = nil end
+    end
   end
   if cb then
     S._call(name, cb, ok, msg)

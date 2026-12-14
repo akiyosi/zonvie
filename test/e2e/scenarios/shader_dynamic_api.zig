@@ -409,6 +409,35 @@ pub fn runRejectedFirstDefineForgetsName(alloc: std.mem.Allocator) !void {
     try std.testing.expectEqual(@as(usize, 1), registryCount(h));
 }
 
+// A window assigned in the same chunk as a first define the core rejects is
+// not in the core's table, so Lua must forget it too: a kept entry would make
+// the same assignment a no-op once the name is defined for real.
+pub fn runRejectedFirstDefineForgetsWindow(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    try defineGroups(h, alloc, "big", 30, "");
+    try waitChain(h, "big", 1);
+    const cmd = try std.fmt.allocPrint(
+        alloc,
+        "lua zonvie.shader.define('c', {{ sources = {{ '// @zonvie-hl-groups: G01 G02 G03 G04\\n{s}' }}" ++
+            record_rejection ++ " }}) zonvie.shader.use('c', {{ win = 0 }})",
+        .{trivial_src},
+    );
+    defer alloc.free(cmd);
+    try h.command(cmd);
+    try h.waitLua("tostring(vim.g.rej)", "rejected", h.opts.timeout_ms);
+    try h.waitLua("next(zonvie.shader._win)", "nil", h.opts.timeout_ms);
+    try std.testing.expectEqual(@as(usize, 0), windowCount(h));
+
+    try h.command("lua zonvie.shader.undefine('big')");
+    try waitCount(h, 0);
+    try defineGroups(h, alloc, "c", 4, "");
+    try waitCount(h, 1);
+    try h.command("lua zonvie.shader.use('c', { win = 0 })");
+    try waitWindows(h, 1);
+}
+
 pub fn runRestartEmptiesRegistry(alloc: std.mem.Allocator) !void {
     var h = try Harness.init(alloc, .{});
     defer h.deinit();
