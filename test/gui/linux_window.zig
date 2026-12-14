@@ -20,6 +20,38 @@ const linux_pointer = @import("linux_pointer.zig");
 pub const Bounds = struct { x: f64, y: f64, w: f64, h: f64 };
 pub const MainWindow = struct { number: u32, bounds: Bounds };
 
+/// Print every thread's stack of process `pid`, for a scenario that finds the
+/// app alive but not drawing. Needs gdb; through sudo first, since a process
+/// that is not the app's parent may not attach to it (yama ptrace_scope), and
+/// a CI runner's sudo asks for no password. Prints why when it cannot.
+pub fn dumpThreadStacks(alloc: std.mem.Allocator, pid: i32) void {
+    var pid_buf: [16]u8 = undefined;
+    const pid_s = std.fmt.bufPrint(&pid_buf, "{d}", .{pid}) catch return;
+    const attempts = [_][]const []const u8{
+        &.{ "sudo", "-n", "gdb", "-p", pid_s, "-batch", "-ex", "thread apply all bt" },
+        &.{ "gdb", "-p", pid_s, "-batch", "-ex", "thread apply all bt" },
+    };
+    for (attempts) |argv| {
+        const r = std.process.run(alloc, gui_io.io(), .{
+            .argv = argv,
+            .stdout_limit = .limited(8 * 1024 * 1024),
+            .stderr_limit = .limited(8 * 1024 * 1024),
+        }) catch |e| {
+            std.debug.print("[gui] thread stacks: {s} did not run: {s}\n", .{ argv[0], @errorName(e) });
+            continue;
+        };
+        defer alloc.free(r.stdout);
+        defer alloc.free(r.stderr);
+        if (std.mem.indexOf(u8, r.stdout, "Thread ") == null) {
+            const tail = r.stderr[r.stderr.len -| 400..];
+            std.debug.print("[gui] thread stacks: {s} gave none: {s}\n", .{ argv[0], std.mem.trim(u8, tail, " \n") });
+            continue;
+        }
+        std.debug.print("[gui] thread stacks of pid {s}:\n{s}\n[gui] end of thread stacks\n", .{ pid_s, r.stdout });
+        return;
+    }
+}
+
 const Compositor = enum { hyprland, sway };
 
 fn compositor() ?Compositor {

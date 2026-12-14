@@ -260,7 +260,7 @@ jobs:
           sudo apt-get install -y libwayland-dev libxkbcommon-dev \
             libopengl-dev libegl-dev libglib2.0-dev \
             libfreetype-dev libharfbuzz-dev libfontconfig-dev \
-            sway grim libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core
+            sway grim libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core gdb
       - name: Install Neovim
         run: |
           curl -sSfL -o "$RUNNER_TEMP/nvim.tar.gz" "https://github.com/neovim/neovim/releases/download/${NVIM_VERSION}/nvim-linux-x86_64.tar.gz"
@@ -310,6 +310,28 @@ jobs:
         env:
           ZONVIE_GUI_REQUIRE: "1"
         timeout-minutes: 40
+      # Temporary: visual_agent_status has frozen the app on this runner
+      # about one run in three and nowhere else. Repeats it so a run catches
+      # the freeze and the scenario prints the app's thread stacks (gdb).
+      # Does not fail the job; remove once the freeze is understood.
+      - name: Repeat visual_agent_status (temporary diagnostic)
+        if: always()
+        continue-on-error: true
+        run: |
+          fails=0
+          for i in $(seq 1 25); do
+            if ! env -u DISPLAY zig build gui-test -Dtest-filter=visual_agent_status > "tmp/agent_repeat_$i.log" 2>&1; then
+              fails=$((fails + 1))
+              echo "::group::visual_agent_status run $i failed"
+              cat "tmp/agent_repeat_$i.log"
+              cp tmp/gui_agent.log "tmp/gui_agent_failed_$i.log" || true
+              echo "::endgroup::"
+            fi
+          done
+          echo "visual_agent_status: $fails of 25 runs failed"
+        env:
+          ZONVIE_GUI_REQUIRE: "1"
+        timeout-minutes: 20
       - name: Upload GUI test logs
         if: always()
         uses: actions/upload-artifact@v4
