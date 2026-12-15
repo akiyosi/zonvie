@@ -836,8 +836,11 @@ fn drawNormalExternalSurfaceRowMode(
     const has_scroll_work = tbs_snap.scroll_rect != null or tbs_snap.vb_shift != 0;
     // The root eases without layers too, and only the row pass ticks it.
     const has_ease_work = ext_win.surf.paint.easeMoving();
+    // An animated window chain draws a new frame from rows that did not
+    // change: the animation tick invalidates for exactly that.
+    const has_chain_work = g.window_chains_need_animation;
     if (rows_to_draw.items.len == 0 and !force_full_rows and !has_cursor and
-        !has_scrollbar_work and !any_layer_dirty and !has_scroll_work and !has_ease_work)
+        !has_scrollbar_work and !any_layer_dirty and !has_scroll_work and !has_ease_work and !has_chain_work)
     {
         if (log_enabled) applog.appLog("[win] drawNormalExtRowMode: no dirty rows and no cursor, skip grid_id={d}\n", .{grid_id});
         ext_win.surf.paint.present_rects.clearRetainingCapacity();

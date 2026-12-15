@@ -4983,13 +4983,7 @@ pub export fn WndProc(
                             // the frame (paintExternalWindow returns too).
                             if (c.IsIconic(renderer.hwnd) != 0) continue;
                             if (renderer.window_chains_need_animation) {
-                                // As for the main surface below: a window
-                                // chain runs on rows only a row frame draws.
-                                app.mu.lockUncancelable(core.clock.io());
-                                const ext_win = app.external_windows.get(app.shader_anim_external_grids.items[i]);
-                                app.mu.unlock(core.clock.io());
-                                // Pinned above, so the window outlives this use.
-                                if (ext_win) |ew| app_mod.requestSurfaceFullPaint(app, &ew.surf);
+                                // As for the main surface below.
                                 _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
                                 continue;
                             }
@@ -5019,10 +5013,14 @@ pub export fn WndProc(
                             if (app.renderer) |*r| {
                                 if (r.window_chains_need_animation) {
                                     // A window chain runs on the layer's
-                                    // rows, which only a row frame draws:
-                                    // repaint whole instead of re-running
-                                    // the surface chain on the last frame.
-                                    app_mod.requestSurfaceFullPaint(app, &app.surf);
+                                    // rows, which only a row frame draws,
+                                    // so this tick asks for one instead of
+                                    // re-running the surface chain on the
+                                    // last frame. Not a full one: with no
+                                    // damage the frame redraws no row into
+                                    // back_tex, and its window stage still
+                                    // draws each chained layer, runs the
+                                    // chains and presents.
                                     _ = c.InvalidateRect(hwnd, null, c.FALSE);
                                 } else {
                                     // A blink toggle repaints without a flush.
