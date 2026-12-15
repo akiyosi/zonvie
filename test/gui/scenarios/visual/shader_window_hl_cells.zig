@@ -250,13 +250,16 @@ fn runScroll(alloc: std.mem.Allocator) !void {
 
     // One row every 120 ms, each eased over about that long: the window is
     // between rows for most of the time the timer runs, and never more than
-    // a row or so from rest.
+    // a row or so from rest. The captures go on by the clock, not by count:
+    // the first row moves 120 ms in, and how many captures fit before that
+    // is the machine's speed.
     const top_before = try g.evalInt("line('w0')");
     try g.exec("timer_start(120, {-> execute(\"normal! \\<C-e>\")}, {'repeat': 40})");
     var mid_ease: usize = 0;
     var worst_green: usize = 0;
     var shot: usize = 0;
-    while (shot < 14) : (shot += 1) {
+    var shooting = gui_io.Timer.start();
+    while (mid_ease < 5 and shooting.read() / std.time.ns_per_ms < 3_000) : (shot += 1) {
         var img = try driver.capture.captureMainWindow(alloc, g.app_pid, null);
         defer img.deinit(alloc);
         const green = rowRuns(img, rx0, rx1, y0, y1, common.isGreen);
@@ -289,8 +292,8 @@ fn runScroll(alloc: std.mem.Allocator) !void {
         top_after = try g.evalInt("line('w0')");
     }
     std.debug.print(
-        "[gui] scrolled {d} rows; {d} of 14 captures caught the window between rows, green rows at most {d} px\n",
-        .{ top_after - top_before, mid_ease, worst_green },
+        "[gui] scrolled {d} rows; {d} of {d} captures caught the window between rows, green rows at most {d} px\n",
+        .{ top_after - top_before, mid_ease, shot, worst_green },
     );
     if (top_after - top_before < 10) return error.WindowDidNotScroll;
     if (mid_ease == 0) return error.NeverCapturedMidScroll;

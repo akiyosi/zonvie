@@ -80,8 +80,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try app_log.waitAfter(alloc, log_path, "[CustomShader] chain 'x' gen 3 failed", mark, 10_000);
     var after_failure = try g.captureStable(null, 8000);
     defer after_failure.deinit(alloc);
-    // Both windows and what lies between them; the command line below
-    // them holds the failure's message.
+    // Both windows and what lies between them.
     const frame: common.Rect = .{ .x0 = wins[0].x0, .y0 = wins[0].y0, .x1 = @min(wins[1].x1, common.frameRight(redefined, try common.view(alloc, log_path, redefined))), .y1 = wins[0].y1 };
     const failure_diff = try common.regionDiff(redefined, after_failure, frame.x0, frame.y0, frame.x1, frame.y1);
     const detached = try common.countChainLines(alloc, log_path, " detached");

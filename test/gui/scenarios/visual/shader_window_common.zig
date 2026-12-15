@@ -47,27 +47,39 @@ pub fn openWithEnv(alloc: std.mem.Allocator, log_path: []const u8, app_env: []co
     return g;
 }
 
-/// Define chain `name` from one fixture shader.
+/// Define chain `name` from one fixture shader, and wait for its compile.
 pub fn define(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8) !void {
-    const expr = try std.fmt.allocPrint(
-        alloc,
-        "execute('lua zonvie.shader.define(\"{s}\", {{ paths = {{ \"test/gui/fixtures/shaders/{s}.glsl\" }} }})')",
-        .{ name, name },
-    );
-    defer alloc.free(expr);
-    try g.exec(expr);
+    const path = try std.fmt.allocPrint(alloc, "test/gui/fixtures/shaders/{s}.glsl", .{name});
+    defer alloc.free(path);
+    try defineFrom(g, alloc, name, path, "");
 }
 
 /// Define chain `name` from the shader at `path`, with extra fields of the
-/// definition table in `opts` (Lua, each ending in a comma; may be empty).
+/// definition table in `opts` (Lua, each ending in a comma; may be empty),
+/// and wait for the compile to end, in success or failure.
+///
+/// A frontend may compile on the thread that draws and present nothing
+/// until it is done: a capture taken meanwhile is a frame from before the
+/// define, however long it has stood still.
 pub fn defineFrom(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8, path: []const u8, opts: []const u8) !void {
+    const results = "get(g:, 'zv_define_results', 0)";
+    const before = try g.evalInt(results);
     const expr = try std.fmt.allocPrint(
         alloc,
-        "execute('lua zonvie.shader.define(\"{s}\", {{ {s} paths = {{ \"{s}\" }} }})')",
+        "execute('lua zonvie.shader.define(\"{s}\", {{ {s} paths = {{ \"{s}\" }}, " ++
+            "on_result = function() vim.g.zv_define_results = (vim.g.zv_define_results or 0) + 1 end }})')",
         .{ name, opts, path },
     );
     defer alloc.free(expr);
     try g.exec(expr);
+    var timer = gui_io.Timer.start();
+    while (try g.evalInt(results) == before) {
+        if (timer.read() / std.time.ns_per_ms >= 20_000) {
+            std.debug.print("[gui] chain '{s}' never reported a compile result\n", .{name});
+            return error.Timeout;
+        }
+        gui_io.sleepNs(20 * std.time.ns_per_ms);
+    }
 }
 
 /// `zonvie.shader.use(name)`: the whole-surface chain, then wait until the
