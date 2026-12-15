@@ -959,6 +959,9 @@ fn drawNormalExternalSurfaceRowMode(
     }
     present.addOpt(scroll_damage);
     present.addOpt(restored_scrollbar_rect);
+    // An animated chain changed the frame copy with no row redrawn: without
+    // this the present gate sees no damage and keeps the old frame.
+    if (has_chain_work) present.add(.{ .left = 0, .top = 0, .right = @intCast(g.width), .bottom = @intCast(g.height) });
 
     // Cursor shape/blink changes can clear/redraw a row even when no content
     // row was dirty. Shared with the main driver.
