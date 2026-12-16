@@ -29,6 +29,7 @@ const gl_renderer = @import("gl_renderer.zig");
 const applog = @import("../app_log.zig");
 const shader_inputs = @import("../shader_inputs.zig");
 const layer_geom = @import("../layer_geom.zig");
+const frame_damage = @import("../frame_damage.zig");
 
 const glow_chain = core.glow_chain;
 const Uniforms = core.zonvie_shader_uniforms;
@@ -266,6 +267,13 @@ pub const PostFx = struct {
     /// result pasted, what the whole-surface chain then reads. Held while
     /// `win_len != 0`.
     wcomp: Rt = .{},
+    /// `scene` and `wcomp` hold the last frame as the window stage left
+    /// them (the scene without the scrollbar and overlays, `wcomp` composed
+    /// and with them) and nothing drew into them since: the next frame may
+    /// repaint bands of them (renderBands).
+    kept: bool = false,
+    /// StagePlan.signature of the frame `wcomp` holds.
+    stage_sig: u64 = 0,
     /// A window chain's iBelowFloats: 1x1 of the editor's background
     /// (`win_bg_rgb`), held while some window chain reads it.
     win_bg: u32 = 0,
@@ -361,6 +369,10 @@ pub const WinChain = struct {
     /// iCurrentCursor / iPreviousCursor in this window's pixels
     /// (core.windowCursorStep).
     cursor: core.zonvie_window_cursor = .{},
+    /// `output` holds the chain's result over the uniforms `ran_u`
+    /// (`comparable`); false until the chain ran on these textures.
+    ran: bool = false,
+    ran_u: Uniforms = .{},
 
     fn name(self: *const WinChain) []const u8 {
         return self.name_buf[0..self.name_len];
@@ -871,6 +883,7 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
         if (same_size and same_chain and e.translucent == w_translucent and e.float == w_float) continue;
         e.translucent = w_translucent;
         e.float = w_float;
+        e.ran = false;
         // One line each time the window's input and output are made, on
         // every frontend; the textures a chain's needs add log nothing.
         const sized = e.input.tex == 0 or e.w != w.w or e.h != w.h;
@@ -1389,6 +1402,7 @@ fn scene(app: *App, t: *gl_renderer.Target, surface_id: i64) gl_renderer.Frame {
 pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64) gl_renderer.Frame {
     var screen_fbo: gl.GLint = 0;
     gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &screen_fbo);
+    p.kept = false;
     if (!setup(app, p) or t.w_px == 0 or t.h_px == 0) return scene(app, t, surface_id);
     // The passes below draw into framebuffers of the view's own size; only
     // the last one lands in the window, at the view's place in it
@@ -1436,8 +1450,13 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     }
     app.mu.unlock(clock.io());
     t.skip_cursor = false;
+    // Bloom adds to the scene: its rows could not be redrawn alone.
+    var plain_scene = p.custom_len == 0;
     if (app.corep) |cp| {
-        if (core.zonvie_core_get_glow_enabled(cp)) bloom(app, t, p, cp, surface_id);
+        if (core.zonvie_core_get_glow_enabled(cp)) {
+            bloom(app, t, p, cp, surface_id);
+            plain_scene = false;
+        }
     }
     // Window chains on the finished scene, glow included; the uniforms of
     // this frame are filled there, once.
@@ -1445,6 +1464,7 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
     if (p.win_len != 0) {
         fillUniforms(app, t, p, &snap);
         composed = windowStage(app, t, p, surface_id, &snap, below_ok);
+        p.kept = composed and plain_scene;
     }
     t.flip_y = screen_top_down;
 
@@ -1533,6 +1553,111 @@ pub fn renderFrame(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i6
 const stage_max_layers = core.frontend_rules.window_stage_layers_max;
 const stage_max_steps = core.frontend_rules.window_stage_steps_max;
 
+/// One frame's plan of the window stage (frontend_rules.windowChainPlan)
+/// over the layers a window can be: `layers[i]` and `entry_of[i]` are
+/// `placed[i]`'s rect in the frame and its entry in `PostFx.win` when it
+/// runs this frame.
+const StagePlan = struct {
+    placed: []const core.Layer,
+    layers: [stage_max_layers]core.zonvie_window_chain_layer,
+    entry_of: [stage_max_layers]?usize,
+    steps: [stage_max_steps]core.zonvie_window_chain_step,
+    step_count: usize,
+
+    /// False when no window runs this frame: none has an entry that fits
+    /// it, or the surface is past the stage's limits. `layers` are the
+    /// surface's committed ones. Caller holds App.mu.
+    fn build(self: *StagePlan, app: *App, p: *PostFx, surface_id: i64, layers: []const core.Layer) bool {
+        // The main surface's root has no chain and lies under every layer; an
+        // external window's root is a window.
+        const placed = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
+        self.placed = placed;
+        self.step_count = 0;
+        var any = false;
+        noteWindowLimit(p, .stage_layers, placed.len);
+        if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
+            const at = gl_renderer.followed(app, l, layers);
+            const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
+            self.entry_of[i] = runnableEntry(app, p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
+            if (self.entry_of[i] != null) any = true;
+            self.layers[i] = .{
+                .grid_id = l.grid_id,
+                .x_px = at.x_px,
+                .y_px = at.y_px,
+                .w_px = @intCast(g.widthPx()),
+                .h_px = @intCast(g.heightPx()),
+                .z = @intCast(l.z),
+                .chained = @intFromBool(self.entry_of[i] != null),
+            };
+        };
+        if (!any) return false;
+        const count = core.frontend_rules.windowChainPlan(self.layers[0..placed.len], std.math.maxInt(i32), &self.steps);
+        noteWindowLimit(p, .stage_steps, count);
+        if (count > self.steps.len) return false;
+        self.step_count = count;
+        return true;
+    }
+
+    /// What the composed frame depends on besides the rows and the chains'
+    /// inputs: the steps, where they land and which chain each window runs.
+    /// A frame whose plan has another signature composes everything again.
+    fn signature(self: *const StagePlan, p: *const PostFx) u64 {
+        var h = std.hash.Wyhash.init(0);
+        for (self.steps[0..self.step_count]) |step| {
+            const r = self.layers[step.layer];
+            const parts = .{ step.kind, step.clip_x_px, step.clip_y_px, step.clip_w_px, step.clip_h_px, r.grid_id, r.x_px, r.y_px, r.w_px, r.h_px };
+            inline for (parts) |v| {
+                const x = v;
+                h.update(std.mem.asBytes(&x));
+            }
+            if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) continue;
+            const e = &p.win[self.entry_of[step.layer].?];
+            h.update(e.name());
+            // A chain defined again runs only at its new generation
+            // (runnableEntry).
+            h.update(std.mem.asBytes(&e.generation));
+        }
+        return h.final();
+    }
+};
+
+/// The textures every window's run may bind, brought up to date: the
+/// background texel (a window chain's iBelowFloats off a float), and
+/// iCellText, whose texture is returned (0 when no window chain reads it).
+fn stageTextures(app: *App, p: *PostFx) u32 {
+    const opacity = std.math.clamp(app.window_cfg.opacity, 0, 1);
+    if (p.win_bg != 0 and (p.win_bg_rgb != app.default_bg or p.win_bg_opacity != opacity)) {
+        const bg = app.default_bg;
+        // Premultiplied by the window's opacity, as the frame is cleared.
+        const ch = struct {
+            fn of(v: u32, a: f32) u8 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(v & 0xff)) * a));
+            }
+        }.of;
+        const texel = [_]u8{ ch(bg >> 16, opacity), ch(bg >> 8, opacity), ch(bg, opacity), ch(255, opacity) };
+        gl.glBindTexture(gl.GL_TEXTURE_2D, p.win_bg);
+        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &texel);
+        p.win_bg_rgb = bg;
+        p.win_bg_opacity = opacity;
+    }
+    return if (p.win_text) uploadCellText(p) else 0;
+}
+
+/// `u` without the fields that differ on every frame, which only a chain
+/// that animates reads (frontend_rules.shaderNeedsAnimation): two runs of a
+/// chain that does not animate, over the same input and cell textures,
+/// give the same result exactly when these are equal.
+fn comparable(u: Uniforms) Uniforms {
+    var c = u;
+    c.iTime = 0;
+    c.iTimeDelta = 0;
+    c.iFrame = 0;
+    c.iFrameRate = 0;
+    c.iDate = @splat(0);
+    return c;
+}
+
 /// The window stage of the main surface (macOS encodeWindowChainStage,
 /// windows drawWindowChainStage), after the bloom, in
 /// zonvie_shader_window_plan's order (frontend_rules.windowChainPlan):
@@ -1554,7 +1679,7 @@ const stage_max_steps = core.frontend_rules.window_stage_steps_max;
 /// rather than under it, here as in the composed frame. One App.mu hold, after the bloom's: this frame's eases are
 /// reused, not planned again. Leaves the scissor test and blending off.
 /// Postcondition: when a window ran, `p.ubo` holds the last window's
-/// uniform block (runWindowChain uploads each window's); renderFrame
+/// uniform block (drawWindowChain uploads each window's); renderFrame
 /// uploads the whole-surface block again before the surface chain draws.
 fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, snap: *const Snapshot, below_ok: bool) bool {
     app.mu.lockUncancelable(clock.io());
@@ -1574,32 +1699,8 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     t.skip_cursor = surface_owns_cursor;
 
     const layers = gl_renderer.surfaceLayers(app, surface_id);
-    // The main surface's root has no chain and lies under every layer; an
-    // external window's root is a window.
-    const placed = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
-    var plan_layers: [stage_max_layers]core.zonvie_window_chain_layer = undefined;
-    var entry_of: [stage_max_layers]?usize = undefined;
-    var any = false;
-    noteWindowLimit(p, .stage_layers, placed.len);
-    if (placed.len <= stage_max_layers) for (placed, 0..) |l, i| {
-        const at = gl_renderer.followed(app, l, layers);
-        const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-        entry_of[i] = runnableEntry(app, p, l.grid_id, g.widthPx(), g.heightPx(), l.cols, l.rows, l.flags);
-        if (entry_of[i] != null) any = true;
-        plan_layers[i] = .{
-            .grid_id = l.grid_id,
-            .x_px = at.x_px,
-            .y_px = at.y_px,
-            .w_px = @intCast(g.widthPx()),
-            .h_px = @intCast(g.heightPx()),
-            .z = @intCast(l.z),
-            .chained = @intFromBool(entry_of[i] != null),
-        };
-    };
-    var steps: [stage_max_steps]core.zonvie_window_chain_step = undefined;
-    const step_count = if (any) core.frontend_rules.windowChainPlan(plan_layers[0..placed.len], std.math.maxInt(i32), &steps) else 0;
-    noteWindowLimit(p, .stage_steps, step_count);
-    if (!any or step_count > steps.len) {
+    var sp: StagePlan = undefined;
+    if (!sp.build(app, p, surface_id, layers)) {
         // A layout that changed since reconcileWindows (sizes differ), or a
         // chain not compiled at the entry's generation: the next frame's
         // reconcile follows it.
@@ -1618,27 +1719,15 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     var rects: [256]core.zonvie_shader_layer = undefined;
     const rect_count = shader_inputs.layerRects(layers, &app.surface, app.cell_w_px, app.cell_h_px, &rects);
     const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
-    const opacity = std.math.clamp(app.window_cfg.opacity, 0, 1);
-    if (p.win_bg != 0 and (p.win_bg_rgb != app.default_bg or p.win_bg_opacity != opacity)) {
-        const bg = app.default_bg;
-        // Premultiplied by the window's opacity, as the frame is cleared.
-        const ch = struct {
-            fn of(v: u32, a: f32) u8 {
-                return @intFromFloat(@round(@as(f32, @floatFromInt(v & 0xff)) * a));
-            }
-        }.of;
-        const texel = [_]u8{ ch(bg >> 16, opacity), ch(bg >> 8, opacity), ch(bg, opacity), ch(255, opacity) };
-        gl.glBindTexture(gl.GL_TEXTURE_2D, p.win_bg);
-        gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
-        gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, 1, 1, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &texel);
-        p.win_bg_rgb = bg;
-        p.win_bg_opacity = opacity;
+    const text = stageTextures(app, p);
+    for (p.win[0..p.win_len]) |*e| {
+        e.result = 0;
+        e.ran = false;
     }
-    const text = if (p.win_text) uploadCellText(p) else 0;
-    for (p.win[0..p.win_len]) |*e| e.result = 0;
+    p.stage_sig = sp.signature(p);
 
-    for (steps[0..step_count], 0..) |step, step_index| {
-        const l = placed[step.layer];
+    for (sp.steps[0..sp.step_count], 0..) |step, step_index| {
+        const l = sp.placed[step.layer];
         if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
             gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
             t.skip_cursor = surface_owns_cursor;
@@ -1653,16 +1742,16 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
             }
             continue;
         }
-        const e = &p.win[entry_of[step.layer].?];
+        const e = &p.win[sp.entry_of[step.layer].?];
         const chain = &app.shader_named.named[findNamed(app, e.name()).?].chain;
-        const r = plan_layers[step.layer];
+        const r = sp.layers[step.layer];
 
         // The frame under the window, for a translucent window's paste and
         // for a float's chain that reads it.
         if (needsUnder(e, chain)) {
             t.w_px = e.w;
             t.h_px = e.h;
-            const under = drawUnder(app, t, p, surface_id, e, r, steps[0..step_index], placed, &plan_layers, &entry_of);
+            const under = drawUnder(app, t, p, surface_id, e, r, sp.steps[0..step_index], sp.placed, &sp.layers, &sp.entry_of);
             t.w_px = saved[0];
             t.h_px = saved[1];
             if (!under) continue;
@@ -1686,7 +1775,10 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
         // Nothing to run on: the frame keeps the window as the scene drew it.
         if (!drawn) continue;
 
-        runWindowChain(app, p, e, chain, l, rects[0..rect_count], root_rows, text);
+        const run = windowInputs(app, p, e, chain, l, rects[0..rect_count], root_rows);
+        drawWindowChain(p, e, chain, &run, text);
+        e.ran_u = comparable(run.u);
+        e.ran = true;
         e.result = e.output.tex;
         pasteWindow(p, p.wcomp.fbo, e, r.x_px, r.y_px);
         if (below_ok and !e.float) pasteWindow(p, p.below.fbo, e, r.x_px, r.y_px);
@@ -1700,6 +1792,202 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
     gl_renderer.drawChromeLocked(app, t, surface_id);
     return true;
+}
+
+/// Whether the main surface's next frame may repaint bands of the frame kept
+/// offscreen (renderBands) rather than draw it whole: window chains are all
+/// that makes it go offscreen, none of them animates, and `scene` and
+/// `wcomp` hold the last frame at this size.
+pub fn bandable(app: *App, p: *const PostFx, t: *const gl_renderer.Target) bool {
+    if (!p.kept or p.failed or p.custom_len != 0 or p.win_len == 0 or p.win_animating) return false;
+    if (p.scene.w != t.w_px or p.scene.h != t.h_px or p.wcomp.w != t.w_px or p.wcomp.h != t.h_px) return false;
+    const cp = app.corep orelse return false;
+    return !core.zonvie_core_get_glow_enabled(cp);
+}
+
+pub const Banded = struct {
+    /// How many of Target.own_bands the frame changed; 0 for nothing.
+    own: usize = 0,
+    /// The row height the bands were folded with.
+    row_h_px: i32 = 0,
+    /// Some grid eases: the caller keeps frames coming.
+    moving: bool = false,
+};
+
+/// A frame of the main surface as bands of the kept one, `bandable` holding:
+/// the rows `owed` names are redrawn into `p.scene`; a window's chain runs
+/// again only when those rows reach it or its uniforms or cell textures
+/// differ from its last run; `p.wcomp` is composed again, as windowStage
+/// composes it, inside the bands that hold those rows and windows (written
+/// to Target.own_bands, and to `owed` as spans). Nothing is drawn to the
+/// screen: the caller copies what its back buffer needs (blitComposed).
+///
+/// Null when the frame has to be drawn whole instead, with `p.scene` and
+/// `p.wcomp` left for renderFrame to draw over: the plan differs from the
+/// kept frame's, or a window's result depends on more than its own rows and
+/// uniforms (it reads iPrevFrame, or the frame under it).
+/// Takes App.mu. Leaves the framebuffer bound on entry bound, and the
+/// scissor test and blending off.
+pub fn renderBands(app: *App, t: *gl_renderer.Target, p: *PostFx, owed: *frame_damage.Pending) ?Banded {
+    if (owed.full) return null;
+    var screen_fbo: gl.GLint = 0;
+    gl.glGetIntegerv(gl.GL_FRAMEBUFFER_BINDING, &screen_fbo);
+    const in_window = .{ t.ox_px, t.oy_px, t.fb_w_px, t.fb_h_px, t.flip_y, t.w_px, t.h_px };
+    // Every target here is the view's size and top-down.
+    t.ox_px = 0;
+    t.oy_px = 0;
+    t.fb_w_px = 0;
+    t.fb_h_px = 0;
+    t.flip_y = true;
+    defer {
+        t.band = null;
+        t.defer_chrome = false;
+        t.skip_cursor = false;
+        gl_renderer.clipTo(t, null);
+        gl.glDisable(gl.GL_BLEND);
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, @intCast(screen_fbo));
+        t.ox_px = in_window[0];
+        t.oy_px = in_window[1];
+        t.fb_w_px = in_window[2];
+        t.fb_h_px = in_window[3];
+        t.flip_y = in_window[4];
+        t.w_px = in_window[5];
+        t.h_px = in_window[6];
+    }
+    const t0 = clock.nowNs();
+    app.mu.lockUncancelable(clock.io());
+    defer app.mu.unlock(clock.io());
+
+    const layers = gl_renderer.surfaceLayers(app, 1);
+    var sp: StagePlan = undefined;
+    if (!sp.build(app, p, 1, layers) or sp.signature(p) != p.stage_sig) return null;
+    for (sp.steps[0..sp.step_count]) |step| {
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) continue;
+        const e = &p.win[sp.entry_of[step.layer].?];
+        const chain = &app.shader_named.named[findNamed(app, e.name()).?].chain;
+        if (chain.uses_prev or needsUnder(e, chain)) return null;
+    }
+
+    const row_h: i32 = @intCast(app.cell_h_px);
+    const w: i32 = @intCast(in_window[5]);
+    const h: i32 = @intCast(in_window[6]);
+    var out: Banded = .{ .row_h_px = row_h };
+    var scene_bands: [frame_damage.max_bands]frame_damage.Band = undefined;
+    const scene_n = if (owed.n == 0) 0 else core.damage_bands.bands(owed.spans[0..owed.n], row_h, h, &scene_bands);
+
+    // The scene, as renderFrame draws it, inside each band.
+    const surface_owns_cursor = shaderDrawsCursor(p);
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.scene.fbo);
+    t.skip_cursor = surface_owns_cursor;
+    t.defer_chrome = true;
+    for (scene_bands[0..scene_n]) |b| {
+        t.band = b;
+        gl_renderer.clipTo(t, .{ 0, b.top_px, w, b.bottom_px });
+        if (gl_renderer.renderMainLocked(app, t, t0).moving) out.moving = true;
+    }
+    t.band = null;
+    t.defer_chrome = false;
+    gl_renderer.clipTo(t, null);
+
+    const snap = snapshotLocked(app, p, 1);
+    fillUniforms(app, t, p, &snap);
+    var rects: [256]core.zonvie_shader_layer = undefined;
+    const rect_count = shader_inputs.layerRects(layers, &app.surface, app.cell_w_px, app.cell_h_px, &rects);
+    const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
+    const text = stageTextures(app, p);
+
+    // The windows whose result differs from the one kept. No chain here
+    // reads the composed frame, so all of them run before any is pasted.
+    var present: frame_damage.Pending = .{ .full = false };
+    present.addAll(scene_bands[0..scene_n]);
+    for (sp.steps[0..sp.step_count]) |step| {
+        if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) continue;
+        const l = sp.placed[step.layer];
+        const r = sp.layers[step.layer];
+        const e = &p.win[sp.entry_of[step.layer].?];
+        const chain = &app.shader_named.named[findNamed(app, e.name()).?].chain;
+        const cur = snap.cursor;
+        const inside = if (cur) |c| c.grid_id == l.grid_id else false;
+        e.cursor = if (cur) |c| core.windowCursorStep(e.cursor, inside, c.rect, c.layer_xy) else core.windowCursorStep(e.cursor, false, .{ 0, 0, 0, 0 }, .{ 0, 0 });
+        const run = windowInputs(app, p, e, chain, l, rects[0..rect_count], root_rows);
+        const cmp = comparable(run.u);
+        const top = r.y_px;
+        const bottom = r.y_px + r.h_px;
+        var stale = !e.ran or run.changed or !std.mem.eql(u8, std.mem.asBytes(&cmp), std.mem.asBytes(&e.ran_u));
+        for (scene_bands[0..scene_n]) |b| {
+            if (top < b.bottom_px and bottom > b.top_px) stale = true;
+        }
+        if (!stale) continue;
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
+        t.w_px = e.w;
+        t.h_px = e.h;
+        t.skip_cursor = !core.frontend_rules.windowChainCursor(true, true, chain.owns_cursor, surface_owns_cursor).draw_native;
+        const drawn = gl_renderer.renderLayerAloneLocked(app, t, 1, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
+        t.w_px = in_window[5];
+        t.h_px = in_window[6];
+        if (!drawn) return null;
+        drawWindowChain(p, e, chain, &run, text);
+        e.ran_u = cmp;
+        e.ran = true;
+        // A chain may move ink anywhere in its window.
+        present.add(top, bottom);
+    }
+    if (present.full) return null;
+    if (present.isEmpty()) return out;
+    const own = core.damage_bands.bands(present.spans[0..present.n], row_h, h, &t.own_bands);
+
+    // Each band of the composed frame from the scene up, in the plan's
+    // order; a window's kept result is pasted where its chain did not run.
+    for (t.own_bands[0..own]) |b| {
+        const clip = [4]i32{ 0, b.top_px, w, b.bottom_px };
+        copyClipped(p, t, p.scene.tex, 0, 0, in_window[5], in_window[6], clip);
+        for (sp.steps[0..sp.step_count]) |step| {
+            const r = sp.layers[step.layer];
+            if (step.kind == core.frontend_rules.WINDOW_CHAIN_STEP_REDRAW) {
+                const y0 = @max(step.clip_y_px, b.top_px);
+                const y1 = @min(step.clip_y_px + step.clip_h_px, b.bottom_px);
+                if (y1 <= y0) continue;
+                gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
+                t.skip_cursor = surface_owns_cursor;
+                gl_renderer.redrawLayerClippedLocked(app, t, 1, r.grid_id, .{ step.clip_x_px, y0, step.clip_w_px, y1 - y0 }, .{ 0, 0 });
+                continue;
+            }
+            if (r.y_px >= b.bottom_px or r.y_px + r.h_px <= b.top_px) continue;
+            const e = &p.win[sp.entry_of[step.layer].?];
+            copyClipped(p, t, e.output.tex, r.x_px, r.y_px, e.w, e.h, clip);
+        }
+        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
+        t.skip_cursor = surface_owns_cursor;
+        gl_renderer.clipTo(t, clip);
+        gl_renderer.drawChromeLocked(app, t, 1);
+    }
+    owed.* = present;
+    out.own = own;
+    return out;
+}
+
+/// `src` (top-down) over the rect (x, y, w, h) of `p.wcomp`, as copyRect
+/// lays it, inside `clip` (x0, y0, x1, y1). Leaves the scissor at `clip`.
+fn copyClipped(p: *PostFx, t: *gl_renderer.Target, src: u32, x: i32, y: i32, w: u32, h: u32, clip: [4]i32) void {
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, p.wcomp.fbo);
+    gl.glBindVertexArray(p.vao);
+    gl.glDisable(gl.GL_BLEND);
+    gl.glViewport(x, y, @intCast(w), @intCast(h));
+    gl_renderer.clipTo(t, clip);
+    gl.glUseProgram(p.copy.prog);
+    gl.glUniform1f(p.copy.u_scale, 1);
+    drawFullscreen(p.copy, src, false);
+}
+
+/// The composed frame (`p.wcomp`) over the view `t` of the bound
+/// framebuffer, inside the scissor the caller set.
+pub fn blitComposed(p: *PostFx, t: *const gl_renderer.Target) void {
+    gl.glBindVertexArray(p.vao);
+    gl.glDisable(gl.GL_BLEND);
+    gl_renderer.viewport(t);
+    gl.glUseProgram(p.copy.prog);
+    gl.glUniform1f(p.copy.u_scale, 1);
+    drawFullscreen(p.copy, p.wcomp.tex, !t.flip_y);
 }
 
 /// The entry for `grid_id` when it runs this frame: its textures are the
@@ -1799,26 +2087,41 @@ fn copyRect(p: *PostFx, dst_fbo: u32, src: u32, x: i32, y: i32, w: u32, h: u32) 
     drawFullscreen(p.copy, src, false);
 }
 
-/// `chain` over `e.input` into `e.output` (SurfaceWindowChainState.run,
-/// windows Renderer.runWindowChain). The uniforms are this frame's surface
-/// block with the geometry and the cursor made the window's; an input is
-/// bound only when the chain reads it; iBelowFloats is the frame under a
-/// float (`e.below`, drawn by the stage) and the background texel for any
-/// other window. Caller holds App.mu (the ease and the cell-age store's sync).
-fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: core.Layer, rects: []const core.zonvie_shader_layer, root_rows: u32, text: u32) void {
+/// One run of a window's chain over `e.input` into `e.output`
+/// (SurfaceWindowChainState.run, windows Renderer.runWindowChain) is
+/// windowInputs, then drawWindowChain on what it returned: this. The
+/// uniforms are this frame's surface block with the geometry and the cursor
+/// made the window's; an input is bound only when the chain reads it;
+/// iBelowFloats is the frame under a float (`e.below`, drawn by the stage)
+/// and the background texel for any other window.
+const WinRun = struct {
+    u: Uniforms,
+    /// iCellAge and iRowOffset; 0 when the chain binds none.
+    age: u32 = 0,
+    rows: u32 = 0,
+    /// A cell texture was uploaded here: it differs from the last run's.
+    changed: bool = false,
+};
+
+/// The window's uniform block and its
+/// cell textures, uploaded when stale. Caller holds App.mu.
+fn windowInputs(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: core.Layer, rects: []const core.zonvie_shader_layer, root_rows: u32) WinRun {
     const g = layer_geom.Geom.of(l, app.surface.gridFont(l.grid_id), app.cell_w_px, app.cell_h_px);
-    var u = p.uniforms;
-    core.fillWindowUniforms(&u, e.w, e.h, .{ @floatFromInt(g.cell_w_px), @floatFromInt(g.row_h_px) }, l.rows, e.cursor);
+    var run: WinRun = .{ .u = p.uniforms };
+    const u = &run.u;
+    core.fillWindowUniforms(u, e.w, e.h, .{ @floatFromInt(g.cell_w_px), @floatFromInt(g.row_h_px) }, l.rows, e.cursor);
 
     var age: u32 = 0;
     var rows: u32 = 0;
     u.iTimeLastEdit = 0;
     if ((chain.uses_edit or chain.uses_cell_text) and e.row_tex != 0) {
-        if (!core.fillWindowLayer(&u, rects, root_rows, l.grid_id)) u.iRootRows = @intCast(l.rows);
+        if (!core.fillWindowLayer(u, rects, root_rows, l.grid_id)) u.iRootRows = @intCast(l.rows);
         var values: []const f32 = &.{};
         if (e.root) {
             age = syncCellAge(app, p, e.grid_id, l);
             e.age_cache = p.age_cache;
+            // Whether that uploaded is not reported: taken as changed.
+            run.changed = true;
         } else switch (app.cell_age.sync(e.grid_id, e.cols, e.rows, e.age_fresh, &e.age_cache, &values)) {
             .unavailable => {},
             .clean => age = e.age_tex,
@@ -1828,6 +2131,7 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
                 gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, @intCast(e.cols), @intCast(e.rows), gl.GL_RED, gl.GL_FLOAT, values.ptr);
                 e.age_fresh = false;
                 age = e.age_tex;
+                run.changed = true;
             },
         }
         u.iTimeLastEdit = e.age_cache.last_edit;
@@ -1844,13 +2148,23 @@ fn runWindowChain(app: *App, p: *PostFx, e: *WinChain, chain: *const Chain, l: c
                 gl.glBindTexture(gl.GL_TEXTURE_2D, e.row_tex);
                 gl.glTexSubImage2D(gl.GL_TEXTURE_2D, 0, 0, 0, @intCast(e.cols), @intCast(e.rows), gl.GL_RED, gl.GL_FLOAT, ro.values.items.ptr);
                 ro.dirty = false;
+                run.changed = true;
             }
             rows = e.row_tex;
         }
     }
+    run.age = age;
+    run.rows = rows;
+    return run;
+}
 
+/// `chain`'s passes over `e.input` into
+/// `e.output`, reading what `run` holds.
+fn drawWindowChain(p: *PostFx, e: *WinChain, chain: *const Chain, run: *const WinRun, text: u32) void {
+    const age = run.age;
+    const rows = run.rows;
     gl.glBindBuffer(gl.GL_UNIFORM_BUFFER, p.ubo);
-    gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &u);
+    gl.glBufferSubData(gl.GL_UNIFORM_BUFFER, 0, @sizeOf(Uniforms), &run.u);
     gl.glBindBufferBase(gl.GL_UNIFORM_BUFFER, binding.uniforms, p.ubo);
     gl.glActiveTexture(texUnit(binding.prev_frame));
     // The chain's first frame reads its input, as on macOS and Windows.

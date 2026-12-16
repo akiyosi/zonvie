@@ -628,7 +628,17 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     postfx.reconcileWindows(app, &app.postfx, 1);
     const fx = postfx.active(app, &app.postfx);
     var out: Swap = .{};
-    switch (planFrame(app, t, fx, buffer_age)) {
+    var plan = planFrame(app, t, fx, fx and postfx.bandable(app, &app.postfx, t), buffer_age);
+    if (plan == .kept) {
+        if (renderKeptBands(app, t, plan.kept, buffer_age)) |swap| {
+            if (applog.isEnabled()) applog.appLog("[trace] event=frame_done surface=1\n", .{});
+            return swap;
+        }
+        // The damage was taken: the whole frame covers it.
+        plan = .{ .whole = null };
+    }
+    switch (plan) {
+        .kept => unreachable,
         .whole => |own| {
             if (app.island()) clearCardPadding(app, t);
             const f = if (fx) postfx.renderFrame(app, t, &app.postfx, 1) else renderMain(app, t);
@@ -671,6 +681,44 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     return out;
 }
 
+/// A main frame whose post-processing is window chains alone, as bands of
+/// the frame postfx keeps offscreen (postfx.renderBands), which holds every
+/// frame so far whatever the back buffer's age: the rows `owed` names and
+/// the windows whose chain ran again are composed there, and the back
+/// buffer takes those bands and what it missed. Null when postfx cannot:
+/// the caller draws the frame whole.
+fn renderKeptBands(app: *App, t: *Target, owed: frame_damage.Pending, buffer_age: u32) ?Swap {
+    var changed = owed;
+    const r = postfx.renderBands(app, t, &app.postfx, &changed) orelse return null;
+    if (r.moving) startEaseTick(app);
+    if (r.own == 0) return .{ .skip = true };
+    if (t.history.catchUp(buffer_age, &changed)) {
+        const draw = core.damage_bands.bands(changed.spans[0..changed.n], r.row_h_px, @intCast(t.h_px), &t.draw_bands);
+        for (t.draw_bands[0..draw]) |b| {
+            clipTo(t, .{ t.ox_px, t.oy_px + b.top_px, t.ox_px + @as(i32, @intCast(t.w_px)), t.oy_px + b.bottom_px });
+            postfx.blitComposed(&app.postfx, t);
+            drawUi(app, t);
+        }
+        clipTo(t, null);
+        if (applog.isEnabled()) applog.appLog("[trace] event=partial_frame own={d} drawn={d} age={d}\n", .{ r.own, draw, buffer_age });
+    } else {
+        // A back buffer that missed more takes the whole composed frame;
+        // it still changed only its own bands.
+        if (app.island()) clearCardPadding(app, t);
+        postfx.blitComposed(&app.postfx, t);
+        drawUi(app, t);
+    }
+    t.history.pushBands(t.own_bands[0..r.own]);
+    return .{ .rects = swapRects(t, r.own) };
+}
+
+/// Sets, or with null ends, the clip of a partial frame's band (`Target.clip`)
+/// and the scissor with it.
+pub fn clipTo(t: *Target, clip: ?[4]i32) void {
+    t.clip = clip;
+    endScissor(t);
+}
+
 /// The first `n` own bands as the swap's damage.
 fn swapRects(t: *Target, n: usize) []const [4]i32 {
     const fb_h: i32 = @intCast(t.fb_h_px);
@@ -686,6 +734,9 @@ const Plan = union(enum) {
     whole: ?usize,
     /// Nothing changed since the last frame.
     none,
+    /// What the commits and the cursor owe, for a frame drawn as bands of
+    /// the one postfx keeps offscreen (renderKeptBands).
+    kept: frame_damage.Pending,
     /// Counts of Target.own_bands and Target.draw_bands.
     bands: struct { own: usize, draw: usize },
 };
@@ -694,7 +745,7 @@ const Plan = union(enum) {
 /// the rows the commits since the last frame sent and the cursor's moves,
 /// joined with what the back buffer missed. Anything else that changed what
 /// the frame draws draws it whole. Takes App.mu.
-fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
+fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
     var owed = app.surface.damage.take();
@@ -710,7 +761,7 @@ fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
     t.last_key = key;
     const whole_next = t.whole_next;
     t.whole_next = false;
-    if (owed.full or key_changed or whole_next or fx or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
+    if (owed.full or key_changed or whole_next or (fx and !kept) or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
     // A scroll moves rows no commit sends, and so does the frame that ends it.
     for (app.surface.committedLayers()) |l| {
         const e = app.surface.gridEase(l.grid_id) orelse continue;
@@ -718,6 +769,9 @@ fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
     }
     // A panel over the view changes with no row of the view.
     if (overlay_layout.inViewPanels(&app.overlays, app.panel_popups) != 0) return .{ .whole = null };
+    // The frame kept offscreen takes what is owed; a window chain may also
+    // owe a run with no row changed, which only postfx can tell.
+    if (kept) return .{ .kept = owed };
     if (owed.isEmpty()) return .none;
     const row_h: i32 = @intCast(app.cell_h_px);
     const h: i32 = @intCast(t.h_px);

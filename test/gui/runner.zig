@@ -484,6 +484,10 @@ test "gui:visual_shader_window_extwin_animation" {
     try gated(can_capture, @import("scenarios/visual/shader_window_extwin_animation.zig"));
 }
 
+test "gui:visual_shader_window_partial_matches_full" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_partial_matches_full.zig"));
+}
+
 test "gui:shader_window_animation_stops" {
     // macOS only: counts the macOS renderer's draw(in:) log lines.
     try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_animation_stops.zig"));
