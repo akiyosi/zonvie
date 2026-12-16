@@ -19,8 +19,10 @@ const driver = @import("../../driver.zig");
 
 const log_path = "tmp/gui_shader_window_partial_matches_full.log";
 const full_frame_marker = "[trace] event=full_frame_done";
-/// Linux logs each frame drawn as bands (linux/renderer/gl_renderer.zig).
-const partial_frame_marker = "[trace] event=partial_frame";
+/// Linux logs each frame whose composed picture was repainted in bands
+/// (linux/renderer/gl_renderer.zig renderKeptBands), whether the back buffer
+/// then took those bands or, having missed a frame, the whole picture.
+const partial_frame_marker = "[trace] event=kept_bands";
 const crop: driver.capture.Crop = .{ .w_pt = 700, .h_pt = 420 };
 
 /// One change drawn by partial frames, then the same state drawn whole: the
@@ -61,10 +63,12 @@ pub fn run(alloc: std.mem.Allocator) !void {
     });
     defer g.deinit();
 
-    try g.exec("setline(1, map(range(1, 12), {_, i -> printf('chained row %d', i)}))");
-    try g.exec("execute('vnew')");
+    // The window with the chain is the left one and narrow, so both windows
+    // lie inside the crop on a wide screen too.
     try g.exec("setline(1, map(range(1, 12), {_, i -> printf('plain row %d', i)}))");
-    try g.exec("execute('wincmd p')");
+    try g.exec("execute('leftabove vnew')");
+    try g.exec("setline(1, map(range(1, 12), {_, i -> printf('chained row %d', i)}))");
+    try g.exec("execute('vertical resize 30')");
     try g.exec("luaeval('(function() local b = vim.api.nvim_create_buf(false, true) " ++
         "vim.api.nvim_buf_set_lines(b, 0, -1, false, {\"float one\", \"float two\"}) " ++
         "_G.z_float = vim.api.nvim_open_win(b, false, {relative=\"win\", win=vim.api.nvim_get_current_win(), row=4, col=4, width=14, height=2, style=\"minimal\"}) " ++
@@ -88,4 +92,22 @@ pub fn run(alloc: std.mem.Allocator) !void {
     // The cursor alone, which the chain's input holds.
     var d = try step(g, alloc, "cursor", "execute('normal! 8G')", c);
     defer d.deinit(alloc);
+
+    // The frame after a forced full redraw lands in a back buffer that
+    // missed it and takes the whole composed picture. After a few frames of
+    // bands the back buffer takes bands too: that copy is compared here.
+    for ([_][]const u8{ "setline(10, 'primer one')", "setline(10, 'primer two')", "setline(10, 'primer three')" }) |primer| {
+        try g.exec(primer);
+        var img = try g.captureStable(crop, 8000);
+        img.deinit(alloc);
+    }
+    var primed = try g.captureStable(crop, 8000);
+    defer primed.deinit(alloc);
+    const banded_start = try app_log.nowMs(alloc, log_path);
+    var e = try step(g, alloc, "banded_copy", "setline(4, 'BANDS TO THE BACK BUFFER')", primed);
+    defer e.deinit(alloc);
+    if (builtin.os.tag == .linux) {
+        const banded = try app_log.containsSince(alloc, log_path, "[trace] event=partial_frame", banded_start);
+        std.debug.print("[gui] shader_window_partial_matches_full: the back buffer took bands: {}\n", .{banded});
+    }
 }

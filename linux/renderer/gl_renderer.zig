@@ -708,6 +708,8 @@ fn renderKeptBands(app: *App, t: *Target, owed: frame_damage.Pending, buffer_age
         postfx.blitComposed(&app.postfx, t);
         drawUi(app, t);
     }
+    // Either way the composed frame was repainted in bands.
+    if (applog.isEnabled()) applog.appLog("[trace] event=kept_bands own={d} age={d}\n", .{ r.own, buffer_age });
     t.history.pushBands(t.own_bands[0..r.own]);
     return .{ .rects = swapRects(t, r.own) };
 }
