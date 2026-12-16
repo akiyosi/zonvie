@@ -4,7 +4,7 @@
 // Every surface reads the active arrays from SharedRenderResources, so a
 // window born after the switch must find them already repointed.
 //
-// macOS-only: captures the external window by its window number.
+// macOS and Linux. Captures the external window by its window number.
 
 const std = @import("std");
 const driver = @import("../../driver.zig");
