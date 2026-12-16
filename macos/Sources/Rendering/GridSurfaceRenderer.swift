@@ -6383,12 +6383,12 @@ extension GridSurfaceRenderer: WindowChainStageHost {
     }
 
     func encodeWindowChainRedraw(
-        _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, target: MTLTexture, layerIndex: Int,
+        _ f: inout MainSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
         clip: MTLScissorRect, into: WindowChainRedrawTarget
-    ) -> Bool {
+    ) {
         guard let ctx = windowChainContext else {
             assertionFailure("window-chain pass outside encodeStage")
-            return false
+            return
         }
         let layer = layerSnapshot[layerIndex + 1].layer
         // Where the surface's origin lies in the target, the target's extent
@@ -6406,23 +6406,11 @@ extension GridSurfaceRenderer: WindowChainStageHost {
             extentPx = simd_float2(Float(target.width), Float(target.height))
             fadePx = max(0, separatorFadePx + originPx.y)
         }
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = target
-        rpd.colorAttachments[0].loadAction = .load
-        rpd.colorAttachments[0].storeAction = .store
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
-        if case .under = into {
-            enc.label = "WindowChain.below.redraw"
-        } else {
-            enc.label = "WindowChain.redraw"
-        }
         beginWindowChainLayerPass(f, enc: enc, extentPx: extentPx, separatorFadePx: fadePx)
         encodeLayerPass(
             &f, enc: enc, backTex: target, loadActionIsClear: false,
             select: .redraw(gridId: layer.gridId, clip: clip),
             redrawTarget: (originPx: originPx, extentPx: extentPx))
-        enc.endEncoding()
-        return true
     }
 
     func encodeWindowChainInput(

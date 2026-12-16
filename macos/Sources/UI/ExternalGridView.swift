@@ -4561,31 +4561,23 @@ extension ExternalGridView: WindowChainStageHost {
     }
 
     func encodeWindowChainRedraw(
-        _ f: inout ExternalSurfaceFrame, cmd: MTLCommandBuffer, target: MTLTexture, layerIndex: Int,
+        _ f: inout ExternalSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
         clip: MTLScissorRect, into: WindowChainRedrawTarget
-    ) -> Bool {
+    ) {
         guard let ctx = windowChainContext, layerIndex > 0 else {
             assertionFailure("a hosted layer's redraw, inside encodeStage only")
-            return false
+            return
         }
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = target
-        rpd.colorAttachments[0].loadAction = .load
-        rpd.colorAttachments[0].storeAction = .store
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
         if case .under(let planned) = into {
             // A hosted window's `below`, whose corner is the planned rect's.
-            enc.label = "WindowChain.below.redraw"
             beginWindowChainTargetPass(
                 f, enc: enc, target: target, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
             encodeHostedLayers(
                 &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
                 redrawClip: clip, redrawGridId: layerSnapshot[layerIndex - 1].layer.gridId,
                 retarget: (windowChainSurfaceOrigin(f, in: planned), nil))
-            enc.endEncoding()
-            return true
+            return
         }
-        enc.label = "WindowChain.redraw"
         beginSurfaceRowPass(
             encoder: enc,
             viewportMetrics: f.viewportMetrics,
@@ -4602,8 +4594,6 @@ extension ExternalGridView: WindowChainStageHost {
             &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
             belowFloats: { if case .belowFloats = into { return true } else { return false } }(),
             redrawClip: clip, redrawGridId: layerSnapshot[layerIndex - 1].layer.gridId)
-        enc.endEncoding()
-        return true
     }
 
     func encodeWindowChainInput(

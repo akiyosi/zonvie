@@ -208,22 +208,21 @@ struct WindowChainNeeds {
 /// it: result.rgb + below * (1 - input alpha), with the input's alpha over
 /// the frame's. So on a translucent window the alpha the chain wrote is
 /// ignored, and the chain's colour is taken as premultiplied by the window's
-/// alpha, as its input is. Encodes nothing when the state has not run. Returns false when the pass could not
-/// be made.
-func encodeWindowChainPaste(
-    cmd: MTLCommandBuffer, target: MTLTexture, state: SurfaceWindowChainState,
+/// alpha, as its input is. Draws nothing when the state has not run.
+///
+/// `enc` is an open pass over `target` that keeps its contents; every piece
+/// of state the draws read is set here, so layer draws may come before and
+/// after in the same pass. Returns false when the copy pipeline is missing.
+func drawWindowChainPaste(
+    enc: MTLRenderCommandEncoder, target: MTLTexture, state: SurfaceWindowChainState,
     blend: (cover: MTLRenderPipelineState, add: MTLRenderPipelineState)?,
     xPx: Int, yPx: Int, shared: SharedRenderResources
 ) -> Bool {
     guard let copyPipe = shared.copyPipeline, let copyVB = shared.copyVertexBuffer,
           let samp = shared.sampler else { return false }
     guard let result = state.result else { return true }
-    let rpd = MTLRenderPassDescriptor()
-    rpd.colorAttachments[0].texture = target
-    rpd.colorAttachments[0].loadAction = .load
-    rpd.colorAttachments[0].storeAction = .store
-    guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
-    enc.label = "WindowChain.paste"
+    // A layer drawn earlier in the pass left its clip.
+    enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: target.width, height: target.height))
     enc.setViewport(MTLViewport(
         originX: Double(xPx), originY: Double(yPx),
         width: Double(state.sizePx.width), height: Double(state.sizePx.height), znear: 0, zfar: 1))
@@ -243,8 +242,23 @@ func encodeWindowChainPaste(
     } else {
         draw(result, copyPipe)
     }
-    enc.endEncoding()
     return true
+}
+
+/// One render pass over `target` that keeps its contents, for `body`'s
+/// draws. False when the encoder could not be made or `body` says so.
+func withWindowChainLoadPass(
+    cmd: MTLCommandBuffer, target: MTLTexture, label: String, _ body: (MTLRenderCommandEncoder) -> Bool
+) -> Bool {
+    let rpd = MTLRenderPassDescriptor()
+    rpd.colorAttachments[0].texture = target
+    rpd.colorAttachments[0].loadAction = .load
+    rpd.colorAttachments[0].storeAction = .store
+    guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+    enc.label = label
+    let ok = body(enc)
+    enc.endEncoding()
+    return ok
 }
 
 /// The window chains of one surface. Draw thread only.
@@ -588,31 +602,16 @@ final class SurfaceWindowChains {
         shared: SharedRenderResources
     ) -> Bool {
         assert(planStepCount <= planSteps.count, "endPlan must run before encodeStage")
+        // Every chain first: none reads the pad or iBelowFloats, only its
+        // own textures and the results of the windows under it.
         for i in 0..<planStepCount {
             let step = planSteps[i]
+            guard step.kind != UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) else { continue }
             let index = Int(step.layer)
             let planned = planLayers[index]
             let layer = host.windowChainLayer(f, at: index)
             assert(layer.gridId == planned.grid_id, "the host's layer index must match planLayers")
             let isFloat = layer.isFloat && !layer.isMsg
-            // iBelowFloats holds the layers the below-floats pass draws.
-            let below = isFloat ? nil : belowFloats
-
-            if step.kind == UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) {
-                for targetIndex in 0..<2 {
-                    guard let target = targetIndex == 0 ? pad : below else { continue }
-                    guard let clip = clampScissor(
-                        x: Int(step.clip_x_px), y: Int(step.clip_y_px),
-                        width: Int(step.clip_w_px), height: Int(step.clip_h_px),
-                        targetWidth: target.width, targetHeight: target.height
-                    ) else { continue }
-                    guard host.encodeWindowChainRedraw(
-                        &f, cmd: cmd, target: target, layerIndex: index, clip: clip,
-                        into: targetIndex == 0 ? .pad : .belowFloats
-                    ) else { return false }
-                }
-                continue
-            }
 
             guard let state = states[layer.gridId], let input = state.input, state.output != nil else { continue }
             let chain = state.chain
@@ -658,17 +657,46 @@ final class SurfaceWindowChains {
                 &f, cmd: cmd, state: state, layerIndex: index,
                 surfaceUniforms: surfaceUniforms, isFloat: isFloat, clearColor: clearColor
             ) else { return false }
+        }
 
-            // 3) The result over the window's rect: an overwrite, alpha
-            // included, so nothing of the unshaded window shows through; a
-            // translucent window's over the frame under it.
-            for targetIndex in 0..<2 {
-                guard let target = targetIndex == 0 ? pad : below else { continue }
-                guard encodeWindowChainPaste(
-                    cmd: cmd, target: target, state: state, blend: blend,
-                    xPx: Int(planned.x_px), yPx: Int(planned.y_px), shared: shared
-                ) else { return false }
+        // Then the plan on the pad, and on iBelowFloats for the layers it
+        // holds, in one pass each: a load and a store of the target per
+        // step would cost more than the steps' own draws.
+        for targetIndex in 0..<2 {
+            guard let target = targetIndex == 0 ? pad : belowFloats else { continue }
+            let composed = withWindowChainLoadPass(cmd: cmd, target: target, label: "WindowChain.compose") { enc in
+                for i in 0..<planStepCount {
+                    let step = planSteps[i]
+                    let index = Int(step.layer)
+                    let planned = planLayers[index]
+                    let layer = host.windowChainLayer(f, at: index)
+                    // iBelowFloats holds the layers the below-floats pass draws.
+                    if targetIndex == 1, layer.isFloat, !layer.isMsg { continue }
+                    if step.kind == UInt32(ZONVIE_WINDOW_CHAIN_STEP_REDRAW) {
+                        guard let clip = clampScissor(
+                            x: Int(step.clip_x_px), y: Int(step.clip_y_px),
+                            width: Int(step.clip_w_px), height: Int(step.clip_h_px),
+                            targetWidth: target.width, targetHeight: target.height
+                        ) else { continue }
+                        host.encodeWindowChainRedraw(
+                            &f, enc: enc, target: target, layerIndex: index, clip: clip,
+                            into: targetIndex == 0 ? .pad : .belowFloats)
+                        continue
+                    }
+                    // 3) The result over the window's rect: an overwrite,
+                    // alpha included, so nothing of the unshaded window
+                    // shows through; a translucent window's over the frame
+                    // under it.
+                    guard let state = states[layer.gridId], state.input != nil, state.output != nil else { continue }
+                    let blend = layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+                    guard drawWindowChainPaste(
+                        enc: enc, target: target, state: state, blend: blend,
+                        xPx: Int(planned.x_px), yPx: Int(planned.y_px), shared: shared
+                    ) else { return false }
+                }
+                return true
             }
+            guard composed else { return false }
         }
         return true
     }
@@ -688,6 +716,20 @@ final class SurfaceWindowChains {
         guard host.encodeWindowChainUnder(
             &f, cmd: cmd, target: target, planned: planned, layerIndex: layerIndex, clearColor: clearColor
         ) else { return false }
+        // The lower steps in one pass, made at the first that reaches the
+        // target.
+        var enc: MTLRenderCommandEncoder? = nil
+        defer { enc?.endEncoding() }
+        func pass() -> MTLRenderCommandEncoder? {
+            if let enc { return enc }
+            let rpd = MTLRenderPassDescriptor()
+            rpd.colorAttachments[0].texture = target
+            rpd.colorAttachments[0].loadAction = .load
+            rpd.colorAttachments[0].storeAction = .store
+            enc = cmd.makeRenderCommandEncoder(descriptor: rpd)
+            enc?.label = "WindowChain.below.compose"
+            return enc
+        }
         for j in 0..<stepsBefore {
             let step = planSteps[j]
             let lowerIndex = Int(step.layer)
@@ -698,19 +740,20 @@ final class SurfaceWindowChains {
                     width: Int(step.clip_w_px), height: Int(step.clip_h_px),
                     targetWidth: target.width, targetHeight: target.height
                 ) else { continue }
-                guard host.encodeWindowChainRedraw(
-                    &f, cmd: cmd, target: target, layerIndex: lowerIndex, clip: clip, into: .under(planned)
-                ) else { return false }
+                guard let enc = pass() else { return false }
+                host.encodeWindowChainRedraw(
+                    &f, enc: enc, target: target, layerIndex: lowerIndex, clip: clip, into: .under(planned))
                 continue
             }
             let lower = host.windowChainLayer(f, at: lowerIndex)
-            guard let lowerState = states[lower.gridId] else { continue }
+            guard let lowerState = states[lower.gridId], lowerState.result != nil else { continue }
             let xPx = Int(lowerPlanned.x_px) - Int(planned.x_px)
             let yPx = Int(lowerPlanned.y_px) - Int(planned.y_px)
             guard xPx < target.width, yPx < target.height,
                   xPx + lowerState.sizePx.width > 0, yPx + lowerState.sizePx.height > 0 else { continue }
-            guard encodeWindowChainPaste(
-                cmd: cmd, target: target, state: lowerState,
+            guard let enc = pass() else { return false }
+            guard drawWindowChainPaste(
+                enc: enc, target: target, state: lowerState,
                 blend: lower.isTranslucent && lowerState.below != nil ? shared.windowChainBlendPipelines : nil,
                 xPx: xPx, yPx: yPx, shared: shared
             ) else { return false }
@@ -757,10 +800,12 @@ protocol WindowChainStageHost: AnyObject {
     func windowChainLayer(_ f: Frame, at index: Int) -> SurfaceLayer
     /// True when the surface's cursor vertices belong to `gridId`.
     func windowChainOwnsCursorVertices(_ f: Frame, gridId: Int64) -> Bool
-    /// The layer redrawn whole into `target`, inside `clip` (target pixels).
+    /// The layer redrawn whole into `target`, inside `clip` (target pixels),
+    /// with `enc`, an open pass over `target` that other draws share: every
+    /// piece of encoder state the layer reads is set here.
     func encodeWindowChainRedraw(
-        _ f: inout Frame, cmd: MTLCommandBuffer, target: MTLTexture, layerIndex: Int,
-        clip: MTLScissorRect, into: WindowChainRedrawTarget) -> Bool
+        _ f: inout Frame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
+        clip: MTLScissorRect, into: WindowChainRedrawTarget)
     /// The layer alone into `input`, at its origin, over `clearColor`.
     func encodeWindowChainInput(
         _ f: inout Frame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,
