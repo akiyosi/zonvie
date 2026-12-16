@@ -25,10 +25,19 @@ const full_frame_marker = "[trace] event=full_frame_done";
 const partial_frame_marker = "[trace] event=kept_bands";
 const crop: driver.capture.Crop = .{ .w_pt = 700, .h_pt = 420 };
 
+/// Whether the app logged `marker` past line `after_line`.
+fn seenAfter(alloc: std.mem.Allocator, marker: []const u8, after_line: usize) !bool {
+    const lines = try app_log.linesAfter(alloc, log_path, marker, after_line);
+    defer alloc.free(lines);
+    return lines.len != 0;
+}
+
 /// One change drawn by partial frames, then the same state drawn whole: the
 /// two must match. `change` is a Vim expression.
 fn step(g: *driver.Gui, alloc: std.mem.Allocator, comptime name: []const u8, change: []const u8, before: driver.capture.Image) !driver.capture.Image {
-    const start = try app_log.nowMs(alloc, log_path);
+    // By line, not by time: an idle app logs nothing after a forced frame, so
+    // the log's last timestamp would be that frame's own.
+    const start = try app_log.lineMark(alloc, log_path);
     try g.exec(change);
     var partial = try g.captureStable(crop, 8000);
     defer partial.deinit(alloc);
@@ -36,18 +45,18 @@ fn step(g: *driver.Gui, alloc: std.mem.Allocator, comptime name: []const u8, cha
         std.debug.print("[gui] shader_window_partial_matches_full: {s} never changed the screen\n", .{name});
         return error.ChangeNotVisible;
     }
-    if (try app_log.containsSince(alloc, log_path, full_frame_marker, start)) {
+    if (try seenAfter(alloc, full_frame_marker, start)) {
         std.debug.print("[gui] shader_window_partial_matches_full: a full frame drew {s}; nothing partial was measured\n", .{name});
         return error.ChangeDrawnWhole;
     }
     // On Linux a frame drawn whole for another reason would match trivially.
-    if (builtin.os.tag == .linux and !try app_log.containsSince(alloc, log_path, partial_frame_marker, start)) {
+    if (builtin.os.tag == .linux and !try seenAfter(alloc, partial_frame_marker, start)) {
         std.debug.print("[gui] shader_window_partial_matches_full: {s} drew no partial frame\n", .{name});
         return error.NoPartialFrame;
     }
-    const forced = try app_log.nowMs(alloc, log_path);
+    const forced = try app_log.lineMark(alloc, log_path);
     driver.platform.forceFullRedraw(g.app_pid);
-    try app_log.waitForSince(alloc, log_path, full_frame_marker, forced, 5000);
+    try app_log.waitAfter(alloc, log_path, full_frame_marker, forced, 5000);
     var full = try g.captureStable(crop, 8000);
     errdefer full.deinit(alloc);
     try visual.assertRegionUnchanged(alloc, "shader_window_partial_matches_full_" ++ name, partial, full, .{}, .{
@@ -103,11 +112,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
     }
     var primed = try g.captureStable(crop, 8000);
     defer primed.deinit(alloc);
-    const banded_start = try app_log.nowMs(alloc, log_path);
+    const banded_start = try app_log.lineMark(alloc, log_path);
     var e = try step(g, alloc, "banded_copy", "setline(4, 'BANDS TO THE BACK BUFFER')", primed);
     defer e.deinit(alloc);
     if (builtin.os.tag == .linux) {
-        const banded = try app_log.containsSince(alloc, log_path, "[trace] event=partial_frame", banded_start);
+        const banded = try seenAfter(alloc, "[trace] event=partial_frame", banded_start);
         std.debug.print("[gui] shader_window_partial_matches_full: the back buffer took bands: {}\n", .{banded});
     }
 }
