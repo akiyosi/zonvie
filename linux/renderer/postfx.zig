@@ -752,7 +752,8 @@ fn syncWindowNames(cp: *core.zonvie_core, p: *PostFx) void {
 /// windows (frontend_rules.windowChainUnnamedKey), and the layout scanned
 /// again with them.
 pub fn reconcileWindows(app: *App, p: *PostFx, surface_id: i64) void {
-    if (p.win_names_len == 0 and p.win_len == 0 and !(surface_id == 1 and app.surface.main_has_shader_chain.load(.acquire))) {
+    const flagged = if (surface_id == 1) &app.surface.main_has_shader_chain else &app.surface.others_have_shader_chain;
+    if (p.win_names_len == 0 and p.win_len == 0 and !flagged.load(.acquire)) {
         // Within every limit: the next time one is passed is logged.
         p.win_limit_logged = 0;
         return;

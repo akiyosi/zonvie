@@ -189,6 +189,9 @@ pub const SurfaceStore = struct {
     /// External surfaces by root grid id. Opened and closed immediately
     /// (on_external_window is not transactional); their layers are staged.
     others: std.AutoHashMapUnmanaged(i64, *Layers) = .empty,
+    /// main_has_shader_chain, for the external surfaces together: whether
+    /// any of them has such a layer committed.
+    others_have_shader_chain: std.atomic.Value(bool) = .init(false),
     cursor_front: std.ArrayListUnmanaged(Vertex) = .empty,
     cursor_back: std.ArrayListUnmanaged(Vertex) = .empty,
     cursor_front_grid: i64 = 0,
@@ -374,7 +377,14 @@ pub const SurfaceStore = struct {
             kv.value_ptr.*.commit(alloc, kv.key_ptr.* >= 2, grid_in);
         }
         var oit = self.others.valueIterator();
-        while (oit.next()) |l| l.*.commit();
+        var others_flagged = false;
+        while (oit.next()) |l| {
+            l.*.commit();
+            for (l.*.front.items) |placed| {
+                if (placed.flags & core.LAYER_SHADER_CHAIN != 0) others_flagged = true;
+            }
+        }
+        self.others_have_shader_chain.store(others_flagged, .release);
         if (self.cursor_staged) {
             self.cursor_changed = true;
             std.mem.swap(std.ArrayListUnmanaged(Vertex), &self.cursor_front, &self.cursor_back);
