@@ -122,7 +122,8 @@ fn gated(comptime ok: bool, comptime M: type) !void {
         driver.forgetLastCapture();
         M.run(testing.allocator) catch |e| {
             progress("end   {s}: {t}", .{ @typeName(M), e });
-            driver.dumpLastCapture(@typeName(M));
+            // A scenario that skips itself did not fail.
+            if (e != error.SkipZigTest) driver.dumpLastCapture(@typeName(M));
             return e;
         };
         progress("end   {s}: ok", .{@typeName(M)});
