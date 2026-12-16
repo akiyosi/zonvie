@@ -137,8 +137,6 @@ jobs:
       # macOS 27 SDK (INFINITY undeclared), so the SDK is pinned to Xcode 26.
       - name: Select Xcode 26
         run: sudo xcode-select -s /Applications/Xcode_26.2.app
-      - name: Install dependencies (Homebrew)
-        run: brew install freetype harfbuzz pkgconf
       - name: Install test fonts
         run: |
           mkdir -p ~/Library/Fonts
@@ -332,8 +330,6 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_26.2.app
           xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-      - name: Install dependencies (Homebrew)
-        run: brew install freetype harfbuzz pkgconf
       - name: Install Neovim
         run: |
           curl -sSfL -o "$RUNNER_TEMP/nvim.tar.gz" "https://github.com/neovim/neovim/releases/download/${NVIM_VERSION}/nvim-macos-arm64.tar.gz"
