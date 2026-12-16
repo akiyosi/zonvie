@@ -67,7 +67,8 @@ pub fn defineFrom(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8, pa
     const expr = try std.fmt.allocPrint(
         alloc,
         "execute('lua zonvie.shader.define(\"{s}\", {{ {s} paths = {{ \"{s}\" }}, " ++
-            "on_result = function() vim.g.zv_define_results = (vim.g.zv_define_results or 0) + 1 end }})')",
+            "on_result = function(ok) vim.g.zv_define_ok = ok and 1 or 0 " ++
+            "vim.g.zv_define_results = (vim.g.zv_define_results or 0) + 1 end }})')",
         .{ name, opts, path },
     );
     defer alloc.free(expr);
@@ -79,6 +80,10 @@ pub fn defineFrom(g: *driver.Gui, alloc: std.mem.Allocator, name: []const u8, pa
             return error.Timeout;
         }
         gui_io.sleepNs(20 * std.time.ns_per_ms);
+    }
+    // Not an error: a scenario may define a shader that must not compile.
+    if (try g.evalInt("get(g:, 'zv_define_ok', 1)") != 1) {
+        std.debug.print("[gui] chain '{s}' was not accepted; the app log's \"[CustomShader] chain '{s}'\" line says why\n", .{ name, name });
     }
 }
 

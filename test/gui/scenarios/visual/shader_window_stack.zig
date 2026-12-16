@@ -68,7 +68,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var below = try g.captureStable(null, 8000);
     defer below.deinit(alloc);
     // A cell of the right window past the end of its text.
-    const ref_x = right.x0 + geo.col(42);
+    const ref_x = right.x0 + geo.widthPx(42);
     const ref_y = right.y0 + @as(usize, @intFromFloat(geo.cell_h * 5.5));
     const ref = (ref_y * below.w + ref_x) * 4;
     const bg = [3]u8{ below.rgba[ref], below.rgba[ref + 1], below.rgba[ref + 2] };

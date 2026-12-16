@@ -97,7 +97,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const narrow = try common.winRect(g, geo, 1);
     const made_at_resize = try textures(alloc);
     // The columns the window gave up, less the separator's.
-    const given_up: common.Rect = .{ .x0 = narrow.x1 + geo.col(2), .y0 = wide.y0, .x1 = wide.x1, .y1 = wide.y1 };
+    const given_up: common.Rect = .{ .x0 = narrow.x1 + geo.widthPx(2), .y0 = wide.y0, .x1 = wide.x1, .y1 = wide.y1 };
     const narrow_red = redShare(resized, narrow.inset(1));
     const given_up_red = redShare(resized, given_up);
     std.debug.print(
