@@ -647,8 +647,10 @@ Limits:
 
 Costs:
 
-- A defined chain that reads cell text or `iCellAge` makes Zonvie send that
-  data whether or not the chain is in use. `undefine` chains you no longer need.
+- A chain that reads cell text or `iCellAge` makes Zonvie send that data from
+  its first use (selected, or assigned to a window) on, also after nothing
+  uses it any more. A chain that is only defined does not. `undefine` chains
+  you no longer need.
 - Each window assignment or removal resends that surface's cell text once.
 - A window chain costs GPU time on every frame presented for its surface,
   whether or not the window changed; an idle surface (no frame presented)
