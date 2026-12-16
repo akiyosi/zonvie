@@ -119,8 +119,10 @@ fn gated(comptime ok: bool, comptime M: type) !void {
         defer _ = watchdog_gen.fetchAdd(1, .monotonic);
         if (std.Thread.spawn(.{}, watchdog, .{ gen, @typeName(M) })) |t| t.detach() else |_| {}
         progress("start {s}", .{@typeName(M)});
+        driver.forgetLastCapture();
         M.run(testing.allocator) catch |e| {
             progress("end   {s}: {t}", .{ @typeName(M), e });
+            driver.dumpLastCapture(@typeName(M));
             return e;
         };
         progress("end   {s}: ok", .{@typeName(M)});
@@ -475,6 +477,10 @@ test "gui:shader_window_device_loss" {
 
 test "gui:shader_window_extwin" {
     try gated(can_capture, @import("scenarios/macos/shader_window_extwin.zig"));
+}
+
+test "gui:visual_shader_window_extwin_animation" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_extwin_animation.zig"));
 }
 
 test "gui:shader_window_animation_stops" {

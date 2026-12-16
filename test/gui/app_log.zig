@@ -327,6 +327,11 @@ pub fn waitFramesAfter(alloc: std.mem.Allocator, path: []const u8, surface: i64,
     }
 }
 
+/// Frames every external window has completed past `after_line`.
+pub fn externalFramesAfter(alloc: std.mem.Allocator, path: []const u8, after_line: usize) !usize {
+    return countExternalAfter(alloc, path, "[trace] event=frame_done surface=", after_line);
+}
+
 /// Frames of every surface but the main window's (surface=1) past `after_line`.
 fn countExternalAfter(alloc: std.mem.Allocator, path: []const u8, marker: []const u8, after_line: usize) !usize {
     const data = try std.Io.Dir.cwd().readFileAlloc(gui_io.io(), path, alloc, .limited(max_log_bytes));
