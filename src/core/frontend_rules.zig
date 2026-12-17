@@ -1405,6 +1405,11 @@ fn nextLayerByZ(layers: []const WindowChainLayer, above: ?i32, z_limit: i32) ?us
 /// it. Returns the number of steps the plan has; writes the first
 /// `out.len`. Pure; no allocation (n is a surface's layer count).
 pub fn windowChainPlan(layers: []const WindowChainLayer, z_limit: i32, out: []WindowChainStep) usize {
+    // Pre: z unique per surface. nextLayerByZ walks by strictly ascending z,
+    // so a second layer at a z already taken would get no step at all.
+    if (@import("builtin").mode == .Debug) {
+        for (layers, 0..) |a, i| for (layers[i + 1 ..]) |b| std.debug.assert(a.z != b.z);
+    }
     var n: usize = 0;
     var z: ?i32 = null;
     while (nextLayerByZ(layers, z, z_limit)) |i| {

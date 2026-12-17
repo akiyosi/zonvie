@@ -3852,7 +3852,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// `f.cursorInShaderInput` is set when a chain has the cursor, so the
     /// caller draws it nowhere else.
     ///
-    /// Returns false when an encoder could not be made; the caller abandons
+    /// Returns false when a pass could not be encoded; the caller abandons
     /// the frame.
     private func encodeWindowChainStage(
         _ f: inout ExternalSurfaceFrame,
@@ -4538,13 +4538,20 @@ struct ExternalSurfaceFrame {
     var scrollClearBand: (clearTopPx: Int, clearBottomPx: Int)?
 }
 
-/// This window's passes of the window-chain stage. Plan entry 0 is the root,
-/// entry i + 1 is layerSnapshot[i]; either can run a chain. Draw thread only, while
+/// This window's passes of the window-chain stage. Draw thread only, while
 /// `windowChainContext` is set.
 extension ExternalGridView: WindowChainStageHost {
+    /// The hosted layer of plan index `index`: the plan puts the root, which
+    /// layerSnapshot leaves out, at index 0, so plan index i > 0 is
+    /// layerSnapshot[i - 1]. The one place that offset is applied.
+    private func hostedPlanLayer(_ index: Int) -> SurfaceLayer {
+        precondition(index > 0 && index - 1 < layerSnapshot.count, "plan index \(index) is no hosted layer")
+        return layerSnapshot[index - 1].layer
+    }
+
     func windowChainLayer(_ f: ExternalSurfaceFrame, at index: Int) -> SurfaceLayer {
         // encodeWindowChainStage plans only with a root.
-        index == 0 ? f.rootLayer! : layerSnapshot[index - 1].layer
+        index == 0 ? f.rootLayer! : hostedPlanLayer(index)
     }
 
     func windowChainOwnsCursorVertices(_ f: ExternalSurfaceFrame, gridId: Int64) -> Bool {
@@ -4563,10 +4570,18 @@ extension ExternalGridView: WindowChainStageHost {
     func encodeWindowChainRedraw(
         _ f: inout ExternalSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
         clip: MTLScissorRect, into: WindowChainRedrawTarget
-    ) {
-        guard let ctx = windowChainContext, layerIndex > 0 else {
-            assertionFailure("a hosted layer's redraw, inside encodeStage only")
-            return
+    ) -> Bool {
+        guard let ctx = windowChainContext else {
+            assertionFailure("window-chain pass outside encodeStage")
+            return false
+        }
+        // The root is redrawn only over a hosted window with a chain that
+        // lies under it, which no layout is known to have. Should one have
+        // it, the frame keeps that window's result there instead:
+        // failing would fail every frame alike and leave the window stale.
+        guard layerIndex > 0 else {
+            assertionFailure("the root above a hosted window with a chain")
+            return true
         }
         if case .under(let planned) = into {
             // A hosted window's `below`, whose corner is the planned rect's.
@@ -4574,9 +4589,9 @@ extension ExternalGridView: WindowChainStageHost {
                 f, enc: enc, target: target, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
             encodeHostedLayers(
                 &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
-                redrawClip: clip, redrawGridId: layerSnapshot[layerIndex - 1].layer.gridId,
+                redrawClip: clip, redrawGridId: hostedPlanLayer(layerIndex).gridId,
                 retarget: (windowChainSurfaceOrigin(f, in: planned), nil))
-            return
+            return true
         }
         beginSurfaceRowPass(
             encoder: enc,
@@ -4593,7 +4608,8 @@ extension ExternalGridView: WindowChainStageHost {
         encodeHostedLayers(
             &f, encoder: enc, pipeline: ctx.pipeline, backTex: target,
             belowFloats: { if case .belowFloats = into { return true } else { return false } }(),
-            redrawClip: clip, redrawGridId: layerSnapshot[layerIndex - 1].layer.gridId)
+            redrawClip: clip, redrawGridId: hostedPlanLayer(layerIndex).gridId)
+        return true
     }
 
     func encodeWindowChainInput(
@@ -4613,7 +4629,7 @@ extension ExternalGridView: WindowChainStageHost {
         enc.label = "WindowChain.input"
         if layerIndex > 0 {
             // The hosted layer alone, with its corner at the texture's.
-            let layer = layerSnapshot[layerIndex - 1].layer
+            let layer = hostedPlanLayer(layerIndex)
             beginWindowChainTargetPass(
                 f, enc: enc, target: input, pipeline: ctx.pipeline, sampler: ctx.sampler, atlasTex: ctx.atlasTex)
             encodeHostedLayers(
@@ -4650,7 +4666,7 @@ extension ExternalGridView: WindowChainStageHost {
             assertionFailure("a hosted window's below texture, inside encodeStage only")
             return false
         }
-        let layer = layerSnapshot[layerIndex - 1].layer
+        let layer = hostedPlanLayer(layerIndex)
         let surfaceOriginPx = windowChainSurfaceOrigin(f, in: planned)
         let extent = CGSize(width: target.width, height: target.height)
         let rpd = MTLRenderPassDescriptor()
@@ -4756,7 +4772,7 @@ extension ExternalGridView: WindowChainStageHost {
         if layerIndex > 0 {
             // A hosted layer's input has the layer's corner at its own, and
             // the rows in it were drawn with the layer's own offset.
-            let layer = layerSnapshot[layerIndex - 1].layer
+            let layer = hostedPlanLayer(layerIndex)
             let sizePx = CGSize(width: state.sizePx.width, height: state.sizePx.height)
             let offset = hostedChainScrollOffset(f, layer: layer, targetHeightPx: Float(state.sizePx.height))
             return encodeSurfaceCursorOverlay(
@@ -4806,7 +4822,7 @@ extension ExternalGridView: WindowChainStageHost {
             // is a band of this surface's iCellText, which the one entry
             // names. The list is the one the surface uniforms were filled
             // from.
-            let layer = layerSnapshot[layerIndex - 1].layer
+            let layer = hostedPlanLayer(layerIndex)
             let hostedCell = hostedLayerSurfaceCellPx()
             let cellWidthPx = Float(layer.cellWidthPx > 0 ? layer.cellWidthPx : hostedCell.width)
             let cellHeightPx = Float(layer.rowHeightPx(surfaceCellHeightPx: hostedCell.height))

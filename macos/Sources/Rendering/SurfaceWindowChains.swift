@@ -548,6 +548,18 @@ final class SurfaceWindowChains {
     }
     private var planStepCount = 0
 
+    /// The pipelines a window's result is laid over its rect with: a
+    /// translucent window that has the frame under it is blended over it;
+    /// any other window, or one whose blend pipelines are not made, replaces
+    /// its rect. The one rule for the input's clear colour and every paste of
+    /// the window; the frame-under pass also runs for a float whose chain
+    /// reads iBelowFloats.
+    static func pasteBlend(
+        layer: SurfaceLayer, state: SurfaceWindowChainState, shared: SharedRenderResources
+    ) -> (cover: MTLRenderPipelineState, add: MTLRenderPipelineState)? {
+        layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+    }
+
     /// Where pad pixel (0, 0) lies in the space of the surface uniforms'
     /// cursor rect. The main surface's rect is in its drawable pixels (0);
     /// an external surface's is in the main drawable's (its iWindowOffset).
@@ -591,7 +603,8 @@ final class SurfaceWindowChains {
     /// unless that chain or the whole-surface chain draws it itself.
     ///
     /// Pre: `endPlan` was called this frame after the last `appendPlanLayer`.
-    /// Returns false when an encoder could not be made; the caller abandons
+    /// Returns false when a pass could not be encoded (no encoder, no copy
+    /// pipeline, or a host pass called out of place); the caller abandons
     /// the frame.
     func encodeStage<Host: WindowChainStageHost>(
         _ f: inout Host.Frame, host: Host,
@@ -618,7 +631,7 @@ final class SurfaceWindowChains {
             // A translucent window is drawn over nothing and its result is
             // laid over the frame under it; without the pipelines for that
             // it is treated as opaque.
-            let blend = layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+            let blend = Self.pasteBlend(layer: layer, state: state, shared: shared)
 
             // 0) The frame under the window, for a float's chain that reads
             // it and for a translucent window's paste.
@@ -678,9 +691,9 @@ final class SurfaceWindowChains {
                             width: Int(step.clip_w_px), height: Int(step.clip_h_px),
                             targetWidth: target.width, targetHeight: target.height
                         ) else { continue }
-                        host.encodeWindowChainRedraw(
+                        guard host.encodeWindowChainRedraw(
                             &f, enc: enc, target: target, layerIndex: index, clip: clip,
-                            into: targetIndex == 0 ? .pad : .belowFloats)
+                            into: targetIndex == 0 ? .pad : .belowFloats) else { return false }
                         continue
                     }
                     // 3) The result over the window's rect: an overwrite,
@@ -688,7 +701,7 @@ final class SurfaceWindowChains {
                     // shows through; a translucent window's over the frame
                     // under it.
                     guard let state = states[layer.gridId], state.input != nil, state.output != nil else { continue }
-                    let blend = layer.isTranslucent && state.below != nil ? shared.windowChainBlendPipelines : nil
+                    let blend = Self.pasteBlend(layer: layer, state: state, shared: shared)
                     guard drawWindowChainPaste(
                         enc: enc, target: target, state: state, blend: blend,
                         xPx: Int(planned.x_px), yPx: Int(planned.y_px), shared: shared
@@ -741,8 +754,8 @@ final class SurfaceWindowChains {
                     targetWidth: target.width, targetHeight: target.height
                 ) else { continue }
                 guard let enc = pass() else { return false }
-                host.encodeWindowChainRedraw(
-                    &f, enc: enc, target: target, layerIndex: lowerIndex, clip: clip, into: .under(planned))
+                guard host.encodeWindowChainRedraw(
+                    &f, enc: enc, target: target, layerIndex: lowerIndex, clip: clip, into: .under(planned)) else { return false }
                 continue
             }
             let lower = host.windowChainLayer(f, at: lowerIndex)
@@ -754,7 +767,7 @@ final class SurfaceWindowChains {
             guard let enc = pass() else { return false }
             guard drawWindowChainPaste(
                 enc: enc, target: target, state: lowerState,
-                blend: lower.isTranslucent && lowerState.below != nil ? shared.windowChainBlendPipelines : nil,
+                blend: Self.pasteBlend(layer: lower, state: lowerState, shared: shared),
                 xPx: xPx, yPx: yPx, shared: shared
             ) else { return false }
         }
@@ -793,7 +806,7 @@ enum WindowChainRedrawTarget {
 /// What a surface draws for `SurfaceWindowChains.encodeStage`: the
 /// surface-specific passes. The stage owns the order, the cursor decision
 /// and the pastes. Index `layerIndex` is into `planLayers` as the host
-/// appended them. Each encode returns false when an encoder could not be made.
+/// appended them. Each encode returns false when it could not encode its pass.
 protocol WindowChainStageHost: AnyObject {
     associatedtype Frame
     /// The layer of plan entry `index`.
@@ -802,10 +815,12 @@ protocol WindowChainStageHost: AnyObject {
     func windowChainOwnsCursorVertices(_ f: Frame, gridId: Int64) -> Bool
     /// The layer redrawn whole into `target`, inside `clip` (target pixels),
     /// with `enc`, an open pass over `target` that other draws share: every
-    /// piece of encoder state the layer reads is set here.
+    /// piece of encoder state the layer reads is set here. False when it was
+    /// called outside encodeStage or for a layer it cannot redraw: the caller
+    /// abandons the frame.
     func encodeWindowChainRedraw(
         _ f: inout Frame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
-        clip: MTLScissorRect, into: WindowChainRedrawTarget)
+        clip: MTLScissorRect, into: WindowChainRedrawTarget) -> Bool
     /// The layer alone into `input`, at its origin, over `clearColor`.
     func encodeWindowChainInput(
         _ f: inout Frame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,

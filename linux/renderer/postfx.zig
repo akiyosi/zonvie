@@ -286,6 +286,22 @@ pub const PostFx = struct {
     prev_primed: bool = false,
 };
 
+/// Whether surface `surface_id`'s root grid is a Neovim window, which can
+/// have a chain (windows app.zig rootGridIsWindow): an external window's,
+/// whose surface id is its root grid's (ext_window.open). The main
+/// surface's root is the container grid 1.
+fn rootIsWindow(surface_id: i64) bool {
+    return surface_id != 1;
+}
+
+/// The layers of `layers` (a surface's, root first) that are windows: all
+/// of an external surface's, all but the root of the main surface's. The
+/// one answer reconcileWindows and the stage plan share.
+fn surfaceWindowLayers(surface_id: i64, layers: []const core.Layer) []const core.Layer {
+    if (rootIsWindow(surface_id)) return layers;
+    return if (layers.len > 1) layers[1..] else layers[0..0];
+}
+
 /// The core's limit on window assignments (SHADER_WINDOW_CHAINS_MAX).
 const max_win = 16;
 /// The flagged layers a reconcile looks at.
@@ -808,7 +824,7 @@ fn scanWindows(app: *App, p: *PostFx, surface_id: i64, cands: *[max_flagged]core
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
         const layers = gl_renderer.surfaceLayers(app, surface_id);
-        const windows = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
+        const windows = surfaceWindowLayers(surface_id, layers);
         for (windows) |l| {
             if (l.flags & core.LAYER_SHADER_CHAIN == 0) continue;
             flagged += 1;
@@ -875,7 +891,7 @@ fn reconcileEntries(app: *App, p: *PostFx, surface_id: i64, wants: []const core.
             // An external surface's id is its root grid's (ext_window.open):
             // only that grid shares the surface's iCellAge store; a float
             // hosted on it keeps a store of its own, as on the main surface.
-            x.root = surface_id != 1 and w.grid_id == surface_id;
+            x.root = rootIsWindow(surface_id) and w.grid_id == surface_id;
             break :blk x;
         } orelse continue;
         const same_chain = std.mem.eql(u8, e.name(), w.name) and e.generation == chain.generation;
@@ -1568,9 +1584,7 @@ const StagePlan = struct {
     /// it, or the surface is past the stage's limits. `layers` are the
     /// surface's committed ones. Caller holds App.mu.
     fn build(self: *StagePlan, app: *App, p: *PostFx, surface_id: i64, layers: []const core.Layer) bool {
-        // The main surface's root has no chain and lies under every layer; an
-        // external window's root is a window.
-        const placed = if (surface_id != 1) layers else if (layers.len > 1) layers[1..] else layers[0..0];
+        const placed = surfaceWindowLayers(surface_id, layers);
         self.placed = placed;
         self.step_count = 0;
         var any = false;
@@ -1642,6 +1656,34 @@ fn stageTextures(app: *App, p: *PostFx) u32 {
         p.win_bg_opacity = opacity;
     }
     return if (p.win_text) uploadCellText(p) else 0;
+}
+
+/// `e.cursor` for this frame's cursor (core.windowCursorStep): inside when
+/// the snapshot's cursor is on `grid_id`. Taking the same snapshot twice in
+/// a frame gives the same state as once.
+fn stepWindowCursor(e: *WinChain, grid_id: i64, snap: *const Snapshot) void {
+    if (snap.cursor) |c| {
+        e.cursor = core.windowCursorStep(e.cursor, c.grid_id == grid_id, c.rect, c.layer_xy);
+    } else e.cursor = core.windowCursorStep(e.cursor, false, .{ 0, 0, 0, 0 }, .{ 0, 0 });
+}
+
+/// A RUN step's input: the layer of `r` alone into `e.input`, with the
+/// cursor in it when it is on this layer and no chain draws it. `t` is the
+/// size of `e`'s textures meanwhile and `view` after. False when nothing
+/// could be drawn. Caller holds App.mu.
+fn drawWindowInput(app: *App, t: *gl_renderer.Target, surface_id: i64, e: *const WinChain, chain: *const Chain, r: core.zonvie_window_chain_layer, surface_owns_cursor: bool, view: [2]u32) bool {
+    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
+    t.w_px = e.w;
+    t.h_px = e.h;
+    defer {
+        t.w_px = view[0];
+        t.h_px = view[1];
+    }
+    // The renderer draws the cursor only when the committed cursor is on
+    // this layer, which it reads under this hold; the snapshot's may be a
+    // commit behind. So the rule is asked as if the cursor were here.
+    t.skip_cursor = !core.frontend_rules.windowChainCursor(true, true, chain.owns_cursor, surface_owns_cursor).draw_native;
+    return gl_renderer.renderLayerAloneLocked(app, t, surface_id, r.grid_id, .{ r.x_px, r.y_px }, e.translucent);
 }
 
 /// `u` without the fields that differ on every frame, which only a chain
@@ -1757,21 +1799,8 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
             if (!under) continue;
         }
 
-        // The cursor, when it is on this window: into the input (through
-        // the chain, under any float over its cell) unless a chain draws it.
-        const cur = snap.cursor;
-        const inside = if (cur) |c| c.grid_id == l.grid_id else false;
-        e.cursor = if (cur) |c| core.windowCursorStep(e.cursor, inside, c.rect, c.layer_xy) else core.windowCursorStep(e.cursor, false, .{ 0, 0, 0, 0 }, .{ 0, 0 });
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
-        t.w_px = e.w;
-        t.h_px = e.h;
-        // The renderer draws the cursor only when the committed cursor is
-        // on this layer, which it reads under this hold; `inside` is from
-        // the frame's earlier snapshot and may be a commit behind.
-        t.skip_cursor = !core.frontend_rules.windowChainCursor(true, true, chain.owns_cursor, surface_owns_cursor).draw_native;
-        const drawn = gl_renderer.renderLayerAloneLocked(app, t, surface_id, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
-        t.w_px = saved[0];
-        t.h_px = saved[1];
+        stepWindowCursor(e, l.grid_id, snap);
+        const drawn = drawWindowInput(app, t, surface_id, e, chain, r, surface_owns_cursor, .{ saved[0], saved[1] });
         // Nothing to run on: the frame keeps the window as the scene drew it.
         if (!drawn) continue;
 
@@ -1797,7 +1826,14 @@ fn windowStage(app: *App, t: *gl_renderer.Target, p: *PostFx, surface_id: i64, s
 /// Whether the main surface's next frame may repaint bands of the frame kept
 /// offscreen (renderBands) rather than draw it whole: window chains are all
 /// that makes it go offscreen, none of them animates, and `scene` and
-/// `wcomp` hold the last frame at this size.
+/// `wcomp` hold the last frame at this size. Called without App.mu: it
+/// reads only this PostFx, which the drawing thread alone writes, and the
+/// core's atomic glow switch. renderBands then checks, under App.mu, what
+/// the layout decides (the plan and each chain) and may still say no. Main
+/// surface only:
+/// an external window has no partial-frame damage or back-buffer history
+/// (gl_renderer.renderExternal draws every frame whole), so it has nothing
+/// to repaint bands with.
 pub fn bandable(app: *App, p: *const PostFx, t: *const gl_renderer.Target) bool {
     if (!p.kept or p.failed or p.custom_len != 0 or p.win_len == 0 or p.win_animating) return false;
     if (p.scene.w != t.w_px or p.scene.h != t.h_px or p.wcomp.w != t.w_px or p.wcomp.h != t.h_px) return false;
@@ -1825,7 +1861,20 @@ pub const Banded = struct {
 /// Null when the frame has to be drawn whole instead, with `p.scene` and
 /// `p.wcomp` left for renderFrame to draw over: the plan differs from the
 /// kept frame's, or a window's result depends on more than its own rows and
-/// uniforms (it reads iPrevFrame, or the frame under it).
+/// uniforms (it reads iPrevFrame, or the frame under it). A null that comes
+/// after windows were stepped leaves their cursor state, cell textures and
+/// run records advanced to this frame, and the frame's uniforms filled once
+/// (iFrame and iTimeDelta, which no chain on this path reads). The whole
+/// frame that follows fills them again, steps the cursors again (to the
+/// same state unless a commit moved the cursor between the two holds, in
+/// which case as for any two frames), and resets the run records before it
+/// runs every chain.
+///
+/// The bands rest on one premise: a chain that neither animates nor reads
+/// iPrevFrame or the frame under it gives the same result for the same
+/// input texture, cell textures and `comparable` uniforms. An input a chain
+/// can read outside those breaks it and must be added to the staleness test
+/// below. This is Linux's alone; macOS and Windows compose every frame.
 /// Takes App.mu. Leaves the framebuffer bound on entry bound, and the
 /// scissor test and blending off.
 pub fn renderBands(app: *App, t: *gl_renderer.Target, p: *PostFx, owed: *frame_damage.Pending) ?Banded {
@@ -1906,9 +1955,7 @@ pub fn renderBands(app: *App, t: *gl_renderer.Target, p: *PostFx, owed: *frame_d
         const r = sp.layers[step.layer];
         const e = &p.win[sp.entry_of[step.layer].?];
         const chain = &app.shader_named.named[findNamed(app, e.name()).?].chain;
-        const cur = snap.cursor;
-        const inside = if (cur) |c| c.grid_id == l.grid_id else false;
-        e.cursor = if (cur) |c| core.windowCursorStep(e.cursor, inside, c.rect, c.layer_xy) else core.windowCursorStep(e.cursor, false, .{ 0, 0, 0, 0 }, .{ 0, 0 });
+        stepWindowCursor(e, l.grid_id, &snap);
         const run = windowInputs(app, p, e, chain, l, rects[0..rect_count], root_rows);
         const cmp = comparable(run.u);
         const top = r.y_px;
@@ -1918,13 +1965,7 @@ pub fn renderBands(app: *App, t: *gl_renderer.Target, p: *PostFx, owed: *frame_d
             if (top < b.bottom_px and bottom > b.top_px) stale = true;
         }
         if (!stale) continue;
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, e.input.fbo);
-        t.w_px = e.w;
-        t.h_px = e.h;
-        t.skip_cursor = !core.frontend_rules.windowChainCursor(true, true, chain.owns_cursor, surface_owns_cursor).draw_native;
-        const drawn = gl_renderer.renderLayerAloneLocked(app, t, 1, l.grid_id, .{ r.x_px, r.y_px }, e.translucent);
-        t.w_px = in_window[5];
-        t.h_px = in_window[6];
+        const drawn = drawWindowInput(app, t, 1, e, chain, r, surface_owns_cursor, .{ in_window[5], in_window[6] });
         if (!drawn) return null;
         drawWindowChain(p, e, chain, &run, text);
         e.ran_u = cmp;

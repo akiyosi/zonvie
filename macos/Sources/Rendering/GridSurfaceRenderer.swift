@@ -5263,7 +5263,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// under every layer. `f.cursorInShaderInput` is set when a window's
     /// chain has the cursor, so the caller draws it nowhere else.
     ///
-    /// Returns false when an encoder could not be made; the caller abandons
+    /// Returns false when a pass could not be encoded; the caller abandons
     /// the frame.
     private func encodeWindowChainStage(
         _ f: inout MainSurfaceFrame,
@@ -6371,11 +6371,19 @@ enum SurfaceLayerSelection {
     case under(z: Int)
 }
 
-/// The main surface's passes of the window-chain stage. Plan index i is
-/// layerSnapshot[i + 1]. Draw thread only, while `windowChainContext` is set.
+/// The main surface's passes of the window-chain stage. Draw thread only,
+/// while `windowChainContext` is set.
 extension GridSurfaceRenderer: WindowChainStageHost {
+    /// The layer of plan index `index`: the plan leaves out the root, which
+    /// is layerSnapshot[0], so plan index i is layerSnapshot[i + 1]. The one
+    /// place that offset is applied.
+    private func planLayer(_ index: Int) -> SurfaceLayer {
+        precondition(index >= 0 && index + 1 < layerSnapshot.count, "plan index \(index) outside the layer snapshot")
+        return layerSnapshot[index + 1].layer
+    }
+
     func windowChainLayer(_ f: MainSurfaceFrame, at index: Int) -> SurfaceLayer {
-        layerSnapshot[index + 1].layer
+        planLayer(index)
     }
 
     func windowChainOwnsCursorVertices(_ f: MainSurfaceFrame, gridId: Int64) -> Bool {
@@ -6385,12 +6393,12 @@ extension GridSurfaceRenderer: WindowChainStageHost {
     func encodeWindowChainRedraw(
         _ f: inout MainSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
         clip: MTLScissorRect, into: WindowChainRedrawTarget
-    ) {
+    ) -> Bool {
         guard let ctx = windowChainContext else {
             assertionFailure("window-chain pass outside encodeStage")
-            return
+            return false
         }
-        let layer = layerSnapshot[layerIndex + 1].layer
+        let layer = planLayer(layerIndex)
         // Where the surface's origin lies in the target, the target's extent
         // and the separator fade measured from the surface's top row.
         let originPx: simd_float2
@@ -6411,13 +6419,14 @@ extension GridSurfaceRenderer: WindowChainStageHost {
             &f, enc: enc, backTex: target, loadActionIsClear: false,
             select: .redraw(gridId: layer.gridId, clip: clip),
             redrawTarget: (originPx: originPx, extentPx: extentPx))
+        return true
     }
 
     func encodeWindowChainInput(
         _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,
         clearColor: MTLClearColor
     ) -> Bool {
-        let layer = layerSnapshot[layerIndex + 1].layer
+        let layer = planLayer(layerIndex)
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = input
         rpd.colorAttachments[0].loadAction = .clear
@@ -6442,7 +6451,7 @@ extension GridSurfaceRenderer: WindowChainStageHost {
             assertionFailure("window-chain pass outside encodeStage")
             return false
         }
-        let layer = layerSnapshot[layerIndex + 1].layer
+        let layer = planLayer(layerIndex)
         let extentPx = simd_float2(Float(target.width), Float(target.height))
         // Where the surface's origin lies in the target.
         let surfaceOriginPx = ctx.padOriginPx - simd_float2(Float(planned.x_px), Float(planned.y_px))
@@ -6488,7 +6497,7 @@ extension GridSurfaceRenderer: WindowChainStageHost {
         state: SurfaceWindowChainState, layerIndex: Int
     ) -> Bool {
         guard f.cursorBlink, f.cursorCount > 0, let cvb = windowChainContext?.cursorVertexBuffer else { return true }
-        let layer = layerSnapshot[layerIndex + 1].layer
+        let layer = planLayer(layerIndex)
         let sizePx = CGSize(width: state.sizePx.width, height: state.sizePx.height)
         // The offset the layer's rows were drawn with in the input.
         let scrollOffset = f.windowChainScrollOffset(layer, targetHeightPx: Float(state.sizePx.height))
@@ -6523,7 +6532,7 @@ extension GridSurfaceRenderer: WindowChainStageHost {
             assertionFailure("window-chain pass outside encodeStage")
             return false
         }
-        let layer = layerSnapshot[layerIndex + 1].layer
+        let layer = planLayer(layerIndex)
         let surfaceCellWi = Int(f.cellWi)
         let cellWidthPx = Float(layer.cellWidthPx > 0 ? layer.cellWidthPx : surfaceCellWi)
         let cellHeightPx = Float(layer.rowHeightPx(surfaceCellHeightPx: Int(f.cellHi)))
