@@ -659,8 +659,23 @@ Costs:
   one-pass identity chain, smooth scrolling, 300 frames averaged) one assigned split added about 1.3 ms of GPU time per frame
   (1.7 ms to 3.0 ms), and about 1.2 ms when the assigned split was not the
   one changing. One run per case on one machine; a multi-pass chain, a float
-  reading `iBelowFloats`, a translucent float, an external window and more
-  than one assigned window were not measured.
+  reading `iBelowFloats`, a translucent float and an external window were not
+  measured.
+- The cost grows with the number of assigned windows. A separate, later
+  measurement on one Apple Silicon machine (Debug build, a one-pass tint
+  chain on every window, one row edited per frame, median of 60 frames, one
+  run per case) gave about 1.4 ms of GPU time per frame with 1 or 4 windows,
+  1.9 ms with 8 and 2.9 ms with 16. Its load differs from the measurement
+  above, so the two sets of numbers do not compare.
+- On Linux the main window keeps partial redraw with window chains: a frame
+  redraws the rows that changed and runs again only the chains of the windows
+  on those rows, side by side ones included (or whose inputs changed). It is
+  drawn whole, as it is without window chains, during a smooth scroll, on a
+  resize, when a scroll moves the scrollbar and while a panel is shown over
+  the view; and also while a window chain animates, with glow or a
+  whole-surface chain, when a window with a chain is translucent, is a float
+  that reads `iBelowFloats`, or reads `iPrevFrame`, and when the windows are
+  laid out anew. External windows are always drawn whole.
 - A declared group that is a `:hi link` in Neovim is rewritten to its
   resolved definition, and stays so after `undefine`.
 - `define` compiles on the main thread, so the UI stops for the duration. On
