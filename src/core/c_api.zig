@@ -108,6 +108,18 @@ pub const Card = extern struct {
     h_px: i32,
 };
 
+/// zonvie_split_map and its parts are split_islands' own extern types.
+pub const split_islands = @import("split_islands.zig");
+pub const SplitMap = split_islands.Map;
+
+/// zonvie_split_map_cell_at: the pure pointer map (split_islands.cellAtPx).
+pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.cellAtPx(m, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
 pub const Vertex = extern struct {
     position: [2]f32,
     texCoord: [2]f32,
@@ -667,7 +679,7 @@ pub const Callbacks = extern struct {
 
     // Split islands: the main surface's cards and the extent they and grid 1
     // are laid out on. Appended at the end for ABI compat.
-    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const Card, count: usize, extent_w_px: i32, extent_h_px: i32) callconv(.c) void = null,
+    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const SplitMap) callconv(.c) void = null,
 
     // Field layout is checked against include/zonvie_core.h in
     // abi_header_test.zig; the version must stay readable at offset 0.

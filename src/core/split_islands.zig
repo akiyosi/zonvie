@@ -42,9 +42,10 @@ pub const SplitRect = struct {
     has_status: bool,
 };
 
-pub const BoundaryKind = enum { replace, after };
+pub const BoundaryKind = enum(u32) { replace = 0, after = 1 };
 
-pub const Boundary = struct {
+/// Extern: zonvie_split_boundary in include/zonvie_core.h.
+pub const Boundary = extern struct {
     cell: u32,
     kind: BoundaryKind,
 };
@@ -57,17 +58,21 @@ pub const Metrics = struct {
     gap_px: i32,
 };
 
-/// One axis of the map. `boundaries` ascending, one per cell.
-pub const AxisMap = struct {
+/// One axis of the map. `boundaries` ascending, one per cell. Extern:
+/// zonvie_split_axis in include/zonvie_core.h, so a frontend holds a copy
+/// and maps a pointer through it without the core's lock.
+pub const AxisMap = extern struct {
     origin_px: i32,
     cell_px: i32,
     /// gap + 2 * padding: the step over any boundary cell.
     boundary_step_px: i32,
+    len: u32 = 0,
     buf: [max_boundaries]Boundary = undefined,
-    len: usize = 0,
 
+    /// A map crosses the ABI as plain data: the count is clamped, never
+    /// trusted past the array.
     pub fn boundaries(self: *const AxisMap) []const Boundary {
-        return self.buf[0..self.len];
+        return self.buf[0..@min(self.len, max_boundaries)];
     }
 
     fn extraPx(self: *const AxisMap, kind: BoundaryKind) i32 {
@@ -148,6 +153,49 @@ pub const Layout = struct {
         return null;
     }
 };
+
+/// A split window as the pointer map sees it. Extern: zonvie_split_window.
+pub const MapWindow = extern struct {
+    grid_id: i64,
+    row: u32,
+    col: u32,
+    rows: u32,
+    cols: u32,
+    grid_x_px: i32,
+    grid_y_px: i32,
+    /// 1 when the window's statusline row is in its card, at `status_y_px`.
+    status: u32,
+    status_y_px: i32,
+};
+
+/// What a pointer needs of a layout, as plain data the frontend copies from
+/// on_surface_cards and maps through without the core's lock. Extern:
+/// zonvie_split_map in include/zonvie_core.h.
+pub const Map = extern struct {
+    x: AxisMap,
+    y: AxisMap,
+    len: u32 = 0,
+    _pad: u32 = 0,
+    windows: [max_splits]MapWindow = undefined,
+};
+
+/// `l`'s pointer map; `splits` are the windows `l` was made from, in order.
+pub fn toMap(l: *const Layout, splits: []const SplitRect) Map {
+    std.debug.assert(splits.len == l.cards_len);
+    var m: Map = .{ .x = l.x, .y = l.y, .len = @intCast(l.cards_len) };
+    for (l.cards(), splits, 0..) |c, s, i| m.windows[i] = .{
+        .grid_id = s.grid_id,
+        .row = s.row,
+        .col = s.col,
+        .rows = s.rows,
+        .cols = s.cols,
+        .grid_x_px = c.grid_x_px,
+        .grid_y_px = c.grid_y_px,
+        .status = @intFromBool(s.has_status),
+        .status_y_px = c.status_y_px orelse 0,
+    };
+    return m;
+}
 
 /// The surface edges the chrome leaves, in pixels (a title band on top).
 pub const Area = rules.EdgeInsetsPx;
@@ -280,31 +328,29 @@ fn fitCells(axis: *const AxisMap, drawable_px: i32, end_px: i32) u32 {
     return cells;
 }
 
-/// What a pointer at a surface pixel lands on.
-pub const Hit = union(enum) {
-    /// Inside a card's grid: the grid and the cell in it.
-    grid: struct { grid_id: i64, row: u32, col: u32 },
-    /// A gap, a padding or a statusline: the grid 1 cell Neovim knows there
-    /// (a separator or a statusline), so a drag resizes the windows.
-    root: struct { row: u32, col: u32 },
-};
-
-/// Pure hit test of surface pixel (`x_px`, `y_px`) against `l`, whose cards
-/// came from `splits` (same order). A pixel inside a card's grid hits that
-/// grid; any other pixel hits the grid 1 cell the inverse map gives.
-pub fn hitTest(l: *const Layout, splits: []const SplitRect, x_px: i32, y_px: i32) Hit {
-    for (l.cards(), splits[0..l.cards_len]) |c, s| {
-        const gw = @as(i32, @intCast(s.cols)) * l.x.cell_px;
-        const gh = @as(i32, @intCast(s.rows)) * l.y.cell_px;
-        if (x_px >= c.grid_x_px and x_px < c.grid_x_px + gw and y_px >= c.grid_y_px and y_px < c.grid_y_px + gh) {
-            return .{ .grid = .{
-                .grid_id = s.grid_id,
-                .row = @intCast(@divFloor(y_px - c.grid_y_px, l.y.cell_px)),
-                .col = @intCast(@divFloor(x_px - c.grid_x_px, l.x.cell_px)),
-            } };
-        }
+/// The Neovim cell (grid 1 coordinates) under surface pixel (`x_px`,
+/// `y_px`). Pure, and lock-free for a frontend holding a copy of `m`.
+///   - In a window's grid, or its statusline row: the cell of that window
+///     the pixel is drawn from (a grid and its statusline run on from their
+///     own origin, not through the map).
+///   - Anywhere else (a gap, a padding, the margin): the cell the inverse map
+///     gives, a separator or a statusline next to it, so Neovim takes a drag
+///     there for a window resize.
+/// The caller resolves the cell to a grid as for any cell
+/// (zonvie_core_resolve_pointer_grid), floats included.
+pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) struct { row: u32, col: u32 } {
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return .{ .row = 0, .col = 0 };
+    for (m.windows[0..@min(m.len, max_splits)]) |w| {
+        const gw = @as(i32, @intCast(w.cols)) * m.x.cell_px;
+        if (x_px < w.grid_x_px or x_px >= w.grid_x_px + gw) continue;
+        const col = w.col + @as(u32, @intCast(@divFloor(x_px - w.grid_x_px, m.x.cell_px)));
+        const gh = @as(i32, @intCast(w.rows)) * m.y.cell_px;
+        if (y_px >= w.grid_y_px and y_px < w.grid_y_px + gh)
+            return .{ .row = w.row + @as(u32, @intCast(@divFloor(y_px - w.grid_y_px, m.y.cell_px))), .col = col };
+        if (w.status != 0 and y_px >= w.status_y_px and y_px < w.status_y_px + m.y.cell_px)
+            return .{ .row = w.row + w.rows, .col = col };
     }
-    return .{ .root = .{ .row = l.y.cellAt(y_px), .col = l.x.cellAt(x_px) } };
+    return .{ .row = m.y.cellAt(y_px), .col = m.x.cellAt(x_px) };
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +386,13 @@ test "the gap and both paddings map to the separator cell" {
     // From the left grid's last pixel + 1 to the right grid's first pixel - 1.
     var x = left.grid_x_px + 40 * test_m.cell_w_px;
     while (x < right.grid_x_px) : (x += 1) try std.testing.expectEqual(@as(u32, 40), l.x.cellAt(x));
-    try std.testing.expectEqual(Hit{ .root = .{ .row = 3, .col = 40 } }, hitTest(&l, &side_by_side, left.x_px + left.w_px + 1, left.grid_y_px + 3 * 20));
+    const m = toMap(&l, &side_by_side);
+    const in_gap = cellAtPx(&m, left.x_px + left.w_px + 1, left.grid_y_px + 3 * 20);
+    try std.testing.expectEqual(@as(u32, 3), in_gap.row);
+    try std.testing.expectEqual(@as(u32, 40), in_gap.col);
+    // Right grid's first cell is Neovim's (0, 41).
+    const first = cellAtPx(&m, right.grid_x_px, right.grid_y_px);
+    try std.testing.expectEqual(@as(u32, 41), first.col);
 }
 
 test "a card holds its grid and statusline inside the padding" {
@@ -364,7 +416,10 @@ test "a statusline row between stacked windows keeps its cell and is followed by
     try std.testing.expectEqual(test_m.gap_px, bottom.y_px - (top.y_px + top.h_px));
     // A drag in the gap is a drag on the upper window's statusline row.
     try std.testing.expectEqual(@as(u32, 10), l.y.cellAt(top.y_px + top.h_px + 1));
-    try std.testing.expectEqual(Hit{ .grid = .{ .grid_id = 3, .row = 0, .col = 0 } }, hitTest(&l, &stacked, bottom.grid_x_px, bottom.grid_y_px));
+    const m = toMap(&l, &stacked);
+    try std.testing.expectEqual(@as(u32, 11), cellAtPx(&m, bottom.grid_x_px, bottom.grid_y_px).row);
+    // The upper window's statusline, at its card's bottom, is row 10.
+    try std.testing.expectEqual(@as(u32, 10), cellAtPx(&m, top.grid_x_px + 5, top.status_y_px.? + 1).row);
 }
 
 test "cards that share a boundary line up on it" {
@@ -422,6 +477,28 @@ test "hasStatus follows laststatus" {
     try std.testing.expect(hasStatus(&stacked, 0, 0));
     try std.testing.expect(!hasStatus(&stacked, 1, 0));
     try std.testing.expect(!hasStatus(&stacked, 0, 3));
+}
+
+test "a statusline at its card's bottom below a shorter grid still hits its own row" {
+    // Left: one window over the full height; right: two stacked windows, so
+    // the right column's statusline boundary at row 13 stretches the left
+    // window's card past its text.
+    const tree = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 13, .cols = 39, .has_status = true },
+        .{ .grid_id = 4, .row = 14, .col = 41, .rows = 14, .cols = 39, .has_status = true },
+    };
+    const l = try layout(&tree, 30, 80, test_m, .{});
+    const m = toMap(&l, &tree);
+    const left = l.cardFor(2).?;
+    // The left status lies a boundary below its grid's last row.
+    try std.testing.expect(left.status_y_px.? > left.grid_y_px + 28 * 20);
+    try std.testing.expectEqual(@as(u32, 28), cellAtPx(&m, left.grid_x_px + 1, left.status_y_px.? + 1).row);
+    // The slack between them falls back to the map, which stays inside the
+    // window's own rows: a click there lands in the window, not a neighbour.
+    const slack = cellAtPx(&m, left.grid_x_px + 1, left.grid_y_px + 28 * 20 + 1);
+    try std.testing.expect(slack.row < 28);
+    try std.testing.expect(slack.col < 40);
 }
 
 test "laststatus=3: a separator row between windows, the global statusline keeps its cell" {

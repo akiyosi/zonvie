@@ -511,7 +511,7 @@ pub const Callbacks = struct {
 
     /// Split islands: the main surface's cards and their extent
     /// (zonvie_core.h on_surface_cards). Core thread, grid_mu held.
-    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const c_api.Card, count: usize, extent_w_px: i32, extent_h_px: i32) callconv(.c) void = null,
+    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const c_api.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const c_api.SplitMap) callconv(.c) void = null,
 };
 
 const GridEntry = flush.GridEntry;

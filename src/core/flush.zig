@@ -5153,6 +5153,7 @@ fn emitSurfaceCards(self: *Core) bool {
     var cards: [split_islands.max_splits]c_api.Card = undefined;
     var extent: [2]i32 = .{ 0, 0 };
     var n: usize = 0;
+    var map: split_islands.Map = undefined;
     if (self.split_layout) |*l| {
         const cfg = self.split_islands_cfg.?;
         const end_px = cfg.padding_px + cfg.margin_px;
@@ -5162,11 +5163,14 @@ fn emitSurfaceCards(self: *Core) bool {
             cards[n] = .{ .grid_id = c.grid_id, .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
             n += 1;
         }
+        map = split_islands.toMap(l, self.split_rects[0..n]);
     }
+    // The map follows from the same layout as the cards and the extent, so
+    // those two decide whether anything changed.
     if (self.last_cards_valid and n == self.last_cards_len and
         extent[0] == self.last_cards_extent[0] and extent[1] == self.last_cards_extent[1] and
         std.mem.eql(u8, std.mem.sliceAsBytes(cards[0..n]), std.mem.sliceAsBytes(self.last_cards[0..n]))) return true;
-    cb(self.ctx, 1, &cards, n, extent[0], extent[1]);
+    cb(self.ctx, 1, &cards, n, extent[0], extent[1], if (n == 0) null else &map);
     if (self.flush_aborted) return false;
     @memcpy(self.last_cards[0..n], cards[0..n]);
     self.last_cards_len = n;
@@ -21408,7 +21412,7 @@ test "split islands place split layers in their cards and publish the cards once
     const Sink = struct {
         var calls: usize = 0;
         var count: usize = 0;
-        fn cards(_: ?*anyopaque, _: i64, _: [*]const c_api.Card, n: usize, _: i32, _: i32) callconv(.c) void {
+        fn cards(_: ?*anyopaque, _: i64, _: [*]const c_api.Card, n: usize, _: i32, _: i32, _: ?*const c_api.SplitMap) callconv(.c) void {
             calls += 1;
             count = n;
         }
