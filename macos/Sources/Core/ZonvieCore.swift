@@ -1732,7 +1732,9 @@ final class ZonvieCore {
                 DispatchQueue.main.async { [weak me] in
                     me?.terminalView?.renderer?.shared.syncShaderChainsFromCore()
                 }
-            }
+            },
+            // Split islands are not drawn on macOS yet.
+            on_surface_cards: nil
         )
 
         self.core = zonvie_core_create(&cb, MemoryLayout<zonvie_callbacks>.size, self.ctxPtr)
