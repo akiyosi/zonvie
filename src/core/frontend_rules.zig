@@ -729,6 +729,51 @@ pub const island_radius_pt: i32 = 10;
 /// macos/Sources/Rendering/Shaders.metal.
 pub const island_border_mix: f32 = 0.12;
 
+/// Insets from a surface's edges, in device px.
+pub const EdgeInsetsPx = struct { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 };
+
+/// Where the editor card and its grid sit in a surface.
+pub const CardLayoutPx = struct { card: EdgeInsetsPx, grid: EdgeInsetsPx };
+
+/// The editor card in what the chrome leaves of a surface (`area`).
+/// Pre: every inset and `margin_px`, `padding_px` are >= 0.
+/// Post: the card is `area` less `margin_px` on the left, right and bottom; on
+/// top a chrome band already holds it off, so it is `max(area.top,
+/// margin_px)`. The grid is the card less `padding_px` on every side. A
+/// frontend whose scrollbar strip takes the right padding's place replaces
+/// `grid.right` itself.
+pub fn cardLayoutPx(area: EdgeInsetsPx, margin_px: i32, padding_px: i32) CardLayoutPx {
+    std.debug.assert(area.left >= 0 and area.top >= 0 and area.right >= 0 and area.bottom >= 0);
+    std.debug.assert(margin_px >= 0 and padding_px >= 0);
+    const card: EdgeInsetsPx = .{
+        .left = area.left + margin_px,
+        .top = @max(area.top, margin_px),
+        .right = area.right + margin_px,
+        .bottom = area.bottom + margin_px,
+    };
+    return .{ .card = card, .grid = .{
+        .left = card.left + padding_px,
+        .top = card.top + padding_px,
+        .right = card.right + padding_px,
+        .bottom = card.bottom + padding_px,
+    } };
+}
+
+test "cardLayoutPx: margin round a bare surface, padding inside the card" {
+    const l = cardLayoutPx(.{}, 12, 12);
+    try std.testing.expectEqual(EdgeInsetsPx{ .left = 12, .top = 12, .right = 12, .bottom = 12 }, l.card);
+    try std.testing.expectEqual(EdgeInsetsPx{ .left = 24, .top = 24, .right = 24, .bottom = 24 }, l.grid);
+}
+
+test "cardLayoutPx: a band above holds the card off the top without extra margin" {
+    const l = cardLayoutPx(.{ .top = 56, .left = 200 }, 12, 6);
+    try std.testing.expectEqual(@as(i32, 56), l.card.top);
+    try std.testing.expectEqual(@as(i32, 212), l.card.left);
+    try std.testing.expectEqual(@as(i32, 62), l.grid.top);
+    // A band thinner than the margin still leaves the margin.
+    try std.testing.expectEqual(@as(i32, 12), cardLayoutPx(.{ .top = 4 }, 12, 6).card.top);
+}
+
 fn srgbToLinear(v: f32) f32 {
     return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
 }

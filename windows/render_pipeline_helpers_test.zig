@@ -1759,6 +1759,19 @@ test "the unified title band shifts a sidebar surface down as well" {
     try std.testing.expectEqual(@as(i32, 0), external.y);
 }
 
+test "externalCardLayoutPx: the card fills the client less its margin, the strip replaces the right padding" {
+    try std.testing.expect(helpers.externalCardLayoutPx(false, false, 1.0) == null);
+    const rules = core.frontend_rules;
+    const m = rules.island_margin_pt * 2;
+    const p = rules.island_padding_pt * 2;
+    const l = helpers.externalCardLayoutPx(true, false, 2.0).?;
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m, .top = m, .right = m, .bottom = m }, l.card);
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m + p, .top = m + p, .right = m + p, .bottom = m + p }, l.grid);
+    const col = helpers.externalCardLayoutPx(true, true, 2.0).?;
+    try std.testing.expectEqual(m, col.grid.right);
+    try std.testing.expectEqual(m + p, col.grid.left);
+}
+
 test "a blink-off frame draws no cursor vertices" {
     const V = struct { x: f32 };
     const cursor = [_]V{ .{ .x = 1 }, .{ .x = 2 } };

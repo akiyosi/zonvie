@@ -421,6 +421,13 @@ pub const App = struct {
         return .{ .style = @import("ui.zig").chrome.effectiveStyle(self.window_cfg.titlebar_style, tabline, self.desktop_titlebar), .tabline = tabline };
     }
 
+    /// An external window's layout (ext_window.zig): the configured style
+    /// with no tabline in it. Its `island()` says whether the window draws
+    /// its grid in the editor card. Fixed at startup.
+    pub fn externalTitlebarLayout(self: *const App) core.config.Config.TitlebarLayout {
+        return .{ .style = @import("ui.zig").chrome.effectiveStyle(self.window_cfg.titlebar_style, .other, self.desktop_titlebar), .tabline = .other };
+    }
+
     /// main thread: every window draws the committed frame.
     pub fn translucent(self: *const App) bool {
         return self.window_cfg.opacity < 1.0 or self.window_cfg.blur;

@@ -482,24 +482,26 @@ fn menuBox(app: *App, b: *Builder, in: *const Inputs, pal: *const Palette, label
     }
 }
 
-/// The editor card (Config.TitlebarLayout.island): the ground around the
-/// card, then its edge and rounded corners. The card's inside, the view and
-/// the padding around it, is the renderer's (gl_renderer clearCardPadding).
-fn card(app: *const App, b: *Builder, in: *const Inputs, pal: *const Palette) void {
-    const s = in.scale;
-    const pad = cardPaddingPx(app);
-    const r = rules.island_radius_pt * s;
-    const c: Rect = .{ .x = in.view.x - pad, .y = in.view.y - pad, .w = in.view.w + 2 * pad, .h = in.view.h + 2 * pad };
+/// The editor card (Config.TitlebarLayout.island) of a window `win_w` x
+/// `win_h` whose view is `view` (device px): the ground around the card,
+/// then its edge and rounded corners. The card is `view` grown by `pad_px`;
+/// its inside, the view and that padding, is the renderer's (gl_renderer
+/// clearCardPadding). The main window's chrome and every external window
+/// (ext_window.zig) draw their card with this.
+pub fn card(b: *Builder, view: Rect, pad_px: i32, win_w: i32, win_h: i32, scale: i32, bg: u32) void {
+    const r = rules.island_radius_pt * scale;
+    const c: Rect = .{ .x = view.x - pad_px, .y = view.y - pad_px, .w = view.w + 2 * pad_px, .h = view.h + 2 * pad_px };
     const x1 = c.x + c.w;
     const y1 = c.y + c.h;
-    const ground = pal.strip;
-    b.rect(.{ .x = 0, .y = 0, .w = in.win_w, .h = c.y }, ground);
-    b.rect(.{ .x = 0, .y = y1, .w = in.win_w, .h = in.win_h - y1 }, ground);
+    // The colour palette() gives the strip on a card's ground.
+    const ground = op(rules.oklabLightnessShifted(rgb3(bg), .island_ground));
+    b.rect(.{ .x = 0, .y = 0, .w = win_w, .h = c.y }, ground);
+    b.rect(.{ .x = 0, .y = y1, .w = win_w, .h = win_h - y1 }, ground);
     b.rect(.{ .x = 0, .y = c.y, .w = c.x, .h = c.h }, ground);
-    b.rect(.{ .x = x1, .y = c.y, .w = in.win_w - x1, .h = c.h }, ground);
+    b.rect(.{ .x = x1, .y = c.y, .w = win_w - x1, .h = c.h }, ground);
     // The card's outermost device pixel, as the other frontends' shaders
     // draw it (Shaders.metal ps_island).
-    const edge = op(rules.islandBorder(rgb3(in.bg)));
+    const edge = op(rules.islandBorder(rgb3(bg)));
     b.rect(.{ .x = c.x + r, .y = c.y, .w = c.w - 2 * r, .h = 1 }, edge);
     b.rect(.{ .x = c.x + r, .y = y1 - 1, .w = c.w - 2 * r, .h = 1 }, edge);
     b.rect(.{ .x = c.x, .y = c.y + r, .w = 1, .h = c.h - 2 * r }, edge);
@@ -529,7 +531,7 @@ pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
     const header_h = header_pt * scale;
 
     // Under everything else: the sidebar and the header are on its ground.
-    if (island) card(app, b, in, &pal);
+    if (island) card(b, in.view, cardPaddingPx(app), in.win_w, in.win_h, scale, in.bg);
 
     // The sidebar: the strip's ground, its tabs, its toggle and width handle.
     if (sidebarStyle(app) and tabs_shown and st.sidebar_shown) {

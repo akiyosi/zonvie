@@ -65,7 +65,7 @@ fn setMsgHover(app: *App, ext_win: *app_mod.ExternalWindow, grid_id: i64, hovere
 /// Client-pixel padding an external surface adds around its grid: the
 /// cmdline's icon strip and padding, a message surface's padding, the
 /// copy-content button's trailing reservation, and a normal window's
-/// "column" scrollbar strip.
+/// "column" scrollbar strip and editor card (normalCardPx).
 ///
 /// Every site that sizes an external window must go through this. The two
 /// resize paths in callbacks.zig used to re-derive the first two terms and
@@ -100,10 +100,23 @@ pub fn externalSurfaceInsetsPx(app: *App, grid_id: i64, dpi_scale: f32) External
     else
         0;
 
+    const card = if (normalCardPx(app, kind)) |l| l.grid else core.frontend_rules.EdgeInsetsPx{};
+
     return .{
-        .w = cmdline_icon_w + cmdline_padding + msg_padding + scrollbar_strip + copyButtonReservedPx(app, kind) + closeBadgeReservePx(app, kind),
-        .h = cmdline_padding + msg_padding,
+        .w = cmdline_icon_w + cmdline_padding + msg_padding + scrollbar_strip + copyButtonReservedPx(app, kind) + closeBadgeReservePx(app, kind) + card.left + card.right,
+        .h = cmdline_padding + msg_padding + card.top + card.bottom,
     };
+}
+
+/// The editor card a normal external surface draws its grid in
+/// (render_pipeline_helpers.externalCardLayoutPx), null on a decorated
+/// surface or a layout without one. DPI-scaled at app.dpi_scale like the
+/// decorated surfaces' padding, so every site that sizes, paints or hit-tests
+/// the surface reads the same insets. Sizing, WM_SIZE, the paint, the
+/// scrollbar and input all go through this.
+pub fn normalCardPx(app: *const App, kind: ExternalSurfaceKind) ?core.frontend_rules.CardLayoutPx {
+    if (kind != .normal) return null;
+    return render_pipeline_helpers.externalCardLayoutPx(caption_reveal.externalLayout(app).island(), app.config.scrollbar.isColumn(), app.dpi_scale);
 }
 
 /// Leading width the msg_show close badge reserves, in client pixels. Zero on
@@ -131,7 +144,8 @@ fn hitTestCloseBadge(hwnd: c.HWND, app: *App, grid_id: i64, x: i32, y: i32) bool
 
 /// Client-pixel origin of a decorated external surface's content inside its own
 /// window: past the cmdline's icon strip and padding, or a message surface's
-/// padding. Normal and popupmenu surfaces draw at their client origin.
+/// padding, or a normal surface's editor card (normalCardPx). A popupmenu, and
+/// a normal surface without a card, draw at their client origin.
 ///
 /// The companion of externalSurfaceInsetsPx, and it has the same rule: every
 /// site that places core content for a decorated surface goes through this.
@@ -151,7 +165,11 @@ pub fn decoratedContentOriginPx(app: *App, kind: ExternalSurfaceKind) DecoratedC
             const pad: f32 = @floatFromInt(app.scalePx(@as(c_int, app_mod.MSG_PADDING)));
             break :blk .{ .x = pad + @as(f32, @floatFromInt(closeBadgeReservePx(app, kind))), .y = pad };
         },
-        .normal, .popupmenu => .{ .x = 0, .y = 0 },
+        .normal => if (normalCardPx(app, kind)) |l|
+            .{ .x = @floatFromInt(l.grid.left), .y = @floatFromInt(l.grid.top) }
+        else
+            .{ .x = 0, .y = 0 },
+        .popupmenu => .{ .x = 0, .y = 0 },
     };
 }
 
@@ -687,11 +705,29 @@ fn drawNormalExternalSurface(
 
     // Before the first row commit: background and chrome only.
     ext_win.surf.dropRowVBs(app);
-    try g.drawEx(&.{}, &.{}, null, .{ .glow_enabled = glow.enabled, .glow_intensity = glow.intensity });
+    const card = normalCardPaint(app, g.width, g.height);
+    try g.drawEx(&.{}, &.{}, null, .{ .island = if (card) |k| k.island else null, .glow_enabled = glow.enabled, .glow_intensity = glow.intensity });
     _ = try drawCaptionOverlay(g, app, ext_win, grid_id);
-    _ = try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes);
+    _ = try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(app, ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes);
     // drawEx redraws/clears the complete retained back texture.
     return .{ .force_full_rows = true };
+}
+
+/// A normal surface's editor card (normalCardPx) as its paint takes it, for a
+/// `width_px` x `height_px` client: drawEx's card, drawn on full clears only
+/// as the main window's, and the grid's insets.
+const NormalCardPaint = struct { island: d3d11.Renderer.Island, grid: core.frontend_rules.EdgeInsetsPx };
+
+fn normalCardPaint(app: *App, width_px: u32, height_px: u32) ?NormalCardPaint {
+    const l = normalCardPx(app, .normal) orelse return null;
+    return .{ .grid = l.grid, .island = .{
+        .left_px = l.card.left,
+        .top_px = l.card.top,
+        .right_px = @as(i32, @intCast(width_px)) - l.card.right,
+        .bottom_px = @as(i32, @intCast(height_px)) - l.card.bottom,
+        .radius_px = @intCast(app.scalePx(sidebar_caption.ISLAND_RADIUS_PT)),
+        .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
+    } };
 }
 
 /// What a normal external paint's draw leaves for the present decision
@@ -727,7 +763,14 @@ fn drawNormalExternalSurfaceRowMode(
     const row_h_px: i32 = @intCast(fallback_row_h);
     // Reserve the scrollbar strip in "column" layout, as the main window's
     // paint does; without it the rightmost column was drawn under the track.
-    const content_right: i32 = @intCast(app_mod.effectiveContentWidthAt(app, g.width, ext_win.dpi_scale));
+    const effective_w = app_mod.effectiveContentWidthAt(app, g.width, ext_win.dpi_scale);
+    // In an editor card the grid sits past its margin and padding, as the
+    // main window's does; without one every inset is 0.
+    const card = normalCardPaint(app, g.width, g.height);
+    const grid_insets: core.frontend_rules.EdgeInsetsPx = if (card) |k| k.grid else .{};
+    const x_offset_px: i32 = grid_insets.left;
+    const y_offset_px: i32 = grid_insets.top;
+    const content_right: i32 = render_pipeline_helpers.mainContentRightPx(effective_w, g.width, @intCast(x_offset_px), @intCast(grid_insets.right));
 
     // back_tex is persistent, so we only need to redraw dirty rows. Present
     // queues the resulting damage for every FLIP_SEQUENTIAL buffer; each
@@ -850,11 +893,18 @@ fn drawNormalExternalSurfaceRowMode(
     // A root grid in its own font draws its bottom margin with its last row.
     const root_extent_h_px: u32 = if (tbs_snap.layers.root()) |l| @min(l.font_extent_h_px, g.height) else 0;
     const draw_params = app_mod.RowModeDrawParams{
-        .content_height = @max(app_mod.snappedContentHeight(g.height, fallback_row_h, 0), root_extent_h_px),
+        .content_height = @max(app_mod.snappedContentHeight(g.height -| @as(u32, @intCast(grid_insets.bottom)), fallback_row_h, @intCast(y_offset_px)), root_extent_h_px),
         .root_extent_h_px = root_extent_h_px,
         .row_h_px = row_h_px,
         .layer_row_h_px = @intCast(row_h_px_snapshot),
+        .x_offset = x_offset_px,
+        .y_offset = y_offset_px,
         .content_right = content_right,
+        .content_width = if (card != null) effective_w else null,
+        .content_x_offset = if (card != null) @intCast(x_offset_px) else null,
+        .content_y_offset = if (card != null) @intCast(y_offset_px) else null,
+        .sidebar_right_width = if (card != null) @intCast(grid_insets.right) else null,
+        .island = if (card) |k| k.island else null,
         .preserve_back = paint_policy.preserve_back,
         .root_rows_may_be_empty = has_layers,
         // The root layer drives the pixel space core vertices arrive in.
@@ -905,7 +955,7 @@ fn drawNormalExternalSurfaceRowMode(
         .layer_present = .{
             .present = &present,
             .right = @intCast(g.width),
-            .bottom = @intCast(draw_params.content_height),
+            .bottom = y_offset_px + @as(i32, @intCast(draw_params.content_height)),
             .cursor_grid = tbs_snap.cursor_layer_grid_id,
             .cursor_rows = cursor_erase_rows,
         },
@@ -952,10 +1002,10 @@ fn drawNormalExternalSurfaceRowMode(
     // The row-run spans the main driver builds too (rowSpanRects), written
     // into the rows + 6 slots reserved before the layer plan above, which
     // publishes each drawn layer's rectangle into the same list.
-    present.addRowSpans(rows_to_draw.items, 0, @intCast(g.width), row_h_px);
+    present.addRowSpans(rows_to_draw.items, y_offset_px, @intCast(g.width), row_h_px);
     if (root_extent_h_px > 0 and ext_rows > 0 and std.mem.indexOfScalar(u32, rows_to_draw.items, ext_rows - 1) != null) {
         const band = app_mod.rootRowBandPx(ext_rows - 1, ext_rows, row_h_px, root_extent_h_px);
-        present.add(.{ .left = 0, .top = band[0], .right = @intCast(g.width), .bottom = band[1] });
+        present.add(.{ .left = 0, .top = y_offset_px + band[0], .right = @intCast(g.width), .bottom = y_offset_px + band[1] });
     }
     present.addOpt(scroll_damage);
     present.addOpt(restored_scrollbar_rect);
@@ -971,11 +1021,11 @@ fn drawNormalExternalSurfaceRowMode(
         core.cursor_rect.bounds(
             app_mod.Vertex,
             tbs_cursor.verts.items,
-            @floatFromInt(cursor_layer_x_px),
-            @floatFromInt(cursor_layer_y_px),
+            @floatFromInt(x_offset_px + cursor_layer_x_px),
+            @floatFromInt(y_offset_px + cursor_layer_y_px),
         ),
-        0,
-        0,
+        x_offset_px,
+        y_offset_px,
         content_right,
         cursor_layer_y_px,
         app_mod.layerCellPx(tbs_snap.layers.slice(), tbs_snap.cursor_layer_grid_id, 0, row_h_px)[1],
@@ -994,7 +1044,7 @@ fn drawNormalExternalSurfaceRowMode(
         if (caption_rect) |rc| if (g.window_chain_count != 0) g.syncWindowCompositeRect(rc);
         present.addOpt(caption_rect);
     }
-    present.addOpt(try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes));
+    present.addOpt(try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(app, ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes));
 
     // The producers above can name rows past the surface -- a stale
     // `cursor_row_before` after a shrink, a scroll rect, a restored scrollbar
@@ -1565,7 +1615,7 @@ fn anchoredOrigin(app: *App, req: app_mod.PendingExternalWindow, window_w: c_int
         break :blk null;
     } else null;
     // Cells start at the main surface's origin (past a titlebar tabline or a
-    // left sidebar); an anchor external window has none.
+    // left sidebar), or an anchor external window's (past its editor card).
     const surface_origin = input.surfaceOriginPx(app, anchor_hwnd == null);
     const cell_w: c_int = @intCast(app.cell_w_px);
     const cell_h: c_int = @intCast(app.rowHeightPx());
@@ -2336,7 +2386,7 @@ pub fn closeExternalWindowOnUIThread(app: *App, grid_id: i64) void {
         if (c.GetCapture() == ext_win.hwnd) {
             input.cancelMouseButtons(app);
             app.mu.lockUncancelable(core.clock.io());
-            scrollbar.cancelPointer(scrollbar.externalSurface(ext_win, grid_id));
+            scrollbar.cancelPointer(scrollbar.externalSurface(app, ext_win, grid_id));
             app.mu.unlock(core.clock.io());
         }
 
@@ -2890,6 +2940,8 @@ pub export fn ExternalWndProc(
                 // window's grid-size derivation has always applied: in "always"
                 // mode the scrollbar owns a strip that is not text.
                 const content_w = app_mod.effectiveContentWidthAt(app, client_w, surface_dpi_scale);
+                // An editor card's margin and padding are not text either.
+                const card = if (grid_id) |gid| normalCardPx(app, classifyExternalSurface(gid)) else null;
 
                 app.mu.unlock(core.clock.io());
 
@@ -2902,8 +2954,10 @@ pub export fn ExternalWndProc(
                     // zonvie, not Neovim, which has no such grid to resize.
                     if (classifyExternalSurface(gid) != .normal) return 0;
                     if (cell_w > 0 and cell_h > 0) {
-                        const new_cols: u32 = content_w / cell_w;
-                        const new_rows: u32 = client_h / cell_h;
+                        const grid_w: u32 = if (card) |l| content_w -| @as(u32, @intCast(l.grid.left + l.grid.right)) else content_w;
+                        const grid_h: u32 = if (card) |l| client_h -| @as(u32, @intCast(l.grid.top + l.grid.bottom)) else client_h;
+                        const new_cols: u32 = grid_w / cell_w;
+                        const new_rows: u32 = grid_h / cell_h;
 
                         if (new_rows > 0 and new_cols > 0) {
                             // A WM_SIZE at the grid's own size (DPI change,
@@ -2962,7 +3016,7 @@ pub export fn ExternalWndProc(
                         if (ext_window.?.copy_button_pressed) return 0;
                         ext_window.?.close_badge_pressed = hitTestCloseBadge(hwnd, app, grid_id.?, x, y);
                         if (ext_window.?.close_badge_pressed) return 0;
-                        if (scrollbar.mouseDown(app, scrollbar.externalSurface(ext_window.?, grid_id.?), x, y)) {
+                        if (scrollbar.mouseDown(app, scrollbar.externalSurface(app, ext_window.?, grid_id.?), x, y)) {
                             return 0;
                         }
                         // Anywhere else on msg_show drags the window. The OS
@@ -3028,7 +3082,7 @@ pub export fn ExternalWndProc(
                 // here turns every later hover into a drag.
                 input.cancelMouseButtons(app);
                 app.mu.lockUncancelable(core.clock.io());
-                if (findExternalWindowByHwndLocked(app, hwnd)) |hit| scrollbar.cancelPointer(scrollbar.externalSurface(hit.win, hit.grid_id));
+                if (findExternalWindowByHwndLocked(app, hwnd)) |hit| scrollbar.cancelPointer(scrollbar.externalSurface(app, hit.win, hit.grid_id));
                 app.mu.unlock(core.clock.io());
             }
             return 0;
@@ -3071,7 +3125,7 @@ pub export fn ExternalWndProc(
                     // ending over the copy button must end the drag.
                     const sb = &ext_window.?.surf.scrollbar;
                     if (sb.dragging or sb.repeat_timer != 0) {
-                        scrollbar.mouseUp(app, scrollbar.externalSurface(ext_window.?, grid_id.?));
+                        scrollbar.mouseUp(app, scrollbar.externalSurface(app, ext_window.?, grid_id.?));
                         return 0;
                     }
                     if (captionMouseUp(hwnd, app, ext_window.?, x, y)) return 0;
@@ -3115,7 +3169,7 @@ pub export fn ExternalWndProc(
 
                     // Handle scrollbar dragging
                     if (ext_win.surf.scrollbar.dragging) {
-                        scrollbar.mouseMove(app, scrollbar.externalSurface(ext_win, grid_id.?), y);
+                        scrollbar.mouseMove(app, scrollbar.externalSurface(app, ext_win, grid_id.?), y);
                         return 0;
                     }
 
@@ -3143,7 +3197,7 @@ pub export fn ExternalWndProc(
                     setMsgHover(app, ext_win, grid_id.?, true);
 
                     // WM_MOUSELEAVE is tracked below on every move.
-                    _ = scrollbar.hover(app, scrollbar.externalSurface(ext_win, grid_id.?), x, y);
+                    _ = scrollbar.hover(app, scrollbar.externalSurface(app, ext_win, grid_id.?), x, y);
 
                     // Track mouse for WM_MOUSELEAVE
                     input.trackMouseLeave(hwnd);
@@ -3189,7 +3243,7 @@ pub export fn ExternalWndProc(
                     if (ext_win.msg_chrome.pointer(false, false)) {
                         _ = c.InvalidateRect(hwnd, null, c.FALSE);
                     }
-                    scrollbar.leave(app, scrollbar.externalSurface(ext_win, grid_id.?));
+                    scrollbar.leave(app, scrollbar.externalSurface(app, ext_win, grid_id.?));
                     if (captionlessGrid(app, grid_id.?)) updateCaptionPointer(hwnd, app, ext_win, null);
                 }
             }
@@ -3281,7 +3335,7 @@ pub export fn ExternalWndProc(
                         onCaptionDragBarTimer(hwnd, app, ext_win);
                         return 0;
                     }
-                    if (scrollbar.onTimer(app, scrollbar.externalSurface(ext_win, grid_id.?), timer_id)) {
+                    if (scrollbar.onTimer(app, scrollbar.externalSurface(app, ext_win, grid_id.?), timer_id)) {
                         return 0;
                     } else if (timer_id == app_mod.TIMER_COPY_BUTTON_REVERT) {
                         _ = c.KillTimer(hwnd, app_mod.TIMER_COPY_BUTTON_REVERT);

@@ -173,7 +173,10 @@ fn surfacePanels(p: *const Pointer) ?struct { rects: [4]?overlay_layout.Rect, in
     const app = p.app;
     if (app.drawable_w_px == 0 or app.cell_w_px == 0 or app.cell_h_px == 0) return null;
     // Laid out at the size of the surface the pointer is on, as it is drawn.
-    const size: [2]u32 = if (p.surface_id == 1) .{ app.drawable_w_px, app.drawable_h_px } else if (app.ext_windows.get(p.surface_id)) |w| .{ w.w_px, w.h_px } else return null;
+    const size: [2]u32 = if (p.surface_id == 1) .{ app.drawable_w_px, app.drawable_h_px } else if (app.ext_windows.get(p.surface_id)) |w| blk: {
+        const v = @import("ext_window.zig").view(w);
+        break :blk .{ v.w_px, v.h_px };
+    } else return null;
     if (size[0] == 0 or size[1] == 0) return null;
     const in = gl_renderer.overlayInputs(app, p.surface_id, size[0], size[1]);
     return .{ .rects = overlay_layout.place(&app.overlays, in), .in = in };
