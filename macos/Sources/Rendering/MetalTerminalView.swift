@@ -264,12 +264,10 @@ final class MetalTerminalView: GridInputView {
             GridSurfaceRenderer.Island(
                 leftPx: (i.left * backingScale).rounded(), rightPx: (i.right * backingScale).rounded(),
                 topPx: (i.top * backingScale).rounded(), bottomPx: (i.bottom * backingScale).rounded(),
-                radiusPx: (Self.islandCornerRadiusPt * backingScale).rounded())
+                radiusPx: (EditorCardLayout.radiusPt * backingScale).rounded())
         }
         renderer.setIsland(island)
     }
-
-    static let islandCornerRadiusPt: CGFloat = 10
 
     /// Insets of the rounded editor card from the drawable edges; nil draws
     /// no card. The grid sits inside it (gridInsetsPt), and the drawable

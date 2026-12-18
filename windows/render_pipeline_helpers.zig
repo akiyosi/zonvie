@@ -1101,6 +1101,24 @@ pub fn surfaceOriginPx(in: SurfaceOriginInputs) SurfaceOrigin {
     };
 }
 
+/// The editor card a normal external window draws its grid in, in client px,
+/// or null when its layout has none (`has_card`: Config.TitlebarLayout.island
+/// of caption_reveal.externalLayout). The window draws no chrome inside its
+/// client area (a captionless one, whose overlay does, has no card), so the
+/// card takes the whole client. A "column" scrollbar's strip takes the right
+/// padding's place, as in the main window's card (sidebar_caption.gridInsetsPx):
+/// the grid then ends at the card's right edge plus the strip, and the strip
+/// itself is not in `grid.right`.
+pub fn externalCardLayoutPx(has_card: bool, column_strip: bool, dpi_scale: f32) ?core.frontend_rules.CardLayoutPx {
+    if (!has_card) return null;
+    const rules = core.frontend_rules;
+    const margin_px: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(rules.island_margin_pt)) * dpi_scale));
+    const padding_px: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(rules.island_padding_pt)) * dpi_scale));
+    var l = rules.cardLayoutPx(.{}, margin_px, padding_px);
+    if (column_strip) l.grid.right = l.card.right;
+    return l;
+}
+
 /// Width of the content viewport drawEx binds at x_offset. `base_w` is a right
 /// edge measured from x=0 (the client width, less a "column" scrollbar).
 pub fn contentViewportWidthPx(base_w: u32, x_offset: u32, sidebar_right_w: u32) u32 {

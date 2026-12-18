@@ -431,8 +431,9 @@ fn clearToBg(app: *const App) void {
 
 /// The editor card's padding (App.island): the editor's background around
 /// the view, cleared as the view is. The UI layer paints only what lies
-/// outside the card and its corners. Takes App.mu.
-fn clearCardPadding(app: *App, t: *const Target) void {
+/// outside the card and its corners. Takes App.mu. The main window's and
+/// an external window's (ext_window.zig) alike.
+pub fn clearCardPadding(app: *App, t: *const Target) void {
     const pad = chrome.cardPaddingPx(app);
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
@@ -838,24 +839,29 @@ fn frameKey(app: *App, t: *const Target, fx: bool) u64 {
 /// The UI layer over the whole window: its solid quads, then its text from
 /// its own atlas. Takes App.mu. The window's context current.
 fn drawUi(app: *App, t: *Target) void {
-    drawUiAt(app, t, t.fb_w_px, t.fb_h_px, 0, 0, false);
+    drawUiAt(app, t, &app.chrome_layer, t.fb_w_px, t.fb_h_px, 0, 0, false);
+}
+
+/// An external window's card (ext_window.zig), a layer of shapes laid out
+/// for its whole buffer, over that buffer. Takes App.mu.
+pub fn drawCardLayer(app: *App, t: *Target, layer: *const ui_layer.Layer) void {
+    drawUiAt(app, t, layer, t.fb_w_px, t.fb_h_px, 0, 0, false);
 }
 
 /// The main window's UI layer into a surface whose top-left is (x_px, y_px)
 /// of that window (a panel's popup): the part of the layer that belongs
 /// over the panels (Layer.over_panels).
 pub fn drawUiShifted(app: *App, t: *Target, x_px: i32, y_px: i32) void {
-    drawUiAt(app, t, app.win_w_px, app.win_h_px, -x_px, -y_px, true);
+    drawUiAt(app, t, &app.chrome_layer, app.win_w_px, app.win_h_px, -x_px, -y_px, true);
 }
 
-/// The layer, laid out for a window of win_w x win_h px, with that window's
+/// `layer`, laid out for a window of win_w x win_h px, with that window's
 /// top-left at (ox, oy) of the target's framebuffer: all of it, or the part
-/// over the panels alone.
-fn drawUiAt(app: *App, t: *Target, win_w: u32, win_h: u32, ox: i32, oy: i32, over_panels_only: bool) void {
+/// over the panels alone. The layer is read under App.mu.
+fn drawUiAt(app: *App, t: *Target, layer: *const ui_layer.Layer, win_w: u32, win_h: u32, ox: i32, oy: i32, over_panels_only: bool) void {
     if (t.program == 0 or win_w == 0 or win_h == 0 or t.fb_h_px == 0) return;
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
-    const layer = &app.chrome_layer;
     const o = layer.over_panels;
     const solid = if (over_panels_only) layer.solid.items[o[0][0]..o[0][1]] else layer.solid.items;
     const round = if (over_panels_only) layer.round.items[o[1][0]..o[1][1]] else layer.round.items;

@@ -123,7 +123,9 @@ fn hostView(app: *const App, surface_id: i64) ?struct { size: [2]u32, at_pt: [2]
     }
     const w = app.ext_windows.get(surface_id) orelse return null;
     if (!w.configured) return null;
-    return .{ .size = .{ w.w_px, w.h_px }, .at_pt = .{ 0, 0 } };
+    const v = @import("ext_window.zig").view(w);
+    const s: i32 = @max(1, @as(i32, @intFromFloat(app.scale)));
+    return .{ .size = .{ v.w_px, v.h_px }, .at_pt = .{ @divTrunc(v.x_px, s), @divTrunc(v.y_px, s) } };
 }
 
 /// Shows, moves, resizes or hides every popup by the panels' layout, and

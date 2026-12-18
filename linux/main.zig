@@ -802,8 +802,8 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     const ext = ext_window.pointer_target;
     const p = if (ext) |e| &e.pointer else &app.pointer;
     pointer_win = .{ wx, wy };
-    // An external window is all view: no chrome, no inset.
-    const v = if (ext != null) [2]f64{ wx, wy } else toView(app, wx, wy);
+    // An external window has no chrome; only its editor card insets the view.
+    const v = if (ext) |e| ext_window.toView(e, wx, wy) else toView(app, wx, wy);
     const x = v[0];
     const y = v[1];
     p.x = x;

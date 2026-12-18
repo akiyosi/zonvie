@@ -19,7 +19,8 @@ const sidebar_caption = @import("ui/sidebar_caption.zig");
 const ImeExternalSurface = struct { hwnd: c.HWND, root_grid_id: i64, x_px: c.LONG, y_px: c.LONG };
 
 /// Where core content starts inside a decorated external surface: the
-/// cmdline's icon strip and padding, a message window's padding. The IME wrote
+/// cmdline's icon strip and padding, a message window's padding, a normal
+/// window's editor card. The IME wrote
 /// the cmdline's out by hand, twice, and gave a message window none.
 fn imeDecoratedOrigin(app: *App, surface: ?ImeExternalSurface) [2]c.LONG {
     const s = surface orelse return .{ 0, 0 };
@@ -456,39 +457,21 @@ fn committedGridSizeLocked(app: *App, grid_id: i64) ?struct { rows: u32, cols: u
     return null;
 }
 
-/// `allow_negative` keeps a position above or left of the grid as a negative
-/// cell instead of clamping it to 0. A drag needs that: Neovim scrolls the
-/// window while the pointer is held past its edge, and row 0 reads as "at the
-/// first line", which stops the scroll. Everything else clamps, because a
-/// press cannot land outside the grid it was captured in.
-pub fn clientPxToCell(
-    app: *App,
-    is_main_window: bool,
-    x: i32,
-    y: i32,
-    cell_w: u32,
-    row_h: u32,
-    allow_negative: bool,
-) CellPos {
-    // Single early return rather than an is_main_window term inside each
-    // offset: this way removing the guard makes the parameter unused, which
-    // Zig rejects. An external window silently taking the main window's
-    // chrome offsets is otherwise invisible until someone clicks.
-    if (!is_main_window) return cellAt(x, y, cell_w, row_h, allow_negative);
-    const origin = surfaceOriginPx(app, true);
-    return cellAt(x - origin.x, y - origin.y, cell_w, row_h, allow_negative);
-}
-
-/// Offset from a window's client origin to its SURFACE origin -- grid 1's cell
-/// (0,0). Only the main window draws chrome inside its own client area, so it
-/// is zero everywhere else, which is why an external window can pass client
-/// pixels to a layer test unchanged and the main window cannot.
+/// Offset from a window's client origin to its SURFACE origin -- the root
+/// grid's cell (0,0): past the main window's chrome, or a normal external
+/// window's editor card (external_windows.normalCardPx). `is_main_window`
+/// false means a normal external surface; a decorated one places its content
+/// through external_windows.decoratedContentOriginPx instead.
 ///
-/// Split out of clientPxToCell because a hit test has to reach surface space
+/// A hit test has to reach surface space
 /// BEFORE comparing against `zonvie_layer.x_px`, which is surface-local
 /// (include/zonvie_core.h), and must not then pay the offset a second time on
 /// the way to the core.
 pub fn surfaceOriginPx(app: *App, is_main_window: bool) render_helpers.SurfaceOrigin {
+    if (!is_main_window) {
+        const card = external_windows.normalCardPx(app, .normal) orelse return .{};
+        return .{ .x = card.grid.left, .y = card.grid.top };
+    }
     // Inside an editor card the grid starts past its margin and padding,
     // whichever side the sidebar is on.
     if (is_main_window and sidebar_caption.island(app) != null) {
@@ -533,7 +516,7 @@ pub fn resolveMainWindowTarget(app: *App, x: i32, y: i32) MouseTarget {
 }
 
 /// resolveMainWindowTarget for any surface: `tbs` and `root_grid_id` name the
-/// surface, and `is_main_window` picks its origin (an external window's is 0).
+/// surface, and `is_main_window` picks its origin (surfaceOriginPx).
 pub fn resolveSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root_grid_id: i64, is_main_window: bool, x: i32, y: i32) MouseTarget {
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     app.mu.lockUncancelable(core.clock.io());
@@ -564,6 +547,11 @@ pub fn rebaseSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root_
     return rebaseToGrid(tbs.committed_layers.slice(), root_grid_id, grid_id, x - origin.x, y - origin.y);
 }
 
+/// `allow_negative` keeps a position above or left of the grid as a negative
+/// cell instead of clamping it to 0. A drag needs that: Neovim scrolls the
+/// window while the pointer is held past its edge, and row 0 reads as "at the
+/// first line", which stops the scroll. Everything else clamps, because a
+/// press cannot land outside the grid it was captured in.
 fn cellAt(content_x: i32, content_y: i32, cell_w: u32, row_h: u32, allow_negative: bool) CellPos {
     return .{
         .col = axisCell(content_x, cell_w, allow_negative),
@@ -1139,15 +1127,20 @@ pub fn handleMouseWheel(
 
     // Calculate cell position (include linespace in row height).
     // Mirror the click handler's content-offset rules (window.zig WM_LBUTTONDOWN):
-    // titlebar tabline shifts Y, left sidebar shifts X. External windows
-    // (floating windows) have neither, so only apply offsets for the main window.
+    // the surface origin (surfaceOriginPx) is taken off first.
     const is_main_window = if (app.hwnd) |main_hwnd| hwnd == main_hwnd else false;
+    // surfaceOriginPx's non-main origin is a normal surface's card; a
+    // decorated surface's sentinel grid has no card and keeps client pixels.
+    const origin: render_helpers.SurfaceOrigin = if (is_main_window or external_windows.classifyExternalSurface(grid_id) == .normal)
+        surfaceOriginPx(app, is_main_window)
+    else
+        .{};
     const px: i32 = @intCast(pt.x);
     const py: i32 = @intCast(pt.y);
     // Clicks there are the chrome's; a wheel clamped its negative cell to 0
     // and scrolled whatever window sat at row 0 or column 0.
     if (is_main_window and pointInMainChrome(app, hwnd, px, py)) return;
-    const cell = clientPxToCell(app, is_main_window, px, py, cell_w, row_h, false);
+    const cell = cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
     const col = cell.col;
     const row = cell.row;
 
@@ -1188,7 +1181,6 @@ pub fn handleMouseWheel(
     // resolver answers in the surface's global cells, not the grid's font.
     {
         app.mu.lockUncancelable(core.clock.io());
-        const origin = surfaceOriginPx(app, is_main_window);
         const layers: []const app_mod.SurfaceLayer = if (is_main_window)
             app.surf.tbs.committed_layers.slice()
         else if (app.external_windows.get(grid_id)) |w| w.surf.tbs.committed_layers.slice() else &.{};

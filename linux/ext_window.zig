@@ -17,6 +17,9 @@ const postfx = @import("renderer/postfx.zig");
 const pointer = @import("pointer.zig");
 const applog = @import("app_log.zig");
 const scrollbar = @import("scrollbar.zig");
+const ui_layer = @import("ui_layer.zig");
+const chrome = @import("ui.zig").chrome;
+const rules = core.frontend_rules;
 
 extern "c" fn zwl_ext_open(id: i64, app_id: [*:0]const u8, title: [*:0]const u8, w_px: i32, h_px: i32, scale: i32) c_int;
 extern "c" fn zwl_ext_close(id: i64) void;
@@ -57,15 +60,69 @@ pub const ExtWindow = struct {
     cols: u32,
     /// The Neovim window handle.
     win: i64,
-    /// The size its buffer is drawn at, device px.
+    /// The size its buffer is drawn at, device px: the view (viewIn) and,
+    /// on an island layout, the editor card around it.
     w_px: u32 = 0,
     h_px: u32 = 0,
+    /// The editor card's ground, edge and corners over the whole buffer
+    /// (chrome.card), built only when `card_key` changes; capacity reused.
+    card: ui_layer.Layer = .{},
+    card_key: CardKey = .{},
     /// A configure arrived, so a buffer may be attached.
     configured: bool = false,
     realized: bool = false,
     /// A change waits for the frame callback of the frame before it.
     dirty: bool = false,
 };
+
+/// What `ExtWindow.card` was built for; all 0 for not built.
+const CardKey = struct { w_px: u32 = 0, h_px: u32 = 0, scale: i32 = 0, bg: u32 = 0 };
+
+/// Where an external window's view (its grids and the scrollbar strip) sits
+/// in its buffer, device px.
+pub const View = struct { x_px: i32 = 0, y_px: i32 = 0, w_px: u32 = 0, h_px: u32 = 0 };
+
+/// What of an external window's buffer goes around its view, device px: the
+/// editor card's margin and padding (rules.cardLayoutPx, with no chrome
+/// around the card) when `island`, else nothing. Pre: `scale >= 1`.
+pub fn viewInsetsPx(island: bool, scale: i32) rules.EdgeInsetsPx {
+    std.debug.assert(scale >= 1);
+    if (!island) return .{};
+    return rules.cardLayoutPx(.{}, rules.island_margin_pt * scale, rules.island_padding_pt * scale).grid;
+}
+
+/// The view of a buffer `w_px` x `h_px` with `in` around it. Post: the view
+/// lies in the buffer; it is empty when the insets take the buffer whole.
+pub fn viewIn(w_px: u32, h_px: u32, in: rules.EdgeInsetsPx) View {
+    const iw: u32 = @intCast(in.left + in.right);
+    const ih: u32 = @intCast(in.top + in.bottom);
+    return .{ .x_px = in.left, .y_px = in.top, .w_px = w_px -| iw, .h_px = h_px -| ih };
+}
+
+/// The integer scale the window's chrome is laid out at, as the main
+/// window's (chrome.insets).
+fn intScale(scale: f32) i32 {
+    return @max(1, @as(i32, @intFromFloat(scale)));
+}
+
+/// The insets of every external window at the app's layout and scale.
+/// Main thread.
+fn insetsPx(app: *const App) rules.EdgeInsetsPx {
+    return viewInsetsPx(app.externalTitlebarLayout().island(), intScale(app.scale));
+}
+
+/// Window `w`'s view in its buffer. Main thread.
+pub fn view(w: *const ExtWindow) View {
+    return viewIn(w.w_px, w.h_px, insetsPx(w.app));
+}
+
+/// Window logical px as `w`'s view's (main.zig routes the pointer by it).
+/// Main thread.
+pub fn toView(w: *const ExtWindow, x: f64, y: f64) [2]f64 {
+    const in = insetsPx(w.app);
+    const s: f64 = @floatFromInt(intScale(w.app.scale));
+    return .{ x - @as(f64, @floatFromInt(in.left)) / s, y - @as(f64, @floatFromInt(in.top)) / s };
+}
 
 /// The window the pointer is in, null for the main one (main.zig routes the
 /// pointer by it).
@@ -115,14 +172,16 @@ fn cellPx(app: *App, grid_id: i64) struct { w: u32, h: u32, scale: f32 } {
 }
 
 /// Device px for a grid of rows x cols in the grid's own cell, with the
-/// "column" scrollbar's strip beside it, rounded up to whole logical px.
+/// "column" scrollbar's strip beside it, rounded up to whole logical px,
+/// with the view's insets (viewInsetsPx) around it.
 fn sizePx(app: *App, grid_id: i64, rows: u32, cols: u32) [2]u32 {
     const c = cellPx(app, grid_id);
     const s: u32 = @max(1, @as(u32, @intFromFloat(c.scale)));
     const strip = scrollbar.columnStripPx(app.scrollbar_cfg, c.scale);
     const w = cols * c.w + strip;
     const h = rows * c.h;
-    return .{ (w + s - 1) / s * s, (h + s - 1) / s * s };
+    const in = insetsPx(app);
+    return .{ (w + s - 1) / s * s + @as(u32, @intCast(in.left + in.right)), (h + s - 1) / s * s + @as(u32, @intCast(in.top + in.bottom)) };
 }
 
 fn open(app: *App, op: Op) void {
@@ -195,6 +254,7 @@ fn close(app: *App, grid_id: i64) void {
         gl_renderer.unrealize(&w.gl);
     }
     postfx.deinit(&w.postfx, app.alloc);
+    w.card.deinit(app.alloc);
     // Leaves the main window's surface current.
     zwl_ext_close(grid_id);
     w.gl.deinit(app.alloc);
@@ -229,12 +289,22 @@ fn draw(w: *ExtWindow) void {
             w.realized = true;
         }
         w.dirty = false;
-        w.gl.w_px = w.w_px;
-        w.gl.h_px = w.h_px;
+        const island = w.app.externalTitlebarLayout().island();
+        const scale = intScale(w.app.scale);
+        const v = viewIn(w.w_px, w.h_px, viewInsetsPx(island, scale));
+        w.gl.w_px = v.w_px;
+        w.gl.h_px = v.h_px;
+        w.gl.ox_px = v.x_px;
+        w.gl.oy_px = v.y_px;
         w.gl.fb_w_px = w.w_px;
         w.gl.fb_h_px = w.h_px;
+        if (island) {
+            updateCard(w, v, scale);
+            gl_renderer.clearCardPadding(w.app, &w.gl);
+        }
         // Still moving: this window's own frame callback draws again.
         if (gl_renderer.renderExternal(w.app, &w.gl, &w.postfx, w.grid_id)) w.dirty = true;
+        if (island) gl_renderer.drawCardLayer(w.app, &w.gl, &w.card);
         zwl_ext_request_frame(w.grid_id);
         _ = zwl_ext_swap(w.grid_id);
     }
@@ -244,6 +314,21 @@ fn draw(w: *ExtWindow) void {
     // surface and leaves that frame unshown.
     _ = zwl_dispatch_pending();
     _ = zwl_flush();
+}
+
+/// Rebuilds `w.card` for view `v` of its buffer when the buffer's size, the
+/// scale or the editor's background changed since it was built. Main thread.
+fn updateCard(w: *ExtWindow, v: View, scale: i32) void {
+    const app = w.app;
+    app.mu.lockUncancelable(clock.io());
+    const bg = app.default_bg;
+    app.mu.unlock(clock.io());
+    const key: CardKey = .{ .w_px = w.w_px, .h_px = w.h_px, .scale = scale, .bg = bg };
+    if (std.meta.eql(key, w.card_key)) return;
+    w.card_key = key;
+    var b = ui_layer.Builder.shapes(app, &w.card);
+    const r: ui_layer.Rect = .{ .x = v.x_px, .y = v.y_px, .w = @intCast(v.w_px), .h = @intCast(v.h_px) };
+    chrome.card(&b, r, chrome.cardPaddingPx(app), @intCast(w.w_px), @intCast(w.h_px), scale, bg);
 }
 
 /// Something changed (a flush, a blink, an eased frame): every window
@@ -260,7 +345,8 @@ pub fn renderAll(app: *App) void {
 fn fit(w: *ExtWindow) void {
     const c = cellPx(w.app, w.grid_id);
     if (c.w == 0 or c.h == 0) return;
-    const g = scrollbar.gridFor(w.app.scrollbar_cfg, w.w_px, w.h_px, c.w, c.h, c.scale);
+    const v = view(w);
+    const g = scrollbar.gridFor(w.app.scrollbar_cfg, v.w_px, v.h_px, c.w, c.h, c.scale);
     const rows = g.rows;
     const cols = g.cols;
     if (rows == w.rows and cols == w.cols) return;
@@ -350,4 +436,17 @@ fn idleRefit(data: ?*anyopaque) callconv(.c) c_int {
         draw(w);
     }
     return 0;
+}
+
+test "viewInsetsPx: nothing off the island, margin and padding on it" {
+    try std.testing.expectEqual(rules.EdgeInsetsPx{}, viewInsetsPx(false, 2));
+    const m = rules.island_margin_pt + rules.island_padding_pt;
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m, .top = m, .right = m, .bottom = m }, viewInsetsPx(true, 1));
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = 2 * m, .top = 2 * m, .right = 2 * m, .bottom = 2 * m }, viewInsetsPx(true, 2));
+}
+
+test "viewIn: the buffer less its insets, never past it" {
+    try std.testing.expectEqual(View{ .w_px = 800, .h_px = 600 }, viewIn(800, 600, .{}));
+    try std.testing.expectEqual(View{ .x_px = 24, .y_px = 24, .w_px = 752, .h_px = 552 }, viewIn(800, 600, viewInsetsPx(true, 2)));
+    try std.testing.expectEqual(View{ .x_px = 24, .y_px = 24, .w_px = 0, .h_px = 0 }, viewIn(40, 30, viewInsetsPx(true, 2)));
 }
