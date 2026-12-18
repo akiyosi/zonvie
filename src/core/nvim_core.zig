@@ -23,6 +23,15 @@ const glyph_fit = @import("glyph_fit.zig");
 const clock = @import("clock.zig");
 const frontend_rules = @import("frontend_rules.zig");
 const shader_registry = @import("shader_registry.zig");
+pub const split_islands = @import("split_islands.zig");
+
+/// The frontend's split-island pixel sizes (zonvie_core_set_split_islands),
+/// already scaled to device pixels.
+pub const SplitIslandsConfig = struct {
+    margin_px: i32,
+    padding_px: i32,
+    gap_px: i32,
+};
 
 /// Re-exported here so callers in this file can spell `Stream` without
 /// reaching into `rpc_transport`.
@@ -499,6 +508,10 @@ pub const Callbacks = struct {
     /// The shader chain registry or the active chain changed. Fired with no
     /// core lock held; the frontend reads zonvie_core_shader_state.
     on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
+
+    /// Split islands: the main surface's cards and their extent
+    /// (zonvie_core.h on_surface_cards). Core thread, grid_mu held.
+    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const c_api.Card, count: usize, extent_w_px: i32, extent_h_px: i32) callconv(.c) void = null,
 };
 
 const GridEntry = flush.GridEntry;
@@ -1324,6 +1337,24 @@ pub const Core = struct {
     // Columns one horizontal wheel event scrolls: the 'hor' component, from
     // the same reporter. Neovim's default is 6.
     mousescroll_hor: std.atomic.Value(u32) = std.atomic.Value(u32).init(6),
+    // Neovim's 'laststatus', which decides whether a split window's statusline
+    // goes into its card (split_islands.hasStatus). From the RPC notification
+    // "zonvie_laststatus" (setupLastStatusReporter); Neovim's default until then.
+    laststatus: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
+    // Split islands (zonvie_core_set_split_islands); null while off. grid_mu.
+    split_islands_cfg: ?SplitIslandsConfig = null,
+    // The main surface's split layout the last layer list was placed with,
+    // and the windows it was made from (same order as its cards). Null when
+    // split islands are off or the layout fell back to one editor card.
+    // Written only by flush.collectSurfaceLayers; grid_mu.
+    split_layout: ?split_islands.Layout = null,
+    split_rects: [split_islands.max_splits]split_islands.SplitRect = undefined,
+    // The cards and extent last published by flush.emitSurfaceCards, so it
+    // fires only on a change. grid_mu.
+    last_cards: [split_islands.max_splits]c_api.Card = undefined,
+    last_cards_len: usize = 0,
+    last_cards_extent: [2]i32 = .{ 0, 0 },
+    last_cards_valid: bool = false,
     // The ids of the function and of the scope holding the cursor, as the
     // Tree-sitter layer numbers them on its cells (shader_ts_layer.lua);
     // 0 = none. From the RPC notification "zonvie_ts_cursor"; read by
@@ -4135,7 +4166,8 @@ pub const Core = struct {
         // east-anchored float in a view mode ends on its placed right edge.
         info.start_col = if (placed) |sp| blk: {
             const gw: i64 = @max(1, self.cell_w_px);
-            const origin = flush.placedGridOriginPx(&self.grid, gid, p, sp, cols, gw, @max(1, self.cell_h_px));
+            // In cells: the hit box is Neovim's, not the split layout's pixels.
+            const origin = flush.placedGridOriginPx(&self.grid, gid, p, sp, cols, gw, @max(1, self.cell_h_px), null);
             break :blk std.math.lossyCast(i32, @divFloor(origin[0], gw));
         } else grid_mod.saturatingI32FromU32(p.col);
         info.anchor_grid = p.anchor_grid;
@@ -4359,6 +4391,24 @@ pub const Core = struct {
         self.grid_mu.unlock(clock.io());
     }
 
+    /// The main grid that fits a drawable: whole cells, or with split islands
+    /// on and a split layout in hand, the cells its gaps and paddings leave
+    /// (split_islands.gridSizeFor). At least 1 x 1. Pure.
+    pub fn mainGridSize(cfg: ?SplitIslandsConfig, layout: ?*const split_islands.Layout, dw: u32, dh: u32, cw: u32, ch: u32) struct { rows: u32, cols: u32 } {
+        if (cfg) |c| if (layout) |l| {
+            const m: split_islands.Metrics = .{
+                .cell_w_px = @intCast(cw),
+                .cell_h_px = @intCast(ch),
+                .margin_px = c.margin_px,
+                .padding_px = c.padding_px,
+                .gap_px = c.gap_px,
+            };
+            const s = split_islands.gridSizeFor(l, @intCast(dw), @intCast(dh), m, .{});
+            return .{ .rows = s.rows, .cols = s.cols };
+        };
+        return .{ .rows = @max(@as(u32, 1), dh / ch), .cols = @max(@as(u32, 1), dw / cw) };
+    }
+
     // Internal implementation: assumes grid_mu is already held or we're in a safe context.
     // Exposed via zonvie_core_update_layout_px_locked C ABI for frontends that
     // hold grid_mu themselves (see zonvie_core_lock_grid).
@@ -4379,8 +4429,9 @@ pub const Core = struct {
         const drawable_dims_changed = (dw != self.drawable_w_px or dh != self.drawable_h_px);
         const cell_dims_changed = (cw != self.cell_w_px or ch != self.cell_h_px);
 
-        const cols = @max(@as(u32, 1), dw / cw);
-        const rows = @max(@as(u32, 1), dh / ch);
+        const size = mainGridSize(self.split_islands_cfg, if (self.split_layout) |*l| l else null, dw, dh, cw, ch);
+        const cols = size.cols;
+        const rows = size.rows;
         const grid_dims_changed = (rows != self.last_layout_rows or cols != self.last_layout_cols);
         const vertex_geometry_changed = drawable_dims_changed or cell_dims_changed or grid_dims_changed;
         // What a regeneration actually owes. Vertex positions are grid-local

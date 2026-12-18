@@ -500,6 +500,17 @@ typedef struct zonvie_layer {
     uint32_t flags;        /* ZONVIE_LAYER_* */
 } zonvie_layer;
 
+/* A split window's card (on_surface_cards), surface-local pixels. The grid
+   of `grid_id` is the layer of that id, inside the card past the padding;
+   its statusline sits at the card's bottom inside the padding. */
+typedef struct zonvie_card {
+    int64_t grid_id;
+    int32_t x_px;
+    int32_t y_px;
+    int32_t w_px;
+    int32_t h_px;
+} zonvie_card;
+
 /* Full replacement of the layer list for one surface. Fired inside the flush
    bracket, after on_external_window for a new surface, and only when the list
    changed. For the ROOT surface it may arrive after that flush's row vertices
@@ -1262,6 +1273,21 @@ typedef struct zonvie_callbacks {
        that called zonvie_core_shader_chain_result, after that call released
        the core's locks. Appended at the end for ABI compat. */
     void (*on_shader_chains_changed)(void* ctx);
+
+    /* Split islands (zonvie_config_values.window_split_islands, metrics from
+       zonvie_core_set_split_islands): the main surface's cards, one per split
+       window, in surface pixels (the space of zonvie_layer x_px / y_px).
+       Cards never overlap and the gap between two neighbours is the gap the
+       frontend set. `extent_w_px` x `extent_h_px` is the surface the cards and
+       the grid 1 rows are laid out on, wider and taller than cols x cell_w by
+       rows x cell_h by the gaps: the frontend draws grid 1 to that extent.
+       `count` 0 means no split layout (islands off, or a layout the core
+       refused): draw the one editor card as without split islands.
+       Fired when the cards or the extent change, after the flush's
+       on_surface_layout for the same surface. Runs on the core thread with
+       grid_mu held. Appended at the end for ABI compat. */
+    void (*on_surface_cards)(void* ctx, int64_t surface_id, const zonvie_card* cards,
+                             size_t count, int32_t extent_w_px, int32_t extent_h_px);
 } zonvie_callbacks;
 
 ZONVIE_API void zonvie_core_set_log_enabled(zonvie_core *core, int enabled);
@@ -2025,6 +2051,23 @@ ZONVIE_API bool zonvie_core_try_update_layout_px(
 // the main grid's cols stand in.
 ZONVIE_API void zonvie_core_set_screen_cols(zonvie_core *core, uint32_t cols);
 
+/* Split islands' card sizes in device pixels (zonvie_config_values.
+   window_split_islands): the margin round the cards, the padding between a
+   card's edge and its grid, and the gap between two cards. */
+typedef struct zonvie_split_islands_metrics {
+    int32_t margin_px;
+    int32_t padding_px;
+    int32_t gap_px;
+} zonvie_split_islands_metrics;
+
+/* Turn split islands on with `m`, or off with NULL; call again when the
+   scale changes. The main grid is then sized from the drawable less the
+   cards' gaps, margin and padding (the frontend keeps passing the full grid
+   area to zonvie_core_update_layout_px), split layers are placed in their
+   cards, and on_surface_cards reports the cards. A negative metric, or
+   gap + 2 * padding <= 0, turns them off. Any thread but a callback's. */
+ZONVIE_API void zonvie_core_set_split_islands(zonvie_core *core, const zonvie_split_islands_metrics *m);
+
 // Set the cmdline's default width in cells: the width it shows before its
 // content needs more, clamped up by zonvie_core_set_screen_cols. Only the
 // frontend knows the window chrome beside the cmdline grid, so it derives this
@@ -2237,6 +2280,11 @@ typedef struct zonvie_config_values {
     uint8_t window_titlebar_style;
     // scrollbar: 0 = overlay (drawn over the grid), 1 = column (a strip beside it)
     uint8_t scrollbar_layout;
+    // window: island_mode = "split" under a unified titlebar (any other style
+    // keeps one editor card, or none): every split window of the main window
+    // in a card of its own. The frontend then hands the core its card metrics
+    // (zonvie_core_set_split_islands) and draws the cards on_surface_cards gives.
+    bool window_split_islands;
 } zonvie_config_values;
 
 /* Load config from TOML file. path may be NULL for defaults only.

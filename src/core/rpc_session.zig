@@ -1920,6 +1920,29 @@ pub fn setupMouseScrollReporter(self: *Core) void {
     self.log.write("mousescroll reporter installed\n", .{});
 }
 
+/// Report 'laststatus' and keep reporting it when the option changes: split
+/// islands put a split window's statusline into its card only when the window
+/// has one of its own (split_islands.hasStatus). Fire-and-forget; augroup
+/// clear=true keeps re-injection idempotent.
+pub fn setupLastStatusReporter(self: *Core) void {
+    const lua_code =
+        \\local function report()
+        \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_laststatus', vim.o.laststatus)
+        \\end
+        \\report()
+        \\local grp = vim.api.nvim_create_augroup('zonvie_laststatus', { clear = true })
+        \\vim.api.nvim_create_autocmd('OptionSet', {
+        \\  group = grp,
+        \\  pattern = 'laststatus',
+        \\  callback = function() report() end,
+        \\})
+    ;
+    self.requestExecLua(lua_code) catch |e| {
+        self.log.write("setupLastStatusReporter: requestExecLua failed: {any}\n", .{e});
+        return;
+    };
+}
+
 /// Borrow 'smoothscroll' for the duration of a trackpad gesture, and hand it
 /// back when the gesture ends.
 ///
@@ -2388,6 +2411,12 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
             const v = params[1].int;
             const clamped: u32 = if (v <= 0) 0 else if (v > 256) 256 else @intCast(v);
             self.mousescroll_hor.store(clamped, .release);
+        }
+    } else if (std.mem.eql(u8, method, "zonvie_laststatus")) {
+        // 'laststatus' is 0..3; anything else keeps the last value.
+        if (params.len > 0 and params[0] == .int and params[0].int >= 0 and params[0].int <= 3) {
+            self.laststatus.store(@intCast(params[0].int), .release);
+            self.log.write("laststatus={d}\n", .{params[0].int});
         }
     } else if (std.mem.eql(u8, method, "zonvie_ts_cursor")) {
         // The Tree-sitter layer's cursor: [function id, scope id, nested],
@@ -3081,6 +3110,8 @@ pub fn runLoop(self: *Core) void {
         // Report 'mousescroll' so the trackpad path and the message float's
         // wheel know how many rows one wheel event is worth.
         setupMouseScrollReporter(self);
+        // Split islands read 'laststatus' to place statuslines in cards.
+        setupLastStatusReporter(self);
         if (self.perGridFontsEnabled()) setupWindowFontHelper(self);
 
         // Unlink the shader's declared groups in this session's Neovim.

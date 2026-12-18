@@ -141,6 +141,22 @@ pub const Config = struct {
         /// What each value yields depends on where the tabline sits; see
         /// `TitlebarLayout`.
         titlebar_style: TitlebarStyle = .native,
+        /// What the main window's editor card holds; see `splitIslands`.
+        island_mode: IslandMode = .editor,
+
+        /// Every split window of the main window in a card of its own
+        /// (src/core/split_islands.zig). Only a unified titlebar draws it;
+        /// any other style keeps the one editor card, or none.
+        pub fn splitIslands(self: WindowConfig) bool {
+            return self.island_mode == .split and self.titlebar_style == .unified;
+        }
+    };
+
+    /// `[window] island_mode`: one card round the whole editor, or one per
+    /// split window.
+    pub const IslandMode = enum(u8) {
+        editor = 0,
+        split = 1,
     };
 
     pub const TitlebarStyle = enum(u8) {
@@ -485,6 +501,13 @@ pub const Config = struct {
                     self.window.titlebar_style = .hidden;
                 } else if (std.mem.eql(u8, v, "unified")) {
                     self.window.titlebar_style = .unified;
+                }
+            }
+            if (w.island_mode) |v| {
+                if (std.mem.eql(u8, v, "editor")) {
+                    self.window.island_mode = .editor;
+                } else if (std.mem.eql(u8, v, "split")) {
+                    self.window.island_mode = .split;
                 }
             }
         }
@@ -973,6 +996,7 @@ const TomlWindow = struct {
     blur: ?bool = null,
     blur_radius: ?i32 = null,
     titlebar_style: ?[]const u8 = null,
+    island_mode: ?[]const u8 = null,
     /// Removed option, accepted and ignored: an unknown key fails the whole
     /// file, and a config that sets it must keep loading.
     titlebar_edge: ?[]const u8 = null,
@@ -1113,6 +1137,7 @@ else "") ++
     ++ (if (builtin.os.tag != .macos) "" else std.fmt.comptimePrint(
     "\n        blur_radius     Blur radius (0-100, default: {d})", .{defaults.window.blur_radius})) ++
     "\n        titlebar_style  \"native\", \"hidden\" or \"unified\" (default: \"native\")" ++
+    "\n        island_mode     \"editor\" or \"split\" (one card per split; unified only, default: \"editor\")" ++
     \\
     \\
     \\    [scrollbar]
@@ -1223,6 +1248,7 @@ pub const default_config_toml: [:0]const u8 = std.fmt.comptimePrint(
     \\# blur = {}
     ++ (if (builtin.os.tag != .macos) "" else std.fmt.comptimePrint("\n# blur_radius = {d}", .{defaults.window.blur_radius})) ++
     "\n# titlebar_style = \"native\"   # \"native\", \"hidden\" or \"unified\"" ++
+    "\n# island_mode = \"editor\"      # \"editor\" or \"split\" (unified only)" ++
     \\
     \\
     \\[server]
@@ -1318,6 +1344,34 @@ test "window.titlebar_style parses every value, hidden's former name, and ignore
     );
     defer unknown.deinit();
     try std.testing.expectEqual(Config.TitlebarStyle.native, unknown.window.titlebar_style);
+}
+
+test "window.island_mode: split only under a unified titlebar, unknown values ignored" {
+    var split_unified = try parseForTest(std.testing.allocator,
+        \\[window]
+        \\titlebar_style = "unified"
+        \\island_mode = "split"
+    );
+    defer split_unified.deinit();
+    try std.testing.expectEqual(Config.IslandMode.split, split_unified.window.island_mode);
+    try std.testing.expect(split_unified.window.splitIslands());
+
+    var split_native = try parseForTest(std.testing.allocator,
+        \\[window]
+        \\titlebar_style = "native"
+        \\island_mode = "split"
+    );
+    defer split_native.deinit();
+    try std.testing.expect(!split_native.window.splitIslands());
+
+    var unknown = try parseForTest(std.testing.allocator,
+        \\[window]
+        \\titlebar_style = "unified"
+        \\island_mode = "bogus"
+    );
+    defer unknown.deinit();
+    try std.testing.expectEqual(Config.IslandMode.editor, unknown.window.island_mode);
+    try std.testing.expect(!unknown.window.splitIslands());
 }
 
 test "TitlebarLayout: every style and tabline placement" {

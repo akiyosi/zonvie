@@ -99,6 +99,15 @@ pub const Layer = extern struct {
     flags: u32,
 };
 
+/// zonvie_card: a split window's card, surface-local pixels.
+pub const Card = extern struct {
+    grid_id: i64,
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+};
+
 pub const Vertex = extern struct {
     position: [2]f32,
     texCoord: [2]f32,
@@ -656,6 +665,10 @@ pub const Callbacks = extern struct {
     // for ABI compat.
     on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
 
+    // Split islands: the main surface's cards and the extent they and grid 1
+    // are laid out on. Appended at the end for ABI compat.
+    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const Card, count: usize, extent_w_px: i32, extent_h_px: i32) callconv(.c) void = null,
+
     // Field layout is checked against include/zonvie_core.h in
     // abi_header_test.zig; the version must stay readable at offset 0.
     comptime {
@@ -800,6 +813,7 @@ pub export fn zonvie_core_create(cb: ?*const Callbacks, callbacks_size: usize, c
         .on_cell_age_stamps = box.cb.on_cell_age_stamps,
         .on_cell_text_row = box.cb.on_cell_text_row,
         .on_shader_chains_changed = box.cb.on_shader_chains_changed,
+        .on_surface_cards = box.cb.on_surface_cards,
 
         // Grid scroll notification
         .on_grid_scroll = box.cb.on_grid_scroll,
@@ -1525,6 +1539,38 @@ pub export fn zonvie_core_set_screen_cols(p: ?*zonvie_core, cols: u32) callconv(
     if (p == null) return;
     const box = asBox(p.?);
     box.core.setScreenCols(cols);
+}
+
+/// zonvie_split_islands_metrics: the frontend's card sizes in device pixels.
+pub const zonvie_split_islands_metrics = extern struct {
+    margin_px: i32,
+    padding_px: i32,
+    gap_px: i32,
+};
+
+/// Turn split islands on with `m` (device pixels), or off with null. The
+/// next flush republishes the main surface's layers and cards and refits the
+/// main grid. A metric below 0, or gap + 2 * padding not above 0, is refused
+/// as off.
+pub export fn zonvie_core_set_split_islands(p: ?*zonvie_core, m: ?*const zonvie_split_islands_metrics) callconv(.c) void {
+    if (p == null) return;
+    const cp = &asBox(p.?).core;
+    const cfg: ?core.SplitIslandsConfig = if (m) |v|
+        (if (v.margin_px >= 0 and v.padding_px >= 0 and v.gap_px >= 0 and v.gap_px + 2 * v.padding_px > 0)
+            .{ .margin_px = v.margin_px, .padding_px = v.padding_px, .gap_px = v.gap_px }
+        else
+            null)
+    else
+        null;
+    if (cp.onRedrawThread()) {
+        // The batch in progress publishes it.
+        cp.split_islands_cfg = cfg;
+        return;
+    }
+    cp.grid_mu.lockUncancelable(clock.io());
+    cp.split_islands_cfg = cfg;
+    cp.grid_mu.unlock(clock.io());
+    zonvie_core_retry_flush(p);
 }
 
 /// Set the cmdline's default width in cells: the width it shows before its
@@ -3500,6 +3546,9 @@ pub const zonvie_config_values = extern struct {
     window_titlebar_style: u8 = @intFromEnum(cfg_defaults.window.titlebar_style),
     // scrollbar: 0 = overlay, 1 = column
     scrollbar_layout: u8 = @intFromEnum(cfg_defaults.scrollbar.layout),
+    // Config.WindowConfig.splitIslands: island_mode "split" under a unified
+    // titlebar, the one place that rule is applied.
+    window_split_islands: bool = cfg_defaults.window.splitIslands(),
 };
 
 const ConfigHandle = struct {
@@ -3624,6 +3673,7 @@ fn buildConfigValues(alloc: std.mem.Allocator, cfg: *const config.Config) zonvie
         .scroll_large_jump = @intFromEnum(cfg.scroll.large_jump_behavior),
         .window_titlebar_style = @intFromEnum(cfg.window.titlebar_style),
         .scrollbar_layout = @intFromEnum(cfg.scrollbar.layout),
+        .window_split_islands = cfg.window.splitIslands(),
     };
 }
 

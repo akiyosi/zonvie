@@ -171,6 +171,29 @@ fn overlaps(a: SplitRect, b: SplitRect) bool {
         a.row < b.row + b.rows and b.row < a.row + a.rows;
 }
 
+/// Whether a window starts on the row right after the one below `s` (its
+/// statusline or separator row), side by side with it.
+fn windowBelow(splits: []const SplitRect, s: SplitRect) bool {
+    const next = s.row + s.rows + 1;
+    for (splits) |o| {
+        if (o.row == next and o.col < s.col + s.cols and s.col < o.col + o.cols) return true;
+    }
+    return false;
+}
+
+/// Whether split `i` has a statusline of its own on the grid 1 row below it,
+/// by 'laststatus': 2 always; 1 with two windows or more; 0 when another
+/// window follows below; 3 never (a separator row parts the windows, and the
+/// one global statusline stays on grid 1).
+pub fn hasStatus(splits: []const SplitRect, i: usize, laststatus: u8) bool {
+    return switch (laststatus) {
+        2 => true,
+        1 => splits.len >= 2,
+        0 => windowBelow(splits, splits[i]),
+        else => false,
+    };
+}
+
 /// The pixel layout of `splits` on a grid 1 of `grid_rows` x `grid_cols`.
 ///
 /// Pre (else an error, and the caller draws one editor card instead; the
@@ -202,12 +225,14 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
         for (splits[0..i]) |o| if (overlaps(s, o)) return error.InvalidLayout;
         // The separator column right of a window not at the grid's edge.
         if (s.col + s.cols < grid_cols) try insertBoundary(&out.x, .{ .cell = s.col + s.cols, .kind = .replace });
-        // Below a window: its statusline (kept in its card), or a separator
-        // row when it has none and another window follows.
+        // Below a window: its statusline (kept in its card, the gap after
+        // it), or a separator row when it has none and another window
+        // follows. The row under the bottom windows (a global statusline,
+        // the cmdline) is not a separator and keeps its cell.
         const below = s.row + s.rows;
         if (s.has_status) {
             if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = .after });
-        } else if (below < grid_rows) {
+        } else if (windowBelow(splits, s)) {
             try insertBoundary(&out.y, .{ .cell = below, .kind = .replace });
         }
     }
@@ -383,6 +408,35 @@ test "gridSizeFor fits the mapped extent inside the drawable and round-trips" {
     try std.testing.expectEqual(@as(u32, 30), size.rows);
     // One pixel less loses a column.
     try std.testing.expectEqual(@as(u32, 80), gridSizeFor(&l, w - 1, h, test_m, .{ .top = 40 }).cols);
+}
+
+test "hasStatus follows laststatus" {
+    const stacked = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = false },
+    };
+    try std.testing.expect(hasStatus(&stacked, 1, 2));
+    try std.testing.expect(hasStatus(&stacked, 1, 1));
+    try std.testing.expect(!hasStatus(stacked[0..1], 0, 1));
+    // 0: the upper window keeps a statusline as the separator, the last none.
+    try std.testing.expect(hasStatus(&stacked, 0, 0));
+    try std.testing.expect(!hasStatus(&stacked, 1, 0));
+    try std.testing.expect(!hasStatus(&stacked, 0, 3));
+}
+
+test "laststatus=3: a separator row between windows, the global statusline keeps its cell" {
+    // Rows 0-9, separator 10, rows 11-27, global statusline 28, cmdline 29.
+    const stacked = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = false },
+    };
+    const l = try layout(&stacked, 30, 80, test_m, .{});
+    try std.testing.expectEqual(@as(usize, 1), l.y.boundaries().len);
+    try std.testing.expectEqual(Boundary{ .cell = 10, .kind = .replace }, l.y.boundaries()[0]);
+    const top = l.cardFor(2).?;
+    try std.testing.expectEqual(test_m.gap_px, l.cardFor(3).?.y_px - (top.y_px + top.h_px));
+    // The global statusline row is a whole cell right after the last grid.
+    try std.testing.expectEqual(l.y.edgePx(28) + test_m.cell_h_px, l.y.edgePx(29));
 }
 
 test "a separator cell larger than gap and paddings still maps monotonically" {
