@@ -645,6 +645,7 @@ fn captureUntilStable(alloc: std.mem.Allocator, timeout_ms: u64, grabber: anytyp
             if (p.w == cur.w and p.h == cur.h and std.mem.eql(u8, p.rgba, cur.rgba)) {
                 p.deinit(alloc);
                 prev = null;
+                rememberCapture(cur);
                 return cur;
             }
             p.deinit(alloc);
@@ -654,7 +655,41 @@ fn captureUntilStable(alloc: std.mem.Allocator, timeout_ms: u64, grabber: anytyp
         if (timer.read() / std.time.ns_per_ms >= timeout_ms) {
             const out = prev.?;
             prev = null;
-            return out; // last capture even if not fully settled
+            // The caller judges this frame all the same: say it never settled.
+            std.debug.print("[gui] capture still changing after {d}ms; using the last one\n", .{timeout_ms});
+            rememberCapture(out);
+            return out;
         }
     }
+}
+
+/// A copy of the last capture captureUntilStable returned, so that a failed
+/// scenario can leave the picture it judged (dumpLastCapture): by then the
+/// scenario has freed its own and closed the app. Not from the scenario's
+/// allocator, which checks for leaks when the scenario returns.
+var last_capture: ?capture.Image = null;
+
+fn rememberCapture(img: capture.Image) void {
+    forgetLastCapture();
+    const copy = std.heap.page_allocator.dupe(u8, img.rgba) catch return;
+    last_capture = .{ .w = img.w, .h = img.h, .rgba = copy };
+}
+
+/// At a scenario's start: a failure before its first capture must not leave
+/// the scenario before's.
+pub fn forgetLastCapture() void {
+    if (last_capture) |*img| img.deinit(std.heap.page_allocator);
+    last_capture = null;
+}
+
+/// Write the last stable capture to `tmp/gui_failed_<name><ext>`, if any.
+pub fn dumpLastCapture(name: []const u8) void {
+    const img = last_capture orelse return;
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "tmp/gui_failed_{s}{s}", .{ name, capture.image_ext }) catch return;
+    capture.writeImage(std.heap.page_allocator, path, img) catch |e| {
+        std.debug.print("[gui] could not write {s}: {t}\n", .{ path, e });
+        return;
+    };
+    std.debug.print("[gui] the last stable capture is in {s}\n", .{path});
 }

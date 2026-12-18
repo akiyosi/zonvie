@@ -1115,11 +1115,16 @@ typedef enum {
    font (the cell in [3i+1] is that font's). FOCUSABLE: the layer takes
    mouse input (its zonvie_layer MOUSE_ENABLED flag); the frontend passes it.
    BORDER: reserved and never set, because Neovim's UI protocol does not
-   report a float's border; zonvie_shader_fill_layers clears it. */
-#define ZONVIE_SHADER_LAYER_FLOAT     (1u << 0)
-#define ZONVIE_SHADER_LAYER_FONT_GRID (1u << 1)
-#define ZONVIE_SHADER_LAYER_FOCUSABLE (1u << 2)
-#define ZONVIE_SHADER_LAYER_BORDER    (1u << 3)
+   report a float's border; zonvie_shader_fill_layers clears it.
+   LOCAL_ROWS: the entry is a window chain's own layer
+   (zonvie_shader_fill_window_layer sets it, zonvie_shader_fill_layers
+   clears it); iRowOffset is then that window's cells, and the preamble
+   finds a pixel's row after that cell's row offset. */
+#define ZONVIE_SHADER_LAYER_FLOAT      (1u << 0)
+#define ZONVIE_SHADER_LAYER_FONT_GRID  (1u << 1)
+#define ZONVIE_SHADER_LAYER_FOCUSABLE  (1u << 2)
+#define ZONVIE_SHADER_LAYER_BORDER     (1u << 3)
+#define ZONVIE_SHADER_LAYER_LOCAL_ROWS (1u << 4)
 
 /* Per-frame uniforms made available to custom shaders. Layout mirrors the
    `layout(std140, binding = 1) uniform ZonvieShaderUniforms { ... }` block
@@ -1207,7 +1212,9 @@ typedef struct zonvie_shader_uniforms {
    fragCoord space: the surface's iGridOrigin plus the layer's origin. A grid
    in its own font gives its cell and its extent (margin included); any
    other layer cell 0 and rows x cols global cells, except under a root in
-   its own font, where every layer gives a cell (its text has a band). z is
+   its own font, where every layer gives a cell (its text has a band), and
+   a layer flagged ZONVIE_LAYER_SHADER_CHAIN, which gives its cell (its text
+   has a band too). z is
    the layer's back-to-front rank (zonvie_layer.z), unique per surface. */
 typedef struct zonvie_shader_layer {
     int64_t  grid_id;
@@ -1355,9 +1362,168 @@ ZONVIE_API void zonvie_shader_fill_edit_uniforms(zonvie_shader_uniforms *u,
    Post: iRootRows == root_rows; iLayerCount in [0, MAX]; entries past
    iLayerCount are untouched and must not be read; iLayerCount ==
    min(n, MAX); flags word = the caller's flags with FONT_GRID set exactly
-   when the layer has a cell and BORDER always cleared. */
+   when the layer has a cell, BORDER and LOCAL_ROWS always cleared. */
 ZONVIE_API void zonvie_shader_fill_layers(zonvie_shader_uniforms *u,
     const zonvie_shader_layer *layers, size_t n, uint32_t root_rows);
+
+/* A window chain's layer table: one entry for `grid_id`, taken from the
+   surface's own list `layers` (the list zonvie_shader_fill_layers gets, with
+   a non-zero cell for every band layer). The entry's rect becomes
+   (0, 0, w_px, h_px), its band row is the one zonvie_shader_fill_layers
+   computes over all of `layers`, and iRootRows is that layer's rows. Its
+   flags are the caller's with FONT_GRID and LOCAL_ROWS set and BORDER
+   cleared. Returns false, with iLayerCount 0 and iRootRows 0, when `grid_id`
+   is not in `layers` or its cell is zero. Pure.
+   Pre: layers may be NULL only when n == 0; |grid_id| < 1 << 24. */
+ZONVIE_API bool zonvie_shader_fill_window_layer(zonvie_shader_uniforms *u,
+    const zonvie_shader_layer *layers, size_t n, uint32_t root_rows, int64_t grid_id);
+
+/* A window chain's cursor: iCurrentCursor / iPreviousCursor in the window's
+   pixels, and whether the cursor was on the window in the last frame drawn.
+   Zero-initialise one per window chain; the frontend keeps it and passes it
+   back each frame. */
+typedef struct zonvie_window_cursor {
+    float current[4];   /* x, y, w, h */
+    float previous[4];
+    bool  inside;
+} zonvie_window_cursor;
+
+/* This frame's window cursor from the last frame's `*prev`. (x, y, w, h)_px
+   is the surface's cursor rect in the space origin_px is in (where the
+   window's input starts), read only while `inside`.
+   Post: !inside -> *prev with inside false (rects kept).
+         inside && !prev->inside -> current == previous == rect - origin
+           (entering: no trail from the window the cursor came from).
+         inside && prev->inside -> current == rect - origin; previous ==
+           prev->current when any component moved by >= 0.5 px, else
+           prev->previous (sub-pixel ease movement is not a change).
+   The rect is translated, never clipped to the window. Pure. */
+ZONVIE_API zonvie_window_cursor zonvie_shader_window_cursor_step(const zonvie_window_cursor *prev,
+    bool inside, float x_px, float y_px, float w_px, float h_px, float origin_x_px, float origin_y_px);
+
+/* Make the surface uniform block `u` a window chain's: iResolution =
+   (w_px, h_px, 1), iWindowSize = (w_px, h_px), iWindowOffset = iGridOrigin =
+   0, iCellSize = iCursorCellSize = (cell_w_px, cell_h_px), iLayerCount = 0,
+   iRootRows = rows (clamped to INT32_MAX), iCurrentCursor / iPreviousCursor
+   = cursor's, iCursorVisible = 0 when !cursor->inside (kept otherwise).
+   Every other field (time, frame, colours, cursor colours, iTimeCursorChange,
+   iTimeLastEdit) is left as the caller set it. Call before
+   zonvie_shader_fill_window_layer. Pure.
+   Pre: u and cursor non-NULL. */
+ZONVIE_API void zonvie_shader_fill_window_uniforms(zonvie_shader_uniforms *u,
+    uint32_t w_px, uint32_t h_px, float cell_w_px, float cell_h_px, uint32_t rows,
+    const zonvie_window_cursor *cursor);
+
+typedef struct zonvie_window_chain_layer {
+    int64_t  grid_id;
+    int32_t  x_px, y_px, w_px, h_px;  /* where this frame draws it, surface px */
+    int32_t  z;                       /* zonvie_layer.z; the root is 0 */
+    uint32_t chained;                 /* non-zero: run its chain */
+} zonvie_window_chain_layer;
+
+#define ZONVIE_WINDOW_CHAIN_STEP_RUN    0u  /* render layers[layer] alone, run its chain, paste it */
+#define ZONVIE_WINDOW_CHAIN_STEP_REDRAW 1u  /* redraw layers[layer] whole, clipped to `clip` */
+
+typedef struct zonvie_window_chain_step {
+    uint32_t kind;
+    uint32_t layer;                                       /* index into the input */
+    int32_t  clip_x_px, clip_y_px, clip_w_px, clip_h_px;  /* REDRAW only */
+} zonvie_window_chain_step;
+
+/* The order a surface composes its window chains in. Walks `layers` by
+   ascending z. A chained layer gives one RUN step. A layer that is not
+   chained gives one REDRAW step for each chained layer below it whose rect
+   it intersects, clipped to that intersection (in ascending z of the
+   chained layer). Layers with z above `z_limit` are left out (pass
+   INT32_MAX for the whole surface). Returns the number of steps the plan
+   has; writes the first `cap`. Pure.
+   Pre: z unique per surface; layers may be NULL only when n == 0, out only
+   when cap == 0. */
+ZONVIE_API size_t zonvie_shader_window_plan(const zonvie_window_chain_layer *layers, size_t n,
+    int32_t z_limit, zonvie_window_chain_step *out, size_t cap);
+
+/* The key of a set of grids whose layer carries ZONVIE_LAYER_SHADER_CHAIN
+   but which zonvie_core_shader_window_chains did not list (the names are
+   older than the layout): 0 for none, otherwise the same key for the same
+   set in any order (frontend_rules.windowChainUnnamedKey). A frontend reads
+   the names again only when the key differs from the one it last read them
+   for, so a window still unnamed after that read costs no read per frame.
+   Pure. Pre: grid_ids may be NULL only when n == 0. */
+ZONVIE_API uint64_t zonvie_window_chain_unnamed_key(const int64_t *grid_ids, size_t n);
+
+/* One layer of a surface as a window-chain state would be made for it.
+   w_px / h_px: the layer's draw size (a grid in its own font: its extent),
+   the size of every texture of its state. flagged: the layer carries
+   ZONVIE_LAYER_SHADER_CHAIN. cols / rows: its cell grid. */
+typedef struct zonvie_window_chain_candidate {
+    int64_t  grid_id;
+    int32_t  z;
+    uint32_t w_px, h_px;
+    bool     flagged;
+    uint32_t cols, rows;
+} zonvie_window_chain_candidate;
+
+/* Which layers of a surface get a window-chain state
+   (frontend_rules.windowChainWants, the rule every frontend applies): a
+   layer that is flagged, whose grid is one of `named_grid_ids` (the grids
+   zonvie_core_shader_window_chains listed), and whose draw size is not
+   empty. `out` gets their indices into `layers` in ascending z; when more
+   qualify than `cap`, the lowest z are kept. Returns how many were
+   written. Pure.
+   Pre: a pointer may be NULL only when its count is 0. */
+ZONVIE_API size_t zonvie_window_chain_wants(const zonvie_window_chain_candidate *layers, size_t n,
+    const int64_t *named_grid_ids, size_t named_count, uint32_t *out, size_t cap);
+
+#define ZONVIE_WINDOW_CHAIN_NEED_PONG             (1u << 0)  /* the two textures between passes */
+#define ZONVIE_WINDOW_CHAIN_NEED_FEEDBACK         (1u << 1)  /* iPrevFrame */
+#define ZONVIE_WINDOW_CHAIN_NEED_BELOW            (1u << 2)  /* the frame under the window */
+#define ZONVIE_WINDOW_CHAIN_NEED_CELLS            (1u << 3)  /* iCellAge and iRowOffset */
+#define ZONVIE_WINDOW_CHAIN_NEED_PASTE_OVER_BELOW (1u << 4)  /* the translucent paste */
+
+/* What one window's state holds besides its input and output, for a chain
+   of `passes` passes on a window of that kind
+   (frontend_rules.windowChainNeeds), as ZONVIE_WINDOW_CHAIN_NEED_* bits.
+   uses_edit_inputs: the chain reads iCellAge, iRowOffset or iCellText.
+   BELOW is set for a translucent window, and for a float whose chain reads
+   iBelowFloats. CELLS is set only when uses_edit_inputs and cols and rows
+   are both non-zero. Pure. */
+ZONVIE_API uint32_t zonvie_window_chain_needs(uint32_t passes, bool uses_prev_frame,
+    bool uses_below_floats, bool uses_edit_inputs, bool is_float, bool translucent,
+    uint32_t cols, uint32_t rows);
+
+#define ZONVIE_WINDOW_CHAIN_CURSOR_DRAW_NATIVE (1u << 0)  /* draw the native cursor into the chain's input */
+#define ZONVIE_WINDOW_CHAIN_CURSOR_TAKEN       (1u << 1)  /* the window's chain has the cursor this frame */
+
+/* The cursor rule of a window chain's RUN step
+   (frontend_rules.windowChainCursor). inside: the cursor is on this window.
+   owns_vertices: the surface's native cursor belongs to this window.
+   chain_draws_cursor: the window's chain draws a cursor itself and has a
+   rect to draw. surface_chain_draws_cursor: the whole-surface chain draws
+   it. Post: TAKEN exactly when inside, the whole-surface chain does not
+   draw it, and (chain_draws_cursor or owns_vertices); DRAW_NATIVE exactly
+   when TAKEN and not chain_draws_cursor. Pure. */
+ZONVIE_API uint32_t zonvie_window_chain_cursor(bool inside, bool owns_vertices,
+    bool chain_draws_cursor, bool surface_chain_draws_cursor);
+
+#define ZONVIE_WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS 0u  /* flagged layers a reconcile looks at */
+#define ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS   1u  /* layers the stage plans */
+#define ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_STEPS    2u  /* steps of the stage's plan */
+#define ZONVIE_WINDOW_CHAIN_FLAGGED_LAYERS_MAX 32
+#define ZONVIE_WINDOW_STAGE_LAYERS_MAX 128
+#define ZONVIE_WINDOW_STAGE_STEPS_MAX 256
+
+/* The limits are the same on every frontend: a surface with more layers or
+   plan steps than the stage's maximum draws that frame without its window
+   chains, and a reconcile looks at the first FLAGGED_LAYERS_MAX flagged
+   layers. Call this with each count a frame or reconcile has. `logged` is
+   the surface's own, zero at first. Returns the length of the line to log,
+   written to `buf` without a NUL (the same text on every frontend), the
+   first time the count is over the limit since it was last within it; 0
+   otherwise. A buf too small for the line returns 0 and the line is offered
+   again at the next call (128 bytes hold any line). Pure.
+   Pre: logged non-NULL; buf may be NULL only when cap == 0. */
+ZONVIE_API size_t zonvie_window_chain_limit_note(uint32_t *logged, uint32_t limit, size_t count,
+    char *buf, size_t cap);
 
 /* The ZONVIE_SHADER_LAYER_* flags a frontend passes in zonvie_shader_layer
    for a zonvie_layer with `layer_flags`. Pure.
@@ -1396,6 +1562,98 @@ ZONVIE_API zonvie_shader_result zonvie_shader_compile_glsl(
 /* Release all memory owned by a zonvie_shader_result. Safe to call on a
    zero-initialized or already-destroyed result. */
 ZONVIE_API void zonvie_shader_result_destroy(zonvie_shader_result *result);
+
+/* ---- Shader chains defined from Neovim ----
+   The core keeps a registry of named chains (GLSL sources per pass) that
+   Neovim defines at runtime, and which chain is active: a named one, the
+   [shaders] chain (DEFAULT) or none. on_shader_chains_changed tells the
+   frontend to read it again. Each chain owns a contiguous range of the
+   32-bit cell group mask; compile its passes with
+   zonvie_shader_compile_glsl_ex and that range. */
+
+#define ZONVIE_SHADER_NAME_MAX 63
+#define ZONVIE_SHADER_ACTIVE_DEFAULT 0u
+#define ZONVIE_SHADER_ACTIVE_NONE    1u
+#define ZONVIE_SHADER_ACTIVE_NAMED   2u
+
+typedef struct zonvie_shader_state {
+    uint32_t revision;          /* changes whenever anything below or any chain changes */
+    uint32_t active_kind;       /* ZONVIE_SHADER_ACTIVE_* */
+    char     active_name[ZONVIE_SHADER_NAME_MAX + 1]; /* NUL-terminated; "" unless NAMED */
+    uint32_t chain_count;
+    uint32_t registry_input_flags; /* OR of ZONVIE_SHADER_INPUT_* over the defined chains that were used */
+    uint8_t  default_hl_shift;  /* the [shaders] chain's bit range */
+    uint8_t  default_hl_count;
+} zonvie_shader_state;
+
+typedef struct zonvie_shader_chain_info {
+    char     name[ZONVIE_SHADER_NAME_MAX + 1];
+    uint32_t generation;        /* latest definition */
+    uint32_t state;             /* 0 pending, 1 ok, 2 failed -- of `generation` */
+    uint32_t good_generation;   /* newest generation that compiled; 0 = none */
+    uint32_t pass_count;        /* of `generation` */
+    uint8_t  preserve_alpha;    /* 0 off, 1 on, 2 = use [shaders] preserve_alpha */
+    uint8_t  hl_shift;
+    uint8_t  hl_count;
+} zonvie_shader_chain_info;
+
+/* Any thread, not from inside a core callback. Copies out under the registry lock.
+   zonvie_core_shader_chain_info returns false (out zeroed) for an index at
+   or past chain_count.
+   The two together are not one snapshot: a change between calls can shift
+   the indices. A frontend that drops cached chains the listing did not name
+   reads the state again after the listing and drops nothing when
+   `revision` moved (frontend_rules.shaderChainsPrunable); the change fires
+   on_shader_chains_changed after it is made, so the next sync lists again.
+   registry_input_flags is informational: the core enables those inputs and
+   fills them itself (zonvie_core_set_shader_inputs_enabled). */
+ZONVIE_API void zonvie_core_shader_state(zonvie_core *core, zonvie_shader_state *out);
+ZONVIE_API bool zonvie_core_shader_chain_info(zonvie_core *core, uint32_t index, zonvie_shader_chain_info *out);
+
+/* An owned copy of one generation's sources (the latest or the last good
+   one); NULL when that generation is no longer held. Same thread rule as
+   zonvie_core_shader_state. The handle is the caller's until
+   zonvie_shader_sources_destroy; zonvie_shader_sources_get's pointer lives
+   as long as the handle and is not NUL-terminated. */
+typedef struct zonvie_shader_sources zonvie_shader_sources;
+ZONVIE_API zonvie_shader_sources *zonvie_core_shader_chain_sources(zonvie_core *core, const char *name, size_t name_len, uint32_t generation);
+ZONVIE_API uint32_t zonvie_shader_sources_count(const zonvie_shader_sources *s);
+ZONVIE_API const char *zonvie_shader_sources_get(const zonvie_shader_sources *s, uint32_t pass, size_t *len);
+ZONVIE_API uint8_t zonvie_shader_sources_preserve_alpha(const zonvie_shader_sources *s); /* 0, 1 or 2, of that generation */
+ZONVIE_API void zonvie_shader_sources_destroy(zonvie_shader_sources *s);
+
+/* Report the compile of (name, generation). Only the first report for a
+   generation is recorded and forwarded to Neovim; later ones (another
+   window, a device rebuild) are ignored, whatever their result. A report
+   for a generation that is no longer the latest is ignored. Generations are
+   never reused within a core, even for a name undefined and defined again. msg may be NULL when ok. Not from inside a core callback.
+   The first report fires on_shader_chains_changed on the calling thread,
+   after the core's locks are released. */
+ZONVIE_API void zonvie_core_shader_chain_result(zonvie_core *core, const char *name, size_t name_len, uint32_t generation, bool ok, const char *msg, size_t msg_len);
+
+#define ZONVIE_SHADER_WINDOW_CHAINS_MAX 16
+
+typedef struct zonvie_shader_window_chain {
+    int64_t grid_id;                          /* the window's grid */
+    char    name[ZONVIE_SHADER_NAME_MAX + 1]; /* NUL-terminated chain name */
+} zonvie_shader_window_chain;
+
+/* The windows that have a chain and a grid right now, in no particular
+   order. Writes at most `cap` entries and returns how many it wrote. A
+   window with no grid yet is left out; it shows up in a later layout with
+   ZONVIE_LAYER_SHADER_CHAIN, and no on_shader_chains_changed comes with it.
+   A frontend that sees a layer with ZONVIE_LAYER_SHADER_CHAIN whose grid
+   the list it last read does not contain must call this again, and must
+   not repeat that call for the same set of such layers
+   (frontend_rules.windowChainUnnamedKey). Takes the core's grid lock: any
+   thread, never from inside a core callback. */
+ZONVIE_API uint32_t zonvie_core_shader_window_chains(zonvie_core *core, zonvie_shader_window_chain *out, uint32_t cap);
+
+/* zonvie_shader_compile_glsl with the chain's highlight bit range: the
+   preamble's cell readers return (w >> hl_shift) masked to hl_count bits.
+   hl_shift 0 and hl_count 32 is zonvie_shader_compile_glsl. A range past
+   bit 31 fails with an error result. */
+ZONVIE_API zonvie_shader_result zonvie_shader_compile_glsl_ex(const char *glsl_source, size_t glsl_len, zonvie_shader_target target, uint8_t hl_shift, uint8_t hl_count);
 
 #ifdef __cplusplus
 }

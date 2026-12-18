@@ -222,9 +222,17 @@ pub const App = struct {
     /// rows, on_flush_end commits them with the surfaces' rows or discards
     /// them, each window's draw uploads its own.
     cell_text: core.cell_text_store.Stores = undefined,
-    /// A loaded shader reads iCellText; set by postfx setup (every window
-    /// compiles the same config), latched per flush in `flush_wants_cell_text`.
-    shader_wants_cell_text: std.atomic.Value(bool) = .init(false),
+    /// Bumped by on_shader_chains_changed (any thread); each PostFx syncs
+    /// with the core's chains when it differs from what it last saw.
+    shader_chains_rev: std.atomic.Value(u32) = .init(0),
+    /// The compiled chains defined from Neovim, shared by every window's
+    /// PostFx (postfx.NamedCache). Main thread only.
+    shader_named: postfx.NamedCache = .{},
+    /// ZONVIE_SHADER_INPUT_* the [shaders] chain reads (postfx
+    /// compileConfigChain), and the flags last told to the core (whose
+    /// own start is 0). Main thread only.
+    shader_config_input_flags: u32 = 0,
+    shader_config_input_flags_sent: u32 = 0,
 
     // Window-side state; written and read only on the main thread.
     /// The main window's input; set up with the window.
@@ -286,8 +294,6 @@ pub const App = struct {
     // The flushing thread only: the core thread, or the main thread while a
     // core_timers tick runs a flush. grid_mu is held either way.
     flush_failed: bool = false,
-    /// `shader_wants_cell_text` as of on_flush_begin, for the whole flush.
-    flush_wants_cell_text: bool = false,
     /// Between on_flush_begin and on_flush_end.
     in_flush: bool = false,
     /// Counts on_flush_begin, as the core counts its flushes, so render

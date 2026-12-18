@@ -86,6 +86,36 @@ fn ensureGlslangInit() void {
 /// `iChannel0` with a wrapper type and provide a `texture()` overload
 /// that remaps screen-space UV back into the local backTex UV before
 /// sampling. Shadertoy code is unchanged.
+///
+/// The bindings the preamble declares. GL 3.3 output carries none, so the
+/// Linux frontend binds texture units and the uniform block by these.
+pub const bindings = struct {
+    pub const channel0 = 0;
+    pub const uniforms = 1;
+    pub const prev_frame = 2;
+    pub const cell_age = 3;
+    pub const cell_text = 4;
+    pub const row_offset = 5;
+    pub const below_floats = 6;
+};
+
+test "the preamble declares each input at its `bindings` constant" {
+    const decls = .{
+        .{ bindings.channel0, "sampler2D zonvie_iChannel0Tex;" },
+        .{ bindings.prev_frame, "sampler2D zonvie_iPrevFrameTex;" },
+        .{ bindings.cell_age, "sampler2D iCellAge;" },
+        .{ bindings.cell_text, "usampler2D iCellText;" },
+        .{ bindings.row_offset, "sampler2D iRowOffset;" },
+        .{ bindings.below_floats, "sampler2D zonvie_iBelowFloatsTex;" },
+    };
+    inline for (decls) |d| {
+        const line = std.fmt.comptimePrint("layout(binding = {d}) uniform {s}", .{ d[0], d[1] });
+        try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, line) != null);
+    }
+    const ubo = std.fmt.comptimePrint("layout(std140, binding = {d}) uniform ZonvieShaderUniforms", .{bindings.uniforms});
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, ubo) != null);
+}
+
 const shadertoy_preamble =
     \\#version 450
     \\
@@ -177,6 +207,9 @@ const shadertoy_preamble =
     \\// The wrappers sample LOD 0 explicitly: the textures have no mips, and
     \\// an implicit-gradient sample inside a loop with divergent control
     \\// flow forces D3DCompile to unroll it, which can hang for minutes.
+    \\// Each wrapper struct has its own member count: D3DCompile converts
+    \\// structs of one layout into each other implicitly, so a call to
+    \\// overloads on two such structs is ambiguous there.
     \\struct zonvie_iChannel0_t { int _d; };
     \\const zonvie_iChannel0_t iChannel0 = zonvie_iChannel0_t(0);
     \\vec4 texture(zonvie_iChannel0_t _ch, vec2 screen_uv) {
@@ -192,16 +225,16 @@ const shadertoy_preamble =
     \\
     \\// iPrevFrame gets the same screen-space wrapper as iChannel0 so a
     \\// shader can sample both with one UV.
-    \\struct zonvie_iPrevFrame_t { int _d; };
-    \\const zonvie_iPrevFrame_t iPrevFrame = zonvie_iPrevFrame_t(0);
+    \\struct zonvie_iPrevFrame_t { int _d; int _e; };
+    \\const zonvie_iPrevFrame_t iPrevFrame = zonvie_iPrevFrame_t(0, 0);
     \\vec4 texture(zonvie_iPrevFrame_t _ch, vec2 screen_uv) {
     \\    vec2 local_px = screen_uv * iResolution.xy - iWindowOffset;
     \\    vec2 local_uv = local_px / iWindowSize;
     \\    return textureLod(zonvie_iPrevFrameTex, local_uv, 0.0);
     \\}
     \\
-    \\struct zonvie_iBelowFloats_t { int _d; };
-    \\const zonvie_iBelowFloats_t iBelowFloats = zonvie_iBelowFloats_t(0);
+    \\struct zonvie_iBelowFloats_t { int _d; int _e; int _f; };
+    \\const zonvie_iBelowFloats_t iBelowFloats = zonvie_iBelowFloats_t(0, 0, 0);
     \\vec4 texture(zonvie_iBelowFloats_t _ch, vec2 screen_uv) {
     \\    vec2 local_px = screen_uv * iResolution.xy - iWindowOffset;
     \\    vec2 local_uv = local_px / iWindowSize;
@@ -234,10 +267,25 @@ const shadertoy_preamble =
     \\#define ZONVIE_SHADER_LAYER_FONT_GRID 2u
     \\#define ZONVIE_SHADER_LAYER_FOCUSABLE 4u
     \\#define ZONVIE_SHADER_LAYER_BORDER 8u
+    \\#define ZONVIE_SHADER_LAYER_LOCAL_ROWS 16u
     \\int zonvieLayerCount() { return iLayerCount; }
     \\vec4 zonvieLayerRect(int i) { return iLayers[3 * i]; }
     \\int zonvieLayerGrid(int i) { return int(iLayers[3 * i + 2].z); }
     \\uint zonvieLayerFlags(int i) { return uint(iLayers[3 * i + 2].w); }
+    \\
+    \\// zonvieRowOffset for a LOCAL_ROWS layer, whose iRowOffset is that
+    \\// layer's own cells: `p` is the pixel relative to the layer's rect,
+    \\// `cs` its cell. Same search: the row under the pixel, re-checked once.
+    \\float zonvieLayerRowOffset(vec2 p, vec2 cs) {
+    \\    ivec2 dim = textureSize(iRowOffset, 0);
+    \\    int c = int(floor(p.x / cs.x));
+    \\    if (c < 0 || c >= dim.x) return 0.0;
+    \\    int r = int(floor(p.y / cs.y));
+    \\    float off = (r >= 0 && r < dim.y) ? texelFetch(iRowOffset, ivec2(c, r), 0).r : 0.0;
+    \\    int r2 = int(floor((p.y - off) / cs.y));
+    \\    if (r2 != r && r2 >= 0 && r2 < dim.y) off = texelFetch(iRowOffset, ivec2(c, r2), 0).r;
+    \\    return off;
+    \\}
     \\
     \\// The cell under a screen-space pixel: its iCellText index, and where it
     \\// is drawn (top-left and size, in fragCoord pixels; a smooth scroll in
@@ -255,12 +303,16 @@ const shadertoy_preamble =
     \\        vec4 g = iLayers[3 * i + 1];
     \\        if ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_FONT_GRID) == 0u) break;
     \\        vec4 rc = iLayers[3 * i + 2];
-    \\        vec2 local = floor((frag_px - r.xy) / g.xy);
+    \\        vec2 p = frag_px - r.xy;
+    \\        // A window chain's own layer follows a smooth scroll in progress;
+    \\        // any other band is off the surface's iRowOffset lattice.
+    \\        float off = ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_LOCAL_ROWS) != 0u) ? zonvieLayerRowOffset(p, g.xy) : 0.0;
+    \\        vec2 local = floor((p - vec2(0.0, off)) / g.xy);
     \\        // The bottom margin belongs to the last row, as it is drawn.
     \\        local.y = min(local.y, rc.x - 1.0);
-    \\        if (local.x >= rc.y) return false;
+    \\        if (local.x >= rc.y || local.y < 0.0) return false;
     \\        cell = ivec2(int(local.x), int(g.z + local.y));
-    \\        cellMin = r.xy + local * g.xy;
+    \\        cellMin = r.xy + vec2(0.0, off) + local * g.xy;
     \\        cellSize = g.xy;
     \\        return true;
     \\    }
@@ -312,7 +364,7 @@ const shadertoy_preamble =
     \\
     \\// The whole texel of the cell at grid index `cell`, 0 outside the
     \\// texture: x codepoint, y fg rgb24 | attr bits << 24, z bg rgb24,
-    \\// w hl-group mask (bit i = the i-th name in @zonvie-hl-groups).
+    \\// w hl-group mask (bit i = the i-th name in this shader's @zonvie-hl-groups).
     \\// All-zero means no row has been delivered for that cell.
     \\#define ZONVIE_ATTR_BOLD 1u
     \\#define ZONVIE_ATTR_ITALIC 2u
@@ -325,7 +377,10 @@ const shadertoy_preamble =
     \\uvec4 zonvieCellAt4(ivec2 cell) {
     \\    ivec2 dim = textureSize(iCellText, 0);
     \\    if (cell.x < 0 || cell.y < 0 || cell.x >= dim.x || cell.y >= dim.y) return uvec4(0u);
-    \\    return texelFetch(iCellText, cell, 0);
+    \\    // The chain's own group bits, moved down to bit 0.
+    \\    uvec4 t = texelFetch(iCellText, cell, 0);
+    \\    t.w = (t.w >> ZONVIE_HL_SHIFT) & ZONVIE_HL_MASK;
+    \\    return t;
     \\}
     \\vec3 zonvieRgb24(uint c) {
     \\    return vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0;
@@ -399,13 +454,23 @@ fn isShadertoyStyle(src: []const u8) bool {
     return std.mem.indexOf(u8, src, "mainImage") != null;
 }
 
-fn wrapShadertoy(alloc: std.mem.Allocator, user_src: []const u8) ![]u8 {
-    const total_len = shadertoy_preamble.len + user_src.len + shadertoy_epilogue.len;
-    var buf = try alloc.alloc(u8, total_len);
-    @memcpy(buf[0..shadertoy_preamble.len], shadertoy_preamble);
-    @memcpy(buf[shadertoy_preamble.len..][0..user_src.len], user_src);
-    @memcpy(buf[shadertoy_preamble.len + user_src.len ..][0..shadertoy_epilogue.len], shadertoy_epilogue);
-    return buf;
+// The preamble's #version line must stay the first line, so the range
+// defines go right after it.
+const preamble_version_line = "#version 450\n";
+comptime {
+    std.debug.assert(std.mem.startsWith(u8, shadertoy_preamble, preamble_version_line));
+}
+
+/// Pre: hl_shift + hl_count <= 32 and hl_shift < 32.
+fn wrapShadertoyEx(alloc: std.mem.Allocator, user_src: []const u8, hl_shift: u8, hl_count: u8) ![]u8 {
+    std.debug.assert(hl_shift < 32 and @as(u32, hl_shift) + hl_count <= 32);
+    var defines_buf: [96]u8 = undefined;
+    const defines = if (hl_count >= 32)
+        std.fmt.bufPrint(&defines_buf, "#define ZONVIE_HL_SHIFT {d}u\n#define ZONVIE_HL_MASK 0xFFFFFFFFu\n", .{hl_shift}) catch unreachable
+    else
+        std.fmt.bufPrint(&defines_buf, "#define ZONVIE_HL_SHIFT {d}u\n#define ZONVIE_HL_MASK {d}u\n", .{ hl_shift, (@as(u32, 1) << @intCast(hl_count)) - 1 }) catch unreachable;
+    const rest = shadertoy_preamble[preamble_version_line.len..];
+    return std.mem.concat(alloc, u8, &.{ preamble_version_line, defines, rest, user_src, shadertoy_epilogue });
 }
 
 /// Compile a GLSL fragment shader to the target shading language.
@@ -428,13 +493,27 @@ pub fn compileGlslToTarget(
     glsl_source: []const u8,
     target: Target,
 ) CompileError![]u8 {
+    return compileGlslToTargetEx(alloc, glsl_source, target, 0, 32);
+}
+
+/// compileGlslToTarget for a chain owning bits [hl_shift, hl_shift+hl_count)
+/// of the cell group mask: the preamble's cell readers return those bits
+/// moved down to bit 0. A raw source (no mainImage, no preamble) is compiled
+/// as is. Pre: hl_shift < 32 and hl_shift + hl_count <= 32.
+pub fn compileGlslToTargetEx(
+    alloc: std.mem.Allocator,
+    glsl_source: []const u8,
+    target: Target,
+    hl_shift: u8,
+    hl_count: u8,
+) CompileError![]u8 {
     if (glsl_source.len == 0) return CompileError.EmptySource;
 
     ensureGlslangInit();
 
     // Auto-wrap Shadertoy-style sources.
     const wrapped: []u8 = if (isShadertoyStyle(glsl_source))
-        wrapShadertoy(alloc, glsl_source) catch return CompileError.OutOfMemory
+        wrapShadertoyEx(alloc, glsl_source, hl_shift, hl_count) catch return CompileError.OutOfMemory
     else
         alloc.dupe(u8, glsl_source) catch return CompileError.OutOfMemory;
     defer alloc.free(wrapped);
@@ -794,6 +873,38 @@ test "a Phase 1 iCellText .r read and the per-cell accessors compile on all targ
     }
 }
 
+test "the preamble's layer flags match ZONVIE_SHADER_LAYER_* and a LOCAL_ROWS band reads iRowOffset" {
+    // The header's values (abi_header_test pins c_api.SHADER_LAYER_* to
+    // them); this module is also built alone, without c_api.
+    const pairs = .{
+        .{ "FLOAT", 1 << 0 },     .{ "FONT_GRID", 1 << 1 }, .{ "FOCUSABLE", 1 << 2 },
+        .{ "BORDER", 1 << 3 },    .{ "LOCAL_ROWS", 1 << 4 },
+    };
+    inline for (pairs) |p| {
+        const line = std.fmt.comptimePrint("#define ZONVIE_SHADER_LAYER_{s} {d}u\n", .{ p[0], p[1] });
+        try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, line) != null);
+    }
+    // The band path subtracts the row offset only under the flag; the
+    // unflagged path adds a zero offset, which leaves its values exact.
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble,
+        \\        float off = ((zonvieLayerFlags(i) & ZONVIE_SHADER_LAYER_LOCAL_ROWS) != 0u) ? zonvieLayerRowOffset(p, g.xy) : 0.0;
+    ) != null);
+    try std.testing.expect(std.mem.indexOf(u8, shadertoy_preamble, "texelFetch(iRowOffset, ivec2(c, r), 0)") != null);
+    // Every cell helper that goes through zonvieCellGeom compiles on all targets.
+    const glsl =
+        \\void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+        \\    ivec2 cell = zonvieCellAt(fragCoord);
+        \\    uint cp = zonvieCellText(fragCoord);
+        \\    fragColor = vec4(float(cell.x), float(cell.y), float(cp), zonvieCellAge(fragCoord));
+        \\}
+    ;
+    inline for (.{ .msl, .hlsl, .glsl }) |t| {
+        const out = try compileGlslToTarget(std.testing.allocator, glsl, t);
+        defer std.testing.allocator.free(out);
+        try std.testing.expect(out.len > 0);
+    }
+}
+
 test "ZONVIE_ATTR_* match ZONVIE_CELL_ATTR_* bits" {
     const hl = @import("highlight.zig");
     const pairs = .{
@@ -1042,6 +1153,49 @@ test "ZONVIE_SHADER_ALPHA hands the alpha to the shader under preserve_alpha" {
     const pinned = try compileGlslToTarget(std.testing.allocator, "#define ZONVIE_PRESERVE_ALPHA 1\n" ++ body, .msl);
     defer std.testing.allocator.free(pinned);
     try std.testing.expect(std.mem.indexOf(u8, pinned, "out.zonvie_fragColor = color;") == null);
+}
+
+const groups_body =
+    \\void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    \\    fragColor = vec4(float(zonvieCellGroups(fragCoord)), 0.0, 0.0, 1.0);
+    \\}
+;
+
+test "compile ex: the cell readers see the chain's range from bit 0" {
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 5, 3);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.startsWith(u8, wrapped, "#version 450\n"));
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_SHIFT 5u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 7u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "(t.w >> ZONVIE_HL_SHIFT) & ZONVIE_HL_MASK") != null);
+    const out = try compileGlslToTargetEx(alloc, groups_body, .glsl, 5, 3);
+    defer alloc.free(out);
+    try std.testing.expect(out.len > 0);
+}
+
+test "compile ex: shift 0 count 32 produces the same text as the plain compile" {
+    const alloc = std.testing.allocator;
+    for ([_]Target{ .msl, .hlsl, .glsl }) |t| {
+        const plain = try compileGlslToTarget(alloc, groups_body, t);
+        defer alloc.free(plain);
+        const ex = try compileGlslToTargetEx(alloc, groups_body, t, 0, 32);
+        defer alloc.free(ex);
+        try std.testing.expectEqualStrings(plain, ex);
+    }
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 0, 32);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 0xFFFFFFFFu") != null);
+}
+
+test "compile ex: count 0 masks every bit" {
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapShadertoyEx(alloc, groups_body, 0, 0);
+    defer alloc.free(wrapped);
+    try std.testing.expect(std.mem.indexOf(u8, wrapped, "#define ZONVIE_HL_MASK 0u") != null);
+    const out = try compileGlslToTargetEx(alloc, groups_body, .msl, 0, 0);
+    defer alloc.free(out);
+    try std.testing.expect(out.len > 0);
 }
 
 test "the sample shaders in contrib/shaders compile on all targets" {

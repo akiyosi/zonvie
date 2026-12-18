@@ -24,11 +24,20 @@ pub const guifont = switch (builtin.os.tag) {
 /// Capturing needs Screen Recording permission on macOS (System Settings >
 /// Privacy & Security > Screen Recording), granted to the terminal app that
 /// spawns the test, not to the test binary.
+///
+/// With ZONVIE_GUI_REQUIRE set (CI) the missing access is a failure, like a
+/// missing nvim or app: a skip would leave every capturing scenario untested
+/// under a green run.
 pub fn requireScreenAccess() !void {
-    if (!driver.capture.hasScreenAccess()) {
-        std.debug.print("[gui] skipped: screen capture unavailable on this host\n", .{});
-        return error.SkipZigTest;
-    }
+    if (driver.capture.hasScreenAccess()) return;
+    const alloc = std.testing.allocator;
+    if (std.process.Environ.getAlloc(std.testing.environ, alloc, "ZONVIE_GUI_REQUIRE")) |required| {
+        alloc.free(required);
+        std.debug.print("[gui] screen capture unavailable on this host; ZONVIE_GUI_REQUIRE is set: failing\n", .{});
+        return error.GuiPrereqMissing;
+    } else |_| {}
+    std.debug.print("[gui] skipped: screen capture unavailable on this host\n", .{});
+    return error.SkipZigTest;
 }
 
 /// The app log a scenario gets when it does not ask for one of its own.

@@ -424,12 +424,12 @@ struct SurfaceEditInputs {
         cellText: () -> MTLTexture?,
         rowOffset: () -> MTLTexture?
     ) -> SurfaceEditInputs? {
-        guard shared.shaderWantsEditInputs || shared.shaderWantsPrevFrame else { return nil }
+        guard shared.activeChainUsesEditInputs || shared.shaderWantsPrevFrame else { return nil }
         return SurfaceEditInputs(
             feedback: shared.shaderWantsPrevFrame ? feedback : nil,
-            cellAge: shared.shaderWantsEditInputs ? cellAge() : nil,
-            cellText: shared.shaderWantsCellText ? cellText() : nil,
-            rowOffset: shared.shaderWantsEditInputs ? rowOffset() : nil)
+            cellAge: shared.activeChainUsesEditInputs ? cellAge() : nil,
+            cellText: shared.activeChainUsesCellText ? cellText() : nil,
+            rowOffset: shared.activeChainUsesEditInputs ? rowOffset() : nil)
     }
 }
 
@@ -2629,12 +2629,36 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// iPrevFrame for this surface; allocated only while a loaded shader
     /// reads the edit inputs.
     private let customShaderFeedback = SurfaceFeedbackTextures()
+    /// Main thread, between frames, when the active chain changed: the new
+    /// chain's first frame must not read the old chain's output as iPrevFrame,
+    /// and a frame with no dirty row must still present through the new chain.
+    func activeShaderChainChanged() {
+        customShaderFeedback.invalidate()
+        lock.lock()
+        invalidatePresentedLocked()
+        lock.unlock()
+    }
     private let customShaderRowOffset = SurfaceRowOffsetTexture()
     /// iBelowFloats for this surface, at the back buffer's extent, and its
     /// copy at the grid inset when the drawable is padded. Nil while no
     /// loaded shader reads it; remade only when the extent changes.
     private var belowFloatsTexture: MTLTexture?
     private var belowFloatsPadTexture: MTLTexture?
+    /// The windows of this surface that draw through a chain of their own.
+    /// Empty unless a window was assigned one. Draw thread only.
+    private let windowChains = SurfaceWindowChains()
+    /// What `windowChains` was last reconciled against: the committed
+    /// layout, the shared chains and the surface cell. Draw thread only.
+    private var windowChainSignature: (layout: UInt64, chains: UInt64, cellWidthPx: Int, cellHeightPx: Int) =
+        (.max, .max, 0, 0)
+    /// What the window-chain stage's passes of this frame draw with; set
+    /// only while `windowChains.encodeStage` runs. Draw thread only.
+    private var windowChainContext: (
+        padOriginPx: simd_float2, padExtentPx: simd_float2, view: MTKView,
+        cursorVertexBuffer: MTLBuffer?, surfaceRootRows: UInt32
+    )?
+    /// Advances with every replacement of `committedSurfaceLayers`. Under `lock`.
+    private var committedLayoutRevision: UInt64 = 0
     /// Last cursor rect handed to a shader, so the log fires on change only.
     /// Per-surface, because each logs the rect IT hands its own shader.
     private var lastLoggedShaderCursor: (Float, Float, Float, Float) = (0, 0, 0, 0)
@@ -3082,6 +3106,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 }
             }
             committedSurfaceLayers = staged
+            committedLayoutRevision &+= 1
             pendingSurfaceLayers = nil
             pruneSurfaceLayerLedger(&layerPlacementRowsUp, to: staged)
             floatDebtLedger.prune(to: staged)
@@ -3542,7 +3567,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // Keep the vsync draw loop alive while any custom shader references
             // animation-driving uniforms (iTime etc.). A missing pipeline must
             // not reset the idle counter every frame.
-            if shared.anyCustomShaderNeedsAnimation {
+            if shared.anyCustomShaderNeedsAnimation || windowChains.needsAnimation {
                 host?.activateSurfaceDrawLoop()
             }
 
@@ -3715,7 +3740,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 isSmoothScrolling: f.smoothScrolling,
                 blinkStateChanged: f.blinkStateChanged,
                 drawableSizeChanged: f.drawableSizeChanged,
-                shaderAnimates: shared.anyCustomShaderNeedsAnimation,
+                shaderAnimates: shared.anyCustomShaderNeedsAnimation || windowChains.needsAnimation,
                 shaderCursorMoved: shaderCursorMovedThisFrame
             )
             let idleGateSkips = idleTerms.skipsFrame
@@ -4225,15 +4250,39 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // Taken under `lock` with the layer list and per-layer buffer sets:
         // the core thread replaces both while this frame is being encoded.
         f.cursorLayerOrigin = committedCursorPlacement.originPx
+        f.cursorOwnerGridId = cursorOwner.committed ?? Self.rootGridId
         f.bgRGB = surfaceBgRGB
         f.committedExtent = committedExtent
         // Staged under the same hold as the rows it describes (see
         // commitFlush): a memcpy only when the text changed. The GPU upload
         // waits for the lock to drop, as the cell-age one does.
         let cellTextStaged = shared.shaderWantsCellText && shared.cellText.stage(grid: 1)
+        let layoutRevision = committedLayoutRevision
         lock.unlock()
         f.cellTextTexture = cellTextStaged
             ? shared.cellText.texture(grid: 1, device: shared.device) : nil
+
+        // Window chains follow the committed layout and the chains compiled
+        // for it. A frame that changes neither compares four integers.
+        let chainSignature = (
+            layout: layoutRevision, chains: shared.windowChainRevision,
+            cellWidthPx: max(1, Int(shared.cellWidthPx.rounded(.up))),
+            cellHeightPx: max(1, Int(shared.cellHeightPx.rounded(.up))))
+        if chainSignature != windowChainSignature {
+            windowChainSignature = chainSignature
+            if reconcileWindowChains(cellWidthPx: chainSignature.cellWidthPx,
+                                     cellHeightPx: chainSignature.cellHeightPx, host: host) {
+                // A window gained, lost or changed its chain: the frame is
+                // owed even when no row is dirty.
+                f.anyLayerWork = true
+            }
+            // The check at the top of this draw read the flag as it was
+            // before this reconcile; a chain that animates from this frame
+            // on needs the frames after it.
+            if windowChains.needsAnimation {
+                host?.activateSurfaceDrawLoop()
+            }
+        }
 
         // The union scrolled content must not bleed over, from the same
         // layer snapshot this frame draws, so placement and mask cannot
@@ -4707,16 +4756,39 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         enc: MTLRenderCommandEncoder,
         backTex: MTLTexture,
         loadActionIsClear: Bool,
-        /// iBelowFloats: leave out FLOAT layers and draw the rest whole,
-        /// without touching the layers' draw state.
-        belowFloats: Bool = false
+        /// Which layers, and how; see SurfaceLayerSelection.
+        select: SurfaceLayerSelection = .frame,
+        /// `.redraw` and `.under`: the target's logical extent, and where
+        /// the surface's origin sits in it.
+        redrawTarget: (originPx: simd_float2, extentPx: simd_float2)? = nil
     ) {
+        // iBelowFloats: leave out FLOAT layers and draw the rest whole,
+        // without touching the layers' draw state.
+        var belowFloats = false
+        // A window-chain pass: this one layer, whole, draw state untouched.
+        var single: Int64? = nil
+        var redrawClip: MTLScissorRect? = nil
+        // A window-chain pass: the layers under this z, the same way.
+        var zCut: Int? = nil
+        switch select {
+        case .frame: break
+        case .belowFloats: belowFloats = true
+        case .only(let gridId): single = gridId
+        case .redraw(let gridId, let clip):
+            single = gridId
+            redrawClip = clip
+        case .under(let z): zCut = z
+        }
+        let alone = single != nil || zCut != nil
+        let whole = belowFloats || alone
         let surfaceCellHi = Int(f.cellHi)
         let use2Pass = f.use2Pass
         enc.setRenderPipelineState(shared.pipeline!)
         for entry in layerSnapshot.dropFirst() {
             let layer = entry.layer
             if belowFloats && layer.isFloat && !layer.isMsg { continue }
+            if let single, layer.gridId != single { continue }
+            if let zCut, layer.z >= zCut { continue }
             let cellHi = layer.rowHeightPx(surfaceCellHeightPx: surfaceCellHi)
             guard let set = entry.set else { continue }
             let rowCount = f.layerResolvableRowCount(entry)
@@ -4729,10 +4801,16 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // layer would reach into the neighbouring float — they
             // stack edge to edge, an ease runs to more than two cells,
             // and a layer's background pass overwrites under blur.
-            guard let placed = f.placeLayer(
-                enc, layer, rows: rowCount,
-                scale: 1, targetWidth: backTex.width, targetHeight: backTex.height
-            ) else { continue }
+            guard let placed = !alone
+                ? f.placeLayer(
+                    enc, layer, rows: rowCount,
+                    scale: 1, targetWidth: backTex.width, targetHeight: backTex.height)
+                : f.placeLayerAlone(
+                    enc, layer, clip: redrawClip,
+                    targetOriginPx: redrawTarget?.originPx,
+                    targetExtentPx: redrawTarget?.extentPx
+                        ?? simd_float2(Float(backTex.width), Float(backTex.height)))
+            else { continue }
             let drawOriginPx = placed.drawOriginPx
             let bodilyMoved = placed.bodilyMoved
             let originX = Int(drawOriginPx.x.rounded(.down))
@@ -4802,7 +4880,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // full-width background band does erase this layer's pixels,
             // but the band marks the layer rows it crosses where the
             // damage is produced, so they are already in drawRows.
-            let drawAll = belowFloats || f.layerNeedsAllRows(
+            let drawAll = whole || f.layerNeedsAllRows(
                 state: st,
                 rowCount: rowCount,
                 retainedRowCount: retainedForLayerCount,
@@ -4875,7 +4953,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                     )
                 }
             }
-            if belowFloats { continue }
+            if whole { continue }
             st?.lastDrawnRowCount = rowCount
             // rows= counts the row draws encoded (drawn rows plus
             // overwritten empty ones); a quiet layer encodes none.
@@ -5027,6 +5105,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // later frame with nothing to say and the effect at its old place.
         shaderCursorMovedThisFrame = false
         f.cursorInShaderInput = false
+        // False on a surface no window of which has a chain: every use below
+        // is a term that is then false, or a branch that is then not taken.
+        let hasWindowChains = !windowChains.isEmpty
         let runsChain = shared.customShaderPostProcess == .afterBloom
         // The main window's iCellAge is screen-space cells covering the
         // drawable, indexed with the shader's own formula
@@ -5074,7 +5155,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // with the blink.
         let cursorInInput = surfaceCursorGoesInShaderInput(
             runsChain: runsChain, chainIsEmpty: chain.isEmpty, shaderDrawsCursor: shared.shaderDrawsCursorNow())
-        if gridDrawableSize(view) != view.drawableSize || cursorInInput {
+        if gridDrawableSize(view) != view.drawableSize || cursorInInput || hasWindowChains {
             guard let padded = encodeGridInsetPad(f, cmd: cmd, backTex: backTex, view: view, inset: inset) else {
                 return .notEncoded
             }
@@ -5083,7 +5164,53 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 belowFloats = padBelowFloats(f, cmd: cmd, below: below, view: view, inset: inset)
             }
         }
-        if cursorInInput {
+        // Built once per frame: makeShaderUniforms advances iFrame and
+        // iTimeDelta on every call, and the window chains derive theirs from
+        // the value the whole-surface chain gets.
+        func makeSurfaceUniforms(logCursor: Bool = true) -> zonvie_shader_uniforms {
+            var u = shared.makeShaderUniforms(
+                screenResolution: view.drawableSize,
+                windowOffset: .zero,
+                windowSize: view.drawableSize,
+                backingScale: backingScale,
+                cursorVisible: cursorVisible,
+                cmdlineCursorVisible: f.cursorBlink,
+                gridOrigin: CGPoint(x: inset.left, y: inset.top),
+                logCursor: logCursor,
+                lastLoggedCursor: &lastLoggedShaderCursor
+            )
+            (view as? MetalTerminalView)?.core?.fillShaderColors(&u)
+            SharedRenderResources.fillShaderLayers(
+                &u, layers: layerSnapshot, rootGridId: Self.rootGridId,
+                rootRows: layerSnapshot.first(where: { $0.layer.gridId == Self.rootGridId })?.layer.rows ?? 0,
+                rootHasFont: false,
+                gridOrigin: .zero, cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
+                scratch: &shaderLayerScratch)
+            return u
+        }
+        var windowStageUniforms: zonvie_shader_uniforms? = nil
+        if hasWindowChains {
+            // The pad is the copy of the frame the whole-surface chain reads
+            // (or the plain copy presents); the back buffer is retained
+            // across frames, so nothing is pasted into it.
+            // The cursor rect is logged as handed to a shader only on a
+            // surface whose own chain reads these uniforms.
+            let surfaceChainRuns = runsChain && !chain.isEmpty
+            let surfaceUniforms = makeSurfaceUniforms(logCursor: surfaceChainRuns)
+            windowStageUniforms = surfaceUniforms
+            guard encodeWindowChainStage(
+                &f, cmd: cmd, pad: source, belowFloats: belowFloats,
+                surfaceUniforms: surfaceUniforms, view: view, inset: inset,
+                committedCursor: committedCursor,
+                surfaceChainDrawsCursor: surfaceChainRuns && shared.shaderDrawsCursorNow()
+            ) else {
+                return .notEncoded
+            }
+        }
+        // The window stage sets cursorInShaderInput when the cursor is on a
+        // window with a chain: it is then in that chain's input, or that
+        // chain draws it, and it goes into the pad in neither case.
+        if cursorInInput, !f.cursorInShaderInput {
             guard encodeCursorOverlay(&f, cmd: cmd, target: source, committedCursor: committedCursor) else {
                 return .notEncoded
             }
@@ -5103,26 +5230,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             bilinearSampler: shared.bilinearSampler,
             editInputs: editInputs,
             belowFloats: belowFloats,
-            makeUniforms: {
-                var u = shared.makeShaderUniforms(
-                    screenResolution: view.drawableSize,
-                    windowOffset: .zero,
-                    windowSize: view.drawableSize,
-                    backingScale: backingScale,
-                    cursorVisible: cursorVisible,
-                    cmdlineCursorVisible: f.cursorBlink,
-                    gridOrigin: CGPoint(x: inset.left, y: inset.top),
-                    lastLoggedCursor: &lastLoggedShaderCursor
-                )
-                (view as? MetalTerminalView)?.core?.fillShaderColors(&u)
-                SharedRenderResources.fillShaderLayers(
-                    &u, layers: layerSnapshot, rootGridId: Self.rootGridId,
-                    rootRows: layerSnapshot.first(where: { $0.layer.gridId == Self.rootGridId })?.layer.rows ?? 0,
-                    rootHasFont: false,
-                    gridOrigin: .zero, cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
-                    scratch: &shaderLayerScratch)
-                return u
-            },
+            makeUniforms: { windowStageUniforms ?? makeSurfaceUniforms() },
             prepareCopy: { copyRPD in
                 // Full 4-stage sampling (vertex + fragment) on the copy
                 // pass to investigate why it measures ~2.9ms vs ~0.7ms
@@ -5130,6 +5238,111 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 gpuSampler.attachFull(to: copyRPD, label: "copy")
                 gpuSampler.attachStats(to: copyRPD, label: "copy")
             }
+        )
+    }
+
+    /// Draw thread, from the committed snapshot. Brings `windowChains` in
+    /// line with the layers this frame draws and the chains compiled for
+    /// them; the one place their textures are made. Returns whether a window
+    /// gained, lost or changed its chain or its textures.
+    private func reconcileWindowChains(cellWidthPx: Int, cellHeightPx: Int, host: MetalTerminalView?) -> Bool {
+        guard let pixelFormat = host?.colorPixelFormat ?? backBuffer?.pixelFormat else {
+            // Nothing to size the textures by yet; the next frame asks again.
+            windowChainSignature.layout = .max
+            return false
+        }
+        return windowChains.reconcile(
+            layers: layerSnapshot, cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
+            shared: shared, pixelFormat: pixelFormat)
+    }
+
+    /// The window chains of this frame, composed into `pad`, the copy of the
+    /// frame that is presented or handed to the whole-surface chain
+    /// (SurfaceWindowChains.encodeStage). Every layer but the root takes a
+    /// plan entry at its draw rect in the pad; the root has no chain and lies
+    /// under every layer. `f.cursorInShaderInput` is set when a window's
+    /// chain has the cursor, so the caller draws it nowhere else.
+    ///
+    /// Returns false when a pass could not be encoded; the caller abandons
+    /// the frame.
+    private func encodeWindowChainStage(
+        _ f: inout MainSurfaceFrame,
+        cmd: MTLCommandBuffer, pad: MTLTexture, belowFloats: MTLTexture?,
+        surfaceUniforms: zonvie_shader_uniforms, view: MTKView,
+        inset: (left: CGFloat, right: CGFloat, top: CGFloat),
+        committedCursor: SurfaceCursorSlot,
+        surfaceChainDrawsCursor: Bool
+    ) -> Bool {
+        let surfaceCellWi = Int(f.cellWi)
+        let surfaceCellHi = Int(f.cellHi)
+        let padOriginPx = simd_float2(Float(inset.left), Float(inset.top))
+
+        // planLayers[i] is layerSnapshot[i + 1] (windowChainLayer).
+        assert(layerSnapshot.first?.layer.gridId == Self.rootGridId,
+               "layerSnapshot must start with the root for planLayers[i] == layerSnapshot[i + 1]")
+        windowChains.beginPlan()
+        for entry in layerSnapshot.dropFirst() {
+            let layer = entry.layer
+            let layerOffset = surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets)
+            let originPx = (layerOffset?.move_all ?? 0) != 0
+                ? displacedLayerOriginPx(
+                    originPx: layer.originPx, offset: layerOffset!,
+                    viewportHeightPx: f.viewportMetrics.fragmentHeight)
+                : layer.originPx
+            let widthPx = layer.drawWidthPx(surfaceCellWidthPx: surfaceCellWi)
+            let heightPx = layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: surfaceCellHi)
+            windowChains.appendPlanLayer(
+                gridId: layer.gridId,
+                xPx: Int((originPx.x + padOriginPx.x).rounded(.down)),
+                yPx: Int((originPx.y + padOriginPx.y).rounded(.down)),
+                wPx: widthPx,
+                hPx: heightPx + surfaceLayerScissorPadY(topPx: originPx.y + padOriginPx.y),
+                z: layer.z, drawWidthPx: widthPx, drawHeightPx: heightPx)
+        }
+        if windowChains.endPlan() {
+            // Drawn plain for this frame and reconciled before the next.
+            windowChainSignature.layout = .max
+            (view as? MetalTerminalView)?.requestRedraw()
+        }
+
+        windowChainContext = (
+            padOriginPx: padOriginPx,
+            padExtentPx: simd_float2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
+            view: view, cursorVertexBuffer: committedCursor.vertexBuffer,
+            surfaceRootRows: UInt32(clamping:
+                layerSnapshot.first(where: { $0.layer.gridId == Self.rootGridId })?.layer.rows ?? 0))
+        defer { windowChainContext = nil }
+        return windowChains.encodeStage(
+            &f, host: self, cmd: cmd, pad: pad, belowFloats: belowFloats,
+            surfaceUniforms: surfaceUniforms,
+            // The grid the cursor rect of `surfaceUniforms` belongs to.
+            cursorGridId: shared.shaderCursor.snapshot().gridId,
+            // The rect is in drawable pixels, which the pad's are.
+            padOriginInCursorSpacePx: (0, 0),
+            surfaceChainDrawsCursor: surfaceChainDrawsCursor,
+            clearColor: makeSurfaceClearColor(bgRGB: f.bgRGB, blurEnabled: blurEnabled),
+            shared: shared)
+    }
+
+    /// The row-pass state of a window-chain pass: one layer on a target of
+    /// `extentPx` whose viewport starts at its origin. No fixed-float mask:
+    /// the layers above are redrawn over this one where they cover it.
+    private func beginWindowChainLayerPass(
+        _ f: MainSurfaceFrame, enc: MTLRenderCommandEncoder, extentPx: simd_float2, separatorFadePx: Float
+    ) {
+        beginSurfaceRowPass(
+            encoder: enc,
+            viewportMetrics: SurfaceViewportMetrics(
+                viewportWidth: Double(extentPx.x), viewportHeight: Double(extentPx.y),
+                drawableSize: CGSize(width: Double(extentPx.x), height: Double(extentPx.y))),
+            pipeline: shared.pipeline!,
+            atlasTexture: f.atlasTex,
+            sampler: shared.sampler!,
+            backgroundAlpha: f.backgroundAlpha,
+            fixedFloatBands: [],
+            fixedFloatIntervals: [],
+            separatorFadePx: separatorFadePx,
+            bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: nil) }
         )
     }
 
@@ -5178,7 +5391,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: below, view: view)
         }
         if layerSnapshot.count > 1 {
-            encodeLayerPass(&f, enc: enc, backTex: below, loadActionIsClear: true, belowFloats: true)
+            encodeLayerPass(&f, enc: enc, backTex: below, loadActionIsClear: true, select: .belowFloats)
         }
         enc.endEncoding()
         return below
@@ -5913,7 +6126,9 @@ func surfaceFloatFollowsAnchorScroll(
 /// `GridSurfaceRenderer.draw(in:)`: the committed state taken under `lock`,
 /// what draw derives from it, and what an encoder leaves for the passes after
 /// it. No escaping closure captures it, so it stays on draw's stack.
-fileprivate struct MainSurfaceFrame {
+/// Internal, not fileprivate, only because it is the `Frame` of the
+/// renderer's WindowChainStageHost conformance.
+struct MainSurfaceFrame {
     // Taken under `lock` by `snapshotCommittedFrame`.
     var csi = 0
     var cci = 0
@@ -5943,6 +6158,8 @@ fileprivate struct MainSurfaceFrame {
     var rowLogicalToSlot: [Int] = []
     var rowSlotSourceRows: [Int] = []
     var cursorLayerOrigin = simd_float2(0, 0)
+    /// The grid the committed cursor vertices belong to.
+    var cursorOwnerGridId: Int64 = GridSurfaceRenderer.rootGridId
     /// The committed state carries a cursor move and nothing else.
     var cursorOnlyCommit = false
     var bgRGB: UInt32 = 0
@@ -5954,7 +6171,8 @@ fileprivate struct MainSurfaceFrame {
     var rowMode = false
     var cursorCount = 0
     /// The frame handed to the custom shader chain already holds the native
-    /// cursor, so none is owed on the drawable.
+    /// cursor, or the chain of the window the cursor is on draws it, so none
+    /// is owed on the drawable.
     var cursorInShaderInput = false
     var hasPresentedOnce = false
     var cursorBlink = false
@@ -6065,5 +6283,274 @@ fileprivate struct MainSurfaceFrame {
         )
         bindSingleSurfaceScrollOffset(encoder: enc, offset: bodilyMoved ? nil : layerOffset)
         return (drawOriginPx, bodilyMoved)
+    }
+
+    /// Place a layer on a target of `targetExtentPx` that is not the back
+    /// buffer, for a pass whose viewport and fragment size are that extent.
+    /// With `targetOriginPx` nil the layer goes to the target's origin
+    /// without its bodily displacement (a window chain's input); otherwise
+    /// it goes where this frame draws it, the surface's origin being at
+    /// `targetOriginPx`, clipped to `clip`, or to its own rect when `clip` is
+    /// nil. A per-row scroll offset is carried into the target's space: the
+    /// shader compares its content bounds against the target's own NDC and
+    /// pixel rows, which are not the surface's. nil when nothing of the
+    /// layer is on the target.
+    func placeLayerAlone(
+        _ enc: MTLRenderCommandEncoder, _ layer: SurfaceLayer,
+        clip: MTLScissorRect?, targetOriginPx: simd_float2?, targetExtentPx: simd_float2
+    ) -> (drawOriginPx: simd_float2, bodilyMoved: Bool)? {
+        guard targetExtentPx.x >= 1, targetExtentPx.y >= 1 else { return nil }
+        let layerOffset = surfaceScrollOffset(gridId: layer.gridId, offsets: scrollOffsets)
+        let bodilyMoved = (layerOffset?.move_all ?? 0) != 0
+        let originPx: simd_float2
+        // Surface y to target y, for the rows the offset's bounds name.
+        let shiftYPx: Float
+        if let targetOriginPx {
+            let surfaceOriginPx = bodilyMoved
+                ? displacedLayerOriginPx(
+                    originPx: layer.originPx,
+                    offset: layerOffset!,
+                    viewportHeightPx: viewportMetrics.fragmentHeight)
+                : layer.originPx
+            originPx = surfaceOriginPx + targetOriginPx
+            shiftYPx = targetOriginPx.y
+            guard let scissor = clip ?? makeSurfaceLayerScissor(
+                originPx: originPx,
+                widthPx: layer.drawWidthPx(surfaceCellWidthPx: Int(cellWi)),
+                heightPx: layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: Int(cellHi)),
+                targetWidth: Int(targetExtentPx.x), targetHeight: Int(targetExtentPx.y)
+            ) else { return nil }
+            enc.setScissorRect(scissor)
+        } else {
+            originPx = simd_float2(0, 0)
+            shiftYPx = -layer.originPx.y
+            enc.setScissorRect(MTLScissorRect(
+                x: 0, y: 0, width: Int(targetExtentPx.x), height: Int(targetExtentPx.y)))
+        }
+        bindLayerTransform(encoder: enc, LayerTransform(originPx: originPx, extentPx: targetExtentPx))
+        bindSingleSurfaceScrollOffset(
+            encoder: enc,
+            offset: bodilyMoved ? nil : layerOffset.map {
+                carriedScrollOffset($0, shiftYPx: shiftYPx, targetHeightPx: targetExtentPx.y)
+            })
+        return (originPx, bodilyMoved)
+    }
+
+    /// A per-row scroll offset of this surface, restated for a target of
+    /// `targetHeightPx` on which surface row y lies at y + `shiftYPx`.
+    func carriedScrollOffset(
+        _ offset: GridSurfaceRenderer.ScrollOffset, shiftYPx: Float, targetHeightPx: Float
+    ) -> GridSurfaceRenderer.ScrollOffset {
+        carriedSurfaceScrollOffset(
+            offset, surfaceHeightPx: viewportMetrics.fragmentHeight,
+            shiftYPx: shiftYPx, targetHeightPx: targetHeightPx)
+    }
+
+    /// The scroll offset a window chain's own passes bind for `layer`: its
+    /// per-row offset carried onto a target of `targetHeightPx` with the
+    /// layer at the origin; nil at rest and for a layer displaced bodily,
+    /// which is drawn there without its displacement.
+    func windowChainScrollOffset(_ layer: SurfaceLayer, targetHeightPx: Float) -> GridSurfaceRenderer.ScrollOffset? {
+        guard let o = surfaceScrollOffset(gridId: layer.gridId, offsets: scrollOffsets), o.move_all == 0 else { return nil }
+        return carriedScrollOffset(o, shiftYPx: -layer.originPx.y, targetHeightPx: targetHeightPx)
+    }
+}
+
+/// Which layers a layer pass draws, and how.
+enum SurfaceLayerSelection {
+    /// Every layer, gated by its draw state.
+    case frame
+    /// No FLOAT layer; whole; draw state untouched.
+    case belowFloats
+    /// That layer alone, whole, at the target's origin; draw state untouched.
+    case only(gridId: Int64)
+    /// That layer whole at its frame position, clipped; draw state untouched.
+    case redraw(gridId: Int64, clip: MTLScissorRect)
+    /// Every layer under `z`, whole, at its frame position and clipped to
+    /// its own rect; draw state untouched.
+    case under(z: Int)
+}
+
+/// The main surface's passes of the window-chain stage. Draw thread only,
+/// while `windowChainContext` is set.
+extension GridSurfaceRenderer: WindowChainStageHost {
+    /// The layer of plan index `index`: the plan leaves out the root, which
+    /// is layerSnapshot[0], so plan index i is layerSnapshot[i + 1]. The one
+    /// place that offset is applied.
+    private func planLayer(_ index: Int) -> SurfaceLayer {
+        precondition(index >= 0 && index + 1 < layerSnapshot.count, "plan index \(index) outside the layer snapshot")
+        return layerSnapshot[index + 1].layer
+    }
+
+    func windowChainLayer(_ f: MainSurfaceFrame, at index: Int) -> SurfaceLayer {
+        planLayer(index)
+    }
+
+    func windowChainOwnsCursorVertices(_ f: MainSurfaceFrame, gridId: Int64) -> Bool {
+        f.cursorOwnerGridId == gridId
+    }
+
+    func encodeWindowChainRedraw(
+        _ f: inout MainSurfaceFrame, enc: MTLRenderCommandEncoder, target: MTLTexture, layerIndex: Int,
+        clip: MTLScissorRect, into: WindowChainRedrawTarget
+    ) -> Bool {
+        guard let ctx = windowChainContext else {
+            assertionFailure("window-chain pass outside encodeStage")
+            return false
+        }
+        let layer = planLayer(layerIndex)
+        // Where the surface's origin lies in the target, the target's extent
+        // and the separator fade measured from the surface's top row.
+        let originPx: simd_float2
+        let extentPx: simd_float2
+        let fadePx: Float
+        switch into {
+        case .pad, .belowFloats:
+            originPx = ctx.padOriginPx
+            extentPx = ctx.padExtentPx
+            fadePx = separatorFadePx
+        case .under(let planned):
+            originPx = ctx.padOriginPx - simd_float2(Float(planned.x_px), Float(planned.y_px))
+            extentPx = simd_float2(Float(target.width), Float(target.height))
+            fadePx = max(0, separatorFadePx + originPx.y)
+        }
+        beginWindowChainLayerPass(f, enc: enc, extentPx: extentPx, separatorFadePx: fadePx)
+        encodeLayerPass(
+            &f, enc: enc, backTex: target, loadActionIsClear: false,
+            select: .redraw(gridId: layer.gridId, clip: clip),
+            redrawTarget: (originPx: originPx, extentPx: extentPx))
+        return true
+    }
+
+    func encodeWindowChainInput(
+        _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, input: MTLTexture, layerIndex: Int,
+        clearColor: MTLClearColor
+    ) -> Bool {
+        let layer = planLayer(layerIndex)
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = input
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = clearColor
+        rpd.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.label = "WindowChain.input"
+        beginWindowChainLayerPass(
+            f, enc: enc, extentPx: simd_float2(Float(input.width), Float(input.height)),
+            // The fade is measured from the surface's top row.
+            separatorFadePx: max(0, separatorFadePx - layer.originPx.y))
+        encodeLayerPass(&f, enc: enc, backTex: input, loadActionIsClear: true, select: .only(gridId: layer.gridId))
+        enc.endEncoding()
+        return true
+    }
+
+    func encodeWindowChainUnder(
+        _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, target: MTLTexture,
+        planned: zonvie_window_chain_layer, layerIndex: Int, clearColor: MTLClearColor
+    ) -> Bool {
+        guard let ctx = windowChainContext else {
+            assertionFailure("window-chain pass outside encodeStage")
+            return false
+        }
+        let layer = planLayer(layerIndex)
+        let extentPx = simd_float2(Float(target.width), Float(target.height))
+        // Where the surface's origin lies in the target.
+        let surfaceOriginPx = ctx.padOriginPx - simd_float2(Float(planned.x_px), Float(planned.y_px))
+        // The fade is measured from the surface's top row.
+        let fadePx = max(0, separatorFadePx + surfaceOriginPx.y)
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = clearColor
+        rpd.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.label = "WindowChain.below"
+        let rootOffset = surfaceScrollOffset(gridId: Self.rootGridId, offsets: f.scrollOffsets).map {
+            f.carriedScrollOffset($0, shiftYPx: surfaceOriginPx.y, targetHeightPx: extentPx.y)
+        }
+        beginSurfaceRowPass(
+            encoder: enc,
+            viewportMetrics: SurfaceViewportMetrics(
+                viewportWidth: Double(extentPx.x), viewportHeight: Double(extentPx.y),
+                drawableSize: CGSize(width: Double(extentPx.x), height: Double(extentPx.y)),
+                layerOriginPx: surfaceOriginPx),
+            pipeline: shared.pipeline!,
+            atlasTexture: f.atlasTex,
+            sampler: shared.sampler!,
+            backgroundAlpha: f.backgroundAlpha,
+            fixedFloatBands: [],
+            fixedFloatIntervals: [],
+            separatorFadePx: fadePx,
+            bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: rootOffset) }
+        )
+        if f.rowMode {
+            encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: target, view: ctx.view)
+        }
+        encodeLayerPass(
+            &f, enc: enc, backTex: target, loadActionIsClear: true,
+            select: .under(z: layer.z), redrawTarget: (originPx: surfaceOriginPx, extentPx: extentPx))
+        enc.endEncoding()
+        return true
+    }
+
+    func encodeWindowChainCursor(
+        _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, input: MTLTexture,
+        state: SurfaceWindowChainState, layerIndex: Int
+    ) -> Bool {
+        guard f.cursorBlink, f.cursorCount > 0, let cvb = windowChainContext?.cursorVertexBuffer else { return true }
+        let layer = planLayer(layerIndex)
+        let sizePx = CGSize(width: state.sizePx.width, height: state.sizePx.height)
+        // The offset the layer's rows were drawn with in the input.
+        let scrollOffset = f.windowChainScrollOffset(layer, targetHeightPx: Float(state.sizePx.height))
+        return encodeSurfaceCursorOverlay(
+            cmd: cmd,
+            drawableTexture: input,
+            pipeline: shared.pipeline!,
+            atlasTexture: f.atlasTex,
+            sampler: shared.sampler!,
+            viewportMetrics: SurfaceViewportMetrics(
+                viewportWidth: Double(state.sizePx.width), viewportHeight: Double(state.sizePx.height),
+                drawableSize: sizePx),
+            cursorVertexBuffer: cvb,
+            cursorVertexCount: f.cursorCount,
+            layerOriginPx: simd_float2(0, 0),
+            backgroundAlpha: f.backgroundAlpha,
+            fixedFloatBands: [],
+            fixedFloatIntervals: [],
+            bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: scrollOffset) }
+        )
+    }
+
+    func windowChainTookCursor(_ f: inout MainSurfaceFrame) {
+        f.cursorInShaderInput = true
+    }
+
+    func runWindowChain(
+        _ f: inout MainSurfaceFrame, cmd: MTLCommandBuffer, state: SurfaceWindowChainState, layerIndex: Int,
+        surfaceUniforms: zonvie_shader_uniforms, isFloat: Bool, clearColor: MTLClearColor
+    ) -> Bool {
+        guard let ctx = windowChainContext else {
+            assertionFailure("window-chain pass outside encodeStage")
+            return false
+        }
+        let layer = planLayer(layerIndex)
+        let surfaceCellWi = Int(f.cellWi)
+        let cellWidthPx = Float(layer.cellWidthPx > 0 ? layer.cellWidthPx : surfaceCellWi)
+        let cellHeightPx = Float(layer.rowHeightPx(surfaceCellHeightPx: Int(f.cellHi)))
+        return state.run(
+            cmd: cmd, shared: shared, surfaceUniforms: surfaceUniforms,
+            cellPx: (cellWidthPx, cellHeightPx), cols: layer.cols, rows: layer.rows, rootRows: layer.rows,
+            // The offset the layer's rows were just drawn with, which the
+            // cursor and iRowOffset share.
+            scrollOffset: f.windowChainScrollOffset(layer, targetHeightPx: Float(state.sizePx.height)),
+            cellText: f.cellTextTexture,
+            isFloat: isFloat, clearColor: clearColor,
+            // The window's text is a band of the surface's iCellText: the one
+            // entry names it, at the window's origin. The list is the one the
+            // surface uniforms were filled from.
+            fillLayerTable: { u in
+                shaderLayerScratch.withUnsafeBufferPointer {
+                    zonvie_shader_fill_window_layer(&u, $0.baseAddress, $0.count, ctx.surfaceRootRows, layer.gridId)
+                }
+            })
     }
 }

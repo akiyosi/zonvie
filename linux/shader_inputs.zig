@@ -9,11 +9,11 @@ const layer_geom = @import("layer_geom.zig");
 const GridFont = layer_geom.GridFont;
 const Stores = core.cell_text_store.Stores;
 
-/// on_cell_text_row's body. `wanted` is latched at on_flush_begin from
-/// whether a loaded shader reads iCellText; without one a row stages
-/// nothing, so the stores never allocate.
-pub fn stageCellText(stores: *Stores, wanted: bool, row: core.zonvie_cell_text_row) void {
-    if (!wanted) return;
+/// on_cell_text_row's body. Every row is staged: the core sends rows only
+/// while some chain (the [shaders] one or one defined from Neovim) reads
+/// iCellText, and resends every row itself when that input turns on, so
+/// without such a chain the stores never allocate.
+pub fn stageCellText(stores: *Stores, row: core.zonvie_cell_text_row) void {
     stores.applyRow(row);
 }
 
@@ -40,13 +40,22 @@ pub fn latticeCell(root_font: ?GridFont, cell_w_px: u32, row_h_px: u32) [2]u32 {
 pub fn fillLayers(u: *core.zonvie_shader_uniforms, layers: []const core.Layer, fonts: anytype, cell_w_px: u32, row_h_px: u32) void {
     var in: [256]core.zonvie_shader_layer = undefined;
     const root_rows: u32 = if (layers.len != 0) layers[0].rows else 0;
+    const n = layerRects(layers, fonts, cell_w_px, row_h_px, &in);
+    core.fillLayers(u, in[0..n], root_rows);
+}
+
+/// The rect list fillLayers hands core.fillLayers, which a window chain's
+/// core.fillWindowLayer also reads: the topmost `in.len` non-root layers. A
+/// layer whose window has a chain of its own (LAYER_SHADER_CHAIN) has its
+/// text in a band, so it gets a cell as a grid in its own font does.
+pub fn layerRects(layers: []const core.Layer, fonts: anytype, cell_w_px: u32, row_h_px: u32, in: *[256]core.zonvie_shader_layer) usize {
     const root_font = layers.len != 0 and fonts.gridFont(layers[0].grid_id) != null;
     const placed = if (layers.len > 1) layers[1..] else layers[0..0];
     var n: usize = 0;
     for (placed[placed.len - @min(placed.len, in.len) ..]) |l| {
         const f = fonts.gridFont(l.grid_id);
         const g = layer_geom.Geom.of(l, f, cell_w_px, row_h_px);
-        const has_cell = f != null or root_font;
+        const has_cell = f != null or root_font or l.flags & core.LAYER_SHADER_CHAIN != 0;
         in[n] = .{
             .grid_id = l.grid_id,
             .x_px = @floatFromInt(l.x_px),
@@ -62,7 +71,58 @@ pub fn fillLayers(u: *core.zonvie_shader_uniforms, layers: []const core.Layer, f
         };
         n += 1;
     }
-    core.fillLayers(u, in[0..n], root_rows);
+    return n;
+}
+
+/// Whether a window chain's layer lets the frame under it show: a layer
+/// with blended cells (a winblend float), whatever the window's opacity.
+/// Its chain's input is then drawn over nothing and its result laid over
+/// the frame under it. Any other layer's input is drawn over the editor's
+/// background at the window's opacity and its result replaces the
+/// window's rect, alpha included, so the chain's alpha is the window's
+/// (macOS SurfaceWindowChains, Windows drawWindowChainStage).
+pub fn layerIsTranslucent(flags: u32) bool {
+    return flags & core.LAYER_TRANSLUCENT != 0;
+}
+
+/// Whether a layer is a win_float_pos float: the message grid carries FLOAT
+/// too and is none.
+pub fn layerIsFloat(flags: u32) bool {
+    return flags & core.LAYER_FLOAT != 0 and flags & core.LAYER_MSG == 0;
+}
+
+test "layer is translucent: blended cells only" {
+    try std.testing.expect(!layerIsTranslucent(core.LAYER_SHADER_CHAIN));
+    try std.testing.expect(layerIsTranslucent(core.LAYER_SHADER_CHAIN | core.LAYER_TRANSLUCENT));
+    try std.testing.expect(!layerIsTranslucent(core.LAYER_FLOAT));
+    try std.testing.expect(layerIsTranslucent(core.LAYER_FLOAT | core.LAYER_TRANSLUCENT));
+}
+
+test "layer is float: a win_float_pos float, not the message grid or a split" {
+    try std.testing.expect(layerIsFloat(core.LAYER_FLOAT));
+    try std.testing.expect(!layerIsFloat(core.LAYER_FLOAT | core.LAYER_MSG));
+    try std.testing.expect(!layerIsFloat(core.LAYER_MOUSE_ENABLED));
+}
+
+test "layer table: a layer with a window chain gets the surface cell" {
+    const layers = [_]core.Layer{
+        .{ .grid_id = 1, .anchor_grid = 1, .x_px = 0, .y_px = 0, .rows = 10, .cols = 20, .z = 0, .flags = 0 },
+        .{ .grid_id = 2, .anchor_grid = 1, .x_px = 80, .y_px = 0, .rows = 10, .cols = 10, .z = 1, .flags = core.LAYER_SHADER_CHAIN },
+        .{ .grid_id = 3, .anchor_grid = 1, .x_px = 0, .y_px = 0, .rows = 10, .cols = 10, .z = 2, .flags = 0 },
+    };
+    const fonts: TestFonts = .{ .id = 99, .f = .{ .font_id = 1, .cell_w_px = 12, .cell_h_px = 24, .extent_w_px = 60, .extent_h_px = 48 } };
+    var in: [256]core.zonvie_shader_layer = undefined;
+    const n = layerRects(&layers, fonts, 8, 16, &in);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqual(@as(f32, 8), in[0].cell_w_px);
+    try std.testing.expectEqual(@as(f32, 16), in[0].cell_h_px);
+    try std.testing.expectEqual(@as(f32, 80), in[0].w_px);
+    try std.testing.expectEqual(@as(f32, 0), in[1].cell_w_px);
+    // The window chain's one-entry table finds its band after the root's rows.
+    var u: core.zonvie_shader_uniforms = .{};
+    try std.testing.expect(core.fillWindowLayer(&u, in[0..n], 10, 2));
+    try std.testing.expectEqual([4]f32{ 0, 0, 80, 160 }, u.iLayers[0]);
+    try std.testing.expectEqual(@as(f32, 10), u.iLayers[1][2]);
 }
 
 /// iRowOffset's CPU side: per surface cell, how many pixels down this
@@ -131,20 +191,51 @@ pub const RowOffsets = struct {
     }
 };
 
-test "cell text: no shader uses it -> store absent and callback is a no-op" {
+/// Which generation of a Neovim-defined chain a PostFx compiles, given the
+/// core's chain_info and what it has cached; null when the cache is current.
+/// The latest definition (still pending) is compiled and reported; a good
+/// generation this cache lacks (another window reported it, or the context
+/// was rebuilt) is compiled unreported; a failed latest keeps the cache.
+pub const CompileTarget = struct { generation: u32, report: bool };
+pub fn chainCompileTarget(state: u32, generation: u32, good_generation: u32, cached: ?u32) ?CompileTarget {
+    if (state == 0 and cached != generation) return .{ .generation = generation, .report = true };
+    if (good_generation != 0 and cached != good_generation and cached != generation)
+        return .{ .generation = good_generation, .report = false };
+    return null;
+}
+
+test "chain compile: a pending generation not cached is compiled and reported" {
+    try std.testing.expectEqual(CompileTarget{ .generation = 2, .report = true }, chainCompileTarget(0, 2, 1, 1).?);
+    try std.testing.expectEqual(CompileTarget{ .generation = 1, .report = true }, chainCompileTarget(0, 1, 0, null).?);
+}
+
+test "chain compile: another window's good generation is compiled unreported" {
+    try std.testing.expectEqual(CompileTarget{ .generation = 3, .report = false }, chainCompileTarget(1, 3, 3, null).?);
+}
+
+test "chain compile: a failed latest keeps the cached good generation" {
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(2, 4, 3, 3));
+    try std.testing.expectEqual(CompileTarget{ .generation = 3, .report = false }, chainCompileTarget(2, 4, 3, null).?);
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(2, 1, 0, null));
+}
+
+test "chain compile: a cached current generation compiles nothing" {
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(1, 5, 5, 5));
+    try std.testing.expectEqual(@as(?CompileTarget, null), chainCompileTarget(0, 5, 4, 5));
+}
+
+test "cell text: no row staged -> store absent; a staged row reaches it" {
     var stores = Stores.init(std.testing.allocator);
     defer stores.deinit();
     const cps = [_]u32{ 'a', 0x112233, 0x445566, 1, 'b', 0x112233, 0x445566, 0 };
     const row: core.zonvie_cell_text_row = .{ .grid = 1, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &cps };
-    stageCellText(&stores, false, row);
     stores.commit(1);
     try std.testing.expectEqual(@as(usize, 0), stores.stores.items.len);
     var cache: core.cell_text_store.SyncCache = .{};
     var values: []const u32 = &.{};
     try std.testing.expectEqual(core.cell_text_store.SyncResult.unavailable, stores.sync(cellTextGrid(1), true, &cache, &values));
 
-    // With a shader that reads it, the same row reaches the store.
-    stageCellText(&stores, true, row);
+    stageCellText(&stores, row);
     stores.commit(1);
     try std.testing.expectEqual(core.cell_text_store.SyncResult.dirty, stores.sync(cellTextGrid(1), true, &cache, &values));
     defer stores.endUpload();
@@ -156,8 +247,8 @@ test "external surface syncs its own grid's cell text" {
     defer stores.deinit();
     const main_cps = [_]u32{ 'm', 1, 2, 3, 'm', 1, 2, 3, 'm', 1, 2, 3 };
     const ext_cps = [_]u32{ 'x', 4, 5, 6, 'y', 7, 8, 9 };
-    stageCellText(&stores, true, .{ .grid = 1, .tex_rows = 1, .tex_cols = 3, .row = 0, .col = 0, .count = 3, .texels = &main_cps });
-    stageCellText(&stores, true, .{ .grid = 7, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &ext_cps });
+    stageCellText(&stores, .{ .grid = 1, .tex_rows = 1, .tex_cols = 3, .row = 0, .col = 0, .count = 3, .texels = &main_cps });
+    stageCellText(&stores, .{ .grid = 7, .tex_rows = 1, .tex_cols = 2, .row = 0, .col = 0, .count = 2, .texels = &ext_cps });
     stores.commit(1);
     stores.commit(7);
     var cache: core.cell_text_store.SyncCache = .{};

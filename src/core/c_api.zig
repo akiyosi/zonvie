@@ -6,6 +6,7 @@ const build_options = @import("build_options");
 const core = @import("nvim_core.zig");
 pub const config = @import("config.zig");
 const shader_compiler = @import("shader_compiler.zig");
+const shader_registry = @import("shader_registry.zig");
 const rpc_transport = @import("rpc_transport.zig");
 
 threadlocal var current_mode_snapshot: [16]u8 = [_]u8{0} ** 16;
@@ -49,6 +50,7 @@ test {
     _ = scroll_ease;
     _ = cell_age_store;
     _ = cell_text_store;
+    _ = @import("shader_registry.zig");
 }
 
 // Decoration flags (must match ZONVIE_DECO_* in zonvie_core.h)
@@ -80,6 +82,7 @@ pub const LAYER_MOUSE_ENABLED: u32 = 1 << 1;
 pub const LAYER_FLOAT: u32 = 1 << 2;
 pub const LAYER_MSG: u32 = 1 << 3;
 pub const LAYER_TRANSLUCENT: u32 = 1 << 4;
+pub const LAYER_SHADER_CHAIN: u32 = 1 << 5;
 
 pub const Layer = extern struct {
     grid_id: i64,
@@ -647,6 +650,11 @@ pub const Callbacks = extern struct {
     // frontend opts in via zonvie_core_set_shader_inputs_enabled.
     on_cell_text_row: ?*const fn (ctx: ?*anyopaque, row: *const zonvie_cell_text_row) callconv(.c) void = null,
 
+    // The shader chain registry or the active chain changed; read
+    // zonvie_core_shader_state. No core lock is held. Appended at the end
+    // for ABI compat.
+    on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
+
     // Field layout is checked against include/zonvie_core.h in
     // abi_header_test.zig; the version must stay readable at offset 0.
     comptime {
@@ -790,6 +798,7 @@ pub export fn zonvie_core_create(cb: ?*const Callbacks, callbacks_size: usize, c
         // Cell-age stamps for the iCellAge shader input
         .on_cell_age_stamps = box.cb.on_cell_age_stamps,
         .on_cell_text_row = box.cb.on_cell_text_row,
+        .on_shader_chains_changed = box.cb.on_shader_chains_changed,
 
         // Grid scroll notification
         .on_grid_scroll = box.cb.on_grid_scroll,
@@ -1658,6 +1667,7 @@ pub export fn zonvie_core_set_shader_inputs_enabled(p: ?*zonvie_core, flags: i32
     // Callers must not invoke this from inside a core callback (grid_mu is
     // held there and this mutex is not recursive) — both frontends call it
     // from their shader-pipeline build, which runs on their own thread.
+    // No flush runs here; see include/zonvie_core.h for who drives it.
     box.core.grid_mu.lockUncancelable(clock.io());
     box.core.setShaderInputsEnabledLocked(on);
     box.core.grid_mu.unlock(clock.io());
@@ -1675,6 +1685,187 @@ pub export fn zonvie_core_set_shader_hl_groups(p: ?*zonvie_core, source: ?[*]con
     box.core.setShaderHlGroupsLocked(src);
     box.core.grid_mu.unlock(clock.io());
     box.core.sendShaderHlUnlink();
+    box.core.sendShaderResults();
+}
+
+pub const SHADER_NAME_MAX: u32 = 63;
+pub const SHADER_ACTIVE_DEFAULT = frontend_rules.SHADER_ACTIVE_DEFAULT;
+pub const SHADER_ACTIVE_NONE = frontend_rules.SHADER_ACTIVE_NONE;
+pub const SHADER_ACTIVE_NAMED = frontend_rules.SHADER_ACTIVE_NAMED;
+
+comptime {
+    std.debug.assert(SHADER_NAME_MAX == shader_registry.max_name_bytes);
+}
+
+pub const zonvie_shader_state = extern struct {
+    revision: u32,
+    active_kind: u32,
+    active_name: [SHADER_NAME_MAX + 1]u8,
+    chain_count: u32,
+    registry_input_flags: u32,
+    default_hl_shift: u8,
+    default_hl_count: u8,
+};
+
+pub const zonvie_shader_chain_info = extern struct {
+    name: [SHADER_NAME_MAX + 1]u8,
+    generation: u32,
+    state: u32,
+    good_generation: u32,
+    pass_count: u32,
+    preserve_alpha: u8,
+    hl_shift: u8,
+    hl_count: u8,
+};
+
+fn copyShaderName(dst: *[SHADER_NAME_MAX + 1]u8, name: []const u8) void {
+    @memset(dst, 0);
+    @memcpy(dst[0..name.len], name);
+}
+
+/// Copies out under shader_registry_mu; see include/zonvie_frontend.h.
+pub export fn zonvie_core_shader_state(p: ?*zonvie_core, out: ?*zonvie_shader_state) callconv(.c) void {
+    const o = out orelse return;
+    o.* = std.mem.zeroes(zonvie_shader_state);
+    if (p == null) return;
+    const c = &asBox(p.?).core;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const r = &c.shader_registry;
+    o.revision = r.revision();
+    switch (r.activeNow()) {
+        .default => o.active_kind = SHADER_ACTIVE_DEFAULT,
+        .none => o.active_kind = SHADER_ACTIVE_NONE,
+        .named => |n| {
+            o.active_kind = SHADER_ACTIVE_NAMED;
+            copyShaderName(&o.active_name, n);
+        },
+    }
+    o.chain_count = @intCast(r.count());
+    o.registry_input_flags = r.inputFlags();
+    o.default_hl_shift = r.defaultHlShift();
+    o.default_hl_count = r.defaultHlCount();
+}
+
+/// False (out zeroed) when `index` is past the last chain.
+pub export fn zonvie_core_shader_chain_info(p: ?*zonvie_core, index: u32, out: ?*zonvie_shader_chain_info) callconv(.c) bool {
+    const o = out orelse return false;
+    o.* = std.mem.zeroes(zonvie_shader_chain_info);
+    if (p == null) return false;
+    const c = &asBox(p.?).core;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const chain = c.shader_registry.at(index) orelse return false;
+    copyShaderName(&o.name, chain.name);
+    o.generation = chain.generation;
+    o.state = @intFromEnum(chain.state);
+    o.good_generation = chain.good_generation;
+    o.pass_count = @intCast(chain.sources.len);
+    o.preserve_alpha = @intFromEnum(chain.preserve_alpha);
+    o.hl_shift = chain.hl_shift;
+    o.hl_count = @intCast(chain.hl_names.len);
+    return true;
+}
+
+pub const SHADER_WINDOW_CHAINS_MAX: u32 = 16;
+
+comptime {
+    std.debug.assert(SHADER_WINDOW_CHAINS_MAX == shader_registry.max_window_chains);
+}
+
+pub const zonvie_shader_window_chain = frontend_rules.ShaderWindowChain;
+
+comptime {
+    std.debug.assert(@typeInfo(@FieldType(zonvie_shader_window_chain, "name")).array.len == SHADER_NAME_MAX + 1);
+}
+
+/// Takes grid_mu (and shader_registry_mu inside it); see include/zonvie_frontend.h.
+pub export fn zonvie_core_shader_window_chains(p: ?*zonvie_core, out: ?[*]zonvie_shader_window_chain, cap: u32) callconv(.c) u32 {
+    const o = out orelse return 0;
+    if (p == null or cap == 0) return 0;
+    const c = &asBox(p.?).core;
+    return @intCast(c.shaderWindowChains(o[0..cap]));
+}
+
+pub const zonvie_shader_sources = opaque {};
+
+const ShaderSources = struct {
+    passes: [][]u8,
+    preserve_alpha: u8,
+
+    fn destroy(self: *ShaderSources) void {
+        const a = std.heap.c_allocator;
+        for (self.passes) |s| a.free(s);
+        a.free(self.passes);
+        a.destroy(self);
+    }
+};
+
+/// An owned copy of one generation's sources: the latest, or the last good
+/// one while it is still held. NULL otherwise or out of memory.
+pub export fn zonvie_core_shader_chain_sources(p: ?*zonvie_core, name: ?[*]const u8, name_len: usize, generation: u32) callconv(.c) ?*zonvie_shader_sources {
+    if (p == null or name == null) return null;
+    const c = &asBox(p.?).core;
+    const a = std.heap.c_allocator;
+    c.shader_registry_mu.lockUncancelable(clock.io());
+    defer c.shader_registry_mu.unlock(clock.io());
+    const chain = c.shader_registry.find(name.?[0..name_len]) orelse return null;
+    const src: []const []u8, const pa = if (generation == chain.generation)
+        .{ chain.sources, chain.preserve_alpha }
+    else if (generation != 0 and generation == chain.good_generation and chain.good_sources != null)
+        .{ chain.good_sources.?, chain.good_preserve_alpha }
+    else
+        return null;
+    const out = a.create(ShaderSources) catch return null;
+    out.* = .{ .passes = a.alloc([]u8, src.len) catch {
+        a.destroy(out);
+        return null;
+    }, .preserve_alpha = @intFromEnum(pa) };
+    for (out.passes) |*s| s.* = &.{};
+    for (out.passes, src) |*d, s| {
+        d.* = a.dupe(u8, s) catch {
+            out.destroy();
+            return null;
+        };
+    }
+    return @ptrCast(out);
+}
+
+fn asSources(s: *const zonvie_shader_sources) *const ShaderSources {
+    return @ptrCast(@alignCast(s));
+}
+
+pub export fn zonvie_shader_sources_count(s: ?*const zonvie_shader_sources) callconv(.c) u32 {
+    const h = s orelse return 0;
+    return @intCast(asSources(h).passes.len);
+}
+
+/// NULL (len 0) for a pass past the last.
+pub export fn zonvie_shader_sources_get(s: ?*const zonvie_shader_sources, pass: u32, len: ?*usize) callconv(.c) ?[*]const u8 {
+    if (len) |l| l.* = 0;
+    const h = s orelse return null;
+    const passes = asSources(h).passes;
+    if (pass >= passes.len) return null;
+    if (len) |l| l.* = passes[pass].len;
+    return passes[pass].ptr;
+}
+
+pub export fn zonvie_shader_sources_preserve_alpha(s: ?*const zonvie_shader_sources) callconv(.c) u8 {
+    const h = s orelse return 0;
+    return asSources(h).preserve_alpha;
+}
+
+pub export fn zonvie_shader_sources_destroy(s: ?*zonvie_shader_sources) callconv(.c) void {
+    const h = s orelse return;
+    const self: *ShaderSources = @ptrCast(@alignCast(h));
+    self.destroy();
+}
+
+/// See include/zonvie_frontend.h. Not from inside a core callback.
+pub export fn zonvie_core_shader_chain_result(p: ?*zonvie_core, name: ?[*]const u8, name_len: usize, generation: u32, ok: bool, msg: ?[*]const u8, msg_len: usize) callconv(.c) void {
+    if (p == null or name == null) return;
+    const m: ?[]const u8 = if (msg) |s| s[0..msg_len] else null;
+    asBox(p.?).core.shaderChainResult(name.?[0..name_len], generation, ok, m);
 }
 
 /// One iCellText texel (zonvie_cell_text_row.texels): x codepoint, y fg rgb24
@@ -3996,8 +4187,9 @@ pub const SHADER_LAYER_FLOAT: u32 = 1 << 0;
 pub const SHADER_LAYER_FONT_GRID: u32 = 1 << 1;
 pub const SHADER_LAYER_FOCUSABLE: u32 = 1 << 2;
 pub const SHADER_LAYER_BORDER: u32 = 1 << 3;
-pub const SHADER_INPUT_CELL_AGE: u32 = 1 << 0;
-pub const SHADER_INPUT_CELL_TEXT: u32 = 1 << 1;
+pub const SHADER_LAYER_LOCAL_ROWS: u32 = 1 << 4;
+pub const SHADER_INPUT_CELL_AGE = frontend_rules.SHADER_INPUT_CELL_AGE;
+pub const SHADER_INPUT_CELL_TEXT = frontend_rules.SHADER_INPUT_CELL_TEXT;
 
 comptime {
     std.debug.assert(@sizeOf(zonvie_shader_uniforms) == 1040);
@@ -4254,7 +4446,8 @@ pub export fn zonvie_shader_fill_edit_uniforms(
 /// holds every layer, topmost first, capped at the SHADER_LAYERS_MAX topmost,
 /// so a shader sees every float whether or not any grid has its own font.
 /// FLOAT and FOCUSABLE pass through from the caller (FOCUSABLE is the layer's
-/// MOUSE_ENABLED); BORDER is reserved and always cleared. Per entry:
+/// MOUSE_ENABLED); BORDER is reserved and LOCAL_ROWS belongs to
+/// fillWindowLayer, both always cleared. Per entry:
 /// [0] the rect; [1] cell w, h and the first iCellText row of the grid's
 /// band, or all zero for a layer on the surface lattice; [2] rows, cols, grid
 /// id, flags (FONT_GRID derived from the cell). Pure; |grid id| is below 1 << 24.
@@ -4287,12 +4480,288 @@ pub fn fillLayers(u: *zonvie_shader_uniforms, rects: []const zonvie_shader_layer
             }
             u.iLayers[n * 3 + 1] = .{ r.cell_w_px, r.cell_h_px, @floatFromInt(row0), 0 };
         }
-        const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER);
+        const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER | SHADER_LAYER_LOCAL_ROWS);
         const flags = if (r.cell_w_px > 0) passed | SHADER_LAYER_FONT_GRID else passed;
         u.iLayers[n * 3 + 2] = .{ @floatFromInt(r.rows), @floatFromInt(r.cols), @floatFromInt(r.grid_id), @floatFromInt(flags) };
         n += 1;
     }
     u.iLayerCount = @intCast(n);
+}
+
+/// A window chain's layer table: the one entry for `grid_id` from the
+/// surface's own layer list (what fillLayers gets). Its rect is the window's
+/// texture, (0, 0, w, h); its band row is the one fillLayers computes over
+/// all of `layers`; LOCAL_ROWS tells the preamble to read iRowOffset in the
+/// window's own cells. iRootRows is the window's rows. False, with an empty
+/// table, when `grid_id` is not listed or has no cell (no band). Pure.
+pub fn fillWindowLayer(u: *zonvie_shader_uniforms, layers: []const zonvie_shader_layer, root_rows: u32, grid_id: i64) bool {
+    u.iLayerCount = 0;
+    u.iRootRows = 0;
+    const r = for (layers) |l| {
+        if (l.grid_id == grid_id) break l;
+    } else return false;
+    if (r.cell_w_px <= 0) return false;
+    std.debug.assert(r.grid_id > -(1 << 24) and r.grid_id < (1 << 24));
+    var row0: u32 = root_rows;
+    for (layers) |o| {
+        if (o.cell_w_px > 0 and o.grid_id < r.grid_id) row0 += o.rows;
+    }
+    const passed = r.flags & ~(SHADER_LAYER_FONT_GRID | SHADER_LAYER_BORDER | SHADER_LAYER_LOCAL_ROWS);
+    const flags = passed | SHADER_LAYER_FONT_GRID | SHADER_LAYER_LOCAL_ROWS;
+    u.iLayers[0] = .{ 0, 0, r.w_px, r.h_px };
+    u.iLayers[1] = .{ r.cell_w_px, r.cell_h_px, @floatFromInt(row0), 0 };
+    u.iLayers[2] = .{ @floatFromInt(r.rows), @floatFromInt(r.cols), @floatFromInt(r.grid_id), @floatFromInt(flags) };
+    u.iLayerCount = 1;
+    u.iRootRows = @intCast(r.rows);
+    return true;
+}
+
+pub export fn zonvie_shader_fill_window_layer(
+    u: *zonvie_shader_uniforms,
+    layers: ?[*]const zonvie_shader_layer,
+    n: usize,
+    root_rows: u32,
+    grid_id: i64,
+) callconv(.c) bool {
+    return fillWindowLayer(u, if (layers) |p| p[0..n] else &.{}, root_rows, grid_id);
+}
+
+/// A window chain's cursor: iCurrentCursor / iPreviousCursor in the
+/// window's pixels, and whether the cursor was on the window in the last
+/// frame drawn. The rects keep their last values while it is elsewhere.
+pub const zonvie_window_cursor = extern struct {
+    current: [4]f32 = .{ 0, 0, 0, 0 },
+    previous: [4]f32 = .{ 0, 0, 0, 0 },
+    inside: bool = false,
+};
+
+/// This frame's window cursor from the last frame's `prev`. `rect` is the
+/// surface's cursor rect (x, y, w, h) in the space `origin` is in, read only
+/// while `inside`; the result's rects are `rect` moved by -origin, not
+/// clipped to the window. Entering the window sets both rects (no trail from
+/// the window the cursor came from); a move of half a pixel or more in any
+/// component shifts current into previous, a smaller one (an ease sliding
+/// the cursor along) only updates current. Leaving keeps the rects. Pure.
+pub fn windowCursorStep(prev: zonvie_window_cursor, inside: bool, rect: [4]f32, origin: [2]f32) zonvie_window_cursor {
+    if (!inside) {
+        var out = prev;
+        out.inside = false;
+        return out;
+    }
+    const local: [4]f32 = .{ rect[0] - origin[0], rect[1] - origin[1], rect[2], rect[3] };
+    if (!prev.inside) return .{ .current = local, .previous = local, .inside = true };
+    var out: zonvie_window_cursor = .{ .current = local, .previous = prev.previous, .inside = true };
+    for (local, prev.current) |a, b| {
+        if (@abs(a - b) >= 0.5) {
+            out.previous = prev.current;
+            break;
+        }
+    }
+    std.debug.assert(out.inside and std.mem.eql(f32, &out.current, &local));
+    return out;
+}
+
+pub export fn zonvie_shader_window_cursor_step(
+    prev: *const zonvie_window_cursor,
+    inside: bool,
+    x_px: f32,
+    y_px: f32,
+    w_px: f32,
+    h_px: f32,
+    origin_x_px: f32,
+    origin_y_px: f32,
+) callconv(.c) zonvie_window_cursor {
+    return windowCursorStep(prev.*, inside, .{ x_px, y_px, w_px, h_px }, .{ origin_x_px, origin_y_px });
+}
+
+/// Make the surface block `u` a window chain's: the window (`w_px` x `h_px`)
+/// is the whole resolution, its grid starts at the origin, it has no layers
+/// and `rows` rows of `cell` cells, and the cursor is `cursor`'s, visible
+/// only when the surface's is and `cursor.inside`. Every other field (time,
+/// frame, colours, cursor colours and change time) stays the surface's. Pure.
+pub fn fillWindowUniforms(u: *zonvie_shader_uniforms, w_px: u32, h_px: u32, cell: [2]f32, rows: u32, cursor: zonvie_window_cursor) void {
+    const w: f32 = @floatFromInt(w_px);
+    const h: f32 = @floatFromInt(h_px);
+    u.iResolution = .{ w, h, 1 };
+    u.iWindowOffset = .{ 0, 0 };
+    u.iWindowSize = .{ w, h };
+    u.iGridOrigin = .{ 0, 0 };
+    u.iCellSize = cell;
+    u.iCursorCellSize = cell;
+    u.iLayerCount = 0;
+    u.iRootRows = @intCast(@min(rows, std.math.maxInt(i32)));
+    if (!cursor.inside) u.iCursorVisible = 0;
+    u.iCurrentCursor = cursor.current;
+    u.iPreviousCursor = cursor.previous;
+    std.debug.assert(u.iLayerCount == 0 and u.iRootRows >= 0);
+}
+
+pub export fn zonvie_shader_fill_window_uniforms(
+    u: *zonvie_shader_uniforms,
+    w_px: u32,
+    h_px: u32,
+    cell_w_px: f32,
+    cell_h_px: f32,
+    rows: u32,
+    cursor: *const zonvie_window_cursor,
+) callconv(.c) void {
+    fillWindowUniforms(u, w_px, h_px, .{ cell_w_px, cell_h_px }, rows, cursor.*);
+}
+
+test "windowCursorStep: entering sets both rects in the window's pixels" {
+    const c = windowCursorStep(.{ .current = .{ 1, 1, 1, 1 }, .previous = .{ 2, 2, 2, 2 } }, true, .{ 110, 220, 9, 20 }, .{ 100, 200 });
+    try std.testing.expect(c.inside);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, c.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, c.previous);
+}
+
+test "windowCursorStep: a move of half a pixel or more shifts current into previous" {
+    const a = windowCursorStep(.{}, true, .{ 10, 20, 9, 20 }, .{ 0, 0 });
+    const b = windowCursorStep(a, true, .{ 19, 20, 9, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19, 20, 9, 20 }, b.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, b.previous);
+    // A shape change alone counts as a change.
+    const s = windowCursorStep(b, true, .{ 19, 20, 2, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19, 20, 9, 20 }, s.previous);
+}
+
+test "windowCursorStep: sub-pixel movement keeps previous" {
+    const a = windowCursorStep(.{}, true, .{ 10, 20, 9, 20 }, .{ 0, 0 });
+    const b = windowCursorStep(.{ .current = .{ 19, 20, 9, 20 }, .previous = a.current, .inside = true }, true, .{ 19.4, 20, 9, 20 }, .{ 0, 0 });
+    try std.testing.expectEqual([4]f32{ 19.4, 20, 9, 20 }, b.current);
+    try std.testing.expectEqual([4]f32{ 10, 20, 9, 20 }, b.previous);
+}
+
+test "windowCursorStep: outside keeps the rects; a rect past the window is not clipped" {
+    const a = windowCursorStep(.{}, true, .{ 5, 5, 9, 20 }, .{ 50, 60 });
+    try std.testing.expectEqual([4]f32{ -45, -55, 9, 20 }, a.current);
+    const out = windowCursorStep(a, false, .{ 999, 999, 1, 1 }, .{ 0, 0 });
+    try std.testing.expect(!out.inside);
+    try std.testing.expectEqual(a.current, out.current);
+    try std.testing.expectEqual(a.previous, out.previous);
+    // Coming back is an entry: no trail.
+    const back = windowCursorStep(out, true, .{ 70, 80, 9, 20 }, .{ 50, 60 });
+    try std.testing.expectEqual(back.current, back.previous);
+}
+
+test "fillWindowUniforms: geometry and cursor become the window's, the rest stays" {
+    var u: zonvie_shader_uniforms = .{};
+    u.iTime = 3.5;
+    u.iTimeCursorChange = 2;
+    u.iWindowOffset = .{ 7, 8 };
+    u.iGridOrigin = .{ 4, 4 };
+    u.iLayerCount = 5;
+    u.iCursorVisible = 1;
+    const cur: zonvie_window_cursor = .{ .current = .{ 1, 2, 3, 4 }, .previous = .{ 5, 6, 7, 8 }, .inside = true };
+    fillWindowUniforms(&u, 300, 200, .{ 9, 20 }, 10, cur);
+    try std.testing.expectEqual([3]f32{ 300, 200, 1 }, u.iResolution);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, u.iWindowOffset);
+    try std.testing.expectEqual([2]f32{ 300, 200 }, u.iWindowSize);
+    try std.testing.expectEqual([2]f32{ 0, 0 }, u.iGridOrigin);
+    try std.testing.expectEqual([2]f32{ 9, 20 }, u.iCellSize);
+    try std.testing.expectEqual([2]f32{ 9, 20 }, u.iCursorCellSize);
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 10), u.iRootRows);
+    try std.testing.expectEqual(@as(i32, 1), u.iCursorVisible);
+    try std.testing.expectEqual(cur.current, u.iCurrentCursor);
+    try std.testing.expectEqual(cur.previous, u.iPreviousCursor);
+    try std.testing.expectEqual(@as(f32, 3.5), u.iTime);
+    try std.testing.expectEqual(@as(f32, 2), u.iTimeCursorChange);
+    var o = u;
+    fillWindowUniforms(&o, 300, 200, .{ 9, 20 }, 10, .{ .inside = false });
+    try std.testing.expectEqual(@as(i32, 0), o.iCursorVisible);
+}
+
+/// The shader preamble's texture and uniform-block bindings.
+pub const shader_binding = shader_compiler.bindings;
+
+pub const zonvie_window_chain_layer = frontend_rules.WindowChainLayer;
+pub const zonvie_window_chain_step = frontend_rules.WindowChainStep;
+pub const WINDOW_CHAIN_STEP_RUN = frontend_rules.WINDOW_CHAIN_STEP_RUN;
+pub const WINDOW_CHAIN_STEP_REDRAW = frontend_rules.WINDOW_CHAIN_STEP_REDRAW;
+
+pub export fn zonvie_shader_window_plan(
+    layers: ?[*]const zonvie_window_chain_layer,
+    n: usize,
+    z_limit: i32,
+    out: ?[*]zonvie_window_chain_step,
+    cap: usize,
+) callconv(.c) usize {
+    return frontend_rules.windowChainPlan(
+        if (layers) |p| p[0..n] else &.{},
+        z_limit,
+        if (out) |p| p[0..cap] else &.{},
+    );
+}
+
+/// frontend_rules.windowChainUnnamedKeyOfGrids; see include/zonvie_frontend.h.
+pub export fn zonvie_window_chain_unnamed_key(grid_ids: ?[*]const i64, n: usize) callconv(.c) u64 {
+    return frontend_rules.windowChainUnnamedKeyOfGrids(if (grid_ids) |p| p[0..n] else &.{});
+}
+
+pub const zonvie_window_chain_candidate = frontend_rules.WindowChainCandidate;
+pub const WINDOW_CHAIN_NEED_PONG = frontend_rules.WINDOW_CHAIN_NEED_PONG;
+pub const WINDOW_CHAIN_NEED_FEEDBACK = frontend_rules.WINDOW_CHAIN_NEED_FEEDBACK;
+pub const WINDOW_CHAIN_NEED_BELOW = frontend_rules.WINDOW_CHAIN_NEED_BELOW;
+pub const WINDOW_CHAIN_NEED_CELLS = frontend_rules.WINDOW_CHAIN_NEED_CELLS;
+pub const WINDOW_CHAIN_NEED_PASTE_OVER_BELOW = frontend_rules.WINDOW_CHAIN_NEED_PASTE_OVER_BELOW;
+pub const WINDOW_CHAIN_CURSOR_DRAW_NATIVE = frontend_rules.WINDOW_CHAIN_CURSOR_DRAW_NATIVE;
+pub const WINDOW_CHAIN_CURSOR_TAKEN = frontend_rules.WINDOW_CHAIN_CURSOR_TAKEN;
+pub const WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.flagged_layers);
+pub const WINDOW_CHAIN_LIMIT_STAGE_LAYERS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.stage_layers);
+pub const WINDOW_CHAIN_LIMIT_STAGE_STEPS: u32 = @intFromEnum(frontend_rules.WindowChainLimit.stage_steps);
+pub const WINDOW_CHAIN_FLAGGED_LAYERS_MAX: usize = frontend_rules.window_chain_flagged_layers_max;
+pub const WINDOW_STAGE_LAYERS_MAX: usize = frontend_rules.window_stage_layers_max;
+pub const WINDOW_STAGE_STEPS_MAX: usize = frontend_rules.window_stage_steps_max;
+
+/// frontend_rules.windowChainWantIndices; see include/zonvie_frontend.h.
+pub export fn zonvie_window_chain_wants(
+    layers: ?[*]const zonvie_window_chain_candidate,
+    n: usize,
+    named_grid_ids: ?[*]const i64,
+    named_count: usize,
+    out: ?[*]u32,
+    cap: usize,
+) callconv(.c) usize {
+    return frontend_rules.windowChainWantIndices(
+        if (layers) |p| p[0..n] else &.{},
+        if (named_grid_ids) |p| p[0..named_count] else &.{},
+        if (out) |p| p[0..cap] else &.{},
+    );
+}
+
+/// frontend_rules.windowChainNeeds as WINDOW_CHAIN_NEED_* bits.
+pub export fn zonvie_window_chain_needs(
+    passes: u32,
+    uses_prev_frame: bool,
+    uses_below_floats: bool,
+    uses_edit_inputs: bool,
+    is_float: bool,
+    translucent: bool,
+    cols: u32,
+    rows: u32,
+) callconv(.c) u32 {
+    return frontend_rules.windowChainNeedBits(frontend_rules.windowChainNeeds(.{
+        .passes = passes,
+        .uses_prev_frame = uses_prev_frame,
+        .uses_below_floats = uses_below_floats,
+        .uses_edit_inputs = uses_edit_inputs,
+    }, .{ .is_float = is_float, .translucent = translucent }, cols, rows));
+}
+
+/// frontend_rules.windowChainCursor as WINDOW_CHAIN_CURSOR_* bits.
+pub export fn zonvie_window_chain_cursor(inside: bool, owns_vertices: bool, chain_draws_cursor: bool, surface_chain_draws_cursor: bool) callconv(.c) u32 {
+    const d = frontend_rules.windowChainCursor(inside, owns_vertices, chain_draws_cursor, surface_chain_draws_cursor);
+    return (if (d.draw_native) WINDOW_CHAIN_CURSOR_DRAW_NATIVE else 0) | (if (d.taken) WINDOW_CHAIN_CURSOR_TAKEN else 0);
+}
+
+/// frontend_rules.windowChainLimitNote: the line's length in `buf` (not
+/// NUL-terminated), 0 when there is nothing to log or `limit` is unknown.
+pub export fn zonvie_window_chain_limit_note(logged: ?*u32, limit: u32, count: usize, buf: ?[*]u8, cap: usize) callconv(.c) usize {
+    const state = logged orelse return 0;
+    const which = std.enums.fromInt(frontend_rules.WindowChainLimit, limit) orelse return 0;
+    const line = frontend_rules.windowChainLimitNote(state, which, count, if (buf) |p| p[0..cap] else &.{}) orelse return 0;
+    return line.len;
 }
 
 /// The SHADER_LAYER_* a frontend passes for a zonvie_layer: FLOAT for a
@@ -4406,6 +4875,55 @@ test "fillLayers: font layers get bands in grid-id order, the table runs topmost
     try std.testing.expectEqual(@as(f32, 30 + many.len - 1), u.iLayers[1][2]);
 }
 
+test "fillWindowLayer: one entry at the origin with the surface-wide band row" {
+    const layers = [_]zonvie_shader_layer{
+        .{ .grid_id = 5, .x_px = 90, .y_px = 40, .w_px = 90, .h_px = 60, .cell_w_px = 9, .cell_h_px = 20, .rows = 3, .cols = 10, .z = 2 },
+        .{ .grid_id = 7, .x_px = 0, .y_px = 0, .w_px = 180, .h_px = 80, .cell_w_px = 9, .cell_h_px = 20, .rows = 4, .cols = 20, .z = 1, .flags = SHADER_LAYER_FOCUSABLE },
+    };
+    var u: zonvie_shader_uniforms = .{};
+    try std.testing.expect(fillWindowLayer(&u, &layers, 30, 7));
+    try std.testing.expectEqual(@as(i32, 1), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 4), u.iRootRows);
+    try std.testing.expectEqual([4]f32{ 0, 0, 180, 80 }, u.iLayers[0]);
+    // 30 root rows, then grid 5's band of 3: grid 7's band starts at 33.
+    try std.testing.expectEqual([4]f32{ 9, 20, 33, 0 }, u.iLayers[1]);
+    try std.testing.expectEqual([3]f32{ 4, 20, 7 }, u.iLayers[2][0..3].*);
+    const flags: u32 = @intFromFloat(u.iLayers[2][3]);
+    try std.testing.expect(flags & SHADER_LAYER_FONT_GRID != 0);
+    try std.testing.expect(flags & SHADER_LAYER_LOCAL_ROWS != 0);
+    try std.testing.expect(flags & SHADER_LAYER_FOCUSABLE != 0);
+
+    // fillLayers never sets LOCAL_ROWS, even when a caller passes it.
+    var passed = layers;
+    passed[1].flags |= SHADER_LAYER_LOCAL_ROWS;
+    fillLayers(&u, &passed, 30);
+    for (0..@intCast(u.iLayerCount)) |i| {
+        const f: u32 = @intFromFloat(u.iLayers[i * 3 + 2][3]);
+        try std.testing.expectEqual(@as(u32, 0), f & SHADER_LAYER_LOCAL_ROWS);
+    }
+}
+
+test "fillWindowLayer: a grid that is absent or has no cell gives an empty table" {
+    const layers = [_]zonvie_shader_layer{
+        .{ .grid_id = 5, .x_px = 90, .y_px = 40, .w_px = 90, .h_px = 60, .cell_w_px = 0, .cell_h_px = 0, .rows = 3, .cols = 10, .z = 2 },
+        .{ .grid_id = 7, .x_px = 0, .y_px = 0, .w_px = 180, .h_px = 80, .cell_w_px = 9, .cell_h_px = 20, .rows = 4, .cols = 20, .z = 1 },
+    };
+    var u: zonvie_shader_uniforms = .{};
+    u.iLayerCount = 3;
+    u.iRootRows = 9;
+    // Grid 5 is listed but on the lattice (no cell).
+    try std.testing.expect(!fillWindowLayer(&u, &layers, 30, 5));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 0), u.iRootRows);
+    u.iLayerCount = 3;
+    u.iRootRows = 9;
+    try std.testing.expect(!fillWindowLayer(&u, &layers, 30, 11));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+    try std.testing.expectEqual(@as(i32, 0), u.iRootRows);
+    try std.testing.expect(!fillWindowLayer(&u, &.{}, 30, 7));
+    try std.testing.expectEqual(@as(i32, 0), u.iLayerCount);
+}
+
 /// Result of a shader compile. Owns an internal allocation; the caller must
 /// invoke zonvie_shader_result_destroy exactly once to release it.
 pub const zonvie_shader_result = extern struct {
@@ -4477,8 +4995,23 @@ pub export fn zonvie_shader_compile_glsl(
     glsl_len: usize,
     target: zonvie_shader_target,
 ) callconv(.c) zonvie_shader_result {
+    return zonvie_shader_compile_glsl_ex(glsl_source, glsl_len, target, 0, 32);
+}
+
+/// zonvie_shader_compile_glsl for a chain owning bits
+/// [hl_shift, hl_shift + hl_count) of the cell group mask.
+pub export fn zonvie_shader_compile_glsl_ex(
+    glsl_source: ?[*]const u8,
+    glsl_len: usize,
+    target: zonvie_shader_target,
+    hl_shift: u8,
+    hl_count: u8,
+) callconv(.c) zonvie_shader_result {
     if (glsl_source == null or glsl_len == 0) {
         return buildShaderError("empty shader source");
+    }
+    if (hl_shift >= 32 or @as(u32, hl_shift) + hl_count > 32) {
+        return buildShaderError("highlight bit range out of 32 bits");
     }
     const src: []const u8 = glsl_source.?[0..glsl_len];
     const gpa = std.heap.page_allocator;
@@ -4488,7 +5021,7 @@ pub export fn zonvie_shader_compile_glsl(
         .glsl => .glsl,
         _ => return buildShaderError("unknown shader target"),
     };
-    const compiled = shader_compiler.compileGlslToTarget(gpa, src, t) catch |err| {
+    const compiled = shader_compiler.compileGlslToTargetEx(gpa, src, t, hl_shift, hl_count) catch |err| {
         return switch (err) {
             error.EmptySource => buildShaderError("empty shader source"),
             error.ParseFailed => buildShaderError("GLSL parse failed"),

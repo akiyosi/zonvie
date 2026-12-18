@@ -80,6 +80,7 @@ pub fn makeCallbacks() core.Callbacks {
         .on_ime_off = onImeOff,
         .on_restart = onRestart,
         .on_connect = onConnect,
+        .on_shader_chains_changed = onShaderChainsChanged,
     };
 }
 
@@ -422,7 +423,7 @@ fn onCellAgeStamps(ctx: ?*anyopaque, stamps: ?[*]const core.zonvie_cell_stamp, n
 /// never App.mu, which would stall the main thread for the flush.
 fn onCellTextRow(ctx: ?*anyopaque, row: *const core.zonvie_cell_text_row) callconv(.c) void {
     const app = appFrom(ctx);
-    shader_inputs.stageCellText(&app.cell_text, app.flush_wants_cell_text, row.*);
+    shader_inputs.stageCellText(&app.cell_text, row.*);
 }
 
 /// Not coupled to a flush: a background tab's agent still updates.
@@ -466,7 +467,6 @@ fn onGridDestroy(ctx: ?*anyopaque, grid_id: i64) callconv(.c) void {
 fn onFlushBegin(ctx: ?*anyopaque) callconv(.c) void {
     const app = appFrom(ctx);
     app.flush_failed = false;
-    app.flush_wants_cell_text = app.shader_wants_cell_text.load(.acquire);
     app.in_flush = true;
     app.trace_flush += 1;
     traceRender(app, "event=begin\n", .{});
@@ -1156,6 +1156,18 @@ fn idleSessionSwap(data: ?*anyopaque) callconv(.c) c_int {
     // A pick the old server was asked for is not this one's to answer.
     app.font_pick.store(.none, .release);
     return 0;
+}
+
+/// The core's shader chains or its active chain changed. Core RPC thread
+/// with no core lock held, or the main thread inside
+/// zonvie_core_shader_chain_result. Nothing here touches GL or calls the
+/// core: the bump is never lost, and every PostFx compares it at its next
+/// draw (postfx.prepare), with its context current; the render queued
+/// through glib.idleAdd makes that draw happen.
+fn onShaderChainsChanged(ctx: ?*anyopaque) callconv(.c) void {
+    const app = appFrom(ctx);
+    _ = app.shader_chains_rev.fetchAdd(1, .acq_rel);
+    queueRender(app);
 }
 
 fn onImeOff(ctx: ?*anyopaque) callconv(.c) void {

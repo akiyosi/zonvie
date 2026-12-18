@@ -24,6 +24,7 @@ const std = @import("std");
 const driver = @import("../../driver.zig");
 const gui_io = @import("../../gui_io.zig");
 const fixture = @import("fixture.zig");
+const common = @import("shader_window_common.zig");
 const Gui = driver.Gui;
 const Image = driver.capture.Image;
 
@@ -49,6 +50,8 @@ const c_path = "test/gui/fixtures/ts_shader_sample.c";
 const break_lua = "setline(13, '  local mixed = (1 + )')";
 const break_c = "setline(20, '    int total = (1 + );')";
 const out_dir = "tmp/ts_shader_windows";
+/// The app's log, which says where the editor view sits in a capture.
+const log_path = out_dir ++ "/app.log";
 
 /// Entry animations have run out this long after the cursor moved, and the
 /// app's own scrollbar, which shows on a cursor move, has faded. The views
@@ -140,7 +143,8 @@ fn open(alloc: std.mem.Allocator, name: []const u8) !*Gui {
     try fixture.requireScreenAccess();
     var cfg_buf: [96]u8 = undefined;
     const config_dir = try std.fmt.bufPrint(&cfg_buf, "test/gui/fixtures/config_{s}", .{name});
-    var g = try Gui.init(alloc, .{ .config_dir = config_dir });
+    std.Io.Dir.cwd().deleteFile(gui_io.io(), log_path) catch {};
+    var g = try Gui.init(alloc, .{ .app_args = &.{ "--log", log_path }, .config_dir = config_dir });
     errdefer g.deinit();
     g.activateApp();
     try g.exec("execute('set guicursor+=a:blinkon0')");
@@ -215,8 +219,18 @@ fn splits(alloc: std.mem.Allocator, sample: Sample) !void {
         // window's gutter has them, the C window's has none.
         const sign_px = 32.0 / w;
         const c_accent = count(inside, 0.0, sign_px, isBlue);
-        const lua_accent = count(inside, 0.51, 0.51 + sign_px, isBlue);
-        std.debug.print("[gui] ts_gutter_glyphs split: accent pixels in the gutters: C {d}, Lua {d}\n", .{ c_accent, lua_accent });
+        // The Lua window's gutter starts at that window's first column,
+        // which is a cell count from the view's left edge and not a share
+        // of the capture's width: the margins around the view and the
+        // column the split falls on differ with the frontend and the font.
+        const v = try common.view(alloc, log_path, inside);
+        const cols = try g.evalInt("&columns");
+        const lua_col = try g.evalInt("win_screenpos(0)[1]");
+        if (cols < 1 or lua_col < 1) return error.GeometryUnusable;
+        const cell_w = @as(f64, @floatFromInt(v.x1 - v.x0)) / @as(f64, @floatFromInt(cols));
+        const lua_left = (@as(f64, @floatFromInt(v.x0)) + @as(f64, @floatFromInt(lua_col - 1)) * cell_w) / w;
+        const lua_accent = count(inside, lua_left, lua_left + sign_px, isBlue);
+        std.debug.print("[gui] ts_gutter_glyphs split: accent pixels in the gutters: C {d}, Lua {d} (from x {d:.0})\n", .{ c_accent, lua_accent, lua_left * w });
         // About 140 on a 1x display, four times that on a 2x one.
         if (lua_accent < 60) return error.CursorFunctionIconsNotAccented;
         if (c_accent > 0) return error.OtherWindowIconsAccented;

@@ -481,6 +481,13 @@ typedef void (*zonvie_on_external_window_close_fn)(
    must not carry its pixels by a scroll copy: they hold the layers beneath
    as well, which did not scroll. */
 #define ZONVIE_LAYER_TRANSLUCENT (1u << 4)
+/* This layer's window has a shader chain assigned with
+   zonvie.shader.use(name, { win }). Its iCellText rows are in a band of
+   their own, as a font grid's are (zonvie_cell_text_row). Set on a surface
+   root too (an external window); a root has no band. The flag changes in
+   the flush that moves the text, so a frontend that reads it from the
+   committed layout sees both together. Names: zonvie_core_shader_window_chains. */
+#define ZONVIE_LAYER_SHADER_CHAIN (1u << 5)
 
 typedef struct zonvie_layer {
     int64_t  grid_id;
@@ -930,9 +937,15 @@ typedef void (*zonvie_on_callback_error_fn)(
    `grid` selects the texture: 1 is the main window's screen-space cell grid
    (composited floats are stamped there at their win_pos offset); any other
    value is the Neovim grid id of an EXTERNAL window (a win_external_pos
-   grid, or -100 for the ext-cmdline surface), and row/col are then local to
-   that grid. A frontend that keeps no per-window texture must ignore stamps
-   whose grid is not 1. */
+   grid, or -100 for the ext-cmdline surface), or the grid id of a non-root
+   layer whose window has a shader chain (ZONVIE_LAYER_SHADER_CHAIN), and
+   row/col are then local to that grid. A run edited in such a layer is
+   delivered twice: once for the texture of the surface it is placed on (at
+   its placement, as any layer), once under its own grid id. A clear marker
+   (count 0) for a surface's texture is followed by one for every such layer
+   on that surface, and a stamp of such a layer is never delivered in a
+   flush that cleared its surface's texture. A frontend that keeps no
+   per-window texture must ignore stamps whose grid is not 1. */
 typedef struct zonvie_cell_stamp {
     uint16_t row;
     uint16_t col;
@@ -961,10 +974,14 @@ typedef struct zonvie_cell_stamp {
    placement, so a float on an external window writes that window's texture.
    Cells a higher layer covers are not delivered for the row beneath; a row
    may therefore arrive as several runs. A layer drawn in its own font
-   (on_grid_font), and every layer of a surface whose root is drawn in its
-   own font, is the exception: its cells are not on the surface's lattice,
-   so its rows go to a band of their own below the root's rows, from column
-   0, and it covers nothing beneath. Bands follow in grid-id order
+   (on_grid_font), every layer of a surface whose root is drawn in its
+   own font, and a non-root layer whose window has a shader chain
+   (ZONVIE_LAYER_SHADER_CHAIN; the chain reads that window's text alone,
+   floats over it excluded) is the exception: its rows go to a band of its
+   own below the root's rows, from column 0, and it covers nothing beneath.
+   A surface root with a chain gets no band: its text stays the root's rows.
+   Assigning or removing a chain moves a band, so the whole surface is
+   redelivered once. Bands follow in grid-id order
    (zonvie_shader_fill_layers states the same rule to the shader).
    tex_rows x tex_cols is that texture's cell grid: the root's rows plus
    every band, as wide as the widest of the root and the bands; a change
@@ -1236,6 +1253,15 @@ typedef struct zonvie_callbacks {
        previous codepoints, as with on_vertices_row. Runs on the core thread
        with grid_mu held. Appended at the end for ABI compat. */
     void (*on_cell_text_row)(void* ctx, const zonvie_cell_text_row* row);
+
+    /* The shader chain registry or the active chain changed (a Lua define /
+       undefine / use, a recorded compile result that changes what should be
+       shown, or a session reset). Carries no data: read zonvie_core_shader_state.
+       Runs on the core's RPC thread with no core lock held; the frontend must
+       only hand off to its UI thread. A compile result fires it on the thread
+       that called zonvie_core_shader_chain_result, after that call released
+       the core's locks. Appended at the end for ABI compat. */
+    void (*on_shader_chains_changed)(void* ctx);
 } zonvie_callbacks;
 
 ZONVIE_API void zonvie_core_set_log_enabled(zonvie_core *core, int enabled);
@@ -1301,7 +1327,28 @@ ZONVIE_API void zonvie_core_set_ext_windows(zonvie_core *core, int enabled);
    With a bit clear the core builds nothing for it and never fires its
    callback, so a shader that reads only iCellAge pays nothing for cell
    text. A shader that reads iCellText passes both bits. Frontends toggle
-   this when a shader that reads the inputs is loaded or unloaded. */
+   this when a shader that reads the inputs is loaded or unloaded.
+   `flags` are the frontend's own (its config.toml chain's). The core
+   produces those ORed with the inputs of every chain defined from Neovim
+   that was used: selected as the whole-surface chain or assigned to a
+   window at least once since its name was defined
+   (zonvie_shader_state.registry_input_flags). A chain that is only defined
+   costs nothing; one that was used keeps its inputs on, so switching
+   between chains does not switch them off and on. The core keeps that
+   union itself:
+   when a define, a first use, undefine or session reset changes it, the core switches
+   its callbacks on or off, and when an input turns on it resends every row
+   of every surface in a flush it runs itself on its RPC thread (no core
+   lock held by the caller; the usual flush callbacks, grid lock held),
+   before on_shader_chains_changed reports the change. A frontend therefore
+   stores every on_cell_text_row / on_cell_age_stamps it receives and need
+   not call this, force a resend or drive a flush when a defined chain
+   changes the union. This call itself runs no flush: when it turns an
+   input on, the rows go out at the next flush, so a frontend that wants
+   them now calls zonvie_core_retry_flush after it. Every call makes the
+   next flush resend every row's cell text, so call it only when the
+   frontend's own flags changed. Takes the grid lock: not from inside a
+   core callback. */
 ZONVIE_API void zonvie_core_set_shader_inputs_enabled(zonvie_core *core, int32_t flags);
 
 /* Process due message timeouts (including the throttled message float scroll)

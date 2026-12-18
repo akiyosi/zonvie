@@ -119,8 +119,11 @@ fn gated(comptime ok: bool, comptime M: type) !void {
         defer _ = watchdog_gen.fetchAdd(1, .monotonic);
         if (std.Thread.spawn(.{}, watchdog, .{ gen, @typeName(M) })) |t| t.detach() else |_| {}
         progress("start {s}", .{@typeName(M)});
+        driver.forgetLastCapture();
         M.run(testing.allocator) catch |e| {
             progress("end   {s}: {t}", .{ @typeName(M), e });
+            // A scenario that skips itself did not fail.
+            if (e != error.SkipZigTest) driver.dumpLastCapture(@typeName(M));
             return e;
         };
         progress("end   {s}: ok", .{@typeName(M)});
@@ -383,6 +386,139 @@ test "gui:visual_shader_reads_cursor" {
 
 test "gui:visual_ts_shader_samples" {
     try gated(can_capture, @import("scenarios/visual/ts_shader_samples.zig"));
+}
+
+test "gui:visual_shader_dynamic_switch" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_switch.zig"));
+}
+
+test "gui:visual_shader_dynamic_failure" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_failure.zig"));
+}
+
+test "gui:visual_shader_dynamic_hl_ranges" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_hl_ranges.zig"));
+}
+
+test "gui:visual_shader_dynamic_init" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_init.zig"));
+}
+
+test "gui:visual_shader_window_tint" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_tint.zig"));
+}
+
+test "gui:visual_shader_window_before_grid" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_before_grid.zig"));
+}
+
+test "gui:visual_shader_window_identity" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_identity.zig"));
+}
+
+test "gui:visual_shader_window_coords" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_coords.zig"));
+}
+
+test "gui:visual_shader_window_float_over" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_float_over.zig"));
+}
+
+test "gui:visual_shader_window_none" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_none.zig"));
+}
+
+test "gui:visual_shader_window_stack" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_stack.zig"));
+}
+
+test "gui:visual_shader_window_hl_cells" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_hl_cells.zig"));
+}
+
+test "gui:visual_shader_window_lifecycle" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_lifecycle.zig"));
+}
+
+test "gui:visual_shader_window_cursor_once" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_cursor_once.zig"));
+}
+
+test "gui:visual_shader_window_redefine" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_redefine.zig"));
+}
+
+test "gui:visual_shader_window_float_chain" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_float_chain.zig"));
+}
+
+test "gui:visual_shader_window_below_msg" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_below_msg.zig"));
+}
+
+test "gui:visual_shader_window_translucent" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_translucent.zig"));
+}
+
+test "gui:visual_shader_window_tab_switch" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_tab_switch.zig"));
+}
+
+test "gui:visual_shader_window_font_change" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_font_change.zig"));
+}
+
+test "gui:visual_shader_window_over_limit" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_over_limit.zig"));
+}
+
+test "gui:shader_window_device_loss" {
+    try gated(is_windows and can_capture, @import("scenarios/windows/shader_window_device_loss.zig"));
+}
+
+test "gui:shader_window_extwin" {
+    try gated(can_capture, @import("scenarios/macos/shader_window_extwin.zig"));
+}
+
+test "gui:visual_shader_window_extwin_animation" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_extwin_animation.zig"));
+}
+
+test "gui:visual_shader_window_partial_matches_full" {
+    try gated(can_capture, @import("scenarios/visual/shader_window_partial_matches_full.zig"));
+}
+
+test "gui:shader_window_animation_stops" {
+    // macOS only: counts the macOS renderer's draw(in:) log lines.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_window_animation_stops.zig"));
+}
+
+test "gui:shader_window_preserves_alpha" {
+    // macOS and Linux: the frontends that compile a chain with and without
+    // preserve_alpha.
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_window_preserves_alpha.zig"));
+}
+
+test "gui:shader_dynamic_animation_stops" {
+    // macOS only: counts the macOS renderer's draw(in:) log lines.
+    try gated(is_macos, @import("scenarios/macos/shader_dynamic_animation_stops.zig"));
+}
+
+test "gui:shader_dynamic_decorated" {
+    // macOS only: enumerates the app's windows to find the ext-cmdline.
+    try gated(is_macos and can_capture, @import("scenarios/macos/shader_dynamic_decorated.zig"));
+}
+
+test "gui:shader_dynamic_extwin" {
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_dynamic_extwin.zig"));
+}
+
+test "gui:shader_dynamic_inputs_without_flush" {
+    try gated((is_macos or is_linux) and can_capture, @import("scenarios/macos/shader_dynamic_inputs_without_flush.zig"));
+}
+
+test "gui:visual_shader_dynamic_cell_text_idle" {
+    try gated(can_capture, @import("scenarios/visual/shader_dynamic_cell_text_idle.zig"));
 }
 
 test "gui:visual_ts_shader_windows" {

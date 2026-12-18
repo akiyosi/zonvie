@@ -1505,7 +1505,6 @@ pub fn onFlushBegin(ctx: ?*anyopaque) callconv(.c) void {
     app.log_flush_row_callbacks = 0;
     app.log_flush_vertex_count = 0;
     app.core_flush_active.store(true, .release);
-    app.flush_wants_cell_text = if (app.renderer) |*r| r.shader_wants_cell_text else false;
     app.mu.unlock(core.clock.io());
 }
 
@@ -2293,14 +2292,24 @@ pub fn onCellAgeStamps(
 }
 
 /// One row's codepoints for the iCellText shader input. Core thread,
-/// grid_mu held; writes only the CPU mirror, whose own lock suffices.
-/// `flush_wants_cell_text` is latched at onFlushBegin and holds for the
-/// whole flush, so no row takes app.mu, which would stall the UI thread for
-/// the length of a flush.
+/// grid_mu held; writes only the CPU mirror, whose own lock suffices, so no
+/// row takes app.mu, which would stall the UI thread for the length of a
+/// flush. Every row is stored: the core sends rows only while some chain
+/// (the [shaders] one or one defined from Neovim, active or not) reads
+/// iCellText, so a switch finds them filled, and it resends every row
+/// itself when that input turns on.
 pub fn onCellTextRow(ctx: ?*anyopaque, row: *const core.zonvie_cell_text_row) callconv(.c) void {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    if (!app.flush_wants_cell_text) return;
     app.cell_text.applyRow(row.*);
+}
+
+/// The shader chain registry or the active chain changed. Core RPC thread
+/// with no core lock held, or the UI thread from inside
+/// zonvie_core_shader_chain_result. Only hands off: the handler compiles
+/// and calls back into the core.
+pub fn onShaderChainsChanged(ctx: ?*anyopaque) callconv(.c) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    postCoalesced(app, &app.shader_chains_posted, app_mod.WM_APP_SHADER_CHAINS);
 }
 
 pub fn onLineSpace(ctx: ?*anyopaque, linespace_px: i32) callconv(.c) void {
@@ -2819,6 +2828,7 @@ pub fn onSurfaceLayout(
             .is_float = (l.flags & core.LAYER_FLOAT) != 0,
             .is_msg = (l.flags & core.LAYER_MSG) != 0,
             .is_translucent = (l.flags & core.LAYER_TRANSLUCENT) != 0,
+            .has_shader_chain = (l.flags & core.LAYER_SHADER_CHAIN) != 0,
         };
     }
     tbs.stageLayers(staged);

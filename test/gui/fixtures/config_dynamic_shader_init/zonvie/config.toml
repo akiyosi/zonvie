@@ -1,0 +1,6 @@
+# Fixture for visual/shader_dynamic_init: no [shaders] chain, so any green
+# on screen comes from the chain init.lua defines. Opaque, so a capture holds
+# only what the chain drew.
+[window]
+blur = false
+opacity = 1.0

@@ -67,6 +67,19 @@ pub const Target = struct {
     /// (FLOAT without MSG) are not drawn, and the eases this frame's scene
     /// pass planned are reused rather than planned again.
     skip_floats: bool = false,
+    /// The window-chain passes (postfx windowStage): only this grid's layer
+    /// (and the cursor when it is on it) is drawn, `origin_px` (surface px)
+    /// up and left of where the frame draws it, and, as for `skip_floats`,
+    /// this frame's eases are reused rather than planned again.
+    only_grid: ?i64 = null,
+    origin_px: [2]i32 = .{ 0, 0 },
+    /// A window chain's frame-under pass (postfx windowStage): only the
+    /// layers below this z are drawn, `origin_px` up and left, with this
+    /// frame's eases reused.
+    below_z: ?i32 = null,
+    /// The scene leaves out its scrollbar and ext UI overlays: the
+    /// window-chain stage draws them over its result (drawChromeLocked).
+    defer_chrome: bool = false,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -448,7 +461,7 @@ const SurfaceDraw = struct { verts: usize = 0, moving: bool = false };
 /// bodily with its anchor window's smooth scroll, as Neovim re-places it
 /// once the scroll lands (layer_geom.scrollAnchor). Caller holds App.mu; the
 /// anchor, behind the float, has had its ease planned this frame.
-fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer {
+pub fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer {
     const own = app.surface.gridEase(layer.grid_id);
     const anchor = layer_geom.scrollAnchor(layer, if (own) |e| e.easing else false, layers) orelse return layer;
     const e = app.surface.gridEase(anchor.grid_id) orelse return layer;
@@ -456,6 +469,15 @@ fn followed(app: *App, layer: core.Layer, layers: []const core.Layer) core.Layer
     var moved = layer;
     moved.y_px += @intFromFloat(@round(e.offset_px));
     return moved;
+}
+
+/// `layer` moved up and left by `t.origin_px` (0 but in a window chain's
+/// input pass).
+fn shifted(t: *const Target, layer: core.Layer) core.Layer {
+    var l = layer;
+    l.x_px -= t.origin_px[0];
+    l.y_px -= t.origin_px[1];
+    return l;
 }
 
 /// One surface's layers back-to-front, eased, then the cursor when its grid
@@ -467,9 +489,9 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // drawn over the clear the two would compound, so the clear goes from
     // under that layer. Not under blur, where the core drops those cells
     // and the clear is their background.
-    if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0) {
+    if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
-        scissorRows(app, t, layers[0], 0, layers[0].rows);
+        scissorRows(app, t, shifted(t, layers[0]), 0, layers[0].rows);
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         endScissor(t);
@@ -477,17 +499,20 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
+        if (t.only_grid) |g| if (layer.grid_id != g) continue;
+        if (t.below_z) |z| if (layer.z >= z) continue;
         const grid = app.surface.committedGrid(layer.grid_id) orelse continue;
         const ease = app.surface.gridEase(layer.grid_id).?;
-        if (!t.skip_floats) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
+        if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
-        out.verts += drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px);
+        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
     }
     const cur = app.surface.committedCursor();
     if (cur.verts.len == 0 or !app.cursor_blink.visible or t.skip_cursor) return out;
+    if (t.only_grid) |g| if (cur.grid_id != g) return out;
     for (layers) |placed| {
         if (placed.grid_id != cur.grid_id) continue;
-        const layer = followed(app, placed, layers);
+        const layer = shifted(t, followed(app, placed, layers));
         out.verts += cur.verts.len;
         // The cursor rides its grid's ease, clipped like the region.
         const ease = app.surface.gridEase(layer.grid_id);
@@ -539,8 +564,8 @@ pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
 
     const layers = app.surface.committedLayers();
     const d = drawSurface(app, t, layers, @intCast(t0));
-    drawScrollbar(app, t, &app.scrollbar, 1);
-    const overlay_verts = drawOverlays(app, t, 1);
+    var overlay_verts: usize = 0;
+    if (!t.defer_chrome) overlay_verts = drawChrome(app, t, 1);
 
     if (applog.isEnabled()) {
         const us = @divTrunc(clock.nowNs() - t0, 1000);
@@ -598,9 +623,22 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     t.oy_px = app.view_y_px;
     t.fb_w_px = if (app.win_w_px != 0) app.win_w_px else t.w_px;
     t.fb_h_px = if (app.win_h_px != 0) app.win_h_px else t.h_px;
+    postfx.prepare(app, &app.postfx);
+    // Before `active`, which a window chain alone turns on.
+    postfx.reconcileWindows(app, &app.postfx, 1);
     const fx = postfx.active(app, &app.postfx);
     var out: Swap = .{};
-    switch (planFrame(app, t, fx, buffer_age)) {
+    var plan = planFrame(app, t, fx, fx and postfx.bandable(app, &app.postfx, t), buffer_age);
+    if (plan == .kept) {
+        if (renderKeptBands(app, t, plan.kept, buffer_age)) |swap| {
+            if (applog.isEnabled()) applog.appLog("[trace] event=frame_done surface=1\n", .{});
+            return swap;
+        }
+        // The damage was taken: the whole frame covers it.
+        plan = .{ .whole = null };
+    }
+    switch (plan) {
+        .kept => unreachable,
         .whole => |own| {
             if (app.island()) clearCardPadding(app, t);
             const f = if (fx) postfx.renderFrame(app, t, &app.postfx, 1) else renderMain(app, t);
@@ -615,7 +653,7 @@ pub fn render(app: *App, buffer_age: u32) Swap {
                 app.test_full_redraw = false;
                 applog.appLog("[trace] event=full_frame_done surface=1\n", .{});
             }
-            if (f.moving or app.postfx.animating) startEaseTick(app);
+            if (f.moving or app.postfx.animating or app.postfx.win_animating) startEaseTick(app);
         },
         .none => out.skip = true,
         .bands => |n| {
@@ -643,6 +681,46 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     return out;
 }
 
+/// A main frame whose post-processing is window chains alone, as bands of
+/// the frame postfx keeps offscreen (postfx.renderBands), which holds every
+/// frame so far whatever the back buffer's age: the rows `owed` names and
+/// the windows whose chain ran again are composed there, and the back
+/// buffer takes those bands and what it missed. Null when postfx cannot:
+/// the caller draws the frame whole.
+fn renderKeptBands(app: *App, t: *Target, owed: frame_damage.Pending, buffer_age: u32) ?Swap {
+    var changed = owed;
+    const r = postfx.renderBands(app, t, &app.postfx, &changed) orelse return null;
+    if (r.moving) startEaseTick(app);
+    if (r.own == 0) return .{ .skip = true };
+    if (t.history.catchUp(buffer_age, &changed)) {
+        const draw = core.damage_bands.bands(changed.spans[0..changed.n], r.row_h_px, @intCast(t.h_px), &t.draw_bands);
+        for (t.draw_bands[0..draw]) |b| {
+            clipTo(t, .{ t.ox_px, t.oy_px + b.top_px, t.ox_px + @as(i32, @intCast(t.w_px)), t.oy_px + b.bottom_px });
+            postfx.blitComposed(&app.postfx, t);
+            drawUi(app, t);
+        }
+        clipTo(t, null);
+        if (applog.isEnabled()) applog.appLog("[trace] event=partial_frame own={d} drawn={d} age={d}\n", .{ r.own, draw, buffer_age });
+    } else {
+        // A back buffer that missed more takes the whole composed frame;
+        // it still changed only its own bands.
+        if (app.island()) clearCardPadding(app, t);
+        postfx.blitComposed(&app.postfx, t);
+        drawUi(app, t);
+    }
+    // Either way the composed frame was repainted in bands.
+    if (applog.isEnabled()) applog.appLog("[trace] event=kept_bands own={d} age={d}\n", .{ r.own, buffer_age });
+    t.history.pushBands(t.own_bands[0..r.own]);
+    return .{ .rects = swapRects(t, r.own) };
+}
+
+/// Sets, or with null ends, the clip of a partial frame's band (`Target.clip`)
+/// and the scissor with it.
+pub fn clipTo(t: *Target, clip: ?[4]i32) void {
+    t.clip = clip;
+    endScissor(t);
+}
+
 /// The first `n` own bands as the swap's damage.
 fn swapRects(t: *Target, n: usize) []const [4]i32 {
     const fb_h: i32 = @intCast(t.fb_h_px);
@@ -658,6 +736,9 @@ const Plan = union(enum) {
     whole: ?usize,
     /// Nothing changed since the last frame.
     none,
+    /// What the commits and the cursor owe, for a frame drawn as bands of
+    /// the one postfx keeps offscreen (renderKeptBands).
+    kept: frame_damage.Pending,
     /// Counts of Target.own_bands and Target.draw_bands.
     bands: struct { own: usize, draw: usize },
 };
@@ -666,7 +747,7 @@ const Plan = union(enum) {
 /// the rows the commits since the last frame sent and the cursor's moves,
 /// joined with what the back buffer missed. Anything else that changed what
 /// the frame draws draws it whole. Takes App.mu.
-fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
+fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
     var owed = app.surface.damage.take();
@@ -682,7 +763,7 @@ fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
     t.last_key = key;
     const whole_next = t.whole_next;
     t.whole_next = false;
-    if (owed.full or key_changed or whole_next or fx or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
+    if (owed.full or key_changed or whole_next or (fx and !kept) or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
     // A scroll moves rows no commit sends, and so does the frame that ends it.
     for (app.surface.committedLayers()) |l| {
         const e = app.surface.gridEase(l.grid_id) orelse continue;
@@ -690,6 +771,9 @@ fn planFrame(app: *App, t: *Target, fx: bool, buffer_age: u32) Plan {
     }
     // A panel over the view changes with no row of the view.
     if (overlay_layout.inViewPanels(&app.overlays, app.panel_popups) != 0) return .{ .whole = null };
+    // The frame kept offscreen takes what is owed; a window chain may also
+    // owe a run with no row changed, which only postfx can tell.
+    if (kept) return .{ .kept = owed };
     if (owed.isEmpty()) return .none;
     const row_h: i32 = @intCast(app.cell_h_px);
     const h: i32 = @intCast(t.h_px);
@@ -834,8 +918,7 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
     syncAtlas(app);
     if (!begin(app, t)) return .{};
     const d = drawSurface(app, t, app.surface.committedSurfaceLayers(surface_id), @intCast(t0));
-    if (app.ext_windows.get(surface_id)) |w| drawScrollbar(app, t, &w.scrollbar, surface_id);
-    _ = drawOverlays(app, t, surface_id);
+    if (!t.defer_chrome) _ = drawChrome(app, t, surface_id);
     return .{ .moving = d.moving };
 }
 
@@ -846,9 +929,116 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
 /// when nothing could be drawn.
 pub fn renderBelowFloatsLocked(app: *App, t: *Target, surface_id: i64) bool {
     if (t.program == 0 or !begin(app, t)) return false;
-    const layers = if (surface_id == 1) app.surface.committedLayers() else app.surface.committedSurfaceLayers(surface_id);
-    _ = drawSurface(app, t, layers, 0);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
+}
+
+/// The committed layers of the main surface (1) or of an external window's.
+/// Caller holds App.mu.
+pub fn surfaceLayers(app: *App, surface_id: i64) []const core.Layer {
+    return if (surface_id == 1) app.surface.committedLayers() else app.surface.committedSurfaceLayers(surface_id);
+}
+
+/// The glyph atlas on unit 0, where the row pipeline samples it; the
+/// post-processing passes bind other textures there.
+fn bindAtlas(app: *const App) void {
+    gl.glActiveTexture(gl.GL_TEXTURE0);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, app.glyph_tex.tex);
+}
+
+/// A window chain's input (postfx windowStage RUN): surface `surface_id`'s
+/// layer of `grid_id` alone into the bound framebuffer, which is `t.w_px` x
+/// `t.h_px` (the layer's draw size) and top-down (`t.flip_y`), with
+/// `origin_px` (where the frame draws the layer, surface px) at its corner,
+/// over the editor's background, or over nothing (`transparent`: a
+/// translucent window, whose picture keeps its own alpha). The cursor too
+/// when it is on that layer and `t.skip_cursor` is not set. This frame's
+/// eases, as the scene pass planned them. False when nothing could be drawn.
+/// Caller holds App.mu.
+pub fn renderLayerAloneLocked(app: *App, t: *Target, surface_id: i64, grid_id: i64, origin_px: [2]i32, transparent: bool) bool {
+    if (t.program == 0) return false;
+    if (transparent) {
+        viewport(t);
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+        gl.glClearColor(0, 0, 0, 0);
+        gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+        if (!bind(app, t)) return false;
+    } else if (!begin(app, t)) return false;
+    bindAtlas(app);
+    t.only_grid = grid_id;
+    t.origin_px = origin_px;
+    defer {
+        t.only_grid = null;
+        t.origin_px = .{ 0, 0 };
+    }
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
+    return true;
+}
+
+/// A window-chain REDRAW (postfx windowStage): surface `surface_id`'s layer of
+/// `grid_id` where this frame drew it, over the bound framebuffer (`t.w_px`
+/// x `t.h_px`, whose corner is `origin_px` of the surface: 0 for the frame),
+/// clipped to `clip` (framebuffer px: x, y, w, h), and the cursor when it is
+/// on that layer and `t.skip_cursor` is not set: the paste under it covered
+/// both. Leaves the scissor test off. Caller holds App.mu.
+pub fn redrawLayerClippedLocked(app: *App, t: *Target, surface_id: i64, grid_id: i64, clip: [4]i32, origin_px: [2]i32) void {
+    if (t.program == 0) return;
+    viewport(t);
+    bindAtlas(app);
+    if (!bind(app, t)) return;
+    t.only_grid = grid_id;
+    t.origin_px = origin_px;
+    t.clip = .{ t.ox_px + clip[0], t.oy_px + clip[1], t.ox_px + clip[0] + clip[2], t.oy_px + clip[1] + clip[3] };
+    defer {
+        t.only_grid = null;
+        t.origin_px = .{ 0, 0 };
+        t.clip = null;
+        gl.glDisable(gl.GL_SCISSOR_TEST);
+    }
+    // Every draw below stays inside the clip, those that set no scissor of
+    // their own included.
+    endScissor(t);
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
+}
+
+/// The frame under a window (postfx windowStage): surface `surface_id`'s layers
+/// below `z`, whole, into the bound framebuffer, which is `t.w_px` x
+/// `t.h_px` and top-down (`t.flip_y`), with `origin_px` (surface px) at its
+/// corner, over the editor's background. No cursor (`t.skip_cursor`, set by
+/// the caller). This frame's eases, as the scene pass planned them. False
+/// when nothing could be drawn. Caller holds App.mu.
+pub fn renderUnderLocked(app: *App, t: *Target, surface_id: i64, z: i32, origin_px: [2]i32) bool {
+    if (t.program == 0 or !begin(app, t)) return false;
+    bindAtlas(app);
+    t.below_z = z;
+    t.origin_px = origin_px;
+    defer {
+        t.below_z = null;
+        t.origin_px = .{ 0, 0 };
+    }
+    _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
+    return true;
+}
+
+/// A surface's scrollbar and ext UI overlays over the bound framebuffer, as
+/// its scene pass draws them after the layers unless `t.defer_chrome`: the
+/// window-chain stage draws them over its result, so they are over the
+/// windows it pasted. Caller holds App.mu.
+pub fn drawChromeLocked(app: *App, t: *Target, surface_id: i64) void {
+    if (t.program == 0) return;
+    viewport(t);
+    bindAtlas(app);
+    if (!bind(app, t)) return;
+    _ = drawChrome(app, t, surface_id);
+}
+
+/// The scrollbar of surface `surface_id`, then its ext UI overlays; returns
+/// the overlays' vertex count. The pipeline bound; caller holds App.mu.
+fn drawChrome(app: *App, t: *Target, surface_id: i64) usize {
+    if (surface_id == 1) {
+        drawScrollbar(app, t, &app.scrollbar, 1);
+    } else if (app.ext_windows.get(surface_id)) |w| drawScrollbar(app, t, &w.scrollbar, surface_id);
+    return drawOverlays(app, t, surface_id);
 }
 
 /// The surface's scrollbar over its grids, under the ext UI overlays.
@@ -870,12 +1060,14 @@ fn drawScrollbar(app: *App, t: *Target, st: *const scrollbar.State, surface_id: 
 /// True when a grid of it eases or its shader animates: the window draws
 /// the frame after this one too.
 pub fn renderExternal(app: *App, t: *Target, p: *postfx.PostFx, surface_id: i64) bool {
+    postfx.prepare(app, p);
+    postfx.reconcileWindows(app, p, surface_id);
     const f = if (postfx.active(app, p))
         postfx.renderFrame(app, t, p, surface_id)
     else
         renderExternalScene(app, t, surface_id);
     if (applog.isEnabled()) applog.appLog("[trace] event=frame_done surface={d}\n", .{surface_id});
-    return f.moving or p.animating;
+    return f.moving or p.animating or p.win_animating;
 }
 
 /// A panel popup's render signal (panel_popup.zig): panel `kind` at

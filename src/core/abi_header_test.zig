@@ -20,6 +20,7 @@ const frontend_rules = @import("frontend_rules.zig");
 const glow_chain = @import("glow_chain.zig");
 const scroll_ease = @import("scroll_ease.zig");
 const highlight = @import("highlight.zig");
+const shader_registry = @import("shader_registry.zig");
 
 const pairs = .{
     .{ c.zonvie_glyph_entry, c_api.GlyphEntry },
@@ -65,6 +66,13 @@ const pairs = .{
     .{ c.zonvie_cell_text_row, c_api.zonvie_cell_text_row },
     .{ c.zonvie_shader_layer, c_api.zonvie_shader_layer },
     .{ c.zonvie_shader_result, c_api.zonvie_shader_result },
+    .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
+    .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
+    .{ c.zonvie_shader_window_chain, c_api.zonvie_shader_window_chain },
+    .{ c.zonvie_window_chain_layer, c_api.zonvie_window_chain_layer },
+    .{ c.zonvie_window_chain_candidate, c_api.zonvie_window_chain_candidate },
+    .{ c.zonvie_window_cursor, c_api.zonvie_window_cursor },
+    .{ c.zonvie_window_chain_step, c_api.zonvie_window_chain_step },
     .{ c.zonvie_surface_frame_terms, frontend_rules.SurfaceFrameTerms },
     .{ c.zonvie_surface_frame_decision, frontend_rules.SurfaceFrameDecision },
 };
@@ -160,6 +168,78 @@ test "extern structs and callbacks match include/zonvie_core.h" {
     try std.testing.expectEqual(@as(u32, c.ZONVIE_CALLBACKS_ABI_VERSION), c_api.CALLBACKS_ABI_VERSION);
 }
 
+test "the shader chain structs match field by field and the callback is the last field" {
+    inline for (.{
+        .{ c.zonvie_shader_state, c_api.zonvie_shader_state },
+        .{ c.zonvie_shader_chain_info, c_api.zonvie_shader_chain_info },
+    }) |p| {
+        try std.testing.expectEqual(@sizeOf(p[0]), @sizeOf(p[1]));
+        inline for (@typeInfo(p[1]).@"struct".fields) |f| {
+            try std.testing.expectEqual(@offsetOf(p[0], f.name), @offsetOf(p[1], f.name));
+        }
+    }
+    const cf = @typeInfo(c.zonvie_callbacks).@"struct".fields;
+    const zf = @typeInfo(c_api.Callbacks).@"struct".fields;
+    try std.testing.expectEqualStrings("on_shader_chains_changed", cf[cf.len - 1].name);
+    try std.testing.expectEqualStrings("on_shader_chains_changed", zf[zf.len - 1].name);
+    try std.testing.expectEqual(@sizeOf(c.zonvie_callbacks), @offsetOf(c.zonvie_callbacks, "on_shader_chains_changed") + @sizeOf(?*const fn (?*anyopaque) callconv(.c) void));
+}
+
+test "the window chain list entry is 72 bytes with the name at 8, and the cap is the registry's" {
+    const C = c.zonvie_shader_window_chain;
+    const Z = c_api.zonvie_shader_window_chain;
+    // 8 (grid_id) + (ZONVIE_SHADER_NAME_MAX + 1) name bytes.
+    try std.testing.expectEqual(@as(usize, 8 + c.ZONVIE_SHADER_NAME_MAX + 1), @sizeOf(C));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(C));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(Z));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(C, "name"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Z, "name"));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(C, "grid_id"));
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Z, "grid_id"));
+    try std.testing.expectEqual(@as(u32, 32), c.ZONVIE_LAYER_SHADER_CHAIN);
+    try std.testing.expectEqual(@as(usize, shader_registry.max_window_chains), c.ZONVIE_SHADER_WINDOW_CHAINS_MAX);
+}
+
+test "zonvie_window_chain_unnamed_key through the header keys as frontend_rules does" {
+    const ids = [_]i64{ 5, 9 };
+    try std.testing.expectEqual(c_api.frontend_rules.windowChainUnnamedKeyOfGrids(&ids), c.zonvie_window_chain_unnamed_key(&ids, ids.len));
+    try std.testing.expectEqual(@as(u64, 0), c.zonvie_window_chain_unnamed_key(null, 0));
+}
+
+test "the window chain rules through the header agree with frontend_rules" {
+    const fr = c_api.frontend_rules;
+    const layers = [_]c.zonvie_window_chain_candidate{
+        .{ .grid_id = 2, .z = 5, .w_px = 10, .h_px = 10, .flagged = true, .cols = 1, .rows = 1 },
+        .{ .grid_id = 3, .z = 1, .w_px = 10, .h_px = 10, .flagged = true, .cols = 1, .rows = 1 },
+        .{ .grid_id = 4, .z = 2, .w_px = 10, .h_px = 10, .flagged = true, .cols = 1, .rows = 1 },
+    };
+    const named = [_]i64{ 2, 3 };
+    var out: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), c.zonvie_window_chain_wants(&layers, layers.len, &named, named.len, &out, out.len));
+    // Ascending z: grid 3 (index 1), then grid 2 (index 0).
+    try std.testing.expectEqual([2]u32{ 1, 0 }, out[0..2].*);
+    try std.testing.expectEqual(@as(usize, 0), c.zonvie_window_chain_wants(null, 0, null, 0, null, 0));
+
+    try std.testing.expectEqual(
+        c.ZONVIE_WINDOW_CHAIN_NEED_PONG | c.ZONVIE_WINDOW_CHAIN_NEED_BELOW,
+        c.zonvie_window_chain_needs(2, false, true, false, true, false, 80, 24),
+    );
+    try std.testing.expectEqual(
+        c.ZONVIE_WINDOW_CHAIN_CURSOR_DRAW_NATIVE | c.ZONVIE_WINDOW_CHAIN_CURSOR_TAKEN,
+        c.zonvie_window_chain_cursor(true, true, false, false),
+    );
+    try std.testing.expectEqual(@as(u32, 0), c.zonvie_window_chain_cursor(true, true, false, true));
+
+    var logged: u32 = 0;
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), c.zonvie_window_chain_limit_note(&logged, c.ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS, fr.window_stage_layers_max, &buf, buf.len));
+    const len = c.zonvie_window_chain_limit_note(&logged, c.ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS, fr.window_stage_layers_max + 1, &buf, buf.len);
+    try std.testing.expectEqualStrings("[WindowChain] stage_layers: 129 over the limit of 128; drawn without window chains", buf[0..len]);
+    try std.testing.expectEqual(@as(usize, 0), c.zonvie_window_chain_limit_note(&logged, c.ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS, 500, &buf, buf.len));
+    // An unknown limit logs nothing.
+    try std.testing.expectEqual(@as(usize, 0), c.zonvie_window_chain_limit_note(&logged, 99, 500, &buf, buf.len));
+}
+
 test "the header's Ghostty colour uniforms sit at 976/992/1008/1024 in 1040 bytes" {
     const U = c.zonvie_shader_uniforms;
     try std.testing.expectEqual(@as(usize, 1040), @sizeOf(U));
@@ -211,13 +291,35 @@ const constant_pairs = .{
     .{ c.ZONVIE_LAYER_FLOAT, c_api.LAYER_FLOAT },
     .{ c.ZONVIE_LAYER_MSG, c_api.LAYER_MSG },
     .{ c.ZONVIE_LAYER_TRANSLUCENT, c_api.LAYER_TRANSLUCENT },
+    .{ c.ZONVIE_LAYER_SHADER_CHAIN, c_api.LAYER_SHADER_CHAIN },
+    .{ c.ZONVIE_SHADER_WINDOW_CHAINS_MAX, c_api.SHADER_WINDOW_CHAINS_MAX },
     .{ c.ZONVIE_SHADER_LAYERS_MAX, c_api.SHADER_LAYERS_MAX },
     .{ c.ZONVIE_SHADER_LAYER_FLOAT, c_api.SHADER_LAYER_FLOAT },
     .{ c.ZONVIE_SHADER_LAYER_FONT_GRID, c_api.SHADER_LAYER_FONT_GRID },
     .{ c.ZONVIE_SHADER_LAYER_FOCUSABLE, c_api.SHADER_LAYER_FOCUSABLE },
     .{ c.ZONVIE_SHADER_LAYER_BORDER, c_api.SHADER_LAYER_BORDER },
+    .{ c.ZONVIE_SHADER_LAYER_LOCAL_ROWS, c_api.SHADER_LAYER_LOCAL_ROWS },
+    .{ c.ZONVIE_WINDOW_CHAIN_STEP_RUN, c_api.WINDOW_CHAIN_STEP_RUN },
+    .{ c.ZONVIE_WINDOW_CHAIN_STEP_REDRAW, c_api.WINDOW_CHAIN_STEP_REDRAW },
+    .{ c.ZONVIE_WINDOW_CHAIN_NEED_PONG, c_api.WINDOW_CHAIN_NEED_PONG },
+    .{ c.ZONVIE_WINDOW_CHAIN_NEED_FEEDBACK, c_api.WINDOW_CHAIN_NEED_FEEDBACK },
+    .{ c.ZONVIE_WINDOW_CHAIN_NEED_BELOW, c_api.WINDOW_CHAIN_NEED_BELOW },
+    .{ c.ZONVIE_WINDOW_CHAIN_NEED_CELLS, c_api.WINDOW_CHAIN_NEED_CELLS },
+    .{ c.ZONVIE_WINDOW_CHAIN_NEED_PASTE_OVER_BELOW, c_api.WINDOW_CHAIN_NEED_PASTE_OVER_BELOW },
+    .{ c.ZONVIE_WINDOW_CHAIN_CURSOR_DRAW_NATIVE, c_api.WINDOW_CHAIN_CURSOR_DRAW_NATIVE },
+    .{ c.ZONVIE_WINDOW_CHAIN_CURSOR_TAKEN, c_api.WINDOW_CHAIN_CURSOR_TAKEN },
+    .{ c.ZONVIE_WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS, c_api.WINDOW_CHAIN_LIMIT_FLAGGED_LAYERS },
+    .{ c.ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_LAYERS, c_api.WINDOW_CHAIN_LIMIT_STAGE_LAYERS },
+    .{ c.ZONVIE_WINDOW_CHAIN_LIMIT_STAGE_STEPS, c_api.WINDOW_CHAIN_LIMIT_STAGE_STEPS },
+    .{ c.ZONVIE_WINDOW_CHAIN_FLAGGED_LAYERS_MAX, c_api.WINDOW_CHAIN_FLAGGED_LAYERS_MAX },
+    .{ c.ZONVIE_WINDOW_STAGE_LAYERS_MAX, c_api.WINDOW_STAGE_LAYERS_MAX },
+    .{ c.ZONVIE_WINDOW_STAGE_STEPS_MAX, c_api.WINDOW_STAGE_STEPS_MAX },
     .{ c.ZONVIE_SHADER_INPUT_CELL_AGE, c_api.SHADER_INPUT_CELL_AGE },
     .{ c.ZONVIE_SHADER_INPUT_CELL_TEXT, c_api.SHADER_INPUT_CELL_TEXT },
+    .{ c.ZONVIE_SHADER_NAME_MAX, c_api.SHADER_NAME_MAX },
+    .{ c.ZONVIE_SHADER_ACTIVE_DEFAULT, c_api.SHADER_ACTIVE_DEFAULT },
+    .{ c.ZONVIE_SHADER_ACTIVE_NONE, c_api.SHADER_ACTIVE_NONE },
+    .{ c.ZONVIE_SHADER_ACTIVE_NAMED, c_api.SHADER_ACTIVE_NAMED },
     .{ c.ZONVIE_CELL_ATTR_BOLD, highlight.STYLE_BOLD },
     .{ c.ZONVIE_CELL_ATTR_ITALIC, highlight.STYLE_ITALIC },
     .{ c.ZONVIE_CELL_ATTR_STRIKETHROUGH, highlight.STYLE_STRIKETHROUGH },

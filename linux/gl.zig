@@ -72,6 +72,7 @@ pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
 pub const GL_BLEND: GLenum = 0x0BE2;
 pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
+pub const GL_ZERO: GLenum = 0;
 pub const GL_ONE: GLenum = 0x0001;
 
 // Scissor
@@ -172,6 +173,7 @@ pub extern "c" fn glClear(mask: GLbitfield) void;
 pub extern "c" fn glEnable(cap: GLenum) void;
 pub extern "c" fn glDisable(cap: GLenum) void;
 pub extern "c" fn glBlendFunc(sfactor: GLenum, dfactor: GLenum) void;
+pub extern "c" fn glBlendFuncSeparate(src_rgb: GLenum, dst_rgb: GLenum, src_alpha: GLenum, dst_alpha: GLenum) void;
 pub extern "c" fn glScissor(x: GLint, y: GLint, width: GLsizei, height: GLsizei) void;
 
 // Pixel store

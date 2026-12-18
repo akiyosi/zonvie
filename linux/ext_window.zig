@@ -187,7 +187,10 @@ fn close(app: *App, grid_id: i64) void {
     // A later window reusing this grid id starts unedited.
     app.cell_age.drop(grid_id);
     app.cell_text.drop(grid_id);
-    if (w.realized and zwl_ext_make_current(grid_id) == 0) {
+    // Every window draws with the one context, so its objects can be
+    // deleted with any surface current: the main one when this window's
+    // cannot be made current. Left alone they would outlive the window.
+    if (w.realized and (zwl_ext_make_current(grid_id) == 0 or zwl_ext_make_current(0) == 0)) {
         postfx.unrealize(&w.postfx);
         gl_renderer.unrealize(&w.gl);
     }

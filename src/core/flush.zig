@@ -1947,10 +1947,12 @@ fn cellTexelRow(core: *Core, grid_id: i64, cols: u32) ?[]u32 {
 
 /// A layer of `surface` whose cells are not the root's: one drawn in its own
 /// font, or any layer of a root in its own font (layers are placed in global
-/// cells). Its text gets a band of its own instead of the root lattice.
+/// cells), and one whose window has a shader chain (the chain reads the
+/// window's text alone). Its text gets a band of its own instead of the
+/// root lattice.
 fn isFontLayerOf(core: *Core, grid_id: i64, surface: i64) bool {
     const g = &core.grid;
-    if (!g.grid_fonts.contains(grid_id) and !g.grid_fonts.contains(surface)) return false;
+    if (!g.grid_fonts.contains(grid_id) and !g.grid_fonts.contains(surface) and !g.hasShaderChain(grid_id)) return false;
     return isLayerOfSurface(core, grid_id, surface);
 }
 
@@ -1979,8 +1981,10 @@ fn cellTextBandRow0(core: *Core, surface: i64, root_rows: u32, grid_id: i64) u32
     return row0;
 }
 
-/// The font layers of a surface (isFontLayerOf). With no font anywhere this
-/// walks an empty map; under a root in its own font, every placed grid.
+/// The font layers of a surface (isFontLayerOf). With no font anywhere and
+/// no window chain this walks an empty map; under a root in its own font, or
+/// while any window has a chain (grid_fonts does not list those), every
+/// placed grid.
 const FontLayerIterator = struct {
     core: *Core,
     surface: i64,
@@ -1991,7 +1995,7 @@ const FontLayerIterator = struct {
 
     fn init(core: *Core, surface: i64) FontLayerIterator {
         const g = &core.grid;
-        if (g.grid_fonts.count() != 0 and g.grid_fonts.contains(surface)) {
+        if (g.shader_chain_win_count != 0 or (g.grid_fonts.count() != 0 and g.grid_fonts.contains(surface))) {
             return .{ .core = core, .surface = surface, .fonts = null, .layers = g.win_pos.keyIterator() };
         }
         return .{ .core = core, .surface = surface, .fonts = g.grid_fonts.keyIterator(), .layers = null };
@@ -4153,7 +4157,7 @@ pub const FlushCtx = struct {
                         // Per-texture: a `count == 0` marker for each texture
                         // a non-edit event invalidated, then the stamps on
                         // the textures that were not.
-                        var out: [grid_mod.cell_stamp_capacity + grid_mod.max_stamp_clear_grids]grid_mod.CellStamp = undefined;
+                        var out: [grid_mod.cell_stamp_delivery_capacity]grid_mod.CellStamp = undefined;
                         const n = g.buildCellStampDelivery(&out);
                         if (n > 0) cb(ctx.core.ctx, out[0..].ptr, n, 0);
                     }
@@ -4833,7 +4837,8 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
         // written as a uniform loop over all layers would otherwise skip
         // layers[0] and leave the root grid unclickable. Today's consumers all
         // iterate layers[1..], so this changes nothing for them.
-        .flags = c_api.LAYER_MOUSE_ENABLED,
+        .flags = c_api.LAYER_MOUSE_ENABLED |
+            (if (self.grid.hasShaderChain(surface_id)) c_api.LAYER_SHADER_CHAIN else 0),
     }) catch |err| {
         failSurfaceLayout(self, err);
         return &.{};
@@ -4861,7 +4866,8 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
                 (if (ent.zindex > 0) c_api.LAYER_FLOAT else 0) |
                 (if (ent.zindex > 0 and gridHasBlendedCell(self, &sg)) c_api.LAYER_TRANSLUCENT else 0) |
                 // msg_set_pos is the only placement without a window id.
-                (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0),
+                (if (ent.zindex > 0 and !self.grid.grid_win_ids.contains(ent.grid_id)) c_api.LAYER_MSG else 0) |
+                (if (self.grid.hasShaderChain(ent.grid_id)) c_api.LAYER_SHADER_CHAIN else 0),
         }) catch |err| {
             failSurfaceLayout(self, err);
             return &.{};
@@ -18010,6 +18016,129 @@ test "surface layout places splits and floats as ordered layers" {
     try std.testing.expectEqual(@as(i64, 2), state.layers[1].grid_id);
 }
 
+const ShaderWinLayoutState = struct {
+    calls: u32 = 0,
+    surface: i64 = 0,
+    count: usize = 0,
+    layers: [8]c_api.Layer = undefined,
+
+    fn onLayout(ctx: ?*anyopaque, surface_id: i64, layers: [*]const c_api.Layer, count: usize, _: u32, _: u32) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.calls += 1;
+        self.surface = surface_id;
+        self.count = @min(count, self.layers.len);
+        for (0..self.count) |i| self.layers[i] = layers[i];
+    }
+
+    fn flagged(self: *const @This(), grid_id: i64) bool {
+        for (self.layers[0..self.count]) |l| {
+            if (l.grid_id == grid_id) return l.flags & c_api.LAYER_SHADER_CHAIN != 0;
+        }
+        return false;
+    }
+
+    fn flaggedCount(self: *const @This()) usize {
+        var n: usize = 0;
+        for (self.layers[0..self.count]) |l| {
+            if (l.flags & c_api.LAYER_SHADER_CHAIN != 0) n += 1;
+        }
+        return n;
+    }
+};
+
+test "shader win: an assigned split's layer carries SHADER_CHAIN and the layout is re-emitted" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    try core.grid.resizeGrid(3, 4, 10);
+    try core.grid.setWinPos(3, 1001, 6, 5);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    try std.testing.expectEqual(@as(usize, 0), state.flaggedCount());
+
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 3), state.count);
+    try std.testing.expect(state.flagged(2));
+    try std.testing.expect(!state.flagged(3));
+    try std.testing.expect(!state.flagged(1));
+    try std.testing.expectEqual(@as(usize, 1), state.flaggedCount());
+
+    core.shaderUseWindow(1000, null);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 3), state.calls);
+    try std.testing.expectEqual(@as(usize, 0), state.flaggedCount());
+}
+
+test "shader win: an unchanged assignment set emits no layout" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    try std.testing.expect(state.flagged(2));
+
+    // The same assignment again, an assignment of a window that has no grid,
+    // and a second flush change nothing the layout shows.
+    core.shaderUseWindow(1000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    core.shaderUseWindow(5000, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(u32, 1), state.calls);
+}
+
+test "shader win: an assigned external root carries the flag on layers[0]" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(10, 40);
+    var state = ShaderWinLayoutState{};
+    core.ctx = &state;
+    core.cb.on_surface_layout = ShaderWinLayoutState.onLayout;
+
+    try core.grid.resizeGrid(2, 3, 6);
+    try std.testing.expect(try core.grid.setWinExternalPos(2, 42));
+    notifyExternalWindowChanges(&core);
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(@as(i64, 2), state.surface);
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_SHADER_CHAIN == 0);
+    const calls = state.calls;
+
+    core.shaderDefine("a", &.{"void mainImage(){}"}, .off);
+    core.shaderUseWindow(42, "a");
+    notifySurfaceLayouts(&core);
+    try std.testing.expectEqual(calls + 1, state.calls);
+    try std.testing.expectEqual(@as(i64, 2), state.surface);
+    try std.testing.expectEqual(@as(i64, 2), state.layers[0].grid_id);
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_SHADER_CHAIN != 0);
+    // The root flag does not take the always-set MOUSE_ENABLED away.
+    try std.testing.expect(state.layers[0].flags & c_api.LAYER_MOUSE_ENABLED != 0);
+}
+
 test "a new external window is created, then laid out, then sent its rows" {
     // A frontend routes a grid's rows by the surface that places it, so in one
     // bracket the window must exist and carry its layout before any row of it.
@@ -22022,6 +22151,200 @@ test "a layer in its own font writes its text to a band below the root's rows an
     try std.testing.expectEqual(@as(u32, 6), sent.rows[ext_root1.?].count);
     try std.testing.expectEqual(@as(u32, 0), sent.rows[ext_band.?].col);
     try std.testing.expectEqual(@as(u32, 'e'), sent.text[ext_band.?][0]);
+}
+
+/// What on_cell_text_row delivered, for the "shader win" tests.
+const ShaderWinSent = struct {
+    rows: [32]c_api.zonvie_cell_text_row = undefined,
+    text: [32][16]u32 = undefined,
+    n: usize = 0,
+
+    fn onRow(ctx: ?*anyopaque, r: *const c_api.zonvie_cell_text_row) callconv(.c) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        if (self.n == self.rows.len) return;
+        self.rows[self.n] = r.*;
+        for (0..@min(r.count, 16)) |i| self.text[self.n][i] = r.texels[i * texel_stride];
+        self.n += 1;
+    }
+
+    fn find(self: *const @This(), grid: i64, row: u32, col: u32) ?usize {
+        for (self.rows[0..self.n], 0..) |r, i| {
+            if (r.grid == grid and r.row == row and r.col == col) return i;
+        }
+        return null;
+    }
+
+    fn countFor(self: *const @This(), grid: i64, row: u32) usize {
+        var n: usize = 0;
+        for (self.rows[0..self.n]) |r| {
+            if (r.grid == grid and r.row == row) n += 1;
+        }
+        return n;
+    }
+
+    fn noopVertices(_: ?*anyopaque, _: i64, _: u32, _: u32, _: ?[*]const c_api.Vertex, _: usize, _: u32, _: u32, _: u32) callconv(.c) void {}
+
+    /// Root 2 x 8 at 1 px cells with cell text on; grid 3 (2 x 4, win
+    /// 1003) placed as a split at row 0 col 4, its cells 'a'..'d' on row 0
+    /// and 'e'..'h' on row 1. Flushed once with nothing assigned.
+    fn setUp(self: *@This(), core: *Core) !void {
+        try core.grid.resize(2, 8);
+        core.drawable_w_px = 8;
+        core.drawable_h_px = 2;
+        core.cell_w_px = 1;
+        core.cell_h_px = 1;
+        core.ctx = self;
+        core.cb.on_vertices_row = noopVertices;
+        core.cb.on_cell_text_row = onRow;
+        core.grid.shader_inputs_enabled = true;
+        core.grid.cell_text_enabled = true;
+        try core.grid.resizeGrid(3, 2, 4);
+        try core.grid.setWinPos(3, 1003, 0, 4);
+        for (0..4) |c| {
+            core.grid.putCellGrid(3, 0, @intCast(c), @intCast('a' + c), 0);
+            core.grid.putCellGrid(3, 1, @intCast(c), @intCast('e' + c), 0);
+        }
+        var flush_ctx = FlushCtx{ .core = core };
+        try flush_ctx.onFlush(2, 8);
+        self.n = 0;
+    }
+};
+
+fn assignShaderWinForTest(core: *Core, wins: []const i64) void {
+    @memcpy(core.grid.shader_chain_wins[0..wins.len], wins);
+    core.grid.shader_chain_win_count = @intCast(wins.len);
+}
+
+test "shader win: an assigned split's text goes to a band below the root's rows" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var sent = ShaderWinSent{};
+    try sent.setUp(&core);
+
+    assignShaderWinForTest(&core, &.{1003});
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(2, 8);
+
+    // The plane is the root's 2 rows plus grid 3's band of 2.
+    for (sent.rows[0..sent.n]) |r| {
+        try std.testing.expectEqual(@as(u32, 4), r.tex_rows);
+        try std.testing.expectEqual(@as(u32, 8), r.tex_cols);
+    }
+    // Every row of the surface once: the root rows whole (the band layer
+    // covers nothing), then grid 3's two band rows.
+    try std.testing.expectEqual(@as(usize, 4), sent.n);
+    for (0..4) |row| try std.testing.expectEqual(@as(usize, 1), sent.countFor(1, @intCast(row)));
+    try std.testing.expectEqual(@as(u32, 8), sent.rows[sent.find(1, 0, 0).?].count);
+    try std.testing.expectEqual(@as(u32, 8), sent.rows[sent.find(1, 1, 0).?].count);
+    const band0 = sent.find(1, 2, 0).?;
+    try std.testing.expectEqual(@as(u32, 4), sent.rows[band0].count);
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 'b', 'c', 'd' }, sent.text[band0][0..4]);
+    const band1 = sent.find(1, 3, 0).?;
+    try std.testing.expectEqual(@as(u32, 4), sent.rows[band1].count);
+    try std.testing.expectEqualSlices(u32, &.{ 'e', 'f', 'g', 'h' }, sent.text[band1][0..4]);
+}
+
+test "shader win: a float over an assigned split does not replace the split's band text" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var sent = ShaderWinSent{};
+    try sent.setUp(&core);
+
+    assignShaderWinForTest(&core, &.{1003});
+    // Grid 4 floats over grid 3's columns 1..3 on row 0.
+    try core.grid.resizeGrid(4, 1, 2);
+    try core.grid.setWinFloatPos(4, 40, 0, 5, 50, 0, 1, true);
+    core.grid.putCellGrid(4, 0, 0, 'y', 0);
+    core.grid.putCellGrid(4, 0, 1, 'z', 0);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(2, 8);
+
+    // Grid 3's band row 0 holds grid 3's codepoints in every column.
+    const band0 = sent.find(1, 2, 0).?;
+    try std.testing.expectEqual(@as(u32, 4), sent.rows[band0].count);
+    try std.testing.expectEqualSlices(u32, &.{ 'a', 'b', 'c', 'd' }, sent.text[band0][0..4]);
+    try std.testing.expectEqual(@as(usize, 1), sent.countFor(1, 2));
+    // The float's text is on the root lattice at its place.
+    const float = sent.find(1, 0, 5).?;
+    try std.testing.expectEqualSlices(u32, &.{ 'y', 'z' }, sent.text[float][0..2]);
+
+    // The float sends again alone: the band still holds grid 3's text.
+    sent.n = 0;
+    core.grid.putCellGrid(4, 0, 0, 'Y', 0);
+    try flush_ctx.onFlush(2, 8);
+    for (sent.rows[0..sent.n]) |r| try std.testing.expect(r.row < 2);
+}
+
+test "shader win: removing the assignment moves the text back and resends the surface once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var sent = ShaderWinSent{};
+    try sent.setUp(&core);
+    assignShaderWinForTest(&core, &.{1003});
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(2, 8);
+
+    sent.n = 0;
+    assignShaderWinForTest(&core, &.{});
+    try flush_ctx.onFlush(2, 8);
+    for (sent.rows[0..sent.n]) |r| try std.testing.expectEqual(@as(u32, 2), r.tex_rows);
+    // Root rows split around grid 3 again, grid 3 on the lattice at col 4.
+    try std.testing.expectEqual(@as(usize, 4), sent.n);
+    for (0..2) |row| {
+        const root = sent.find(1, @intCast(row), 0).?;
+        try std.testing.expectEqual(@as(u32, 4), sent.rows[root].count);
+        try std.testing.expectEqual(@as(u32, 4), sent.rows[sent.find(1, @intCast(row), 4).?].count);
+    }
+    try std.testing.expectEqualSlices(u32, &.{ 'e', 'f', 'g', 'h' }, sent.text[sent.find(1, 1, 4).?][0..4]);
+
+    // Once: the next flush has nothing to send.
+    sent.n = 0;
+    try flush_ctx.onFlush(2, 8);
+    try std.testing.expectEqual(@as(usize, 0), sent.n);
+}
+
+test "shader win: a second flush with the same assignment resends nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var sent = ShaderWinSent{};
+    try sent.setUp(&core);
+    assignShaderWinForTest(&core, &.{1003});
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(2, 8);
+    try std.testing.expect(sent.n > 0);
+
+    sent.n = 0;
+    assignShaderWinForTest(&core, &.{1003});
+    try flush_ctx.onFlush(2, 8);
+    try std.testing.expectEqual(@as(usize, 0), sent.n);
+}
+
+test "shader win: an assigned external root gets no band" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var sent = ShaderWinSent{};
+    try sent.setUp(&core);
+    try core.grid.resizeGrid(5, 2, 6);
+    try std.testing.expect(try core.grid.setWinExternalPos(5, 55));
+    core.grid.putCellGrid(5, 1, 0, 'x', 0);
+    var flush_ctx = FlushCtx{ .core = &core };
+    try flush_ctx.onFlush(2, 8);
+
+    sent.n = 0;
+    assignShaderWinForTest(&core, &.{55});
+    core.grid.putCellGrid(5, 1, 1, 'y', 0);
+    try flush_ctx.onFlush(2, 8);
+    var seen: usize = 0;
+    for (sent.rows[0..sent.n]) |r| {
+        if (r.grid != 5) continue;
+        seen += 1;
+        try std.testing.expectEqual(@as(u32, 2), r.tex_rows);
+        try std.testing.expectEqual(@as(u32, 6), r.tex_cols);
+        try std.testing.expect(r.row < 2);
+    }
+    try std.testing.expectEqual(@as(usize, 1), seen);
+    // Grid 1's surface is untouched by an assignment on another surface.
+    try std.testing.expectEqual(@as(usize, 0), sent.countFor(1, 0));
 }
 
 test "a plain float moving beside a grid in its own font hands the root its text back" {

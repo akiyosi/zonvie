@@ -51,6 +51,9 @@ pub fn run(alloc: std.mem.Allocator) !void {
     // the indicator; none means the state never reached the tab.
     if (visual.regionDiffRatio(before, img, .{}, 8) == 0) {
         std.debug.print("[gui] agent_status: the working state changed nothing on the tab bar\n", .{});
+        // On Linux this has been the app alive but frozen: its log stops
+        // at the notification. Its threads' stacks say where.
+        if (comptime @import("builtin").os.tag == .linux) driver.platform.dumpThreadStacks(alloc, g.app_pid);
         return error.IndicatorNotPainted;
     }
 }

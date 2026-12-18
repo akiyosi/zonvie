@@ -39,23 +39,23 @@ const shader_loaded_marker = "custom shaders (decorated=1)";
 /// edge pixels brighter than the panel, which "past the background, away
 /// from the text" can detect. On a dark theme the same error moves edges
 /// toward the foreground and measures as 0 either way.
-const guibg = "#eff1f5";
-const guifg = "#4c4f69";
+pub const guibg = "#eff1f5";
+pub const guifg = "#4c4f69";
 
 /// Insets past the cmdline's leading chevron icon and trailing copy button,
 /// which are AppKit views rather than core-rendered cells. Everything
 /// between is core-rendered, so the measured strip scales with the window
 /// and the panel keeps outvoting the text on every row.
-const x_lo: u32 = 110;
-const x_trailing_inset: u32 = 110;
+pub const x_lo: u32 = 110;
+pub const x_trailing_inset: u32 = 110;
 
 /// Fixed grid size, so the cmdline is always far wider than the stems
 /// below. At ~40 columns they fill the measured strip and the text, not the
 /// panel, becomes each row's mode.
-const grid_cols: i64 = 120;
-const grid_lines: i64 = 30;
+pub const grid_cols: i64 = 120;
+pub const grid_lines: i64 = 30;
 
-const stems = "llllllllllllllllllllllllllllll";
+pub const stems = "llllllllllllllllllllllllllllll";
 
 fn lumAt(img: capture.Image, x: u32, y: u32) u32 {
     const i = (@as(usize, y) * img.w + x) * 4;
@@ -68,7 +68,7 @@ fn lumAt(img: capture.Image, x: u32, y: u32) u32 {
 /// Screenshot a screen-coordinate rect (points) through `screencapture -R`,
 /// which yields the DESKTOP COMPOSITE — the pixels the user actually sees —
 /// unlike a single-window capture, which keeps the window's own alpha.
-fn shootRegion(alloc: std.mem.Allocator, r: platform.Bounds, path: []const u8) !capture.Image {
+pub fn shootRegion(alloc: std.mem.Allocator, r: platform.Bounds, path: []const u8) !capture.Image {
     const arg_r = try std.fmt.allocPrint(alloc, "-R{d},{d},{d},{d}", .{ r.x, r.y, r.w, r.h });
     defer alloc.free(arg_r);
     const res = try std.process.run(alloc, gui_io.io(), .{
@@ -79,7 +79,7 @@ fn shootRegion(alloc: std.mem.Allocator, r: platform.Bounds, path: []const u8) !
     return capture.readImage(alloc, path);
 }
 
-const Profile = struct {
+pub const Profile = struct {
     /// Modal luminance of the measured strip: the panel background.
     bg: u32,
     /// Strongest mode at least 40 levels away from `bg`: the text.
@@ -102,7 +102,7 @@ const Profile = struct {
     min_row_bg: u32,
     min_row_y: u32,
 
-    fn report(p: Profile, label: []const u8) void {
+    pub fn report(p: Profile, label: []const u8) void {
         std.debug.print(
             "[gui] {s}: bg={d} fg={d} fg_px={d} edge_px={d} edge_levels={d}" ++
                 " overshoot_px={d} min_row_bg={d}@y{d}\n",
@@ -111,7 +111,7 @@ const Profile = struct {
     }
 };
 
-fn profile(img: capture.Image) Profile {
+pub fn profile(img: capture.Image) Profile {
     const xb = if (img.w > x_lo + x_trailing_inset) img.w - x_trailing_inset else img.w;
     var hist = [_]u32{0} ** 256;
     // Inset past the 1pt window border, which is neither panel nor text.
@@ -289,14 +289,14 @@ fn measureCmdline(alloc: std.mem.Allocator, config_dir: []const u8, tag: []const
 /// both arms on a 2x display. A tenth of that is far below any run that drew
 /// the text and far above a blank or uniform capture. It scales with the
 /// area: a 1x display (the CI runner) measured 189.
-const min_fg_px_2x: f64 = 190;
+pub const min_fg_px_2x: f64 = 190;
 
 /// Floor for every row's panel luminance. Measured 228 in the no-shader arm
 /// and 240 in the shader arm, against 0 for the rows of the black text area
 /// the defect produces. Half of the smaller measurement sits in the empty
 /// middle of that gap, so neither the display colour profile nor a shader
 /// that tints its output can drift across it.
-const min_panel_lum: u32 = 114;
+pub const min_panel_lum: u32 = 114;
 
 pub fn run(alloc: std.mem.Allocator) !void {
     std.Io.Dir.cwd().createDirPath(gui_io.io(), "tmp") catch {};

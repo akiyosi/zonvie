@@ -37,6 +37,13 @@ a sample placed second in `paths` would read the first one's bits. To
 combine two, merge their `@zonvie-hl-groups:` lines into one file and
 renumber the bit constants at the top.
 
+This applies to the passes of one chain. Chains defined separately with
+`zonvie.shader.define` (see the main README) are different: each gets its own
+range of the 32 mask bits, sized by its own declaration, and its shaders still
+read their groups from bit 0. The Tree-sitter samples declare between 3 and
+14 groups each; how many fit at once, as separate chains, depends on which
+ones, since all chains share the 32 bits.
+
 Every sample has its tuning constants at the top of the file: amounts,
 colours for dark and light themes, durations.
 
@@ -154,6 +161,12 @@ cursor's rect only to time an animation:
 - A marker that needs a window's edge is placed there by the layer
   (`ZonvieTsErrorRow`), not searched for along the row: in a split, the
   cells further along a row belong to the next window.
+
+A sample can also be assigned to one window with
+`zonvie.shader.use(name, { win = winid })`. The shader then runs in that
+window's own coordinates, the cell helpers return that window's cells, the
+cursor's rect is relative to the window, and `iCursorVisible` is 0 while the
+cursor is in another window.
 
 ## Design notes
 

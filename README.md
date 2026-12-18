@@ -418,6 +418,8 @@ The `"titlebar"` style draws the same multi-line label in each tab, up to 4 line
 | `preserve_alpha` | Keep the terminal's alpha through the shader so window transparency/blur shows through it (true/false, default false). Default false forces opaque output (matching Ghostty). Best for passthrough/tint shaders (CRT, scanline); additive/emissive shaders may over-brighten in transparent regions. |
 | `paths` | Array of GLSL file paths. **Absolute paths only** — entries are opened verbatim, so launches from Finder / Explorer break with relative paths. Multiple entries form a chain: each pass's output feeds the next; the final pass writes to the swapchain. Drop-in compatible with Shadertoy / Ghostty shader source. |
 
+This is the default chain. Neovim can define more chains and switch between them at runtime; see [zonvie.shader](#zonvieshader-runtime-shader-chains).
+
 Supported uniforms (Shadertoy + Ghostty 1.1+):
 `iResolution`, `iTime`, `iTimeDelta`, `iFrame`, `iFrameRate`, `iSampleRate`,
 `iDate`, `iWindowOffset`, `iWindowSize` (drop-in for ext windows),
@@ -491,6 +493,206 @@ vim.g.zonvie_glow = {
 ```
 
 Zonvie reads this variable on startup (with automatic retry for lazy plugin initialization) and applies a Dual Kawase bloom shader to matching highlight groups.
+
+### zonvie.shader (runtime shader chains)
+
+`zonvie.shader` defines post-process shader chains from Lua and switches
+between them. A chain is the same thing as the `[shaders]` chain: a list of
+GLSL passes, each pass's output feeding the next. Zonvie compiles a chain
+when it is defined, so switching later costs nothing.
+
+```lua
+zonvie.shader.define(name, spec)   -- define or redefine a chain
+zonvie.shader.use(name)            -- show a defined chain
+zonvie.shader.use(nil)             -- back to the [shaders] chain
+zonvie.shader.use(false)           -- no shader
+zonvie.shader.undefine(name)       -- remove a chain
+
+zonvie.shader.use(name, { win = winid })   -- a chain on one window
+zonvie.shader.use(nil, { win = winid })    -- remove that window's chain
+zonvie.shader.use(false, { win = winid })  -- same as nil
+```
+
+`spec` fields:
+
+| Field | Description |
+|-------|-------------|
+| `paths` | List of GLSL files. Neovim reads them (`~` and relative paths follow Neovim's rules) and sends the text, so the files only need to be visible to Neovim. |
+| `sources` | List of GLSL source strings. Exactly one of `paths` and `sources` is required. |
+| `preserve_alpha` | Boolean. Defaults to the `[shaders] preserve_alpha` value. |
+| `on_result` | `function(ok, err)`. Called with the compile result; with `false` and a reason when the definition is rejected; and, when a `define` repeats the current definition exactly, again with the result already known (nothing is recompiled). Without it, a failure is shown with `vim.notify` as a warning (a repeated definition then stays silent). An error raised inside it is shown as an error. |
+
+`define` with an existing name rebuilds that chain; if the new one fails to
+compile, the old one stays. When the new definition declares different
+`@zonvie-hl-groups` and fails to compile, the old version keeps drawing but
+may read the new declaration's bits until a definition succeeds. `use` raises
+an error for a name that was not defined. Selecting a chain
+that failed to compile (with no earlier version that compiled) keeps the
+current chain and warns once, when it becomes the selection. Using the chain already in use does nothing.
+`undefine` of the chain in use falls back to the `[shaders]` chain.
+
+The `[shaders]` section of `config.toml` stays the default chain: it is what
+`use(nil)` selects, and what shows until `use` is called. `use(false)` turns
+shaders off entirely, which `use(nil)` does not. `[shaders] enabled = false`
+only makes the default chain empty; the API still works.
+
+Switch chains by mode. Define once, outside the autocmd:
+
+```lua
+zonvie.shader.define("insert", { paths = { "~/shaders/warm.glsl" } })
+zonvie.shader.define("normal", { paths = { "~/shaders/cool.glsl" } })
+
+vim.api.nvim_create_autocmd("ModeChanged", {
+  callback = function()
+    local m = vim.fn.mode()
+    zonvie.shader.use(m == "i" and "insert" or "normal")
+  end,
+})
+```
+
+Redefine on save while editing a shader:
+
+```lua
+vim.api.nvim_create_autocmd("BufWritePost", {
+  pattern = "*.glsl",
+  callback = function(ev)
+    zonvie.shader.define("dev", {
+      paths = { ev.file },
+      on_result = function(ok, err) if ok then zonvie.shader.use("dev") end end,
+    })
+  end,
+})
+```
+
+The API is available while `init.lua` runs, so `define` and `use` can go in
+your config. When Zonvie attaches to a Neovim that is already running (a
+socket connection), `init.lua` has already run and the API did not exist
+then; call it from a `UIEnter` autocmd instead.
+
+#### One window
+
+`use(name, { win = winid })` applies a chain to one Neovim window, under the
+whole-surface chain. A window chain sees only that window's grid (text,
+number, sign and fold columns, winbar) and never the statuslines,
+separators, message grid, or the ext-cmdline, popupmenu and messages
+windows. `iResolution` and `fragCoord` are the window's own, so existing
+shaders work unchanged.
+
+- Order: window chains first, then the whole-surface chain on top of the
+  result. A float above a window is not fed to that window's chain. A float
+  can have its own chain, and reads what is under it through `iBelowFloats`.
+- Lifetime: the assignment belongs to the window id. It survives buffer
+  changes and tab switches, and ends when the window closes and on
+  `:restart`. `win = 0` is the current window at the time of the call. A
+  second argument without `win` (a window id that is `nil`) is an error; it
+  does not fall back to the whole-surface chain.
+  `undefine(name)` removes that chain from every window it was assigned to.
+- Errors: `use` raises for an undefined name, an invalid window, and a 17th
+  window. A chain that never compiled leaves the window plain and warns once.
+- A cursor in a window with a chain is part of that window's picture, so a
+  chain that moves pixels moves it. A float lying over the cursor's cell then
+  hides the cursor; without a chain the cursor shows over the float.
+- Glow (`vim.g.zonvie_glow`) is not shown inside a window with a chain.
+  Where a float lies over a window with a chain, the float's glow over that
+  overlap is not shown either. Glow elsewhere is still drawn.
+- Cell helpers (`zonvieCellAt`, `zonvieCellGroupsAt`, ...) in a window chain
+  return that window's own cells, also under a float and during a smooth
+  scroll.
+- A translucent window (`winblend`) with a chain: the chain's own alpha is
+  ignored and its output is taken as premultiplied by the window's alpha. A
+  chain that changes colours strongly can come out brighter than on an
+  opaque window. An identity chain is indistinguishable from no chain.
+- `iBelowFloats` in a window chain is, for a float, the picture under it
+  (cropped to its rect, window chains' results included); for a non-float
+  window, the default background colour. The whole-surface chain's
+  `iBelowFloats` contains non-float windows' results and never a float's.
+- An external window can have a chain. Cells under a float hosted on that
+  window are read from the float (pixels are not mixed). A float hosted on an
+  external window can have a chain of its own, like a float on the main
+  window.
+
+Re-assign on `BufWinEnter` to follow the buffer in a window. A repeat of the
+current assignment sends nothing:
+
+```lua
+zonvie.shader.define("paper", { paths = { "~/shaders/paper.glsl" } })
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  callback = function(ev)
+    local md = vim.bo[ev.buf].filetype == "markdown"
+    zonvie.shader.use(md and "paper" or nil, { win = 0 })
+  end,
+})
+```
+
+Limits:
+
+- 16 windows with a chain at once.
+- With more than 16 layers on a surface, the whole-surface chain cannot read
+  the cell text of a window that has a chain and lies below the 16th layer.
+- A window that has a chain and its own font (per-window font) gets no
+  `iCellAge` data; text and highlight groups still work.
+- 8 passes per chain, 16 defined chains, 1 MiB per source, names of 1 to 63 bytes.
+  A `define` over a limit is rejected and reported like a compile failure.
+- Highlight groups declared with `@zonvie-hl-groups` share one 32-bit mask
+  across all defined chains, including the `[shaders]` chain. Each chain gets
+  a contiguous range as long as its own declaration, and a group named by two
+  chains uses a bit in each. The Tree-sitter samples in `contrib/shaders/`
+  declare between 3 and 14 groups each; how many fit at once depends on which
+  ones, since the 32 bits are shared. A shader reads its
+  own groups from bit 0 exactly as before, so existing shaders need no change.
+  A chain that does not fit is rejected. `undefine` frees its range.
+- When a definition is rejected or fails to compile, the chain shown before
+  stays on screen. A chain with several passes fails as a whole if any pass
+  fails (the `[shaders]` chain still skips a failed pass).
+
+Costs:
+
+- A chain that reads cell text or `iCellAge` makes Zonvie send that data from
+  its first use (selected, or assigned to a window) on, also after nothing
+  uses it any more. A chain that is only defined does not. `undefine` chains
+  you no longer need.
+- Each window assignment or removal resends that surface's cell text once.
+- A window chain costs GPU time on every frame presented for its surface,
+  whether or not the window changed; an idle surface (no frame presented)
+  costs nothing. On one Apple M1 (Debug build with full logging on, no
+  whole-surface chain, 2400 x 1380 px drawable, one vertical split, a
+  one-pass identity chain, smooth scrolling, 300 frames averaged) one assigned split added about 1.3 ms of GPU time per frame
+  (1.7 ms to 3.0 ms), and about 1.2 ms when the assigned split was not the
+  one changing. One run per case on one machine; a multi-pass chain, a float
+  reading `iBelowFloats`, a translucent float and an external window were not
+  measured.
+- The cost grows with the number of assigned windows. A separate, later
+  measurement on one Apple Silicon machine (Debug build, a one-pass tint
+  chain on every window, one row edited per frame, median of 60 frames, one
+  run per case) gave about 1.4 ms of GPU time per frame with 1 or 4 windows,
+  1.9 ms with 8 and 2.9 ms with 16. Its load differs from the measurement
+  above, so the two sets of numbers do not compare.
+- On Linux the main window keeps partial redraw with window chains: a frame
+  redraws the rows that changed and runs again only the chains of the windows
+  on those rows, side by side ones included (or whose inputs changed). It is
+  drawn whole, as it is without window chains, during a smooth scroll, on a
+  resize, when a scroll moves the scrollbar and while a panel is shown over
+  the view; and also while a window chain animates, with glow or a
+  whole-surface chain, when a window with a chain is translucent, is a float
+  that reads `iBelowFloats`, or reads `iPrevFrame`, and when the windows are
+  laid out anew. External windows are always drawn whole.
+- A declared group that is a `:hi link` in Neovim is rewritten to its
+  resolved definition, and stays so after `undefine`.
+- `define` compiles on the main thread, so the UI stops for the duration. On
+  one Apple Silicon machine (Debug build) a minimal single-colour shader took
+  about 3 ms once warm and 60 to 80 ms for the first compile in the process.
+  `contrib/shaders/ts_threads.glsl` took 10.6 ms the first time and 336.8 ms
+  when defined again under another name: a chain's highlight bit range is
+  compiled into the shader, so the same source with another range is a cold
+  compile. These are measurements on one machine, not guarantees. `use` does
+  not compile.
+
+Platform status: whole-surface chains and window chains are implemented and
+tested (GUI tests) on macOS, Linux (Wayland, under Hyprland and sway) and
+Windows. Window chains cover splits, floats (a float's chain reads
+`iBelowFloats`), translucent windows and external windows on all three.
+The GUI test of `preserve_alpha` on a window chain runs on macOS and Linux
+only.
 
 ### zonvie_option_as_meta (RPC notification)
 

@@ -35,8 +35,6 @@ final class CustomShaderPipeline {
     let usesBelowFloats: Bool
     /// True when the source declared `@zonvie-owns-cursor`.
     let ownsCursor: Bool
-    /// The GLSL text, for the core's `@zonvie-hl-groups:` declaration.
-    let glslSource: String
 
     private init(
         sourcePath: String,
@@ -46,10 +44,8 @@ final class CustomShaderPipeline {
         usesCellText: Bool,
         usesPrevFrame: Bool,
         usesBelowFloats: Bool,
-        ownsCursor: Bool,
-        glslSource: String
+        ownsCursor: Bool
     ) {
-        self.glslSource = glslSource
         self.sourcePath = sourcePath
         self.pipelineState = pipelineState
         self.needsAnimation = needsAnimation
@@ -103,19 +99,10 @@ final class CustomShaderPipeline {
     }
 
 
-    /// Load a single custom shader from disk, compile it, and build a
-    /// render pipeline state. Returns nil on any failure after logging —
-    /// callers should treat missing custom shaders as "fall back to the
-    /// normal blit" rather than a hard error.
-    static func load(
-        device: MTLDevice,
-        library: MTLLibrary,
-        vsCustomPost: MTLFunction,
-        copyVertexDescriptor: MTLVertexDescriptor,
-        sourcePath: String,
-        pixelFormat: MTLPixelFormat,
-        preserveAlpha: Bool = false
-    ) -> CustomShaderPipeline? {
+    /// Read a configured shader from disk. Nil (after logging) when it is
+    /// unreadable or empty: a config.toml chain skips that pass rather than
+    /// failing as a whole.
+    static func readSource(path sourcePath: String) -> String? {
         let glslSource: String
         do {
             glslSource = try String(contentsOfFile: sourcePath, encoding: .utf8)
@@ -127,7 +114,27 @@ final class CustomShaderPipeline {
             ZonvieCore.appLog("[CustomShader] ERROR: \(sourcePath) is empty")
             return nil
         }
+        return glslSource
+    }
 
+    struct CompileError: Error { let message: String }
+
+    /// Compile one pass from GLSL text and build its pipeline state. The
+    /// failure carries the message the core forwards to Neovim and is also
+    /// logged. `hlShift`/`hlCount` are the chain's
+    /// highlight bit range (zonvie_shader_compile_glsl_ex).
+    static func make(
+        device: MTLDevice,
+        library: MTLLibrary,
+        vsCustomPost: MTLFunction,
+        copyVertexDescriptor: MTLVertexDescriptor,
+        glslSource: String,
+        label sourcePath: String,
+        pixelFormat: MTLPixelFormat,
+        preserveAlpha: Bool,
+        hlShift: UInt8,
+        hlCount: UInt8
+    ) -> Result<CustomShaderPipeline, CompileError> {
         // Opt-in alpha preservation: define a macro the core's Shadertoy bridge
         // (#ifdef ZONVIE_PRESERVE_ALPHA) reads to keep the terminal's alpha.
         // Only for Shadertoy-style sources (the bridge is appended only then);
@@ -136,8 +143,10 @@ final class CustomShaderPipeline {
         if preserveAlpha && glslSource.contains("mainImage") {
             sourceForCompile = "#define ZONVIE_PRESERVE_ALPHA 1\n" + glslSource
         }
-        guard let mslSource = compileGlslToMsl(glsl: sourceForCompile, label: sourcePath) else {
-            return nil
+        let mslSource: String
+        switch compileGlslToMsl(glsl: sourceForCompile, label: sourcePath, hlShift: hlShift, hlCount: hlCount) {
+        case .success(let s): mslSource = s
+        case .failure(let e): return .failure(e)
         }
 
         let mslLibrary: MTLLibrary
@@ -145,13 +154,13 @@ final class CustomShaderPipeline {
             mslLibrary = try device.makeLibrary(source: mslSource, options: nil)
         } catch {
             ZonvieCore.appLog("[CustomShader] ERROR: MSL library compile for \(sourcePath): \(error)")
-            return nil
+            return .failure(CompileError(message: "MSL library compile: \(error)"))
         }
 
         // SPIRV-Cross emits fragment entry as `main0` by default.
         guard let fragmentFn = mslLibrary.makeFunction(name: "main0") else {
             ZonvieCore.appLog("[CustomShader] ERROR: \(sourcePath) MSL has no `main0` entry")
-            return nil
+            return .failure(CompileError(message: "MSL has no `main0` entry"))
         }
 
         let desc = MTLRenderPipelineDescriptor()
@@ -169,7 +178,7 @@ final class CustomShaderPipeline {
             pipelineState = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             ZonvieCore.appLog("[CustomShader] ERROR: pipeline state for \(sourcePath): \(error)")
-            return nil
+            return .failure(CompileError(message: "pipeline state: \(error)"))
         }
 
         let needsAnimation = detectNeedsAnimation(in: glslSource)
@@ -179,7 +188,7 @@ final class CustomShaderPipeline {
         let usesBelowFloats = detectUsesBelowFloats(in: glslSource)
         let ownsCursor = detectOwnsCursor(in: glslSource)
         ZonvieCore.appLog("[CustomShader] loaded \(sourcePath) (needsAnimation=\(needsAnimation) editInputs=\(usesEditInputs) cellText=\(usesCellText) prevFrame=\(usesPrevFrame) belowFloats=\(usesBelowFloats) ownsCursor=\(ownsCursor))")
-        return CustomShaderPipeline(
+        return .success(CustomShaderPipeline(
             sourcePath: sourcePath,
             pipelineState: pipelineState,
             needsAnimation: needsAnimation,
@@ -187,35 +196,31 @@ final class CustomShaderPipeline {
             usesCellText: usesCellText,
             usesPrevFrame: usesPrevFrame,
             usesBelowFloats: usesBelowFloats,
-            ownsCursor: ownsCursor,
-            glslSource: glslSource
-        )
+            ownsCursor: ownsCursor
+        ))
     }
 
-    /// Call the core's `zonvie_shader_compile_glsl` C ABI and dupe the
+    /// Call the core's `zonvie_shader_compile_glsl_ex` C ABI and dupe the
     /// returned MSL into a Swift `String`. Releases the C-side result
     /// before returning.
-    private static func compileGlslToMsl(glsl: String, label: String) -> String? {
+    private static func compileGlslToMsl(glsl: String, label: String, hlShift: UInt8, hlCount: UInt8) -> Result<String, CompileError> {
         var result = zonvie_shader_result()
-        let ok = glsl.withCString { (cStr: UnsafePointer<CChar>) -> Bool in
-            let bytes = strlen(cStr)
-            result = zonvie_shader_compile_glsl(cStr, bytes, ZONVIE_SHADER_TARGET_MSL)
-            return true
+        glsl.withCString { (cStr: UnsafePointer<CChar>) in
+            result = zonvie_shader_compile_glsl_ex(cStr, strlen(cStr), ZONVIE_SHADER_TARGET_MSL, hlShift, hlCount)
         }
-        _ = ok
         defer { zonvie_shader_result_destroy(&result) }
 
         if let errPtr = result.error_msg {
             let msg = String(cString: errPtr)
             ZonvieCore.appLog("[CustomShader] GLSL compile failed for \(label): \(msg)")
-            return nil
+            return .failure(CompileError(message: msg))
         }
         guard let dataPtr = result.data else {
             ZonvieCore.appLog("[CustomShader] GLSL compile returned no data for \(label)")
-            return nil
+            return .failure(CompileError(message: "GLSL compile returned no data"))
         }
         // dataPtr is null-terminated per the C ABI contract.
-        return String(cString: dataPtr)
+        return .success(String(cString: dataPtr))
     }
 
     /// Encode a single fullscreen pass: sample `input`, draw to `output`.

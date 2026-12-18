@@ -22,6 +22,7 @@ const font_slots = @import("font_slots.zig");
 const glyph_fit = @import("glyph_fit.zig");
 const clock = @import("clock.zig");
 const frontend_rules = @import("frontend_rules.zig");
+const shader_registry = @import("shader_registry.zig");
 
 /// Re-exported here so callers in this file can spell `Stream` without
 /// reaching into `rpc_transport`.
@@ -494,6 +495,10 @@ pub const Callbacks = struct {
     /// the iCellText texture a custom shader samples. Only while the
     /// frontend has opted in via zonvie_core_set_shader_inputs_enabled.
     on_cell_text_row: ?*const fn (ctx: ?*anyopaque, row: *const c_api.zonvie_cell_text_row) callconv(.c) void = null,
+
+    /// The shader chain registry or the active chain changed. Fired with no
+    /// core lock held; the frontend reads zonvie_core_shader_state.
+    on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
 };
 
 const GridEntry = flush.GridEntry;
@@ -1027,9 +1032,30 @@ pub const Core = struct {
     last_surface_layout: std.AutoHashMapUnmanaged(i64, flush.SurfaceLayoutSig) = .{},
     /// Last iCellText plane layout per surface (flush.noteCellTextPlaneChanges).
     cell_text_plane_sig: std.AutoHashMapUnmanaged(i64, u64) = .{},
-    /// Highlight-group names the loaded shaders declare (`@zonvie-hl-groups`),
-    /// owned copies, at most frontend_rules.max_hl_groups: name i is bit i of
-    /// a cell texel's w.
+    /// Every defined shader chain and the config chain's declaration; the
+    /// bit ranges of shader_hl_groups come from it. Guarded by
+    /// shader_registry_mu; a write also holds grid_mu (taken first), since
+    /// the highlight table must follow the registry within one grid_mu hold.
+    shader_registry: shader_registry.Registry,
+    /// Lock order: grid_mu, then shader_registry_mu. The C API readers take
+    /// this one alone.
+    shader_registry_mu: std.Io.Mutex = .init,
+    /// grid_mu held. The source last passed to setShaderHlGroupsLocked, put
+    /// back into the registry after a session reset clears it.
+    shader_default_decl: std.ArrayListUnmanaged(u8) = .empty,
+    /// shader_registry_mu held. zonvie.shader._result calls not yet sent:
+    /// they wait here until the UI is attached (sendShaderResults).
+    shader_nvim_out: rpc.Buf = .empty,
+    /// The input flags the frontend last passed to set_shader_inputs_enabled
+    /// (the config chain's); the registry's chains add theirs on top.
+    shader_default_input_flags: u32 = 0,
+    /// grid_mu held. The config chain's declaration did not fit the 32 bits
+    /// the chains share; it owns no range until a later one fits.
+    shader_default_hl_overflow: bool = false,
+    /// Bit i of a cell texel's w -> the group name that owns it, owned copies
+    /// (`@zonvie-hl-groups`, ranges assigned by shader_registry). A free bit
+    /// is a zero-length name and two bits may share a name; trailing free
+    /// bits are cut. At most frontend_rules.max_hl_groups entries.
     shader_hl_groups: std.ArrayListUnmanaged([]u8) = .empty,
     /// Per attr id, the shader_hl_groups bits that id was composed from.
     /// Empty whenever no group is declared, so the flush skips the lookup.
@@ -1040,6 +1066,12 @@ pub const Core = struct {
     /// declaration clears the ColorScheme augroup only where it exists.
     shader_hl_unlink_pending: bool = false,
     shader_hl_unlink_sent: bool = false,
+    /// Counters the e2e tests read to show that switching chains sends
+    /// nothing: unlink calls written to Neovim (sender thread), and calls to
+    /// setShaderInputsEnabledLocked, each of which resends all cell text
+    /// (grid_mu held).
+    shader_hl_unlink_sends: std.atomic.Value(u32) = .init(0),
+    shader_input_resets: u32 = 0,
     /// grid_mu held. Whether the last unlink call carried the Tree-sitter
     /// layer with a marker name, so a declaration without any tears it down.
     shader_ts_layer_sent: bool = false,
@@ -1471,6 +1503,7 @@ pub const Core = struct {
             .grid = grid,
             .hl = Highlights.init(alloc),
             .glow_miss_seen = std.AutoHashMap(u32, void).init(alloc),
+            .shader_registry = shader_registry.Registry.init(alloc),
         };
     }
 
@@ -1484,6 +1517,7 @@ pub const Core = struct {
             .grid = Grid.init(alloc),
             .hl = Highlights.init(alloc),
             .glow_miss_seen = std.AutoHashMap(u32, void).init(alloc),
+            .shader_registry = shader_registry.Registry.init(alloc),
         };
     }
 
@@ -1579,6 +1613,12 @@ pub const Core = struct {
         self.cell_text_plane_sig = .{};
         self.freeShaderHlGroups();
         self.shader_hl_groups.deinit(self.alloc);
+        self.shader_registry.deinit();
+        self.shader_registry = shader_registry.Registry.init(self.alloc);
+        self.shader_default_decl.deinit(self.alloc);
+        self.shader_default_decl = .empty;
+        self.shader_nvim_out.deinit(self.alloc);
+        self.shader_nvim_out = .empty;
         self.shader_hl_masks.deinit(self.alloc);
         self.cell_texel_scratch.deinit(self.alloc);
         self.layout_scratch.deinit();
@@ -5665,36 +5705,86 @@ pub const Core = struct {
         self.shader_hl_groups.clearRetainingCapacity();
     }
 
-    /// Declare the shader's groups from its source (`@zonvie-hl-groups:`).
-    /// grid_mu held. An unchanged declaration does nothing; otherwise the
-    /// mask table follows at once.
-    pub fn setShaderHlGroupsLocked(self: *Core, source: []const u8) void {
-        var parsed: [frontend_rules.max_hl_groups][]const u8 = undefined;
-        const n = frontend_rules.parseHlGroups(source, &parsed);
-        if (n == frontend_rules.max_hl_groups) {
-            self.log.write("shader hl groups: at most {d} names are used\n", .{frontend_rules.max_hl_groups});
-        }
-        same: {
-            if (n != self.shader_hl_groups.items.len) break :same;
-            for (parsed[0..n], self.shader_hl_groups.items) |a, b| {
-                if (!std.mem.eql(u8, a, b)) break :same;
+    /// grid_mu held. Rebuild shader_hl_groups (bit i -> name, "" for a free
+    /// bit) from the registry. Only when the table differs do the mask table,
+    /// the dirty marks and the unlink mark follow, so a chain without
+    /// declared groups costs nothing. Takes shader_registry_mu while it
+    /// reads the registry, so the caller must not hold it.
+    pub fn syncShaderHlFromRegistryLocked(self: *Core) void {
+        {
+            self.shader_registry_mu.lockUncancelable(clock.io());
+            defer self.shader_registry_mu.unlock(clock.io());
+            // The names borrow from the registry until copied below.
+            var bits: [frontend_rules.max_hl_groups][]const u8 = undefined;
+            self.shader_registry.hlBitNames(&bits);
+            var n: usize = bits.len;
+            while (n > 0 and bits[n - 1].len == 0) n -= 1;
+            same: {
+                if (n != self.shader_hl_groups.items.len) break :same;
+                for (bits[0..n], self.shader_hl_groups.items) |a, b| {
+                    if (!std.mem.eql(u8, a, b)) break :same;
+                }
+                return;
             }
-            return;
-        }
-        self.freeShaderHlGroups();
-        for (parsed[0..n]) |name| {
-            // Out of memory keeps the names declared so far: their bits stay right.
-            const owned = self.alloc.dupe(u8, name) catch break;
-            self.shader_hl_groups.append(self.alloc, owned) catch {
-                self.alloc.free(owned);
-                break;
-            };
+            self.freeShaderHlGroups();
+            for (bits[0..n]) |name| {
+                // Out of memory keeps the names declared so far: their bits stay right.
+                const owned = self.alloc.dupe(u8, name) catch break;
+                self.shader_hl_groups.append(self.alloc, owned) catch {
+                    self.alloc.free(owned);
+                    break;
+                };
+            }
         }
         self.rebuildShaderHlMasks();
         // Bit meanings changed: every texel on screen carries a stale w,
         // whatever the old table held (empty on a first declaration).
         if (self.grid.cell_text_enabled) self.grid.markEverySurfaceDirty();
         self.markShaderHlUnlinkPendingLocked();
+    }
+
+    /// Declare the config chain's groups from its source (`@zonvie-hl-groups:`).
+    /// grid_mu held. An unchanged declaration does nothing; otherwise the
+    /// mask table follows at once. A declaration that finds no room queues
+    /// a report to Neovim (empty chain name); the caller sends it with
+    /// sendShaderResults after releasing grid_mu.
+    pub fn setShaderHlGroupsLocked(self: *Core, source: []const u8) void {
+        self.shader_default_decl.clearRetainingCapacity();
+        self.shader_default_decl.appendSlice(self.alloc, source) catch {
+            self.log.write("shader hl groups: declaration not kept for session resets: out of memory\n", .{});
+        };
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        if (self.shader_registry.setDefaultDecl(source)) |_| {
+            self.shader_default_hl_overflow = false;
+        } else |e| switch (e) {
+            error.HlGroupsFull => {
+                self.shader_default_hl_overflow = true;
+                self.log.write("shader hl groups: no free bit range for the config shader's declaration\n", .{});
+                self.queueShaderResultLocked("", 0, false, "the [shaders] chain declares more highlight groups than are free; its groups are off");
+            },
+            else => self.log.write("shader hl groups: declaration not applied: {any}\n", .{e}),
+        }
+        const at_cap = self.shader_registry.defaultHlCount() == frontend_rules.max_hl_groups;
+        self.shader_registry_mu.unlock(clock.io());
+        if (at_cap) {
+            self.log.write("shader hl groups: at most {d} names are used\n", .{frontend_rules.max_hl_groups});
+        }
+        self.syncShaderHlFromRegistryLocked();
+    }
+
+    /// The names in shader_hl_groups without free bits and repeats, in bit
+    /// order: what Neovim is told about, which has no use for a name twice.
+    fn uniqueShaderHlNames(self: *const Core, out: *[frontend_rules.max_hl_groups][]const u8) []const []const u8 {
+        var n: usize = 0;
+        next: for (self.shader_hl_groups.items) |name| {
+            if (name.len == 0) continue;
+            for (out[0..n]) |seen| {
+                if (std.mem.eql(u8, seen, name)) continue :next;
+            }
+            out[n] = name;
+            n += 1;
+        }
+        return out[0..n];
     }
 
     /// Run with the declared names as `...`. hl_attr_define's ext_hlstate
@@ -5789,13 +5879,15 @@ pub const Core = struct {
     /// a marker is declared, and once more to tear down after the last.
     pub fn takeShaderHlUnlinkLocked(self: *Core, buf: *rpc.Buf) bool {
         if (!self.shader_hl_unlink_pending or !self.ui_attached.load(.seq_cst)) return false;
-        packShaderHlUnlink(buf, self.alloc, self.shader_hl_groups.items) catch {
+        var name_buf: [frontend_rules.max_hl_groups][]const u8 = undefined;
+        const names = self.uniqueShaderHlNames(&name_buf);
+        packShaderHlUnlink(buf, self.alloc, names) catch {
             buf.clearRetainingCapacity();
             return false;
         };
-        const wants_ts_layer = shaderTsMarkerCount(self.shader_hl_groups.items) != 0;
+        const wants_ts_layer = shaderTsMarkerCount(names) != 0;
         if (wants_ts_layer or self.shader_ts_layer_sent) {
-            packShaderTsLayer(buf, self.alloc, self.shader_hl_groups.items) catch {
+            packShaderTsLayer(buf, self.alloc, names) catch {
                 buf.clearRetainingCapacity();
                 return false;
             };
@@ -5819,6 +5911,7 @@ pub const Core = struct {
             self.log.write("shader hl unlink send failed: {any}\n", .{e});
             return;
         };
+        _ = self.shader_hl_unlink_sends.fetchAdd(1, .monotonic);
         self.log.write("rpc send: shader hl unlink ({d} bytes)\n", .{buf.items.len});
     }
 
@@ -5826,6 +5919,315 @@ pub const Core = struct {
     /// Neovim holds none of the unlinked definitions).
     pub fn markShaderHlUnlinkPendingLocked(self: *Core) void {
         self.shader_hl_unlink_pending = self.shader_hl_groups.items.len != 0 or self.shader_hl_unlink_sent;
+    }
+
+    // ---- Shader chains defined from Neovim ----
+    //
+    // Lock order is grid_mu, then shader_registry_mu. A path that changes
+    // the registry's bit ranges holds grid_mu across the change and the
+    // highlight table rebuild. on_shader_chains_changed and every send run
+    // after both are released.
+
+    /// The zonvie.shader Lua API. Sent before nvim_ui_attach so it exists
+    /// while init.lua runs; safe to run again in the same Neovim.
+    pub const shader_api_lua = @embedFile("shader_api.lua");
+
+    /// Run with (name, generation, ok, message, repeat) as `...`. `repeat`
+    /// is true when the result was already reported once (an identical define).
+    pub const shader_result_lua = "local n, g, ok, msg, rep = ...; if _G.zonvie and zonvie.shader and zonvie.shader._result then zonvie.shader._result(n, g, ok, msg, rep) end";
+
+    /// The nvim_exec_lua notification carrying one result to shader_result_lua.
+    /// A null `msg` is sent as nil.
+    pub fn packShaderResult(buf: *rpc.Buf, alloc: std.mem.Allocator, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8, repeat: bool) !void {
+        try rpc.packArray(buf, alloc, 3);
+        try rpc.packInt(buf, alloc, 2);
+        try rpc.packStr(buf, alloc, "nvim_exec_lua");
+        try rpc.packArray(buf, alloc, 2);
+        try rpc.packStr(buf, alloc, shader_result_lua);
+        try rpc.packArray(buf, alloc, 5);
+        try rpc.packStr(buf, alloc, name);
+        try rpc.packInt(buf, alloc, generation);
+        try rpc.packBool(buf, alloc, ok);
+        if (msg) |m| try rpc.packStr(buf, alloc, m) else try rpc.packNil(buf, alloc);
+        try rpc.packBool(buf, alloc, repeat);
+    }
+
+    /// shader_registry_mu held. Queue one result; sendShaderResults sends it.
+    fn queueShaderResultLocked(self: *Core, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8) void {
+        self.queueShaderResultExLocked(name, generation, ok, msg, false);
+    }
+
+    fn queueShaderResultExLocked(self: *Core, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8, repeat: bool) void {
+        const queued_len = self.shader_nvim_out.items.len;
+        packShaderResult(&self.shader_nvim_out, self.alloc, name, generation, ok, msg, repeat) catch {
+            self.shader_nvim_out.shrinkRetainingCapacity(queued_len);
+            self.log.write("shader result for '{s}' dropped: out of memory\n", .{name});
+        };
+    }
+
+    /// Send the queued results once the UI is attached; before that they
+    /// stay queued (rpc_session calls this again right after attach). Takes
+    /// shader_registry_mu; sends after releasing it.
+    pub fn sendShaderResults(self: *Core) void {
+        if (!self.ui_attached.load(.seq_cst)) return;
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        if (self.shader_nvim_out.items.len == 0) {
+            self.shader_registry_mu.unlock(clock.io());
+            return;
+        }
+        var out = self.shader_nvim_out;
+        self.shader_nvim_out = .empty;
+        self.shader_registry_mu.unlock(clock.io());
+        defer out.deinit(self.alloc);
+        self.sendRaw(out.items) catch |e| {
+            self.log.write("shader result send failed: {any}\n", .{e});
+            return;
+        };
+        self.log.write("rpc send: shader results ({d} bytes)\n", .{out.items.len});
+    }
+
+    fn notifyShaderChainsChanged(self: *Core) void {
+        if (self.cb.on_shader_chains_changed) |cb| cb(self.ctx);
+    }
+
+    fn shaderDefineErrorText(e: shader_registry.DefineError) []const u8 {
+        return switch (e) {
+            error.InvalidName => "shader name must be 1 to 63 bytes",
+            error.TooManyChains => "at most 16 shader chains can be defined",
+            error.TooManyPasses => "a shader chain needs 1 to 8 passes",
+            error.SourceTooLarge => "a shader source is larger than 1 MiB",
+            error.HlGroupsFull => "no room for this chain's highlight groups (32 bits shared by all defined chains)",
+            error.OutOfMemory => "out of memory",
+        };
+    }
+
+    /// `zonvie_shader_define`. A rejected definition is reported to Neovim
+    /// with generation 0. An identical one changes nothing and fires no
+    /// callback; Lua has already stored its on_result, so a settled chain's
+    /// result is sent again as a repeat (a pending one's own result follows).
+    pub fn shaderDefine(self: *Core, name: []const u8, sources: []const []const u8, preserve_alpha: shader_registry.PreserveAlpha) void {
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        var rejected = false;
+        const outcome = self.shader_registry.define(name, sources, preserve_alpha) catch |e| blk: {
+            self.log.write("shader define '{s}' rejected: {any}\n", .{ name, e });
+            self.queueShaderResultLocked(name, 0, false, shaderDefineErrorText(e));
+            rejected = true;
+            break :blk shader_registry.DefineOutcome.unchanged;
+        };
+        if (outcome == .unchanged and !rejected) {
+            const c = self.shader_registry.find(name).?;
+            switch (c.state) {
+                .pending => {},
+                .ok => self.queueShaderResultExLocked(name, c.generation, true, null, true),
+                // The compiler's text is not kept; the first report carried it.
+                .failed => self.queueShaderResultExLocked(name, c.generation, false, "shader chain failed to compile", true),
+            }
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        var inputs_grew = false;
+        if (outcome == .changed) {
+            self.syncShaderHlFromRegistryLocked();
+            inputs_grew = self.refreshShaderInputsLocked();
+        }
+        self.grid_mu.unlock(clock.io());
+        self.sendShaderResults();
+        if (outcome == .changed) {
+            self.sendShaderHlUnlink();
+            if (inputs_grew) self.flushForShaderInputs();
+            self.notifyShaderChainsChanged();
+        }
+    }
+
+    /// `zonvie_shader_undefine`. An unknown name does nothing.
+    pub fn shaderUndefine(self: *Core, name: []const u8) void {
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const removed = self.shader_registry.undefine(name);
+        if (removed) self.syncShaderChainWinsLocked();
+        self.shader_registry_mu.unlock(clock.io());
+        if (removed) {
+            self.syncShaderHlFromRegistryLocked();
+            // Removing a chain only drops inputs; nothing to fill.
+            _ = self.refreshShaderInputsLocked();
+        }
+        self.grid_mu.unlock(clock.io());
+        if (!removed) return;
+        self.sendShaderHlUnlink();
+        self.notifyShaderChainsChanged();
+    }
+
+    /// `zonvie_shader_use`. A selection that changes takes grid_mu then
+    /// shader_registry_mu: a chain selected for the first time turns its
+    /// inputs on (refreshShaderInputsLocked), which later selections of it
+    /// do not repeat. The selection already in place takes
+    /// shader_registry_mu alone.
+    /// An unknown name changes nothing and is reported to Neovim. A chain
+    /// that failed with no good generation behind it is still selected (the
+    /// frontends keep drawing the current chain) and Neovim is warned; no
+    /// other use sends anything to Neovim.
+    pub fn shaderUse(self: *Core, active: shader_registry.Active) void {
+        // The selection it already has: nothing changes, and grid_mu, which
+        // a flush holds, is not taken. A use() from an autocmd repeats on
+        // every event. A selection that changes after this check is handled
+        // below, where setActive decides again.
+        {
+            self.shader_registry_mu.lockUncancelable(clock.io());
+            defer self.shader_registry_mu.unlock(clock.io());
+            const same = switch (self.shader_registry.activeNow()) {
+                .default => active == .default,
+                .none => active == .none,
+                .named => |now| active == .named and std.mem.eql(u8, now, active.named),
+            };
+            if (same) return;
+        }
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const rev = self.shader_registry.revision();
+        const known = self.shader_registry.setActive(active);
+        const changed = self.shader_registry.revision() != rev;
+        if (!known) {
+            self.queueShaderResultLocked(active.named, 0, false, "shader chain is not defined");
+        } else if (changed and active == .named) {
+            // Only when it becomes the selection: a use() from an autocmd
+            // repeats on every event.
+            const c = self.shader_registry.find(active.named).?;
+            if (c.state == .failed and c.good_generation == 0) {
+                self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; keeping the current chain");
+            }
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        const inputs_grew = changed and self.refreshShaderInputsLocked();
+        self.grid_mu.unlock(clock.io());
+        self.sendShaderResults();
+        if (inputs_grew) self.flushForShaderInputs();
+        if (changed) self.notifyShaderChainsChanged();
+    }
+
+    /// grid_mu and shader_registry_mu held. Copies the registry's windows into
+    /// grid.shader_chain_wins. The layers' ZONVIE_LAYER_SHADER_CHAIN flag is
+    /// part of the layout, which the flush re-emits when a flag changes, so
+    /// no surface is marked dirty here.
+    fn syncShaderChainWinsLocked(self: *Core) void {
+        const n = self.shader_registry.windowChainCount();
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            self.grid.shader_chain_wins[i] = self.shader_registry.windowChainAt(i).?.win;
+        }
+        self.grid.shader_chain_win_count = @intCast(n);
+    }
+
+    /// zonvie_core_shader_window_chains. Takes grid_mu then
+    /// shader_registry_mu. Windows that have no grid yet are left out.
+    pub fn shaderWindowChains(self: *Core, out: []c_api.zonvie_shader_window_chain) usize {
+        self.grid_mu.lockUncancelable(clock.io());
+        defer self.grid_mu.unlock(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        defer self.shader_registry_mu.unlock(clock.io());
+        var written: usize = 0;
+        var i: usize = 0;
+        while (i < self.shader_registry.windowChainCount() and written < out.len) : (i += 1) {
+            const wc = self.shader_registry.windowChainAt(i).?;
+            var it = self.grid.grid_win_ids.iterator();
+            while (it.next()) |e| {
+                if (e.value_ptr.* != wc.win) continue;
+                out[written].grid_id = e.key_ptr.*;
+                @memset(&out[written].name, 0);
+                @memcpy(out[written].name[0..wc.name.len], wc.name);
+                written += 1;
+                break;
+            }
+        }
+        return written;
+    }
+
+    /// `zonvie_shader_use` with a window. Takes grid_mu then shader_registry_mu
+    /// (grid-side state of the assignment is kept in the same critical
+    /// section); the callback and the send run after both are released.
+    /// `name == null` removes. An unchanged assignment sends and fires nothing.
+    pub fn shaderUseWindow(self: *Core, win: i64, name: ?[]const u8) void {
+        if (win <= 0) {
+            self.log.write("zonvie_shader_use: window {d} ignored\n", .{win});
+            return;
+        }
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const outcome = self.shader_registry.setWindowChain(win, name);
+        switch (outcome) {
+            .unknown_name => self.queueShaderResultLocked(name.?, 0, false, "shader chain is not defined"),
+            .full => self.log.write("shader use: window table full, assignment for window {d} dropped\n", .{win}),
+            .changed => {
+                self.syncShaderChainWinsLocked();
+                if (name) |n| {
+                    const c = self.shader_registry.find(n).?;
+                    if (c.state == .failed and c.good_generation == 0) {
+                        self.queueShaderResultLocked(c.name, c.generation, false, "shader chain failed to compile; the window is drawn without it");
+                    }
+                }
+            },
+            .unchanged => {},
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        // A chain assigned for the first time turns its inputs on.
+        const inputs_grew = outcome == .changed and self.refreshShaderInputsLocked();
+        self.grid_mu.unlock(clock.io());
+        self.sendShaderResults();
+        if (inputs_grew) self.flushForShaderInputs();
+        if (outcome == .changed) self.notifyShaderChainsChanged();
+    }
+
+    /// zonvie_core_shader_chain_result. Only the first report for the
+    /// latest generation is forwarded to Neovim and fires the callback;
+    /// a report for an older generation changes nothing.
+    pub fn shaderChainResult(self: *Core, name: []const u8, generation: u32, ok: bool, msg: ?[]const u8) void {
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        var first = false;
+        if (self.shader_registry.find(name)) |c| {
+            // define() leaves a generation pending until its first report.
+            const was_pending = c.state == .pending;
+            if (self.shader_registry.recordResult(name, generation, ok) and was_pending) {
+                first = true;
+                self.queueShaderResultLocked(name, generation, ok, msg);
+            }
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        if (!first) return;
+        self.sendShaderResults();
+        self.notifyShaderChainsChanged();
+    }
+
+    /// At session end: the chains Neovim defined belong to that session.
+    /// Removes them, the selection and the unsent results; the config
+    /// chain's range stays where the frontends compiled it. Fires the
+    /// callback when anything was defined or selected. Takes grid_mu then
+    /// shader_registry_mu.
+    pub fn resetShaderChainsForSession(self: *Core) void {
+        self.grid_mu.lockUncancelable(clock.io());
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        self.shader_nvim_out.clearRetainingCapacity();
+        const had = self.shader_registry.count() != 0 or self.shader_registry.activeNow() != .default or
+            self.shader_registry.windowChainCount() != 0;
+        if (had) {
+            self.shader_registry.resetSession();
+            // A declaration that found no room has none to keep; the
+            // frontend will not send it again, so it gets another try.
+            if (self.shader_default_hl_overflow) {
+                if (self.shader_registry.setDefaultDecl(self.shader_default_decl.items)) |_| {
+                    self.shader_default_hl_overflow = false;
+                } else |e| {
+                    self.log.write("shader hl groups: declaration not restored after session reset: {any}\n", .{e});
+                }
+            }
+            self.syncShaderChainWinsLocked();
+        }
+        self.shader_registry_mu.unlock(clock.io());
+        if (had) {
+            self.syncShaderHlFromRegistryLocked();
+            // Removing chains only drops inputs; nothing to fill.
+            _ = self.refreshShaderInputsLocked();
+        }
+        self.grid_mu.unlock(clock.io());
+        if (had) self.notifyShaderChainsChanged();
     }
 
     /// Whether group `name` is `wanted` or falls back to it by Neovim's
@@ -5842,6 +6244,8 @@ pub const Core = struct {
         std.debug.assert(wanted.len <= frontend_rules.max_hl_groups);
         var mask: u32 = 0;
         for (wanted, 0..) |w, i| {
+            // A free bit has an empty name, which every dotted name would match.
+            if (w.len == 0) continue;
             for (names) |n| {
                 if (hlNameFallsBackTo(n, w)) {
                     mask |= @as(u32, 1) << @intCast(i);
@@ -5890,6 +6294,7 @@ pub const Core = struct {
         while (it.next()) |e| fresh[e.key_ptr.*] = hlGroupMask(e.value_ptr.*, wanted);
         // hl_group_set ids, as resolveGlowGroups honours them.
         for (wanted, 0..) |name, i| {
+            if (name.len == 0) continue;
             if (self.hl.groups.get(name)) |id| fresh[id] |= @as(u32, 1) << @intCast(i);
         }
 
@@ -6460,13 +6865,60 @@ pub const Core = struct {
     /// stamps recorded for the flush in flight; either way the next flush
     /// finds every text plane new and resends it all, since a frontend that
     /// turns them on starts its texture empty.
+    /// `flags` are the frontend's (the config chain's); the inputs read by
+    /// the defined chains that were used are enabled on top of them.
     pub fn setShaderInputsEnabledLocked(self: *Core, flags: u32) void {
         std.debug.assert(flags & ~(c_api.SHADER_INPUT_CELL_AGE | c_api.SHADER_INPUT_CELL_TEXT) == 0);
-        const age = flags & c_api.SHADER_INPUT_CELL_AGE != 0;
+        self.shader_default_input_flags = flags;
+        self.shader_input_resets += 1;
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const registry_flags = self.shader_registry.inputFlags();
+        self.shader_registry_mu.unlock(clock.io());
+        const effective = flags | registry_flags;
+        const age = effective & c_api.SHADER_INPUT_CELL_AGE != 0;
         self.grid.shader_inputs_enabled = age;
-        self.grid.cell_text_enabled = flags & c_api.SHADER_INPUT_CELL_TEXT != 0;
+        self.grid.cell_text_enabled = effective & c_api.SHADER_INPUT_CELL_TEXT != 0;
         if (!age) self.grid.resetCellStamps();
         self.cell_text_plane_sig.clearRetainingCapacity();
+    }
+
+    /// grid_mu held, shader_registry_mu not. The ZONVIE_SHADER_INPUT_* the
+    /// core produces now.
+    fn enabledShaderInputsLocked(self: *const Core) u32 {
+        var flags: u32 = 0;
+        if (self.grid.shader_inputs_enabled) flags |= c_api.SHADER_INPUT_CELL_AGE;
+        if (self.grid.cell_text_enabled) flags |= c_api.SHADER_INPUT_CELL_TEXT;
+        return flags;
+    }
+
+    /// grid_mu held, shader_registry_mu not. After the registry's chains, or
+    /// which of them were used, changed: re-derive the enabled inputs (the frontend's flags ORed with
+    /// the registry's) when they differ, which makes the next flush resend
+    /// every row (setShaderInputsEnabledLocked). Returns whether an input
+    /// that was off is now on; the caller then runs that flush
+    /// (flushForShaderInputs) once it holds no lock, since with nothing
+    /// changing on screen Neovim sends no redraw to carry it.
+    fn refreshShaderInputsLocked(self: *Core) bool {
+        const before = self.enabledShaderInputsLocked();
+        self.shader_registry_mu.lockUncancelable(clock.io());
+        const after = self.shader_default_input_flags | self.shader_registry.inputFlags();
+        self.shader_registry_mu.unlock(clock.io());
+        if (after == before) return false;
+        self.setShaderInputsEnabledLocked(self.shader_default_input_flags);
+        return after & ~before != 0;
+    }
+
+    /// RPC thread, no lock held. One flush, which carries the full resend
+    /// refreshShaderInputsLocked scheduled. Before attach the first redraw
+    /// carries it.
+    fn flushForShaderInputs(self: *Core) void {
+        if (!self.ui_attached.load(.seq_cst)) return;
+        self.lockGridAsRedrawOwner();
+        defer self.unlockGridAsRedrawOwner();
+        var fctx = flush.FlushCtx{ .core = self };
+        flush.FlushCtx.onFlush(&fctx, self.grid.rows, self.grid.cols) catch |reason| {
+            if (Core.isHardRenderFailure(reason)) self.failHardRender(reason);
+        };
     }
 
     pub fn settleFontGridResizesLocked(self: *Core) void {
@@ -10982,4 +11434,714 @@ test "a shader colour read never returns a mix of two snapshots" {
     }
     stop.store(true, .release);
     t.join();
+}
+
+fn testHlDecl(alloc: std.mem.Allocator, prefix: []const u8, n: usize) ![]u8 {
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer list.deinit(alloc);
+    try list.appendSlice(alloc, "// @zonvie-hl-groups:");
+    for (0..n) |i| {
+        const piece = try std.fmt.allocPrint(alloc, " {s}{d}", .{ prefix, i });
+        defer alloc.free(piece);
+        try list.appendSlice(alloc, piece);
+    }
+    try list.appendSlice(alloc, "\n");
+    return list.toOwnedSlice(alloc);
+}
+
+test "shader hl: a chain defined after the default declaration reads its own bits shifted" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: Comment\n");
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: String Comment\n"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try core.hl.defineWithNames(1, .{}, &.{"Comment"});
+    try core.hl.defineWithNames(2, .{}, &.{"String"});
+    core.rebuildShaderHlMasks();
+    try std.testing.expectEqual(@as(u32, 0b101), core.shaderHlMask(1));
+    try std.testing.expectEqual(@as(u32, 0b010), core.shaderHlMask(2));
+}
+
+test "shader hl: a free bit matches no attr, not even a dotted name" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: X\n"}, .from_config);
+    _ = try core.shader_registry.define("b", &.{"// @zonvie-hl-groups: Y\n"}, .from_config);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expectEqual(@as(usize, 2), core.shader_hl_groups.items.len);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_hl_groups.items[0].len);
+    try core.hl.defineWithNames(1, .{}, &.{".foo"});
+    try core.hl.defineWithNames(2, .{}, &.{"X"});
+    try core.hl.defineWithNames(3, .{}, &.{"Y"});
+    core.rebuildShaderHlMasks();
+    try std.testing.expectEqual(@as(u32, 0), core.shaderHlMask(1));
+    try std.testing.expectEqual(@as(u32, 0), core.shaderHlMask(2));
+    try std.testing.expectEqual(@as(u32, 0b10), core.shaderHlMask(3));
+    try std.testing.expectEqual(@as(u32, 0), Core.hlGroupMask(&.{".foo"}, &.{""}));
+}
+
+test "shader hl: the unlink call names each group once and skips free bits" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var buf: rpc.Buf = .empty;
+    defer buf.deinit(std.testing.allocator);
+    core.ui_attached.store(true, .seq_cst);
+    _ = try core.shader_registry.define("a", &.{"// @zonvie-hl-groups: X Y\n"}, .from_config);
+    _ = try core.shader_registry.define("b", &.{"// @zonvie-hl-groups: Y Z\n"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(core.takeShaderHlUnlinkLocked(&buf));
+    try std.testing.expectEqualSlices(u8, "\x93\xa1X\xa1Y\xa1Z", buf.items[buf.items.len - 7 ..]);
+    buf.clearRetainingCapacity();
+
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(core.takeShaderHlUnlinkLocked(&buf));
+    try std.testing.expectEqualSlices(u8, "\x92\xa1Y\xa1Z", buf.items[buf.items.len - 5 ..]);
+}
+
+test "shader hl: an unchanged table marks nothing dirty and schedules no unlink" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(1, 2, 4);
+    core.setShaderInputsEnabledLocked(c_api.SHADER_INPUT_CELL_TEXT);
+    core.grid.clearDirty();
+    _ = try core.shader_registry.define("a", &.{"void mainImage(){}"}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    try std.testing.expect(!core.shader_hl_unlink_pending);
+    try std.testing.expect(!core.grid.main_buf.anyDirty());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_hl_groups.items.len);
+}
+
+test "shader inputs: the effective flags are the frontend's ORed with the registry's" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(1, 2, 4);
+    _ = try core.shader_registry.define("a", &.{"void mainImage(){ uint t = zonvieCellText; }"}, .from_config);
+    // A chain that is only defined costs no input.
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(!core.grid.shader_inputs_enabled);
+    try std.testing.expect(core.shader_registry.setActive(.{ .named = "a" }));
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(core.grid.cell_text_enabled);
+    // A shader that reads cell text also reads cell ages.
+    try std.testing.expect(core.grid.shader_inputs_enabled);
+    try std.testing.expectEqual(@as(u32, 0), core.shader_default_input_flags);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.setShaderInputsEnabledLocked(0);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(!core.grid.shader_inputs_enabled);
+    core.setShaderInputsEnabledLocked(c_api.SHADER_INPUT_CELL_AGE);
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expect(core.grid.shader_inputs_enabled);
+    try std.testing.expectEqual(c_api.SHADER_INPUT_CELL_AGE, core.shader_default_input_flags);
+}
+
+test "shader hl: a default declaration that does not fit sets the overflow mark" {
+    const alloc = std.testing.allocator;
+    var core = Core.initForTest(alloc);
+    defer core.deinitForTest();
+    const thirty = try testHlDecl(alloc, "a", 30);
+    defer alloc.free(thirty);
+    _ = try core.shader_registry.define("a", &.{thirty}, .from_config);
+    core.syncShaderHlFromRegistryLocked();
+    const five = try testHlDecl(alloc, "d", 5);
+    defer alloc.free(five);
+    core.setShaderHlGroupsLocked(five);
+    try std.testing.expect(core.shader_default_hl_overflow);
+    try std.testing.expectEqual(@as(usize, 30), core.shader_hl_groups.items.len);
+    try std.testing.expect(core.shader_registry.undefine("a"));
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: d0 d1\n");
+    try std.testing.expect(!core.shader_default_hl_overflow);
+    try std.testing.expectEqual(@as(usize, 2), core.shader_hl_groups.items.len);
+}
+
+/// Counts on_shader_chains_changed. The core in these tests is not attached,
+/// so every zonvie.shader._result call stays in shader_nvim_out, which the
+/// tests read as the captured send buffer.
+const ShaderRpcProbe = struct {
+    fires: usize = 0,
+
+    fn onChanged(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *ShaderRpcProbe = @ptrCast(@alignCast(ctx.?));
+        self.fires += 1;
+    }
+
+    fn install(self: *ShaderRpcProbe, core: *Core) void {
+        core.cb.on_shader_chains_changed = onChanged;
+        core.ctx = self;
+    }
+};
+
+fn shaderNotify(core: *Core, method: []const u8, arg: mp.Value) void {
+    var params = [_]mp.Value{arg};
+    var top = [_]mp.Value{ .{ .int = 2 }, .{ .str = method }, .{ .arr = &params } };
+    rpc_session.handleRpcNotification(core, std.testing.allocator, &top);
+}
+
+fn shaderNotifyWin(core: *Core, name_value: mp.Value, win: i64) void {
+    var params = [_]mp.Value{ name_value, .{ .int = win } };
+    var top = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_shader_use" }, .{ .arr = &params } };
+    rpc_session.handleRpcNotification(core, std.testing.allocator, &top);
+}
+
+fn shaderNotifyDefine(core: *Core, name: []const u8, sources: []const []const u8) void {
+    var srcs: [16]mp.Value = undefined;
+    for (sources, 0..) |s, i| srcs[i] = .{ .str = s };
+    var pairs = [_]mp.Pair{
+        .{ .key = .{ .str = "name" }, .val = .{ .str = name } },
+        .{ .key = .{ .str = "sources" }, .val = .{ .arr = srcs[0..sources.len] } },
+    };
+    shaderNotify(core, "zonvie_shader_define", .{ .map = &pairs });
+}
+
+fn sentContains(core: *const Core, needle: []const u8) bool {
+    return std.mem.indexOf(u8, core.shader_nvim_out.items, needle) != null;
+}
+
+test "shader inputs: the first use of a chain that reads cell text resends every row once, by itself" {
+    const Probe = struct {
+        rows: usize = 0,
+        fires: usize = 0,
+        fn onText(ctx: ?*anyopaque, _: *const c_api.zonvie_cell_text_row) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.rows += 1;
+        }
+        fn onChanged(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.fires += 1;
+        }
+        fn onRow(_: ?*anyopaque, _: i64, _: u32, _: u32, _: ?[*]const c_api.Vertex, _: usize, _: u32, _: u32, _: u32) callconv(.c) void {}
+    };
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(1, 2, 4);
+    core.drawable_w_px = 4;
+    core.drawable_h_px = 2;
+    core.cell_w_px = 1;
+    core.cell_h_px = 1;
+    var probe: Probe = .{};
+    core.ctx = &probe;
+    core.cb.on_vertices_row = Probe.onRow;
+    core.cb.on_cell_text_row = Probe.onText;
+    core.cb.on_shader_chains_changed = Probe.onChanged;
+    core.ui_attached.store(true, .seq_cst);
+    // Idle: everything on screen has been flushed, nothing is dirty.
+    var fctx = flush.FlushCtx{ .core = &core };
+    try fctx.onFlush(2, 4);
+    try std.testing.expectEqual(@as(usize, 0), probe.rows);
+
+    const src = "void mainImage(){ uint t = zonvieCellText; }";
+    shaderNotifyDefine(&core, "a", &.{src});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    // Defined only: the input stays off and nothing is resent.
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expectEqual(@as(usize, 0), probe.rows);
+
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expect(core.grid.cell_text_enabled);
+    // The core ran the flush itself: both rows, once.
+    try std.testing.expectEqual(@as(usize, 2), probe.rows);
+
+    // Leaving the chain and selecting it again resends nothing.
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+    try std.testing.expect(core.grid.cell_text_enabled);
+    try std.testing.expectEqual(@as(usize, 2), probe.rows);
+
+    // The same definition again changes nothing and resends nothing.
+    shaderNotifyDefine(&core, "a", &.{src});
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+    try std.testing.expectEqual(@as(usize, 2), probe.rows);
+
+    // Undefined, the input turns off without a flush.
+    shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
+    try std.testing.expect(!core.grid.cell_text_enabled);
+    try std.testing.expectEqual(@as(usize, 2), probe.rows);
+}
+
+test "shader rpc: define stores the chain and fires the callback once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{ "void mainImage(){}", "// @zonvie-hl-groups: X\nvoid mainImage(){}" });
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    const c = core.shader_registry.find("a").?;
+    try std.testing.expectEqual(@as(usize, 2), c.sources.len);
+    try std.testing.expectEqual(@as(u32, 1), c.generation);
+    try std.testing.expectEqual(shader_registry.PreserveAlpha.from_config, c.preserve_alpha);
+    // The highlight table follows the define at once.
+    try std.testing.expectEqual(@as(usize, 1), core.shader_hl_groups.items.len);
+    try std.testing.expectEqualStrings("X", core.shader_hl_groups.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: an identical define fires no callback, keeps the generation, and repeats only a settled result" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    const rev = core.shader_registry.revision();
+    // Pending: the compile's own result will reach the new on_result.
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(u32, 1), core.shader_registry.find("a").?.generation);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+
+    // Settled ok: one repeat, (name "a", generation 1, true, nil, true).
+    core.shaderChainResult("a", 1, true, null);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expectEqual(@as(u32, 1), core.shader_registry.find("a").?.generation);
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc3\xc0\xc3"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "nvim_exec_lua"));
+
+    // Settled failed: one repeat with the fixed message.
+    shaderNotifyDefine(&core, "b", &.{"void mainImage(){ /* b */ }"});
+    core.shaderChainResult("b", 2, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    const fires = probe.fires;
+    shaderNotifyDefine(&core, "b", &.{"void mainImage(){ /* b */ }"});
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(@as(u32, 2), core.shader_registry.find("b").?.generation);
+    try std.testing.expect(sentContains(&core, "\xa1b\x02\xc2\xbeshader chain failed to compile\xc3"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "nvim_exec_lua"));
+}
+
+test "shader rpc: use of a chain whose only compile failed selects it and warns" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    core.shaderChainResult("a", 1, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    // name "a", generation 1, ok false, the fixed warning
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
+    try std.testing.expect(sentContains(&core, "shader chain failed to compile; keeping the current chain"));
+    // Selecting it again changes nothing and sends nothing.
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+    // Away and back: one more warning.
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "keeping the current chain"));
+    core.shader_nvim_out.clearRetainingCapacity();
+
+    // A chain with a good generation behind its failed one draws that one: no warning.
+    shaderNotifyDefine(&core, "g", &.{"void mainImage(){ /* g1 */ }"});
+    core.shaderChainResult("g", 2, true, null);
+    shaderNotifyDefine(&core, "g", &.{"void mainImage(){ /* g2 */ }"});
+    core.shaderChainResult("g", 3, false, "line 1: boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "g" });
+    try std.testing.expectEqualStrings("g", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: use of an unknown name changes nothing and reports to Neovim" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    const rev = core.shader_registry.revision();
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "nope" });
+    try std.testing.expectEqual(@as(usize, 0), probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expect(core.shader_registry.activeNow() == .default);
+    try std.testing.expect(sentContains(&core, "shader chain is not defined"));
+    try std.testing.expect(sentContains(&core, "zonvie.shader._result"));
+    try std.testing.expect(sentContains(&core, "\xa4nope"));
+}
+
+test "shader rpc: use(nil) is default, use(false) is none, a repeat fires nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+
+    shaderNotify(&core, "zonvie_shader_use", .{ .bool = false });
+    try std.testing.expect(core.shader_registry.activeNow() == .none);
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    shaderNotify(&core, "zonvie_shader_use", .{ .bool = false });
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    try std.testing.expect(core.shader_registry.activeNow() == .default);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+    shaderNotify(&core, "zonvie_shader_use", .nil);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: use with a window assigns it and fires the callback once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1000).?);
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expect(core.shader_registry.activeNow() == .default);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a repeated window use fires nothing and sends nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    const fires = probe.fires;
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: use(nil, win) and use(false, win) remove the assignment" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expect(core.shader_registry.windowChain(1000) == null);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1001).?);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+
+    shaderNotifyWin(&core, .{ .bool = false }, 1001);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 5), probe.fires);
+
+    // Removing from a window that has nothing changes nothing.
+    shaderNotifyWin(&core, .nil, 1001);
+    shaderNotifyWin(&core, .{ .bool = false }, 1001);
+    try std.testing.expectEqual(@as(usize, 5), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a one-argument use still selects the whole-surface chain" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    // A window use leaves the whole-surface selection alone.
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .nil, 1001);
+    try std.testing.expectEqualStrings("a", core.shader_registry.activeNow().named);
+    try std.testing.expectEqual(@as(usize, 1), core.shader_registry.windowChainCount());
+}
+
+test "shader rpc: a window use of an unknown name reports to Neovim and changes nothing" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "nope" }, 1000);
+    try std.testing.expectEqual(@as(usize, 0), probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expect(sentContains(&core, "shader chain is not defined"));
+    try std.testing.expect(sentContains(&core, "zonvie.shader._result"));
+    try std.testing.expect(sentContains(&core, "\xa4nope"));
+}
+
+test "shader rpc: a window use of a chain that never compiled warns once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    core.shaderChainResult("a", 1, false, "boom");
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqualStrings("a", core.shader_registry.windowChain(1000).?);
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
+    try std.testing.expect(sentContains(&core, "shader chain failed to compile; the window is drawn without it"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, core.shader_nvim_out.items, "the window is drawn without it"));
+    core.shader_nvim_out.clearRetainingCapacity();
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: window 0 and negative windows are ignored" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    const fires = probe.fires;
+    const rev = core.shader_registry.revision();
+    shaderNotifyWin(&core, .{ .str = "a" }, 0);
+    shaderNotifyWin(&core, .{ .str = "a" }, -5);
+    shaderNotifyWin(&core, .nil, 0);
+    shaderNotifyWin(&core, .{ .str = "nope" }, 0);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(rev, core.shader_registry.revision());
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: a window use past the limit is dropped without a callback or a message" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    var w: i64 = 1;
+    while (w <= shader_registry.max_window_chains) : (w += 1) shaderNotifyWin(&core, .{ .str = "a" }, w);
+    const fires = probe.fires;
+    shaderNotifyWin(&core, .{ .str = "a" }, 100);
+    try std.testing.expect(core.shader_registry.windowChain(100) == null);
+    try std.testing.expectEqual(shader_registry.max_window_chains, core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires, probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: session reset with only window assignments fires the callback" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+}
+
+test "shader rpc: undefine clears the windows using the chain and fires once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    const fires = probe.fires;
+    shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.windowChainCount());
+    try std.testing.expectEqual(fires + 1, probe.fires);
+}
+
+test "shader win: the list names only windows that have a grid" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resize(10, 40);
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 2000);
+
+    var buf: [shader_registry.max_window_chains]c_api.zonvie_shader_window_chain = undefined;
+    try std.testing.expectEqual(@as(usize, 1), core.shaderWindowChains(&buf));
+    try std.testing.expectEqual(@as(i64, 2), buf[0].grid_id);
+    try std.testing.expectEqualStrings("a", std.mem.sliceTo(&buf[0].name, 0));
+
+    // A window that gets its grid later joins the list.
+    try core.grid.resizeGrid(3, 2, 6);
+    try core.grid.setWinPos(3, 2000, 6, 5);
+    try std.testing.expectEqual(@as(usize, 2), core.shaderWindowChains(&buf));
+
+    // A smaller buffer is filled, not overrun.
+    try std.testing.expectEqual(@as(usize, 1), core.shaderWindowChains(buf[0..1]));
+    try std.testing.expectEqual(@as(usize, 0), core.shaderWindowChains(buf[0..0]));
+}
+
+test "shader win: undefine and session reset empty the grid-side mirror" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    try std.testing.expectEqual(@as(u8, 2), core.grid.shader_chain_win_count);
+    try std.testing.expectEqual(@as(i64, 1000), core.grid.shader_chain_wins[0]);
+
+    shaderNotify(&core, "zonvie_shader_undefine", .{ .str = "a" });
+    try std.testing.expectEqual(@as(u8, 0), core.grid.shader_chain_win_count);
+
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expectEqual(@as(u8, 1), core.grid.shader_chain_win_count);
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(u8, 0), core.grid.shader_chain_win_count);
+
+    // Removing one window leaves the others.
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    shaderNotifyWin(&core, .{ .str = "a" }, 1001);
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expectEqual(@as(u8, 1), core.grid.shader_chain_win_count);
+    try std.testing.expectEqual(@as(i64, 1001), core.grid.shader_chain_wins[0]);
+}
+
+test "shader win: hasShaderChain is false for every grid while nothing is assigned" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resize(10, 40);
+    try core.grid.resizeGrid(2, 4, 20);
+    try core.grid.setWinPos(2, 1000, 2, 5);
+    try core.grid.resizeGrid(3, 2, 6);
+    try core.grid.setWinFloatPos(3, 1001, 1, 3, 50, 0, 1, true);
+    for ([_]i64{ -1, 0, 1, 2, 3, 4, 1000 }) |g| {
+        try std.testing.expect(!core.grid.hasShaderChain(g));
+    }
+
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    shaderNotifyWin(&core, .{ .str = "a" }, 1000);
+    try std.testing.expect(core.grid.hasShaderChain(2));
+    try std.testing.expect(!core.grid.hasShaderChain(3));
+    try std.testing.expect(!core.grid.hasShaderChain(1));
+    try std.testing.expect(!core.grid.hasShaderChain(4));
+
+    shaderNotifyWin(&core, .nil, 1000);
+    try std.testing.expect(!core.grid.hasShaderChain(2));
+}
+
+test "shader rpc: a stale compile result is ignored" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){ /* 1 */ }"});
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){ /* 2 */ }"});
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    core.shaderChainResult("a", 1, true, null);
+    const c = core.shader_registry.find("a").?;
+    try std.testing.expectEqual(@as(u32, 2), c.generation);
+    try std.testing.expectEqual(shader_registry.CompileState.pending, c.state);
+    try std.testing.expectEqual(@as(u32, 0), c.good_generation);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+}
+
+test "shader rpc: only the first result for a generation reaches Neovim" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){}"});
+    core.shaderChainResult("a", 1, false, "line 3: syntax error");
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expect(sentContains(&core, "line 3: syntax error"));
+    try std.testing.expect(sentContains(&core, "\xa1a\x01\xc2"));
+    const first_len = core.shader_nvim_out.items.len;
+    // Another window, or a device rebuild, reporting the same generation.
+    core.shaderChainResult("a", 1, false, "line 3: syntax error");
+    core.shaderChainResult("a", 1, true, null);
+    try std.testing.expectEqual(first_len, core.shader_nvim_out.items.len);
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    // A new generation gets its own first report.
+    shaderNotifyDefine(&core, "a", &.{"void mainImage(){ /* 2 */ }"});
+    core.shaderChainResult("a", 2, true, null);
+    try std.testing.expect(core.shader_nvim_out.items.len > first_len);
+    try std.testing.expectEqual(@as(usize, 4), probe.fires);
+}
+
+test "shader rpc: session cleanup empties the registry, keeps the default declaration, fires the callback" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    // A Lua define ahead of the config chain's declaration (the startup
+    // order on macOS) puts the default range at a non-zero shift.
+    shaderNotifyDefine(&core, "a", &.{"// @zonvie-hl-groups: A0 A1\nvoid mainImage(){}"});
+    core.setShaderHlGroupsLocked("// @zonvie-hl-groups: D\n");
+    shaderNotify(&core, "zonvie_shader_use", .{ .str = "a" });
+    try std.testing.expectEqual(@as(usize, 2), probe.fires);
+    try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try std.testing.expectEqual(@as(u8, 2), core.shader_registry.defaultHlShift());
+
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+    try std.testing.expectEqual(@as(usize, 0), core.shader_registry.count());
+    try std.testing.expect(core.shader_registry.activeNow() == .default);
+    try std.testing.expectEqual(@as(u8, 1), core.shader_registry.defaultHlCount());
+    // The frontends compiled the config chain with this shift.
+    try std.testing.expectEqual(@as(u8, 2), core.shader_registry.defaultHlShift());
+    try std.testing.expectEqual(@as(usize, 3), core.shader_hl_groups.items.len);
+    try std.testing.expectEqualStrings("", core.shader_hl_groups.items[0]);
+    try std.testing.expectEqualStrings("D", core.shader_hl_groups.items[2]);
+
+    // An empty registry has nothing to reset.
+    core.resetShaderChainsForSession();
+    try std.testing.expectEqual(@as(usize, 3), probe.fires);
+}
+
+test "shader rpc: a define rejected for highlight room reports the fixed message" {
+    const alloc = std.testing.allocator;
+    var core = Core.initForTest(alloc);
+    defer core.deinitForTest();
+    var probe: ShaderRpcProbe = .{};
+    probe.install(&core);
+    const thirty = try testHlDecl(alloc, "a", 30);
+    defer alloc.free(thirty);
+    shaderNotifyDefine(&core, "a", &.{thirty});
+    const three = try testHlDecl(alloc, "b", 3);
+    defer alloc.free(three);
+    shaderNotifyDefine(&core, "b", &.{three});
+    try std.testing.expectEqual(@as(usize, 1), probe.fires);
+    try std.testing.expect(core.shader_registry.find("b") == null);
+    try std.testing.expect(sentContains(&core, "no room for this chain's highlight groups (32 bits shared by all defined chains)"));
+    // name "b", generation 0, ok false
+    try std.testing.expect(sentContains(&core, "\xa1b\x00\xc2"));
+}
+
+test "shader rpc: a default declaration that overflows is reported with an empty name" {
+    const alloc = std.testing.allocator;
+    var core = Core.initForTest(alloc);
+    defer core.deinitForTest();
+    const thirty = try testHlDecl(alloc, "a", 30);
+    defer alloc.free(thirty);
+    shaderNotifyDefine(&core, "a", &.{thirty});
+    try std.testing.expectEqual(@as(usize, 0), core.shader_nvim_out.items.len);
+    const five = try testHlDecl(alloc, "d", 5);
+    defer alloc.free(five);
+    core.setShaderHlGroupsLocked(five);
+    try std.testing.expect(sentContains(&core, "the [shaders] chain declares more highlight groups than are free; its groups are off"));
+    // name "", generation 0, ok false
+    try std.testing.expect(sentContains(&core, "\xa0\x00\xc2"));
 }

@@ -17,7 +17,8 @@ const CellStamp = @import("grid.zig").CellStamp;
 pub const pending_cap_per_grid: usize = 16;
 const pending_capacity: usize = 64;
 
-/// Textures whose clean frames skip the lock. A store past this many still
+/// Textures whose clean frames skip the lock (main, open external windows,
+/// windows whose own chain reads iCellAge). A store past this many still
 /// works, through the locked path every frame.
 const slot_count: usize = 16;
 const no_slot: u32 = std.math.maxInt(u32);
@@ -73,7 +74,8 @@ pub const Stores = struct {
     /// zeroed cache.
     slot_versions: [slot_count]std.atomic.Value(u64) = @splat(.init(1)),
     slot_used: [slot_count]bool = @splat(false),
-    /// A handful of textures (main + open external windows): a linear scan
+    /// A handful of textures (main, open external windows, and windows whose
+    /// own chain reads iCellAge): a linear scan
     /// beats hashing on the per-flush apply path.
     stores: std.ArrayListUnmanaged(Store) = .empty,
     pending: [pending_capacity]Pending = undefined,
@@ -237,12 +239,23 @@ pub const Stores = struct {
     }
 
     fn pushPending(self: *Stores, p: Pending) void {
-        if (self.pending_len == pending_capacity) return;
         var n: usize = 0;
         for (self.pending[0..self.pending_len]) |q| {
             if (q.grid == p.grid) n += 1;
         }
         if (n >= pending_cap_per_grid) return;
+        if (self.pending_len == pending_capacity) {
+            // Grids that are never sized (a window chain that does not read
+            // iCellAge) hold their share forever. The oldest stamp gives way,
+            // so a window that opens after them still gets its first ones.
+            var oldest: usize = 0;
+            for (self.pending[1..], 1..) |q, i| {
+                if (q.time < self.pending[oldest].time) oldest = i;
+            }
+            if (self.pending[oldest].time >= p.time) return;
+            self.pending[oldest] = p;
+            return;
+        }
         self.pending[self.pending_len] = p;
         self.pending_len += 1;
     }
@@ -417,6 +430,22 @@ test "a stamp for an unsized texture waits for its first sync" {
         .{ .row = 0, .col = 0, .count = 0, .grid = 12 },
     }, false, 5);
     try testing.expectEqualSlices(f32, &.{0}, syncValues(&s, 12, 1, 1).?);
+}
+
+test "grids that are never sized do not crowd out a later window's first stamp" {
+    var s = Stores.init(testing.allocator);
+    defer s.deinit();
+    // Enough never-sized grids, each at its per-grid cap, to fill the queue.
+    const grids = pending_capacity / pending_cap_per_grid;
+    var g: usize = 0;
+    while (g < grids) : (g += 1) {
+        var many: [pending_cap_per_grid]CellStamp = undefined;
+        for (&many, 0..) |*m, i| m.* = .{ .row = 0, .col = @intCast(i), .count = 1, .grid = @intCast(20 + g) };
+        s.apply(&many, false, 1);
+    }
+    try testing.expectEqual(pending_capacity, s.pending_len);
+    s.apply(&.{.{ .row = 0, .col = 1, .count = 1, .grid = 99 }}, false, 2);
+    try testing.expectEqualSlices(f32, &.{ 0, 2 }, syncValues(&s, 99, 2, 1).?);
 }
 
 test "a resize starts clean and a dropped grid is forgotten" {

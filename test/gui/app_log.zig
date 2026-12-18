@@ -294,7 +294,7 @@ pub const any_external_surface: i64 = 0;
 
 /// Wait until `count` frames of `surface` (1 for the main window, the grid id
 /// of an external one, or any_external_surface) have completed past
-/// `after_line`: the structured `[trace] event=frame_done` both frontends log.
+/// `after_line`: the structured `[trace] event=frame_done` every frontend logs.
 /// What a scenario uses instead of sleeping for "a frame or two". Frames
 /// coalesce, so one change may present once: at least one frame followed by a
 /// quiet window also counts as settled.
@@ -325,6 +325,11 @@ pub fn waitFramesAfter(alloc: std.mem.Allocator, path: []const u8, surface: i64,
         }
         gui_io.sleepNs(20 * std.time.ns_per_ms);
     }
+}
+
+/// Frames every external window has completed past `after_line`.
+pub fn externalFramesAfter(alloc: std.mem.Allocator, path: []const u8, after_line: usize) !usize {
+    return countExternalAfter(alloc, path, "[trace] event=frame_done surface=", after_line);
 }
 
 /// Frames of every surface but the main window's (surface=1) past `after_line`.

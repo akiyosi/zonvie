@@ -836,8 +836,11 @@ fn drawNormalExternalSurfaceRowMode(
     const has_scroll_work = tbs_snap.scroll_rect != null or tbs_snap.vb_shift != 0;
     // The root eases without layers too, and only the row pass ticks it.
     const has_ease_work = ext_win.surf.paint.easeMoving();
+    // An animated window chain draws a new frame from rows that did not
+    // change: the animation tick invalidates for exactly that.
+    const has_chain_work = g.window_chains_need_animation;
     if (rows_to_draw.items.len == 0 and !force_full_rows and !has_cursor and
-        !has_scrollbar_work and !any_layer_dirty and !has_scroll_work and !has_ease_work)
+        !has_scrollbar_work and !any_layer_dirty and !has_scroll_work and !has_ease_work and !has_chain_work)
     {
         if (log_enabled) applog.appLog("[win] drawNormalExtRowMode: no dirty rows and no cursor, skip grid_id={d}\n", .{grid_id});
         ext_win.surf.paint.present_rects.clearRetainingCapacity();
@@ -868,6 +871,27 @@ fn drawNormalExternalSurfaceRowMode(
         app.alloc,
         render_pipeline_helpers.presentRectCapacity(ext_rows, ext_rows, tbs_snap.layers.len, 6),
     );
+
+    // Window shader chains, as the main driver reconciles them before its
+    // frame; here the root grid is a window too. The uniforms a first state
+    // reads were synced before it existed, and the animation timer is the
+    // main window's: one more paint, and a WM_APP_SHADER_CHAINS, follow.
+    {
+        const had_chains = g.window_chain_count != 0;
+        const animated = g.window_chains_need_animation;
+        app_mod.reconcileSurfaceWindowChains(app, g, tbs_snap.layers.slice(), grid_id, &ext_win.window_chain_unnamed_key);
+        if (!had_chains and g.window_chain_count != 0) {
+            app_mod.requestSurfaceFullPaint(app, &ext_win.surf);
+            _ = c.InvalidateRect(g.hwnd, null, c.FALSE);
+        }
+        if (g.window_chains_need_animation != animated) if (app.hwnd) |main_hwnd| {
+            if (app.shader_chains_posted.cmpxchgStrong(false, true, .release, .monotonic) == null and
+                c.PostMessageW(main_hwnd, app_mod.WM_APP_SHADER_CHAINS, 0, 0) == 0)
+            {
+                app.shader_chains_posted.store(false, .release);
+            }
+        };
+    }
 
     // Shared with the main window. An external window's back_tex is always
     // valid, so preserving it is exactly "not a full redraw".
@@ -935,6 +959,9 @@ fn drawNormalExternalSurfaceRowMode(
     }
     present.addOpt(scroll_damage);
     present.addOpt(restored_scrollbar_rect);
+    // An animated chain changed the frame copy with no row redrawn: without
+    // this the present gate sees no damage and keeps the old frame.
+    if (has_chain_work) present.add(.{ .left = 0, .top = 0, .right = @intCast(g.width), .bottom = @intCast(g.height) });
 
     // Cursor shape/blink changes can clear/redraw a row even when no content
     // row was dirty. Shared with the main driver.
@@ -961,7 +988,12 @@ fn drawNormalExternalSurfaceRowMode(
     // bloom so restoring it on the next fade tick does not punch a no-glow
     // seam through the right edge.
     // Before the scrollbar, whose underlay capture then holds the buttons.
-    present.addOpt(try drawCaptionOverlay(g, app, ext_win, grid_id));
+    {
+        const caption_rect = try drawCaptionOverlay(g, app, ext_win, grid_id);
+        // Drawn after the window stage: into the frame copy as well.
+        if (caption_rect) |rc| if (g.window_chain_count != 0) g.syncWindowCompositeRect(rc);
+        present.addOpt(caption_rect);
+    }
     present.addOpt(try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes));
 
     // The producers above can name rows past the surface -- a stale
@@ -2225,6 +2257,8 @@ fn takeParkedExternalWindow(app: *App, grid_id: i64) ?app_mod.ParkedExternalWind
         parked.renderer.cell_age_cache = .{};
         parked.renderer.cell_text_cache = .{};
         parked.renderer.feedback_primed = false;
+        // The active chain may have switched while it was parked.
+        if (app.renderer) |*main_r| _ = parked.renderer.adoptShadersFrom(main_r);
         return parked;
     }
     return null;
@@ -3513,11 +3547,17 @@ pub fn newExternalRenderer(app: *App, hwnd: c.HWND, grid_id: i64) ?d3d11.Rendere
         if (applog.isEnabled()) applog.appLog("[win] d3d11.Renderer.initWithDevice failed for external window: {any}\n", .{e});
         return null;
     };
-    // The main renderer already compiled this config's shaders on this device;
-    // compiling them again kept a cmdline that opens on every `:` blank for
-    // the whole compile.
+    // The main renderer already compiled the chains on this device and
+    // installed the active one (named or [shaders]); take that. Compiling
+    // again kept a cmdline that opens on every `:` blank for the whole
+    // compile. Only a renderer on another device, or none yet, compiles its
+    // own: the [shaders] chain with the range the main renderer declared,
+    // then the core's chains and its active selection.
     const adopted = if (app.renderer) |*main_r| renderer.adoptShadersFrom(main_r) else false;
-    if (!adopted) renderer.loadCustomShaderPipelines(&app.config);
+    if (!adopted) {
+        renderer.loadCustomShaderPipelines(&app.config, app.corep, false);
+        _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+    }
     // The core stamps an external window under its own grid id.
     renderer.cell_age = &app.cell_age;
     renderer.cell_age_grid = grid_id;
@@ -3649,7 +3689,7 @@ pub const ShaderCursorForward = struct {
 /// presents without a paint and used to keep the offset and cursor of the
 /// window's last paint.
 pub fn syncExternalShaderFrame(app: *App, hwnd: c.HWND, g_sh: *d3d11.Renderer, cursor: ?ShaderCursorForward) void {
-    if (g_sh.custom_shader_pipelines.items.len == 0) return;
+    if (g_sh.custom_shader_pipelines.items.len == 0 and g_sh.window_chain_count == 0) return;
     var screen_w: u32 = g_sh.width;
     var screen_h: u32 = g_sh.height;
     var off_x: f32 = 0;
@@ -3936,6 +3976,10 @@ pub fn paintExternalWindow(hwnd: c.HWND, app: *App) void {
     const current_atlas_reset_generation: u64 = if (atlas_ptr) |a| app_mod.atlasPaintGeneration(a, false).generation else 0;
 
     // Scroll state is now bundled in tbs_snap (atomically consistent with committed set).
+
+    // Before the unlock: the cell inputs must come from the flush whose
+    // rows this paint pinned.
+    g.snapshotCellInputs();
 
     app.mu.unlock(core.clock.io());
 

@@ -937,24 +937,172 @@ pub fn scheduleReliableWindowMessage(
     return true;
 }
 
-/// Tell the core whether any loaded custom shader wants the edit inputs
-/// (iCellAge / iTimeLastEdit). The core records no cell-age stamps and never
-/// fires on_cell_age_stamps until this is on, so a shader that declares the
-/// inputs would silently get an all-zero iCellAge without this call. Must run
-/// after every loadCustomShaderPipelines on the MAIN renderer (external
-/// windows compile the same config, so the flag they derive is identical).
-fn syncShaderInputsEnabled(app: *App) void {
+/// Tell the core which shader inputs (iCellAge / iCellText) the [shaders]
+/// chain reads; the core ORs in what the chains defined from Neovim read,
+/// and fills an input those turn on by itself. It records no cell-age
+/// stamps and sends no cell text until told, so a shader that reads the
+/// inputs would silently get zeros. Every call into the core makes it
+/// resend every row's cell text at its next flush, so it is made only when
+/// the [shaders] chain's flags changed, or (`force`) after
+/// loadCustomShaderPipelines on the MAIN renderer, whose [shaders] flags the
+/// core must hold. Never on a switch.
+fn syncShaderInputsEnabled(app: *App, force: bool) void {
     const corep = app.corep orelse return;
-    const r = if (app.renderer) |*r| r else {
-        core.zonvie_core_set_shader_inputs_enabled(corep, 0);
+    var config_flags: u32 = 0;
+    if (app.renderer) |*r| {
+        if (r.default_chain.uses_edit_inputs) config_flags |= core.SHADER_INPUT_CELL_AGE;
+        if (r.default_chain.uses_cell_text) config_flags |= core.SHADER_INPUT_CELL_TEXT;
+    }
+    if (!force and config_flags == app.shader_config_input_flags_sent) return;
+    app.shader_config_input_flags_sent = config_flags;
+    core.zonvie_core_set_shader_inputs_enabled(corep, @intCast(config_flags));
+}
+
+/// Run TIMER_CUSTOM_SHADER_ANIM exactly while the main renderer's installed
+/// chain reads a time-varying uniform. External windows animate from the
+/// same tick and install the same chain. SetTimer on a running id re-arms it.
+fn updateShaderAnimTimer(hwnd: c.HWND, app: *App) void {
+    const animate = (if (app.renderer) |*r| r.needsAnimation() else false) or app.ext_window_chains_animate;
+    if (animate) {
+        const tr = c.SetTimer(
+            hwnd,
+            app_mod.TIMER_CUSTOM_SHADER_ANIM,
+            app_mod.CUSTOM_SHADER_ANIM_INTERVAL_MS,
+            null,
+        );
+        if (applog.isEnabled()) applog.appLog("[win] TIMER_CUSTOM_SHADER_ANIM SetTimer hwnd={*} interval={d}ms -> {d}\n", .{ hwnd, app_mod.CUSTOM_SHADER_ANIM_INTERVAL_MS, tr });
+    } else {
+        _ = c.KillTimer(hwnd, app_mod.TIMER_CUSTOM_SHADER_ANIM);
+        if (applog.isEnabled()) applog.appLog("[win] TIMER_CUSTOM_SHADER_ANIM not started (no animated shader)\n", .{});
+    }
+}
+
+/// WM_APP_SHADER_CHAINS: compile the chains the core lists that are not
+/// compiled yet, install the active one, and when the installed chain
+/// changed bring every surface along. D3DCompile and shader creation can
+/// pump messages, so this runs under the same operation guard as glow
+/// prepare; a switch alone compiles nothing.
+fn syncShaderChainsOnUiThread(hwnd: c.HWND, app: *App) void {
+    // Cleared before the core's state is read: a change landing during
+    // this sync posts another.
+    app.shader_chains_posted.store(false, .release);
+    if (d3dOperationBlocked(app)) {
+        // Reached only through a nested message pump (device-loss recovery
+        // included, while app.renderer is null); the operation that pumped
+        // posts this again from finishActiveOperation.
+        app.shader_sync_deferred = true;
         return;
-    };
-    const hl_src = r.shader_hl_groups_source.items;
-    core.zonvie_core_set_shader_hl_groups(corep, hl_src.ptr, hl_src.len);
-    var flags: i32 = 0;
-    if (r.shader_wants_edit_inputs) flags |= @intCast(core.SHADER_INPUT_CELL_AGE);
-    if (r.shader_wants_cell_text) flags |= @intCast(core.SHADER_INPUT_CELL_TEXT);
-    core.zonvie_core_set_shader_inputs_enabled(corep, flags);
+    }
+    // No renderer and nothing in flight: only before the first renderer
+    // exists. WM_APP_DEFERRED_INIT's load + sync reads the core's state
+    // after publishing it, so everything defined so far is picked up there.
+    if (app.renderer == null) return;
+
+    app.shader_sync_in_progress = true;
+    defer {
+        app.shader_sync_in_progress = false;
+        _ = app.finishActiveOperation();
+    }
+
+    const changed = app.renderer.?.syncShaderChainsFromCore(app.corep, &app.config, &app.mu);
+    syncShaderInputsEnabled(app, false);
+    if (changed) applyShaderChainToSurfaces(hwnd, app);
+    // Window chains: the paint reconciles the states against the list and
+    // the chains just compiled; a changed list repaints the main surface.
+    // A redefined chain (same list) is picked up there too, but only by a
+    // paint, so one is asked for whenever a window chain exists.
+    const names_changed = app_mod.syncWindowChainNames(app);
+    if (names_changed or app.window_chain_name_count != 0) {
+        if (!names_changed) app_mod.requestSurfaceFullPaint(app, &app.surf);
+        _ = c.InvalidateRect(hwnd, null, c.FALSE);
+    }
+    syncExternalWindowChains(hwnd, app, names_changed or app.window_chain_name_count != 0);
+}
+
+/// The external windows' share of a WM_APP_SHADER_CHAINS: with `chains`
+/// (a window chain is assigned somewhere, or one just went away) each
+/// takes the named chains the main renderer compiled (or compiles its own,
+/// on another device), which its own paint reconciles its states against,
+/// and repaints whole; and the animation
+/// timer follows whether one of their window chains animates. A window's
+/// paint posts WM_APP_SHADER_CHAINS when that changed for it. Runs inside
+/// syncShaderChainsOnUiThread's operation guard: the compile can pump
+/// messages.
+fn syncExternalWindowChains(hwnd: c.HWND, app: *App, chains: bool) void {
+    if (!chains and !app.ext_window_chains_animate) return;
+    var grids: std.ArrayListUnmanaged(i64) = .empty;
+    defer grids.deinit(app.alloc);
+    var renderers: std.ArrayListUnmanaged(*d3d11.Renderer) = .empty;
+    defer renderers.deinit(app.alloc);
+    var animate = false;
+    if (pinLiveExternalWindows(app, &grids, &renderers)) {
+        for (renderers.items, grids.items) |renderer, grid_id| {
+            animate = animate or renderer.window_chains_need_animation;
+            if (chains) {
+                // No core-thread reader sees an external renderer's shader
+                // state: no lock.
+                const adopted = if (app.renderer) |*main_r| renderer.adoptNamedChainsFrom(main_r) else false;
+                if (!adopted) _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+                app.mu.lockUncancelable(core.clock.io());
+                const ext_win = app.external_windows.get(grid_id);
+                app.mu.unlock(core.clock.io());
+                // Pinned above, so the window outlives this use.
+                if (ext_win) |ew| app_mod.requestSurfaceFullPaint(app, &ew.surf);
+                _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
+            }
+            external_windows.finishExternalWindowPaint(app, grid_id);
+        }
+    }
+    setExtWindowChainsAnimate(hwnd, app, animate);
+}
+
+/// Record whether any external window's window chain animates, and make the
+/// timer follow a change (updateShaderAnimTimer reads the flag).
+fn setExtWindowChainsAnimate(hwnd: c.HWND, app: *App, animate: bool) void {
+    if (animate == app.ext_window_chains_animate) return;
+    app.ext_window_chains_animate = animate;
+    updateShaderAnimTimer(hwnd, app);
+}
+
+/// After the main renderer installed another chain: each external window
+/// installs the same one (COM references shared, no compile), the animation
+/// timer follows it, and every surface repaints whole. The full repaint is
+/// what carries the switch: a shader-less frame with nothing dirty presents
+/// nothing, and a decorated surface's background colour and alpha depend on
+/// whether a chain runs (resolveDecoratedBgColor), which only a paint
+/// re-reads.
+fn applyShaderChainToSurfaces(hwnd: c.HWND, app: *App) void {
+    updateShaderAnimTimer(hwnd, app);
+
+    var grids: std.ArrayListUnmanaged(i64) = .empty;
+    defer grids.deinit(app.alloc);
+    var renderers: std.ArrayListUnmanaged(*d3d11.Renderer) = .empty;
+    defer renderers.deinit(app.alloc);
+    if (pinLiveExternalWindows(app, &grids, &renderers)) {
+        for (renderers.items, grids.items) |renderer, grid_id| {
+            if (app.renderer) |*main_r| {
+                // Refused across devices (or on OOM): that window holds its
+                // own compiled chains, so it follows the core's selection
+                // itself. Still under shader_sync_in_progress; it reports
+                // only a generation still pending, which the main sync
+                // above has already reported. No core-thread reader sees an
+                // external renderer's shader state: no lock.
+                if (!renderer.adoptShadersFrom(main_r)) {
+                    _ = renderer.syncShaderChainsFromCore(app.corep, &app.config, null);
+                }
+            }
+            app.mu.lockUncancelable(core.clock.io());
+            const ext_win = app.external_windows.get(grid_id);
+            app.mu.unlock(core.clock.io());
+            // Pinned above, so the window outlives this use.
+            if (ext_win) |ew| app_mod.requestSurfaceFullPaint(app, &ew.surf);
+            _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
+            external_windows.finishExternalWindowPaint(app, grid_id);
+        }
+    }
+
+    app_mod.requestSurfaceFullPaint(app, &app.surf);
+    _ = c.InvalidateRect(hwnd, null, c.FALSE);
 }
 
 pub fn scheduleDeviceLostRetry(hwnd: c.HWND, app: *App) void {
@@ -1392,6 +1540,7 @@ fn releaseSurfaceRecoveryBuffers(app: *App, ws: *app_mod.WindowSurface, grid_id:
 
 const TRAY_INIT_DELAY_MS = app_mod.TRAY_INIT_DELAY_MS;
 const test_full_redraw_env = std.unicode.utf8ToUtf16LeStringLiteral("ZONVIE_TEST_FULL_REDRAW");
+const test_device_loss_env = std.unicode.utf8ToUtf16LeStringLiteral("ZONVIE_TEST_DEVICE_LOSS");
 const QUIT_TIMEOUT_MS = app_mod.QUIT_TIMEOUT_MS;
 const SCROLLBAR_FADE_INTERVAL = app_mod.SCROLLBAR_FADE_INTERVAL;
 const SCROLLBAR_REPEAT_DELAY = app_mod.SCROLLBAR_REPEAT_DELAY;
@@ -1561,6 +1710,7 @@ fn makeCoreCbs() core.Callbacks {
         .on_shape_text_run_ex = callbacks.onShapeTextRunEx,
         .on_rasterize_glyph_ex = callbacks.onRasterizeGlyphEx,
         .on_rasterize_glyph_by_id_ex = callbacks.onRasterizeGlyphByIdEx,
+        .on_shader_chains_changed = callbacks.onShaderChainsChanged,
     };
 }
 
@@ -1881,7 +2031,13 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
 
     // TBS acquire (rotation_mu short lock).
     // Captures committed_index, paint_full, and copies pending_dirty → paint_dirty_snapshot.
+    // Under app.mu, which a flush commits its rows and their cell text
+    // under: the set pinned here and the cell inputs copied for the draw
+    // come from the same flush.
+    app.mu.lockUncancelable(core.clock.io());
     const tbs_snapshot = app.surf.tbs.acquireForPaint(app.alloc);
+    if (app.renderer) |*r| r.snapshotCellInputs();
+    app.mu.unlock(core.clock.io());
     defer if (app_mod.releasePaintSnapshot(
         &app.surf.tbs,
         tbs_snapshot,
@@ -2427,6 +2583,13 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
     // Only the chain reads iLayers; a shader-less frame does no selection.
     if (g.custom_shader_pipelines.items.len != 0)
         app_mod.fillShaderLayers(g, in.tbs_snapshot.layers.slice(), g.shader_grid_origin, g.cell_w_px, g.cell_h_px);
+
+    // Window shader chains: states for this layout, made before the frame
+    // draws (textures are created here only for a new state or size). The
+    // animation timer follows a change of whether one of them animates.
+    const window_chains_animated = g.window_chains_need_animation;
+    app_mod.reconcileSurfaceWindowChains(app, g, in.tbs_snapshot.layers.slice(), 1, &app.window_chain_unnamed_key);
+    if (g.window_chains_need_animation != window_chains_animated) updateShaderAnimTimer(hwnd, app);
 
     if (!in.snap.row_mode) return drawMainFlatFrame(hwnd, app, g, in, geom);
     return drawMainRowFrame(hwnd, app, g, in, geom, resized_before_draw);
@@ -3068,6 +3231,8 @@ fn drawMainRowFrame(
             recoverMainPaintFailure(hwnd, app);
             return .abort;
         };
+        // Drawn after the window stage: into the frame copy as well.
+        if (g.window_chain_count != 0) g.syncWindowCompositeRect(.{ .left = 0, .top = 0, .right = client.right, .bottom = @intCast(geom.caption_band_px) });
     }
     addMainGutterAndChromeBands(&present, geom, client);
 
@@ -3685,6 +3850,11 @@ pub export fn WndProc(
 
         app_mod.WM_APP_PREPARE_GLOW => {
             if (getApp(hwnd)) |app| prepareGlowShadersOnUiThread(hwnd, app);
+            return 0;
+        },
+
+        app_mod.WM_APP_SHADER_CHAINS => {
+            if (getApp(hwnd)) |app| syncShaderChainsOnUiThread(hwnd, app);
             return 0;
         },
 
@@ -4802,14 +4972,21 @@ pub export fn WndProc(
                         _ = pinLiveExternalWindows(app, &app.shader_anim_external_grids, &app.shader_anim_external_renderers);
 
                         var anim_dev_lost = false;
+                        var ext_chains_animate = false;
                         var i: usize = 0;
                         while (i < app.shader_anim_external_renderers.items.len) : (i += 1) {
                             const renderer = app.shader_anim_external_renderers.items[i];
+                            ext_chains_animate = ext_chains_animate or renderer.window_chains_need_animation;
                             // A minimized external window sits near
                             // (-32000,-32000): syncing it would re-anchor the
                             // main renderer's cursor there, and nothing shows
                             // the frame (paintExternalWindow returns too).
                             if (c.IsIconic(renderer.hwnd) != 0) continue;
+                            if (renderer.window_chains_need_animation) {
+                                // As for the main surface below.
+                                _ = c.InvalidateRect(renderer.hwnd, null, c.FALSE);
+                                continue;
+                            }
                             external_windows.syncExternalShaderFrame(app, renderer.hwnd, renderer, null);
                             renderer.presentShaderAnimationFrame();
                             anim_dev_lost = anim_dev_lost or renderer.device_lost;
@@ -4823,6 +5000,8 @@ pub export fn WndProc(
                         // afterwards; retain only their allocation capacity.
                         app.shader_anim_external_grids.clearRetainingCapacity();
                         app.shader_anim_external_renderers.clearRetainingCapacity();
+                        // A window closed while its chain animated.
+                        setExtWindowChainsAnimate(hwnd, app, ext_chains_animate);
 
                         // After the externals: their sync re-anchors the main
                         // renderer's shader cursor when a window moved, and the
@@ -4832,9 +5011,22 @@ pub export fn WndProc(
                         // visible external windows above keep animating.
                         if (c.IsIconic(hwnd) == 0) {
                             if (app.renderer) |*r| {
-                                // A blink toggle repaints without a flush.
-                                r.cursor_blink_on = app.cursor_blink.visible;
-                                r.presentShaderAnimationFrame();
+                                if (r.window_chains_need_animation) {
+                                    // A window chain runs on the layer's
+                                    // rows, which only a row frame draws,
+                                    // so this tick asks for one instead of
+                                    // re-running the surface chain on the
+                                    // last frame. Not a full one: with no
+                                    // damage the frame redraws no row into
+                                    // back_tex, and its window stage still
+                                    // draws each chained layer, runs the
+                                    // chains and presents.
+                                    _ = c.InvalidateRect(hwnd, null, c.FALSE);
+                                } else {
+                                    // A blink toggle repaints without a flush.
+                                    r.cursor_blink_on = app.cursor_blink.visible;
+                                    r.presentShaderAnimationFrame();
+                                }
                             }
                         }
                         if (app.renderer) |*r| anim_dev_lost = anim_dev_lost or r.device_lost;
@@ -4992,6 +5184,16 @@ pub export fn WndProc(
                 app_mod.requestSurfaceFullPaint(app, &app.surf);
                 app_mod.requestMainFullPaint(app);
                 _ = c.InvalidateRect(hwnd, null, c.FALSE);
+            }
+            return 0;
+        },
+
+        app_mod.WM_APP_TEST_DEVICE_LOST => {
+            var env_buf: [2]u16 = undefined;
+            if (c.GetEnvironmentVariableW(test_device_loss_env, &env_buf, env_buf.len) == 0) return 0;
+            if (getApp(hwnd)) |app| {
+                if (app.renderer) |*r| r.device_lost = true;
+                postDeviceLostRecovery(hwnd, app);
             }
             return 0;
         },
@@ -5272,7 +5474,15 @@ pub export fn WndProc(
                     // Complete the generation before publication: shader
                     // pipelines, current client size, and current atlas size
                     // must all belong to the same renderer generation.
-                    r.loadCustomShaderPipelines(&app.config);
+                    r.loadCustomShaderPipelines(&app.config, app.corep, true);
+                    // Every chain the core lists is compiled again for the
+                    // new device, and the active one installed. Unpublished,
+                    // so no other thread can read it: no lock.
+                    _ = r.syncShaderChainsFromCore(app.corep, &app.config, null);
+                    // The new renderer holds no window-chain state; the
+                    // first paint's reconcileWindowChains makes every one
+                    // again from the names, which are read afresh here.
+                    _ = app_mod.syncWindowChainNames(app);
                     if (carried_shader) |s| {
                         r.custom_shader_start_qpc = s.start_qpc;
                         r.custom_shader_last_qpc = s.last_qpc;
@@ -5357,7 +5567,10 @@ pub export fn WndProc(
                 app.renderer = recovered_gpu.?;
                 app.device_lost_shader_carry = null;
                 app.mu.unlock(core.clock.io());
-                syncShaderInputsEnabled(app);
+                syncShaderInputsEnabled(app, true);
+                // A named chain that no longer compiles leaves the [shaders]
+                // chain installed; the ticker follows what is installed.
+                updateShaderAnimTimer(hwnd, app);
 
                 // 4. Full reseed: GPU atlas + all rows + tabline texture.
                 app.atlas_upload.forceFull();
@@ -5823,22 +6036,21 @@ pub export fn WndProc(
                 // because compilation + pixel-shader creation need the
                 // live D3D11 device.
                 if (app.renderer) |*r| {
-                    r.loadCustomShaderPipelines(&app.config);
-                    syncShaderInputsEnabled(app);
-                    if (r.any_custom_shader_needs_animation) {
-                        // Kick continuous-redraw ticker. Runs ~60Hz until
-                        // the renderer (or a future config reload) tells
-                        // us no animated shader is loaded anymore.
-                        const tr = c.SetTimer(
-                            hwnd,
-                            app_mod.TIMER_CUSTOM_SHADER_ANIM,
-                            app_mod.CUSTOM_SHADER_ANIM_INTERVAL_MS,
-                            null,
-                        );
-                        if (applog.isEnabled()) applog.appLog("[win] TIMER_CUSTOM_SHADER_ANIM SetTimer hwnd={*} interval={d}ms -> {d}\n", .{ hwnd, app_mod.CUSTOM_SHADER_ANIM_INTERVAL_MS, tr });
-                    } else {
-                        if (applog.isEnabled()) applog.appLog("[win] TIMER_CUSTOM_SHADER_ANIM not started (no animated shader)\n", .{});
-                    }
+                    // Under the shader-sync guard: the renderer is already
+                    // published, and a WM_APP_SHADER_CHAINS or paint
+                    // dispatched by a compile's message pump must not
+                    // install a half-built [shaders] chain. The sync also
+                    // compiles what init.lua defined, so it reaches the first
+                    // frame, and installs the active chain.
+                    app.shader_sync_in_progress = true;
+                    r.loadCustomShaderPipelines(&app.config, app.corep, true);
+                    _ = r.syncShaderChainsFromCore(app.corep, &app.config, &app.mu);
+                    app.shader_sync_in_progress = false;
+                    if (app.finishActiveOperation()) return 0;
+                    syncShaderInputsEnabled(app, true);
+                    // Continuous-redraw ticker: runs ~60Hz while the
+                    // installed chain is animated (see applyShaderChainToSurfaces).
+                    updateShaderAnimTimer(hwnd, app);
                 }
 
                 // Show window if pending (renderer now ready)
