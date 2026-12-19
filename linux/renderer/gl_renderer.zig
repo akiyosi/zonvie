@@ -578,37 +578,30 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
         if (!bandMeets(band, r.y, r.bottom())) continue;
         clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
     };
-    // Every run-on strip the band meets, in one draw, under the cells they
-    // meet. Their colours were resolved at the commit (split_plan.prepare).
+    // One draw and no scissor of its own (the band's is the only one): the
+    // run-on strips the band meets (colours resolved at the commit), then
+    // each piece's rows the band meets, moved to its place, the triangles
+    // outside its cells left out and the few across an edge clipped
+    // (split_plan.appendPiece).
     t.scratch.clearRetainingCapacity();
     for (prep.stripSlice()) |s| {
         if (!bandMeets(band, s.rect.y, s.rect.bottom())) continue;
         pushRect(app, t, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.color);
     }
-    drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+    const strips = t.scratch.items.len;
     for (prep.pieceSlice()) |p| {
         // Only the piece's rows the band meets (all of them in a whole frame).
         const in_band = split_plan.pieceRowsInBand(p, ch, band);
         const r0: usize = @min(p.row + in_band[0], rows.len);
         const r1: usize = @min(p.row + in_band[1], rows.len);
-        if (r0 >= r1) continue;
-        t.scratch.clearRetainingCapacity();
-        // Only the triangles in the piece's columns (the rows run the whole
-        // grid width); the scissor below still cuts those across its edges.
-        const cols_x0 = @as(f32, @floatFromInt(p.cells.x - p.dx));
-        const cols_x1 = cols_x0 + @as(f32, @floatFromInt(p.cells.w));
         for (rows[r0..r1]) |row| {
-            split_plan.appendInColumns(&t.scratch, app.alloc, row.verts.items, cols_x0, cols_x1) catch break;
+            split_plan.appendPiece(&t.scratch, app.alloc, row.verts.items, @floatFromInt(p.dx), @floatFromInt(p.dy), p.cells) catch break;
         }
-        total += t.scratch.items.len;
-        var moved = root;
-        moved.x_px += p.dx;
-        moved.y_px += p.dy;
-        gl.glEnable(gl.GL_SCISSOR_TEST);
-        scissor(t, p.cells.x - t.origin_px[0], p.cells.y - t.origin_px[1], p.cells.w, p.cells.h);
-        drawVerts(app, t, t.scratch.items, shifted(t, moved), 0);
-        endScissor(t);
     }
+    total = t.scratch.items.len - strips;
+    // The pieces are in view px already: grid 1's own placement (0, 0 on the
+    // main view, less a window chain's origin).
+    drawVerts(app, t, t.scratch.items, root, 0);
     return total;
 }
 

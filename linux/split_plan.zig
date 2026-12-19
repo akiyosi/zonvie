@@ -260,20 +260,63 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
-/// Appends the triangles of one grid 1 row that reach into x range
-/// [x0, x1) (the row's own px): a piece's columns. The others belong to
-/// another piece or a gap and would only be scissored away. A triangle
-/// across an edge is kept whole; the piece's scissor cuts it, so its pixels
-/// stay exact. One compare per triangle, no vertex touched.
-pub fn appendInColumns(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, verts: []const core.Vertex, x0: f32, x1: f32) !void {
+/// Appends one grid 1 row's triangles moved by (dx, dy) to a piece's place
+/// and cut to its cells `clip` (view px), as the piece's scissor cut them, so
+/// every piece goes out in one draw with no scissor. A triangle wholly
+/// outside is left out, one wholly inside is moved only; the few that cross
+/// an edge are clipped: each vertex past the edge moves onto it, its texture
+/// coordinate taken where the edge crosses the quad (the core's quads are
+/// axis-aligned, their texture coordinates linear across them), so the
+/// pixels inside stay exact.
+pub fn appendPiece(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, verts: []const core.Vertex, dx: f32, dy: f32, clip: Rect) !void {
+    const cx0: f32 = @floatFromInt(clip.x);
+    const cx1: f32 = @floatFromInt(clip.right());
+    const cy0: f32 = @floatFromInt(clip.y);
+    const cy1: f32 = @floatFromInt(clip.bottom());
     var i: usize = 0;
     while (i + 2 < verts.len) : (i += 3) {
-        const a = verts[i].position[0];
-        const b = verts[i + 1].position[0];
-        const c = verts[i + 2].position[0];
-        if (@max(a, b, c) <= x0 or @min(a, b, c) >= x1) continue;
-        try list.appendSlice(alloc, verts[i .. i + 3]);
+        var tri = [3]core.Vertex{ verts[i], verts[i + 1], verts[i + 2] };
+        for (&tri) |*v| {
+            v.position[0] += dx;
+            v.position[1] += dy;
+        }
+        const ax = axisSpan(tri, 0);
+        const ay = axisSpan(tri, 1);
+        if (ax.hi <= cx0 or ax.lo >= cx1 or ay.hi <= cy0 or ay.lo >= cy1) continue;
+        if (ax.lo < cx0 or ax.hi > cx1 or ay.lo < cy0 or ay.hi > cy1) {
+            for (&tri) |*v| {
+                clampAxis(v, 0, cx0, cx1, ax);
+                clampAxis(v, 1, cy0, cy1, ay);
+            }
+        }
+        try list.appendSlice(alloc, &tri);
     }
+}
+
+/// A triangle's extent along one axis and its texture coordinate at each end.
+const Span = struct { lo: f32, hi: f32, t_lo: f32, t_hi: f32 };
+
+fn axisSpan(tri: [3]core.Vertex, axis: usize) Span {
+    var s: Span = .{ .lo = tri[0].position[axis], .hi = tri[0].position[axis], .t_lo = tri[0].texCoord[axis], .t_hi = tri[0].texCoord[axis] };
+    for (tri[1..]) |v| {
+        if (v.position[axis] < s.lo) {
+            s.lo = v.position[axis];
+            s.t_lo = v.texCoord[axis];
+        }
+        if (v.position[axis] > s.hi) {
+            s.hi = v.position[axis];
+            s.t_hi = v.texCoord[axis];
+        }
+    }
+    return s;
+}
+
+fn clampAxis(v: *core.Vertex, axis: usize, lo: f32, hi: f32, s: Span) void {
+    const p = v.position[axis];
+    const at = std.math.clamp(p, lo, hi);
+    if (at == p) return;
+    v.position[axis] = at;
+    if (s.hi > s.lo) v.texCoord[axis] = s.t_lo + (at - s.lo) / (s.hi - s.lo) * (s.t_hi - s.t_lo);
 }
 
 /// A partial frame's band [top, bottom) (view px) meets some card. The band
@@ -543,25 +586,41 @@ test "bandMeetsCards: a band over the rows under the cards leaves them alone" {
     try std.testing.expect(!bandMeetsCards(&st, 0, 12));
 }
 
-test "appendInColumns: inside kept, outside dropped, across an edge kept whole" {
+fn texQuad(x0: f32, x1: f32, y0: f32, y1: f32, ua: f32, ub: f32, va: f32, vb: f32) [6]core.Vertex {
+    const P = struct { x: f32, y: f32, u: f32, v: f32 };
+    const cs = [6]P{
+        .{ .x = x0, .y = y0, .u = ua, .v = va }, .{ .x = x1, .y = y0, .u = ub, .v = va }, .{ .x = x0, .y = y1, .u = ua, .v = vb },
+        .{ .x = x1, .y = y0, .u = ub, .v = va }, .{ .x = x1, .y = y1, .u = ub, .v = vb }, .{ .x = x0, .y = y1, .u = ua, .v = vb },
+    };
+    var out: [6]core.Vertex = undefined;
+    for (&out, cs) |*o, c| o.* = .{ .position = .{ c.x, c.y }, .texCoord = .{ c.u, c.v }, .color = .{ 1, 1, 1, 1 }, .grid_id = 1, .deco_flags = 0, .deco_phase = 0 };
+    return out;
+}
+
+test "appendPiece: inside moved only, outside dropped, only a straddler clipped with exact texture coordinates" {
     var list: std.ArrayListUnmanaged(core.Vertex) = .empty;
     defer list.deinit(std.testing.allocator);
-    const red = [4]f32{ 1, 0, 0, 1 };
-    const inside = quad(10, 20, red, 0.5, 0);
-    const outside = quad(60, 70, red, 0.5, 0);
-    const across = quad(45, 55, red, 0.5, 0); // an overhanging glyph
-    var row: [18]core.Vertex = undefined;
-    @memcpy(row[0..6], &inside);
-    @memcpy(row[6..12], &outside);
-    @memcpy(row[12..18], &across);
-    try appendInColumns(&list, std.testing.allocator, &row, 0, 50);
-    try std.testing.expectEqual(@as(usize, 12), list.items.len);
-    try std.testing.expectEqualSlices(core.Vertex, &inside, list.items[0..6]);
-    // Untouched: the scissor cuts what lies past the edge.
-    try std.testing.expectEqualSlices(core.Vertex, &across, list.items[6..12]);
-    // Touching the edge from outside is not in.
+    const clip: Rect = .{ .x = 10, .y = 500, .w = 100, .h = 20 };
+    // Inside: moved by (10, 500), texture coordinates untouched.
+    const inside = texQuad(10, 20, 0, 20, 0.1, 0.2, 0.3, 0.4);
+    try appendPiece(&list, std.testing.allocator, &inside, 10, 500, clip);
+    try std.testing.expectEqual(@as(usize, 6), list.items.len);
+    for (list.items, inside) |got, src| {
+        try std.testing.expectEqual(src.position[0] + 10, got.position[0]);
+        try std.testing.expectEqual(src.texCoord, got.texCoord);
+    }
     list.clearRetainingCapacity();
-    const touching = quad(50, 60, red, 0.5, 0);
-    try appendInColumns(&list, std.testing.allocator, &touching, 0, 50);
+    // Outside: left out.
+    const outside = texQuad(150, 160, 0, 20, 0, 1, 0, 1);
+    try appendPiece(&list, std.testing.allocator, &outside, 10, 500, clip);
     try std.testing.expectEqual(@as(usize, 0), list.items.len);
+    // Overhanging the right edge (x 90..104 moved to 100..114, the edge at
+    // 110): cut there, the texel at each kept x the one the quad had there.
+    const across = texQuad(90, 104, 0, 20, 0.0, 0.7, 0.1, 0.2);
+    try appendPiece(&list, std.testing.allocator, &across, 10, 500, clip);
+    try std.testing.expectEqual(@as(usize, 6), list.items.len);
+    for (list.items) |v| {
+        try std.testing.expect(v.position[0] >= 100 and v.position[0] <= 110);
+        try std.testing.expectApproxEqAbs((v.position[0] - 100) / 14 * 0.7, v.texCoord[0], 1e-5);
+    }
 }
