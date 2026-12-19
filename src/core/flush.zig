@@ -4849,6 +4849,9 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
         self.log.write("[split_islands] layout refused ({s}): one editor card\n", .{@errorName(e)});
         return;
     };
+    if (self.drawable_w_px > 0) {
+        split_islands.stretchRightEdge(&self.split_layout.?, rects, grid_cols, @intCast(self.drawable_w_px), m, .{});
+    }
 }
 
 /// Collect one surface's layers, back-to-front, into `core.layout_scratch`.

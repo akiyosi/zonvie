@@ -371,6 +371,20 @@ pub fn gridSizeFor(l: *const Layout, drawable_w_px: i32, drawable_h_px: i32, m: 
     };
 }
 
+/// Widen the cards at grid 1's right edge out to the drawable's, less the
+/// margin and the area: gridSizeFor leaves up to a cell of slack after the
+/// last column, which would otherwise show as ground wider than the left
+/// margin. Only the cards grow; the grids and the map stay where they are.
+/// Pre: `l` is layout(splits, _, grid_cols, m, area).
+pub fn stretchRightEdge(l: *Layout, splits: []const SplitRect, grid_cols: u32, drawable_w_px: i32, m: Metrics, area: Area) void {
+    std.debug.assert(splits.len == l.cards_len);
+    const right_px = drawable_w_px - area.right - m.margin_px;
+    for (splits, l.cards_buf[0..l.cards_len]) |s, *c| {
+        if (s.col + s.cols != grid_cols) continue;
+        if (right_px > c.x_px + c.w_px) c.w_px = right_px - c.x_px;
+    }
+}
+
 fn fitCells(axis: *const AxisMap, drawable_px: i32, end_px: i32) u32 {
     // Boundaries past the fitted count do not apply: count only those below.
     var cells: u32 = 1;
@@ -513,6 +527,24 @@ test "gridSizeFor fits the mapped extent inside the drawable and round-trips" {
     try std.testing.expectEqual(@as(u32, 30), size.rows);
     // One pixel less loses a column.
     try std.testing.expectEqual(@as(u32, 80), gridSizeFor(&l, w - 1, h, test_m, .{ .top = 40 }).cols);
+}
+
+test "stretchRightEdge takes the slack after the last column into the right cards" {
+    var l = try layout(&side_by_side, 30, 81, test_m, .{});
+    const end_w = test_m.padding_px + test_m.margin_px;
+    // A drawable 7 px wider than 81 cols need: the slack fitCells leaves.
+    const w = l.x.extentPx(81, end_w) + 7;
+    try std.testing.expectEqual(@as(u32, 81), gridSizeFor(&l, w, 1000, test_m, .{}).cols);
+    const left_before = l.cards()[0];
+    const right_before = l.cards()[1];
+    stretchRightEdge(&l, &side_by_side, 81, w, test_m, .{});
+    // The left card is untouched; the right one now ends a margin from the edge.
+    try std.testing.expectEqual(left_before, l.cards()[0]);
+    const r = l.cards()[1];
+    try std.testing.expectEqual(right_before.x_px, r.x_px);
+    try std.testing.expectEqual(w - test_m.margin_px, r.x_px + r.w_px);
+    try std.testing.expectEqual(right_before.w_px + 7, r.w_px);
+    try std.testing.expectEqual(right_before.grid_x_px, r.grid_x_px);
 }
 
 test "hasStatus follows laststatus" {
