@@ -5622,17 +5622,25 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // both sides; past its cells it shows the default background.
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
         var spanLeft = Int32.max, spanRight = Int32.min
+        var cardsTop = Int32.max, cardsBottom = Int32.min
         for c in split.cards {
             spanLeft = min(spanLeft, c.x_px)
             spanRight = max(spanRight, c.x_px + c.w_px)
+            cardsTop = min(cardsTop, c.y_px)
+            cardsBottom = max(cardsBottom, c.y_px + c.h_px)
         }
         forEachRootSegment(split) { s, inCard in
             guard inCard == nil, panes.count < surfacePanesMax else { return }
             let texX = Int(s.x_px) - Int(s.col) * cw
+            // Only rows above or below every card span the cards' edges; a
+            // statusline in a gap between cards keeps its own columns.
+            let fullWidth = s.y_px < cardsTop || s.y_px >= cardsBottom
+            let left = fullWidth ? min(spanLeft, s.x_px) : s.x_px
+            let right = fullWidth ? max(Int(spanRight), Int(s.x_px) + Int(s.cols) * cw) : Int(s.x_px) + Int(s.cols) * cw
             panes.append(SurfacePane(
                 texture: content,
-                contentRectPx: SIMD4(ox + Float(min(spanLeft, s.x_px)), oy + Float(s.y_px),
-                                     ox + Float(max(Int(spanRight), Int(s.x_px) + Int(s.cols) * cw)),
+                contentRectPx: SIMD4(ox + Float(left), oy + Float(s.y_px),
+                                     ox + Float(right),
                                      oy + Float(Int(s.y_px) + Int(s.rows) * ch)),
                 texRectPx: SIMD4(ox + Float(texX), oy + Float(Int(s.y_px) - Int(s.row) * ch),
                                  Float(Int(s.col + s.cols) * cw), Float(grid.height)),

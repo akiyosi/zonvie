@@ -40,6 +40,10 @@ pub const SplitRect = struct {
     cols: u32,
     /// The window's statusline is the grid 1 row right below it.
     has_status: bool,
+    /// The statusline sits in the gap below the card, not in it: it parts
+    /// two windows and a user's statusline may show either one (the focused
+    /// window, under 'laststatus' 0), so it belongs to neither card.
+    status_in_gap: bool = false,
 };
 
 pub const BoundaryKind = enum(u32) { replace = 0, after = 1 };
@@ -348,7 +352,12 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
         // the cmdline) is not a separator and keeps its cell; the gap comes
         // after the window's last row so the card's padding stays off it.
         const below = s.row + s.rows;
-        if (s.has_status) {
+        if (s.has_status and s.status_in_gap) {
+            // A gap before the statusline row and one after it: the row
+            // stands alone between the cards.
+            try insertBoundary(&out.y, .{ .cell = below - 1, .kind = .after });
+            if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = .after });
+        } else if (s.has_status) {
             if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = .after });
         } else if (windowBelow(splits, s)) {
             try insertBoundary(&out.y, .{ .cell = below, .kind = .replace });
@@ -358,7 +367,7 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
     }
 
     for (splits) |s| {
-        const status_rows: u32 = @intFromBool(s.has_status);
+        const status_rows: u32 = @intFromBool(s.has_status and !s.status_in_gap);
         const gx = out.x.edgePx(s.col);
         const gy = out.y.edgePx(s.row);
         const right = out.x.edgePx(s.col + s.cols);
@@ -695,6 +704,34 @@ test "laststatus=3: a separator row between windows, the global statusline keeps
     try std.testing.expectEqual(test_m.gap_px, l.cardFor(3).?.y_px - (top.y_px + top.h_px));
     // The global statusline row is a whole cell right after the last grid.
     try std.testing.expectEqual(l.y.edgePx(28) + test_m.cell_h_px, l.y.edgePx(29));
+}
+
+test "laststatus=0: the statusline between two windows stands in the gap, outside both cards" {
+    // Rows 0-9, statusline 10, rows 11-28, cmdline 29.
+    const stacked = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+    };
+    const l = try layout(&stacked, 30, 80, test_m, .{});
+    const top = l.cardFor(2).?;
+    const bottom = l.cardFor(3).?;
+    // The top card holds its grid alone.
+    try std.testing.expectEqual(top.grid_y_px + 10 * test_m.cell_h_px + test_m.padding_px, top.y_px + top.h_px);
+    // The row sits gap + padding below the top card and above the bottom one.
+    const sy = top.status_y_px.?;
+    try std.testing.expectEqual(top.y_px + top.h_px + test_m.gap_px + test_m.padding_px, sy);
+    try std.testing.expectEqual(sy + test_m.cell_h_px + test_m.gap_px + test_m.padding_px, bottom.y_px);
+    // A drag anywhere between the cards is a drag on the statusline row.
+    try std.testing.expectEqual(@as(u32, 10), l.y.cellAt(sy));
+    // Its segment lies in no card, so a frontend draws it frameless.
+    var segs: [max_segments]Segment = undefined;
+    const n = rootSegments(&l, &stacked, 30, 80, &segs);
+    try std.testing.expect(n >= 1);
+    try std.testing.expectEqual(@as(u32, 10), segs[0].row);
+    for (l.cards()) |c| {
+        const inside = segs[0].y_px >= c.y_px and segs[0].y_px + test_m.cell_h_px <= c.y_px + c.h_px;
+        try std.testing.expect(!inside);
+    }
 }
 
 test "a separator cell larger than gap and paddings still maps monotonically" {

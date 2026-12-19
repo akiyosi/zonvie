@@ -4837,7 +4837,11 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
     }
     const rects = self.split_rects[0..n];
     const laststatus = self.laststatus.load(.acquire);
-    for (rects, 0..) |*r, i| r.has_status = split_islands.hasStatus(rects, i, laststatus);
+    for (rects, 0..) |*r, i| {
+        r.has_status = split_islands.hasStatus(rects, i, laststatus);
+        // Under 0 each statusline only parts two windows: it goes in the gap.
+        r.status_in_gap = r.has_status and laststatus == 0;
+    }
     const m: split_islands.Metrics = .{
         .cell_w_px = @intCast(@max(1, self.cell_w_px)),
         .cell_h_px = @intCast(@max(1, self.cell_h_px)),
