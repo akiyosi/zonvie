@@ -346,6 +346,8 @@ final class MetalTerminalView: GridInputView {
     /// set overflowed), so the frame is cell-aligned. Main thread.
     private var drewWithoutScrollTransform = false
     private var gridInfoMapScratch: [Int64: ZonvieCore.GridInfo] = [:]
+    /// Split islands: each split's committed layer top, px (updateScrollShaderOffset).
+    private var splitLayerTopPxScratch: [Int64: Float] = [:]
     private var visibleGridIdsScratch: Set<Int64> = []
     // Tracks whether the previous updateScrollShaderOffset call had any
     // offsets, so the idle (empty) case can skip rebuilding the
@@ -890,6 +892,18 @@ final class MetalTerminalView: GridInputView {
         // Taken before scrollOffsetLock: the renderer's lock is never nested
         // inside the scroll model's.
         let committedFonts = renderer.committedGridFontTable()
+        // Under split islands a split sits in its card, below its lattice row
+        // by the boundary steps, margin and padding above it: its content
+        // bounds start at the committed layer's origin. Read here, outside
+        // the scroll model's lock, as the fonts are. Empty, so the lattice
+        // row, without a split layout.
+        splitLayerTopPxScratch.removeAll(keepingCapacity: true)
+        if hasSplitLayout {
+            for g in grids {
+                if let origin = renderer.committedLayerOriginPx(g.gridId) { splitLayerTopPxScratch[g.gridId] = origin.y }
+            }
+        }
+        let splitLayerTopPx = splitLayerTopPxScratch
 
         scrollOffsetInfoScratch.removeAll(keepingCapacity: true)
         scrollModel.collectFrameOffsets(
@@ -902,7 +916,7 @@ final class MetalTerminalView: GridInputView {
             // MAIN renderer is the one drawing it.
             guard let info = gridInfoMap[gridId], mainSurfaceDraws(info) else { return }
 
-            let gridTopPx = Float(info.startRow) * cellHeightPx
+            let gridTopPx = splitLayerTopPx[gridId] ?? Float(info.startRow) * cellHeightPx
             let gridTopYNDC = 1.0 - gridTopPx * ndcScale
 
             let gridFont = committedFonts[gridId]
