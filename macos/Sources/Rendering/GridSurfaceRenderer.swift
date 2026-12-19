@@ -2549,6 +2549,43 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// shift is too costly to redo every frame.
     private var islandGroundForBg: (bg: UInt32, ground: UInt32)?
 
+    /// Split islands' cards and pointer map as on_surface_cards gave them,
+    /// grid-area pixels. Immutable, so a reader holds a reference past `lock`.
+    final class SplitCards {
+        let cards: [zonvie_card]
+        let extentWPx: Int32
+        let extentHPx: Int32
+        let map: zonvie_split_map
+        init(cards: [zonvie_card], extentWPx: Int32, extentHPx: Int32, map: zonvie_split_map) {
+            self.cards = cards
+            self.extentWPx = extentWPx
+            self.extentHPx = extentHPx
+            self.map = map
+        }
+    }
+    /// Staged by on_surface_cards; `.some(nil)` stages "no split layout".
+    /// Kept through an aborted bracket: the core sends cards only when they
+    /// change, so dropping them would lose them for good. Under `lock`.
+    private var pendingSplitCards: SplitCards??
+    /// The cards the committed frame is laid out by; nil without a split
+    /// layout. Under `lock`.
+    private var committedSplitCards: SplitCards?
+
+    /// Stage the main surface's cards (core thread, inside the flush
+    /// bracket); commitFlush promotes them with the layout they belong to.
+    func setPendingSplitCards(_ cards: SplitCards?) {
+        lock.lock()
+        pendingSplitCards = .some(cards)
+        lock.unlock()
+    }
+
+    /// The committed pointer map; nil without a split layout. Any thread.
+    func committedSplitCardsSnapshot() -> SplitCards? {
+        lock.lock()
+        defer { lock.unlock() }
+        return committedSplitCards
+    }
+
     func setIsland(_ newIsland: Island?) {
         guard newIsland != island else { return }
         island = newIsland
@@ -3060,6 +3097,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // that has work reads it.
         let bracketLanded = didMainWrite || didCursorWrite || flushHadLayerWork
             || pendingSurfaceLayers != nil
+            || pendingSplitCards != nil
             || !flushDirtyRows.isEmpty || flushDirtyRectPx != nil
             || bgChanged
         if didMainWrite {
@@ -3110,6 +3148,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             pendingSurfaceLayers = nil
             pruneSurfaceLayerLedger(&layerPlacementRowsUp, to: staged)
             floatDebtLedger.prune(to: staged)
+        }
+        if let staged = pendingSplitCards {
+            // New cards move what is drawn where in the back texture and
+            // leave pixels no pass rewrites: the next frame clears and
+            // redraws everything.
+            committedSplitCards = staged
+            pendingSplitCards = nil
+            bgClearPending = true
         }
         if didCursorWrite {
             cursorOwner.commit()

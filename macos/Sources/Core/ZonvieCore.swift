@@ -1733,8 +1733,18 @@ final class ZonvieCore {
                     me?.terminalView?.renderer?.shared.syncShaderChainsFromCore()
                 }
             },
-            // Split islands are not drawn on macOS yet.
-            on_surface_cards: nil
+            on_surface_cards: { ctx, surfaceId, cards, count, extentW, extentH, map in
+                guard let ctx, surfaceId == 1 else { return }
+                let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                // Only when the cards change, so the copy is off the frame path.
+                var staged: GridSurfaceRenderer.SplitCards? = nil
+                if count > 0, let cards, let map {
+                    staged = GridSurfaceRenderer.SplitCards(
+                        cards: Array(UnsafeBufferPointer(start: cards, count: count)),
+                        extentWPx: extentW, extentHPx: extentH, map: map.pointee)
+                }
+                me.onSurfaceCards(staged)
+            }
         )
 
         self.core = zonvie_core_create(&cb, MemoryLayout<zonvie_callbacks>.size, self.ctxPtr)
@@ -7621,6 +7631,15 @@ final class ZonvieCore {
                 : nil,
             closeButtonFrame: closeButtonWidth > 0 ? closeButtonFrame(containerWidth: containerWidth, containerHeight: containerHeight) : nil
         )
+    }
+
+    /// The main surface's split cards changed (core thread, inside the flush
+    /// bracket). Staged even when the bracket cannot open: the core does not
+    /// resend unchanged cards, so the next commit must still promote them.
+    private func onSurfaceCards(_ cards: GridSurfaceRenderer.SplitCards?) {
+        ZonvieCore.renderTrace("flush=\(renderTraceFlushId) event=cards_stage surface=1 cards=\(cards?.cards.count ?? 0)")
+        _ = beginMainFlushIfNeeded()
+        terminalView?.renderer?.setPendingSplitCards(cards)
     }
 
     /// A surface's layer list was replaced. Runs on the core thread inside the
