@@ -758,13 +758,13 @@ fragment float4 ps_copy(CopyVSOut in [[stage_in]],
     return srcTexture.sample(samp, in.uv);
 }
 
-/// Mirrors IslandUniforms in MetalTypes.swift.
-struct IslandUniforms {
-    float4 island;   // rounded card rect (minX, minY, maxX, maxY), px
-    float4 grid;     // back buffer rect, px
+/// Mirrors PaneUniforms in MetalTypes.swift.
+struct PaneUniforms {
+    float4 card;     // rounded card rect (minX, minY, maxX, maxY), px
+    float4 content;  // pane texture rect, px
     float2 uvScale;
     float radius;
-    float pad;
+    float framed;    // 1: card with ground and border; 0: frameless
     float4 bg;
     float4 ground;
 };
@@ -773,26 +773,29 @@ struct IslandUniforms {
 // main.hlsl's ISLAND_BORDER_MIX is the same value.
 #define ISLAND_BORDER_MIX 0.12
 
-/// The editor card on its ground: a rounded rect (1px anti-aliased edge)
-/// filled with the default background inside a 1px border, the back buffer
-/// at the grid rect.
-fragment float4 ps_island(CopyVSOut in [[stage_in]],
-                          texture2d<float> srcTexture [[texture(0)]],
-                          sampler samp [[sampler(0)]],
-                          constant IslandUniforms& u [[buffer(0)]]) {
+/// The composite of a surface's pane: its texture at the content rect over
+/// the default background. A framed pane is the editor card on its ground: a
+/// rounded rect (1px anti-aliased edge) filled with the default background
+/// inside a 1px border. A frameless pane is that inside alone, as the plain
+/// inset copy drew it.
+fragment float4 ps_panes(CopyVSOut in [[stage_in]],
+                         texture2d<float> srcTexture [[texture(0)]],
+                         sampler samp [[sampler(0)]],
+                         constant PaneUniforms& u [[buffer(0)]]) {
     float2 p = in.position.xy;
-    float2 center = (u.island.xy + u.island.zw) * 0.5;
-    float2 half_size = (u.island.zw - u.island.xy) * 0.5;
+    float4 inside = u.bg;
+    if (all(p >= u.content.xy) && all(p < u.content.zw)) {
+        float2 uv = (p - u.content.xy) / (u.content.zw - u.content.xy) * u.uvScale;
+        inside = srcTexture.sample(samp, uv);
+    }
+    if (u.framed == 0.0) return inside;
+    float2 center = (u.card.xy + u.card.zw) * 0.5;
+    float2 half_size = (u.card.zw - u.card.xy) * 0.5;
     float2 q = abs(p - center) - half_size + u.radius;
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u.radius;
     float coverage = clamp(0.5 - d, 0.0, 1.0);
     // The card less its outermost pixel, which is the border.
     float inner = clamp(-0.5 - d, 0.0, 1.0);
-    float4 inside = u.bg;
-    if (all(p >= u.grid.xy) && all(p < u.grid.zw)) {
-        float2 uv = (p - u.grid.xy) / (u.grid.zw - u.grid.xy) * u.uvScale;
-        inside = srcTexture.sample(samp, uv);
-    }
     // A faint line: the bg a step toward white on a dark bg, black on a
     // light one.
     float toward = dot(u.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;

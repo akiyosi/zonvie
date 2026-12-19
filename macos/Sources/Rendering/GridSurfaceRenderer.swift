@@ -5461,9 +5461,12 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 usage: [.renderTarget, .shaderRead]))
         }
         guard let padded = belowFloatsPadTexture else { return nil }
-        // The island's ground outside the card, as iChannel0 has it.
-        if let island, shared.islandPipeline != nil {
-            return encodeIsland(island, f, cmd: cmd, backTex: below, padded: padded, view: view, inset: inset)
+        // Composited exactly as iChannel0 is (encodePanes), the ground round
+        // a card included. The copy below only stands in when the panes
+        // pipeline could not be built.
+        if shared.panesPipeline != nil {
+            fillPanes(content: below, view: view, inset: inset)
+            return encodePanes(f, cmd: cmd, padded: padded, view: view)
         }
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
@@ -5502,10 +5505,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 usage: [.renderTarget, .shaderRead]))
         }
         guard let padded = insetPadTexture else { return nil }
-        // Without its pipeline the card is left undrawn: the plain pad below
-        // still puts the grid at its inset.
-        if let island, shared.islandPipeline != nil {
-            return encodeIsland(island, f, cmd: cmd, backTex: backTex, padded: padded, view: view, inset: inset)
+        // Without the panes pipeline the card is left undrawn: the plain pad
+        // below still puts the grid at its inset.
+        if shared.panesPipeline != nil {
+            fillPanes(content: backTex, view: view, inset: inset)
+            return encodePanes(f, cmd: cmd, padded: padded, view: view)
         }
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
@@ -5527,35 +5531,78 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         return padded
     }
 
-    /// One full-drawable pass: ground outside the rounded card, the default
-    /// background inside it, and the back buffer at the grid inset. Every
-    /// pixel is written, so the pass needs no clear.
-    private func encodeIsland(
-        _ island: Island, _ f: MainSurfaceFrame, cmd: MTLCommandBuffer, backTex: MTLTexture,
-        padded: MTLTexture, view: MTKView, inset: (left: CGFloat, right: CGFloat, top: CGFloat)
-    ) -> MTLTexture? {
-        guard let pipe = shared.islandPipeline, let copyVB = shared.copyVertexBuffer,
-              let samp = shared.sampler else { return nil }
+    /// A rectangle of the surface drawn from one texture, the unit the
+    /// composite works in (DESIGN.md 8.8). Today a surface has exactly one:
+    /// the back buffer at the grid inset, frameless, or inside the editor
+    /// card when the titlebar layout is an island.
+    struct SurfacePane {
+        /// What the pane shows; its logical size is `contentRectPx`'s.
+        var texture: MTLTexture
+        /// Where the texture's logical extent lands, drawable px
+        /// (minX, minY, maxX, maxY).
+        var contentRectPx: SIMD4<Float>
+        /// The texture's logical size, for its UV scale.
+        var contentSize: CGSize
+        /// A rounded, bordered card round the content, drawable px; nil
+        /// draws the pane frameless.
+        var cardRectPx: SIMD4<Float>?
+        var radiusPx: Float
+    }
+    /// The panes of the frame being composited, reused so a frame does not
+    /// allocate. Draw thread only.
+    private var panes: [SurfacePane] = []
+
+    /// This surface's panes: the back buffer (or a texture placed like it,
+    /// iBelowFloats) at the grid inset, in the editor card when there is one.
+    private func fillPanes(content: MTLTexture, view: MTKView, inset: (left: CGFloat, right: CGFloat, top: CGFloat)) {
         let full = view.drawableSize
         let grid = gridDrawableSize(view)
+        panes.removeAll(keepingCapacity: true)
+        panes.append(SurfacePane(
+            texture: content,
+            contentRectPx: SIMD4(Float(inset.left), Float(inset.top),
+                                 Float(inset.left + grid.width), Float(inset.top + grid.height)),
+            contentSize: grid,
+            cardRectPx: island.map {
+                SIMD4(Float($0.leftPx), Float($0.topPx), Float(full.width - $0.rightPx), Float(full.height - $0.bottomPx))
+            },
+            radiusPx: Float(island?.radiusPx ?? 0)))
+    }
+
+    /// The composite: one full-drawable pass over the ground and the panes
+    /// (ps_panes). A frameless pane shows its texture over its content rect
+    /// and the default background elsewhere, as the plain inset copy did; a
+    /// card pane shows the ground outside its rounded card, a 1px border,
+    /// the default background inside and the texture at its content rect.
+    /// Every pixel is written, so the pass needs no clear.
+    /// Pre: `panes` holds exactly one pane (several are a later stage).
+    private func encodePanes(
+        _ f: MainSurfaceFrame, cmd: MTLCommandBuffer, padded: MTLTexture, view: MTKView
+    ) -> MTLTexture? {
+        guard let pipe = shared.panesPipeline, let copyVB = shared.copyVertexBuffer,
+              let samp = shared.sampler else { return nil }
+        precondition(panes.count == 1, "the composite takes one pane until split panes land")
+        let pane = panes[0]
+        let full = view.drawableSize
         let alpha = Float(resolveSurfaceClearAlpha(blurEnabled: blurEnabled, decoratedSurface: false))
+        func rgba(_ c: UInt32) -> SIMD4<Float> {
+            SIMD4(Float((c >> 16) & 0xFF) / 255, Float((c >> 8) & 0xFF) / 255, Float(c & 0xFF) / 255, alpha)
+        }
+        // The ground shows only round a card; frameless, the surround is bg.
         let ground: UInt32
-        if let cached = islandGroundForBg, cached.bg == f.bgRGB {
+        if pane.cardRectPx == nil {
+            ground = f.bgRGB
+        } else if let cached = islandGroundForBg, cached.bg == f.bgRGB {
             ground = cached.ground
         } else {
             ground = TabSidebarView.islandGroundRGB(bgRGB: f.bgRGB)
             islandGroundForBg = (f.bgRGB, ground)
         }
-        func rgba(_ c: UInt32) -> SIMD4<Float> {
-            SIMD4(Float((c >> 16) & 0xFF) / 255, Float((c >> 8) & 0xFF) / 255, Float(c & 0xFF) / 255, alpha)
-        }
-        let scale = surfaceUVScale(logicalSize: grid, capacity: backTex)
-        var u = IslandUniforms(
-            island: SIMD4(Float(island.leftPx), Float(island.topPx),
-                          Float(full.width - island.rightPx), Float(full.height - island.bottomPx)),
-            grid: SIMD4(Float(inset.left), Float(inset.top),
-                        Float(inset.left + grid.width), Float(inset.top + grid.height)),
-            uvScale: scale, radius: Float(island.radiusPx), pad: 0,
+        var u = PaneUniforms(
+            card: pane.cardRectPx ?? SIMD4(0, 0, Float(full.width), Float(full.height)),
+            content: pane.contentRectPx,
+            uvScale: surfaceUVScale(logicalSize: pane.contentSize, capacity: pane.texture),
+            radius: pane.radiusPx, framed: pane.cardRectPx == nil ? 0 : 1,
             bg: rgba(f.bgRGB), ground: rgba(ground))
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
@@ -5567,9 +5614,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         enc.setVertexBuffer(copyVB, offset: 0, index: 0)
         var unitScale = SIMD2<Float>(1, 1)
         enc.setVertexBytes(&unitScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
-        enc.setFragmentTexture(backTex, index: 0)
+        enc.setFragmentTexture(pane.texture, index: 0)
         enc.setFragmentSamplerState(samp, index: 0)
-        enc.setFragmentBytes(&u, length: MemoryLayout<IslandUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&u, length: MemoryLayout<PaneUniforms>.stride, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
         return padded

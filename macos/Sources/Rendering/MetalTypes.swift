@@ -920,14 +920,17 @@ func packSurfaceBgRGB(red: Double, green: Double, blue: Double) -> UInt32 {
     return (r << 16) | (g << 8) | b
 }
 
-/// Mirrors `IslandUniforms` in Shaders.metal. Rects are (minX, minY, maxX,
+/// Mirrors `PaneUniforms` in Shaders.metal. Rects are (minX, minY, maxX,
 /// maxY) in drawable px from the top-left.
-struct IslandUniforms {
-    var island: SIMD4<Float>
-    var grid: SIMD4<Float>
+struct PaneUniforms {
+    /// The rounded card; the whole drawable for a frameless pane.
+    var card: SIMD4<Float>
+    /// Where the pane texture lands.
+    var content: SIMD4<Float>
     var uvScale: SIMD2<Float>
     var radius: Float
-    var pad: Float
+    /// 1: draw the card (ground, border); 0: frameless.
+    var framed: Float
     var bg: SIMD4<Float>
     var ground: SIMD4<Float>
 }
