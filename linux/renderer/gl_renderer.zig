@@ -452,6 +452,14 @@ fn islandGround(bg: u32) [3]f32 {
 /// (chrome.card) and macOS's ps_panes draw it. Caller holds App.mu, with the
 /// pipeline bound.
 fn drawSplitCards(app: *App, t: *Target) void {
+    const cards = splitCardVerts(app, t);
+    drawVerts(app, t, cards, shifted(t, surface_layer), 0);
+}
+
+/// The cards' vertices, built only when the cards, the colours or the scale
+/// change (the outlines take trigonometry per corner). Uses the scratch
+/// buffer while it builds. Caller holds App.mu.
+fn splitCardVerts(app: *App, t: *Target) []const core.Vertex {
     const scale: i32 = @max(1, @as(i32, @intFromFloat(app.scale)));
     const a = std.math.clamp(app.window_cfg.opacity, 0, 1);
     // The cards' vertices are built only when the cards, the colours or the
@@ -467,11 +475,11 @@ fn drawSplitCards(app: *App, t: *Target) void {
         t.split_cards_verts.clearRetainingCapacity();
         t.split_cards_verts.appendSlice(app.alloc, t.scratch.items) catch {
             t.split_cards_key = 0;
-            return drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+            return &.{};
         };
         t.split_cards_key = key;
     }
-    drawVerts(app, t, t.split_cards_verts.items, shifted(t, surface_layer), 0);
+    return t.split_cards_verts.items;
 }
 
 /// The cards' vertices into the target's scratch buffer.
@@ -521,39 +529,38 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
     const rows = grid.committedRows();
     const prep = &app.split_draw;
     const band: ?[2]i32 = if (t.band) |b| .{ b.top_px, b.bottom_px } else null;
-    var total: usize = 0;
-    // Translucent: what each piece covers is cleared first, so its cells'
-    // and strips' alpha does not compound with the ground or card under.
-    if (translucentClear(app)) for (prep.pieceSlice()) |p| {
+    const apart = translucentClear(app);
+    // Translucent: the cards were drawn already (drawSurface); what each
+    // piece covers is cleared, so its cells' and strips' alpha does not
+    // compound with the ground or card under.
+    if (apart) for (prep.pieceSlice()) |p| {
         const r = p.fill orelse p.cells;
         if (!bandMeets(band, r.y, r.bottom())) continue;
         clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
     };
-    // Every run-on strip the band meets, in one draw, under the cells they
-    // meet. Their colours were resolved at the commit (split_plan.prepare).
+    // One draw: the cards (cached), the run-on strips the band meets (their
+    // colours resolved at the commit), then the piece rows the band meets,
+    // each moved to its place and cut to its cells on the CPU
+    // (split_plan.appendClipped), so no scissor per piece.
+    const cards: []const core.Vertex = if (apart) &.{} else splitCardVerts(app, t);
     t.scratch.clearRetainingCapacity();
+    t.scratch.appendSlice(app.alloc, cards) catch {};
     for (prep.stripSlice()) |s| {
         if (!bandMeets(band, s.rect.y, s.rect.bottom())) continue;
         pushRect(app, t, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.color);
     }
-    drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+    const before = t.scratch.items.len;
     for (prep.pieceSlice()) |p| {
         // Only the piece's rows the band meets (all of them in a whole frame).
         const in_band = split_plan.pieceRowsInBand(p, ch, band);
         const r0: usize = @min(p.row + in_band[0], rows.len);
         const r1: usize = @min(p.row + in_band[1], rows.len);
-        if (r0 >= r1) continue;
-        t.scratch.clearRetainingCapacity();
-        gatherRows(app, t, rows, r0, r1);
-        total += t.scratch.items.len;
-        var moved = root;
-        moved.x_px += p.dx;
-        moved.y_px += p.dy;
-        gl.glEnable(gl.GL_SCISSOR_TEST);
-        scissor(t, p.cells.x - t.origin_px[0], p.cells.y - t.origin_px[1], p.cells.w, p.cells.h);
-        drawVerts(app, t, t.scratch.items, shifted(t, moved), 0);
-        endScissor(t);
+        for (rows[r0..r1]) |row| {
+            split_plan.appendClipped(&t.scratch, app.alloc, row.verts.items, @floatFromInt(p.dx), @floatFromInt(p.dy), p.cells) catch break;
+        }
     }
+    const total = t.scratch.items.len - before;
+    drawVerts(app, t, t.scratch.items, root, 0);
     return total;
 }
 
@@ -635,7 +642,10 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         endScissor(t);
     }
-    if (split) drawSplitCards(app, t);
+    // Translucent: the cards under everything, before the clears that keep
+    // alpha from compounding; opaque, they go out with grid 1 in one draw
+    // (drawSplitRoot).
+    if (split and translucentClear(app)) drawSplitCards(app, t);
     const root_bottom = if (split) app.split_draw.root_bottom else 0;
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
