@@ -5606,7 +5606,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var panes: [SurfacePane] = []
     private var paneEntriesScratch = [PaneEntry](
         repeating: PaneEntry(card: .zero, content: .zero, texRect: .zero, uvScale: .zero, framed: 0, texIndex: 0),
-        count: surfacePanesMax)
+        count: surfacePanesMax + 1)
     private var paneTexturesScratch: [MTLTexture] = []
 
     /// This frame's panes. `content` is the back buffer, or a texture placed
@@ -5687,14 +5687,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// The composite: one full-drawable pass over the ground and the panes
-    /// (ps_panes). Every pixel is written, so the pass needs no clear. The
-    /// ground is the default background unless a pane is a card.
+    /// The composite (vs_panes / ps_panes): the pass clears to the ground,
+    /// then draws one quad per pane, last pane first so where quads meet the
+    /// first pane decides, and the overlay last. The ground is the default
+    /// background unless a pane is a card.
     private func encodePanes(
         _ f: MainSurfaceFrame, cmd: MTLCommandBuffer, padded: MTLTexture, view: MTKView
     ) -> MTLTexture? {
-        guard let pipe = shared.panesPipeline, let copyVB = shared.copyVertexBuffer,
-              let samp = shared.sampler else { return nil }
+        guard let pipe = shared.panesPipeline, let samp = shared.sampler else { return nil }
         let full = view.drawableSize
         let alpha = Float(resolveSurfaceClearAlpha(blurEnabled: blurEnabled, decoratedSurface: false))
         func rgba(_ c: UInt32) -> SIMD4<Float> {
@@ -5712,13 +5712,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
         paneTexturesScratch.removeAll(keepingCapacity: true)
         let count = min(panes.count, surfacePanesMax)
+        func slot(_ t: MTLTexture) -> Float {
+            if let i = paneTexturesScratch.firstIndex(where: { $0 === t }) { return Float(i) }
+            paneTexturesScratch.append(t)
+            return Float(paneTexturesScratch.count - 1)
+        }
+        // Last pane first: a quad drawn later replaces an earlier one, and
+        // the first pane is to win where two quads meet.
         for i in 0..<count {
-            let pane = panes[i]
-            var slot = paneTexturesScratch.firstIndex { $0 === pane.texture }
-            if slot == nil {
-                slot = paneTexturesScratch.count
-                paneTexturesScratch.append(pane.texture)
-            }
+            let pane = panes[count - 1 - i]
             paneEntriesScratch[i] = PaneEntry(
                 card: pane.cardRectPx ?? pane.contentRectPx,
                 content: pane.contentRectPx,
@@ -5726,34 +5728,43 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 uvScale: surfaceUVScale(logicalSize: CGSize(width: CGFloat(pane.texRectPx.z), height: CGFloat(pane.texRectPx.w)),
                                         capacity: pane.texture),
                 framed: pane.cardRectPx == nil ? 0 : 1,
-                texIndex: Float(slot!))
+                texIndex: slot(pane.texture))
         }
-        let overlay = f.splitCards != nil && splitOverlayActive ? splitOverlayTexture : nil
+        var instances = count
+        if f.splitCards != nil, splitOverlayActive, let overlay = splitOverlayTexture {
+            let r = splitOverlayRect
+            paneEntriesScratch[instances] = PaneEntry(
+                card: r, content: r, texRect: SIMD4(r.x, r.y, 1, 1),
+                uvScale: SIMD2(1 / Float(overlay.width), 1 / Float(overlay.height)),
+                framed: 2, texIndex: slot(overlay))
+            instances += 1
+        }
+        let groundRGBA = rgba(ground)
         var header = PanesHeader(
-            bg: rgba(f.bgRGB), ground: rgba(ground),
+            bg: rgba(f.bgRGB), ground: groundRGBA,
             radius: panes.first(where: { $0.cardRectPx != nil })?.radiusPx ?? 0,
-            count: UInt32(count),
-            hasOverlay: overlay == nil ? 0 : 1,
-            overlayTexelScale: overlay.map { SIMD2(1 / Float($0.width), 1 / Float($0.height)) } ?? .zero,
-            overlayRect: splitOverlayRect)
+            drawableSize: SIMD2(Float(full.width), Float(full.height)))
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
-        rpd.colorAttachments[0].loadAction = .dontCare
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(groundRGBA.x), green: Double(groundRGBA.y), blue: Double(groundRGBA.z), alpha: Double(groundRGBA.w))
         rpd.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
         enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(full.width), height: Double(full.height), znear: 0, zfar: 1))
         enc.setRenderPipelineState(pipe)
-        enc.setVertexBuffer(copyVB, offset: 0, index: 0)
-        var unitScale = SIMD2<Float>(1, 1)
-        enc.setVertexBytes(&unitScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
         for (i, tex) in paneTexturesScratch.enumerated() { enc.setFragmentTexture(tex, index: i) }
-        if let overlay { enc.setFragmentTexture(overlay, index: surfacePanesMax) }
         enc.setFragmentSamplerState(samp, index: 0)
+        enc.setVertexBytes(&header, length: MemoryLayout<PanesHeader>.stride, index: 0)
         enc.setFragmentBytes(&header, length: MemoryLayout<PanesHeader>.stride, index: 0)
         paneEntriesScratch.withUnsafeBytes { raw in
-            enc.setFragmentBytes(raw.baseAddress!, length: max(1, count) * MemoryLayout<PaneEntry>.stride, index: 1)
+            let len = max(1, instances) * MemoryLayout<PaneEntry>.stride
+            enc.setVertexBytes(raw.baseAddress!, length: len, index: 1)
+            enc.setFragmentBytes(raw.baseAddress!, length: len, index: 1)
         }
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        if instances > 0 {
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances)
+        }
         enc.endEncoding()
         return padded
     }

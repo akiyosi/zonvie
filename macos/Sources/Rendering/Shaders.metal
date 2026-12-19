@@ -763,11 +763,8 @@ struct PanesHeader {
     float4 bg;
     float4 ground;   // shows where no pane does
     float radius;    // card corner radius, px
-    uint count;
-    uint hasOverlay; // 1: `overlay` shows over the panes where covered
-    uint pad1;
-    float2 overlayTexelScale; // 1 / overlay size: a drawable px is its texel
-    float4 overlayRect;       // where the overlay can be covered, drawable px
+    uint pad0;
+    float2 drawableSize; // px, for the quads' clip coordinates
 };
 
 /// Mirrors PaneEntry in MetalTypes.swift. Rects are (minX, minY, maxX,
@@ -777,65 +774,87 @@ struct PaneEntry {
     float4 content;  // where the pane's texture shows
     float4 texRect;  // where the texture's logical (0, 0) lands (xy) and its logical size (zw)
     float2 uvScale;
-    float framed;    // 1: card with border; 0: content rect only
+    float framed;    // 1: card with border; 0: content rect only; 2: overlay
     float texIndex;  // slot in `textures`
 };
 
-#define PANES_MAX 34
+/// 32 split cards, the full-width rows and the overlay.
+#define PANES_MAX 35
 
 // How far the card's border moves from the bg toward white or black.
 // main.hlsl's ISLAND_BORDER_MIX is the same value.
 #define ISLAND_BORDER_MIX 0.12
 
-/// The composite of a surface's panes over the ground. A framed pane is a
-/// card: a rounded rect (1px anti-aliased edge) filled with the default
+struct PaneVSOut {
+    float4 position [[position]];
+    uint pane [[flat]];
+};
+
+/// One quad per pane, over what the pane can touch: a card and its 1px
+/// anti-aliased edge, or the content rect, each 2px wider so no pixel
+/// centre the fragment tests below accept is left out.
+vertex PaneVSOut vs_panes(uint vid [[vertex_id]], uint iid [[instance_id]],
+                          constant PanesHeader& h [[buffer(0)]],
+                          constant PaneEntry* panes [[buffer(1)]]) {
+    PaneEntry e = panes[iid];
+    float4 r = (e.framed == 1.0 ? e.card : e.content) + float4(-2.0, -2.0, 2.0, 2.0);
+    float2 corner = float2((vid == 1 || vid == 2 || vid == 4) ? r.z : r.x,
+                           (vid == 2 || vid == 4 || vid == 5) ? r.w : r.y);
+    PaneVSOut out;
+    out.position = float4(corner.x / h.drawableSize.x * 2.0 - 1.0, 1.0 - corner.y / h.drawableSize.y * 2.0, 0.0, 1.0);
+    out.pane = iid;
+    return out;
+}
+
+/// The composite of a surface's panes over the ground, which the pass's
+/// clear colour lays down. A framed pane is a card: a rounded rect (1px
+/// anti-aliased edge, blended toward the ground) filled with the default
 /// background inside a 1px border, its texture at the content rect. A
 /// frameless pane shows its texture over its content rect only. Panes never
-/// overlap, so the first one a pixel touches decides it. One frameless pane
-/// on a bg ground is the plain inset copy; one framed pane the editor card.
-/// The overlay (floats no pane holds) replaces whatever is under a texel it
-/// covers, as those floats' backgrounds replace what they are drawn over.
-fragment float4 ps_panes(CopyVSOut in [[stage_in]],
+/// overlap and are drawn last-first, so where two quads meet the first pane
+/// decides. One frameless pane on a bg ground is the plain inset copy; one
+/// framed pane the editor card. The overlay (floats no pane holds) is drawn
+/// last and replaces whatever is under a texel it covers, as those floats'
+/// backgrounds replace what they are drawn over.
+fragment float4 ps_panes(PaneVSOut in [[stage_in]],
                          array<texture2d<float>, PANES_MAX> textures [[texture(0)]],
-                         texture2d<float> overlay [[texture(PANES_MAX)]],
                          sampler samp [[sampler(0)]],
                          constant PanesHeader& h [[buffer(0)]],
                          constant PaneEntry* panes [[buffer(1)]]) {
     float2 p = in.position.xy;
-    if (h.hasOverlay != 0 && all(p >= h.overlayRect.xy) && all(p < h.overlayRect.zw)) {
-        float4 o = overlay.sample(samp, (p - h.overlayRect.xy) * h.overlayTexelScale);
-        if (o.a > 0.0) return o;
+    PaneEntry e = panes[in.pane];
+    bool inContent = all(p >= e.content.xy) && all(p < e.content.zw);
+    if (e.framed == 2.0) {
+        if (!inContent) discard_fragment();
+        float4 o = textures[uint(e.texIndex)].sample(samp, (p - e.texRect.xy) * e.uvScale);
+        if (o.a <= 0.0) discard_fragment();
+        return o;
     }
-    for (uint i = 0; i < h.count; i++) {
-        PaneEntry e = panes[i];
-        float4 inside = h.bg;
-        bool inContent = all(p >= e.content.xy) && all(p < e.content.zw);
-        // The texture where it reaches; the default background in the rest
-        // of the content rect (a full-width row widened to the cards).
-        if (inContent && all(p >= e.texRect.xy) && all(p < e.texRect.xy + e.texRect.zw)) {
-            float2 uv = (p - e.texRect.xy) / e.texRect.zw * e.uvScale;
-            inside = textures[uint(e.texIndex)].sample(samp, uv);
-        }
-        if (e.framed == 0.0) {
-            if (inContent) return inside;
-            continue;
-        }
-        if (any(p < e.card.xy - 1.0) || any(p > e.card.zw + 1.0)) continue;
-        float2 center = (e.card.xy + e.card.zw) * 0.5;
-        float2 half_size = (e.card.zw - e.card.xy) * 0.5;
-        float2 q = abs(p - center) - half_size + h.radius;
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - h.radius;
-        float coverage = clamp(0.5 - d, 0.0, 1.0);
-        if (coverage <= 0.0) continue;
-        // The card less its outermost pixel, which is the border.
-        float inner = clamp(-0.5 - d, 0.0, 1.0);
-        // A faint line: the bg a step toward white on a dark bg, black on a
-        // light one.
-        float toward = dot(h.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;
-        float4 border = float4(mix(h.bg.rgb, float3(toward), ISLAND_BORDER_MIX), h.bg.a);
-        return h.ground * (1.0 - coverage) + border * (coverage - inner) + inside * inner;
+    float4 inside = h.bg;
+    // The texture where it reaches; the default background in the rest
+    // of the content rect (a full-width row widened to the cards).
+    if (inContent && all(p >= e.texRect.xy) && all(p < e.texRect.xy + e.texRect.zw)) {
+        float2 uv = (p - e.texRect.xy) / e.texRect.zw * e.uvScale;
+        inside = textures[uint(e.texIndex)].sample(samp, uv);
     }
-    return h.ground;
+    if (e.framed == 0.0) {
+        if (!inContent) discard_fragment();
+        return inside;
+    }
+    if (any(p < e.card.xy - 1.0) || any(p > e.card.zw + 1.0)) discard_fragment();
+    float2 center = (e.card.xy + e.card.zw) * 0.5;
+    float2 half_size = (e.card.zw - e.card.xy) * 0.5;
+    float2 q = abs(p - center) - half_size + h.radius;
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - h.radius;
+    float coverage = clamp(0.5 - d, 0.0, 1.0);
+    if (coverage <= 0.0) discard_fragment();
+    // The card less its outermost pixel, which is the border.
+    float inner = clamp(-0.5 - d, 0.0, 1.0);
+    // A faint line: the bg a step toward white on a dark bg, black on a
+    // light one.
+    float toward = dot(h.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;
+    float4 border = float4(mix(h.bg.rgb, float3(toward), ISLAND_BORDER_MIX), h.bg.a);
+    return h.ground * (1.0 - coverage) + border * (coverage - inner) + inside * inner;
 }
 
 // Vertex shader paired with user-supplied fragment shaders compiled from

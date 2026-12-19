@@ -1719,12 +1719,16 @@ extension SharedRenderResources {
     /// Built on both creation paths, like the copy pipeline it shares a
     /// vertex stage with. Failure only leaves the editor card undrawn.
     private func buildIslandPipeline(lib: MTLLibrary, vsCopy: MTLFunction, copyVertexDesc: MTLVertexDescriptor, pixelFormat: MTLPixelFormat) {
-        guard let fs = lib.makeFunction(name: "ps_panes") else {
-            ZonvieCore.appLog("WARNING: Missing ps_panes shader (editor card disabled)")
+        guard let vs = lib.makeFunction(name: "vs_panes"), let fs = lib.makeFunction(name: "ps_panes") else {
+            ZonvieCore.appLog("WARNING: Missing vs_panes/ps_panes shader (editor card disabled)")
             return
         }
-        let desc = Self.makeCopyPipelineDescriptor(
-            vsCopy: vsCopy, fsCopy: fs, vertexDescriptor: copyVertexDesc, pixelFormat: pixelFormat)
+        // One instanced quad per pane, placed from its entry: no vertex buffer.
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = pixelFormat
+        desc.colorAttachments[0].isBlendingEnabled = false
         do {
             panesPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {

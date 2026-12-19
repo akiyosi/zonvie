@@ -926,15 +926,9 @@ struct PanesHeader {
     /// What shows where no pane does.
     var ground: SIMD4<Float>
     var radius: Float
-    var count: UInt32
-    /// 1: the overlay texture (fragment texture `surfacePanesMax`) shows over
-    /// the panes wherever it is covered.
-    var hasOverlay: UInt32 = 0
-    var pad1: UInt32 = 0
-    /// 1 / the overlay texture's size: a drawable pixel is its texel.
-    var overlayTexelScale: SIMD2<Float> = .zero
-    /// Where the overlay can be covered (minX, minY, maxX, maxY), drawable px.
-    var overlayRect: SIMD4<Float> = .zero
+    var pad0: UInt32 = 0
+    /// The target's size in px, for the pane quads' clip coordinates.
+    var drawableSize: SIMD2<Float>
 }
 
 /// Mirrors `PaneEntry` in Shaders.metal (ps_panes, fragment buffer 1). Rects
@@ -947,13 +941,15 @@ struct PaneEntry {
     /// Where the texture's logical (0, 0) lands (x, y) and its logical size (z, w).
     var texRect: SIMD4<Float>
     var uvScale: SIMD2<Float>
-    /// 1: a card with its border; 0: the content rect alone.
+    /// 1: a card with its border; 0: the content rect alone; 2: the overlay
+    /// (shown where covered; `texRect.xy` its origin, `uvScale` 1 / its size).
     var framed: Float
     /// The texture slot (fragment texture index).
     var texIndex: Float
 }
 
-/// ps_panes' texture array length: 32 split cards and the full-width rows.
+/// The most panes a surface composites: 32 split cards and the full-width
+/// rows. ps_panes' texture array and entries hold one more, the overlay.
 let surfacePanesMax = 34
 
 /// The clear colour a surface's load action uses: its 8-bit background plus
