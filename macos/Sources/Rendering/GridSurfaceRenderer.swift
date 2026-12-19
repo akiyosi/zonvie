@@ -5744,6 +5744,46 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var splitPaneGoneScratch: [Int64] = []
     /// Whether the skips of glow and window chains under several panes were logged.
     private var loggedSplitPaneSkips = false
+    /// Textures of closed or outgrown panes, kept for the next pane they fit.
+    private var splitTexturePool: [MTLTexture] = []
+    private static let splitTexturePoolMax = 6
+    /// How far past a pane's size its texture may run: live resize reuses one
+    /// texture over steps within it, and a new one is made this much larger.
+    private static let splitTextureSlackPx = 128
+
+    private static func splitTexture(_ t: MTLTexture, fits w: Int, _ h: Int, _ format: MTLPixelFormat) -> Bool {
+        t.pixelFormat == format && t.width >= w && t.height >= h
+            && t.width <= w + 2 * splitTextureSlackPx && t.height <= h + 2 * splitTextureSlackPx
+    }
+
+    /// A texture for a split pane or the overlay of at least `width` x
+    /// `height`: `held` when it fits, else one from the pool, else a new one
+    /// rounded up by the slack. A `held` that no longer fits goes to the pool.
+    /// The composite and the passes read only the logical size from it.
+    private func splitTexture(
+        replacing held: MTLTexture?, width w: Int, height h: Int, pixelFormat: MTLPixelFormat, label: String
+    ) -> MTLTexture? {
+        if let held, Self.splitTexture(held, fits: w, h, pixelFormat) { return held }
+        if let held { poolSplitTexture(held) }
+        if let i = splitTexturePool.firstIndex(where: { Self.splitTexture($0, fits: w, h, pixelFormat) }) {
+            let t = splitTexturePool.remove(at: i)
+            t.label = label
+            return t
+        }
+        let slack = Self.splitTextureSlackPx
+        let cw = (w + slack - 1) / slack * slack, ch = (h + slack - 1) / slack * slack
+        let t = shared.device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
+            size: CGSize(width: cw, height: ch), pixelFormat: pixelFormat, usage: [.renderTarget, .shaderRead]))
+        t?.label = label
+        ZonvieCore.appLog("[split_islands] texture made \(label) \(cw)x\(ch) for \(w)x\(h)")
+        return t
+    }
+
+    private func poolSplitTexture(_ t: MTLTexture) {
+        if splitTexturePool.count == Self.splitTexturePoolMax { splitTexturePool.removeFirst() }
+        splitTexturePool.append(t)
+    }
+
     /// Each pane's placement terms as of its last redraw (splitPaneSignature).
     private var splitPaneSignatures: [Int64: Int] = [:]
     /// Set when a frame is given up: its panes may have been encoded but
@@ -5821,7 +5861,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             splitPaneGoneScratch.append(id)
         }
         for id in splitPaneGoneScratch {
-            splitPaneTextures.removeValue(forKey: id)
+            if let t = splitPaneTextures.removeValue(forKey: id) { poolSplitTexture(t) }
             splitPaneSignatures.removeValue(forKey: id)
         }
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
@@ -5842,16 +5882,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         for c in split.cards {
             let w = Int(c.w_px), h = Int(c.h_px)
             guard w > 0, h > 0 else { continue }
-            var tex = splitPaneTextures[c.grid_id]
-            if tex?.width != w || tex?.height != h || tex?.pixelFormat != pixelFormat {
-                tex = shared.device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
-                    size: CGSize(width: w, height: h), pixelFormat: pixelFormat, usage: [.renderTarget, .shaderRead]))
-                tex?.label = "SplitPane"
+            let held = splitPaneTextures[c.grid_id]
+            guard let tex = splitTexture(replacing: held, width: w, height: h, pixelFormat: pixelFormat, label: "SplitPane")
+            else { return false }
+            if tex !== held {
                 splitPaneTextures[c.grid_id] = tex
-                ZonvieCore.appLog("[split_islands] pane texture grid=\(c.grid_id) \(w)x\(h)")
                 splitPaneSignatures.removeValue(forKey: c.grid_id)
             }
-            guard let tex else { return false }
             // A pane keeps its pixels until something drawn in it changes.
             let signature = splitPaneSignature(f, c, cellW: cw, cellH: ch)
             if !forceAll, splitPaneSignatures[c.grid_id] == signature,
@@ -5972,17 +6009,12 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         h.combine(Int(full.width)); h.combine(Int(full.height)); h.combine(Int(inset.left)); h.combine(Int(inset.top))
         h.combine(f.bgRGB); h.combine(cw); h.combine(ch)
         let signature = h.finalize()
-        var target = splitOverlayTexture
-        let w = Int(full.width), hh = Int(full.height)
-        let recreated = target == nil || target!.width != w || target!.height != hh || target!.pixelFormat != view.colorPixelFormat
-        if recreated {
-            target = shared.device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
-                size: full, pixelFormat: view.colorPixelFormat, usage: [.renderTarget, .shaderRead]))
-            target?.label = "SplitOverlay"
-            splitOverlayTexture = target
-            ZonvieCore.appLog("[split_islands] overlay texture \(w)x\(hh)")
-        }
-        guard let target else { return false }
+        let held = splitOverlayTexture
+        guard let target = splitTexture(replacing: held, width: Int(full.width), height: Int(full.height),
+                                        pixelFormat: view.colorPixelFormat, label: "SplitOverlay")
+        else { return false }
+        splitOverlayTexture = target
+        let recreated = target !== held
         if !recreated, !splitFrameForceAll, !owes, splitOverlaySignature == signature { return true }
         splitOverlaySignature = signature
         let extent = simd_float2(Float(full.width), Float(full.height))
