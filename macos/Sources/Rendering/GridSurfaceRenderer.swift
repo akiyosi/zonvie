@@ -4313,6 +4313,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 state.drawAllRows = state.needsFullRedraw
                 state.needsFullRedraw = false
                 state.drawOwnWork = !state.drawRows.isEmpty || state.drawScroll != nil || state.drawAllRows
+                state.drawOwnRows.removeAll(keepingCapacity: true)
+                state.drawOwnRows.append(contentsOf: state.drawRows)
                 if state.drawOwnWork {
                     f.anyLayerWork = true
                 }
@@ -5889,6 +5891,133 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         return owes ? .statusline : .none
     }
 
+    /// The window rows a partial pane redraw draws (splitPanePartial); reused.
+    private var splitPartialRows: [Int] = []
+    /// The band a pane's scroll copy vacated, in the window's own px.
+    private var splitPartialClearBand: (clearTopPx: Int, clearBottomPx: Int)?
+    /// Scroll copies inside pane textures go through this; it only grows.
+    private let splitScrollScratch = SurfaceScrollScratchTexture()
+
+    /// Whether card `c`'s pane can be brought up to date over the pixels it
+    /// holds, its placement terms unchanged: the window owes rows or a scroll
+    /// and nothing else (no full redraw, no float in the card, no smooth
+    /// scroll, the surface font). Fills splitPartialRows with the window rows
+    /// to draw, and encodes the window's scroll as a copy inside `tex` when
+    /// the blit gate allows it (else the scrolled rows join the redraw).
+    /// The statusline is redrawn by the caller either way.
+    private func splitPanePartial(
+        _ f: inout MainSurfaceFrame, _ c: zonvie_card, tex: MTLTexture, cmd: MTLCommandBuffer, cellW: Int, cellH: Int
+    ) -> Bool {
+        splitPartialRows.removeAll(keepingCapacity: true)
+        splitPartialClearBand = nil
+        var window: SurfaceLayerFrame? = nil
+        for entry in layerSnapshot.dropFirst() {
+            let layer = entry.layer
+            let rows = f.layerResolvableRowCount(entry)
+            guard rows > 0 else { continue }
+            if layer.gridId == c.grid_id {
+                window = entry
+            } else if (layer.isFloat || layer.isMsg) && self.layer(layer, rows: rows, isInside: c, cellW: cellW, cellH: cellH) {
+                // A float's pixels lie over the window's; redraw both whole.
+                return false
+            }
+        }
+        guard let window, let state = window.state, window.set != nil else { return window == nil }
+        let layer = window.layer
+        if state.drawAllRows || layer.cellHeightPx > 0 || layer.isTranslucent { return false }
+        if surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets) != nil { return false }
+        if f.retained.contains(where: { $0.gridId == layer.gridId }) { return false }
+        let gridX = Int(layer.originPx.x.rounded(.down)) - Int(c.x_px)
+        let gridY = Int(layer.originPx.y.rounded(.down)) - Int(c.y_px)
+        if let scroll = state.drawScroll {
+            guard scroll.totalRows == layer.rows, scroll.totalCols == layer.cols else { return false }
+            let refusal = SurfaceScrollBlitGate(
+                hasPresentedOnce: f.hasPresentedOnce, smoothScrolling: f.smoothScrolling,
+                drawableSizeChanged: f.drawableSizeChanged, hasNewCommit: f.hasNewCommit,
+                glowEnabled: false, blurEnabled: blurEnabled, useTwoPass: f.use2Pass).refusal
+            let plan = refusal != nil ? nil : RowScrollBlitPlan.make(
+                rowStart: scroll.rowStart, rowEnd: scroll.rowEnd, rowsDelta: scroll.rowsDelta,
+                originXPx: gridX, originYPx: gridY, widthPx: layer.cols * cellW,
+                textureWidthPx: Int(c.w_px), textureHeightPx: Int(c.h_px), rowHeightPx: cellH)
+            var blitted = false
+            if let plan {
+                splitScrollScratch.ensure(
+                    device: shared.device,
+                    drawableSize: CGSize(width: max(tex.width, Int(splitScrollScratch.size.width)),
+                                         height: max(tex.height, Int(splitScrollScratch.size.height))),
+                    pixelFormat: tex.pixelFormat)
+                if let scratch = splitScrollScratch.texture, let blit = cmd.makeBlitCommandEncoder() {
+                    blit.label = "SplitPaneScroll"
+                    encodeRowScrollBlit(blit, backTexture: tex, scratch: scratch, plan: plan)
+                    blit.endEncoding()
+                    splitPartialRows.append(contentsOf: plan.dirtyRows)
+                    splitPartialClearBand = plan.localClearBand()
+                    blitted = true
+                }
+            }
+            if !blitted {
+                guard let rows = RowScrollBlitPlan.dirtyRowsWithoutBlit(
+                    rowStart: scroll.rowStart, rowEnd: scroll.rowEnd, originYPx: gridY,
+                    textureHeightPx: Int(c.h_px), rowHeightPx: cellH) else { return false }
+                splitPartialRows.append(contentsOf: rows)
+            }
+        }
+        splitPartialRows.append(contentsOf: state.drawOwnRows)
+        return true
+    }
+
+    /// Draw splitPartialRows of card `c`'s window over the pane's pixels:
+    /// each row under its own scissor, with its neighbours drawn under the
+    /// same clip so their ink that reaches into it comes back, the way the
+    /// back buffer draws a damage band and its extra rows.
+    private func encodeSplitPaneRows(
+        _ f: MainSurfaceFrame, enc: MTLRenderCommandEncoder, _ c: zonvie_card,
+        origin: simd_float2, extent: simd_float2, cellW: Int
+    ) {
+        guard !splitPartialRows.isEmpty || splitPartialClearBand != nil,
+              let window = layerSnapshot.first(where: { $0.layer.gridId == c.grid_id }),
+              let set = window.set else { return }
+        let layer = window.layer
+        let rowCount = f.layerResolvableRowCount(window)
+        let rowH = layer.rowHeightPx(surfaceCellHeightPx: Int(f.cellHi))
+        let widthPx = layer.drawWidthPx(surfaceCellWidthPx: cellW)
+        guard let placed = f.placeLayerAlone(enc, layer, clip: nil, targetOriginPx: origin, targetExtentPx: extent)
+        else { return }
+        let gridX = Int(placed.drawOriginPx.x.rounded(.down)), gridY = Int(placed.drawOriginPx.y.rounded(.down))
+        let bgPipe = f.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!
+        let resolve: (Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)? = { row in
+            resolveSurfaceLayerRow(row, set: set, rowCount: rowCount, retained: [], retainedIndices: [],
+                                   cellHeightPx: Float(rowH))
+        }
+        func clearRow(_ top: Int, _ bottom: Int) {
+            enc.setRenderPipelineState(bgPipe)
+            drawSurfaceBackgroundClearBand(
+                enc, clearBand: (clearTopPx: top, clearBottomPx: bottom),
+                xRangePx: (leftPx: 0, rightPx: Float(widthPx)),
+                drawableHeight: Float(rowCount * rowH), bgRGB: f.bgRGB, gridId: layer.gridId)
+        }
+        if let band = splitPartialClearBand,
+           let sr = clampScissor(x: gridX, y: gridY + band.clearTopPx, width: widthPx,
+                                 height: band.clearBottomPx - band.clearTopPx,
+                                 targetWidth: Int(extent.x), targetHeight: Int(extent.y)) {
+            enc.setScissorRect(sr)
+            clearRow(band.clearTopPx, band.clearBottomPx)
+        }
+        for row in splitPartialRows where row >= 0 && row < rowCount {
+            guard let sr = clampScissor(x: gridX, y: gridY + row * rowH, width: widthPx, height: rowH,
+                                        targetWidth: Int(extent.x), targetHeight: Int(extent.y)) else { continue }
+            enc.setScissorRect(sr)
+            // A row with no vertices (the core emptied it) leaves its old
+            // pixels under .load: paint the background first.
+            clearRow(row * rowH, (row + 1) * rowH)
+            _ = encodeSurfaceRowDraws(
+                encoder: enc, rows: max(0, row - 1)..<min(rowCount, row + 2), resolve: resolve,
+                pipeline: shared.pipeline!, backgroundPipeline: shared.backgroundPipeline,
+                glyphPipeline: shared.glyphPipeline, useTwoPass: f.use2Pass,
+                unifiedBlurPipeline: shared.unifiedBlurPipeline)
+        }
+    }
+
     /// What each pane last drew of its statusline cells, by segmentKey.
     private var splitSegmentSignatures: [Int: Int] = [:]
 
@@ -5995,20 +6124,30 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 let why = forceAll ? "force" : previous == nil ? "new" : owe != .none ? "\(owe)" : "hash"
                 splitPaneReasons += "\(splitPaneReasons.isEmpty ? "" : ",")g\(c.grid_id):\(why)"
             }
+            let extent = simd_float2(Float(w), Float(h))
+            // The surface's origin in the card's coordinates.
+            let origin = simd_float2(-Float(c.x_px), -Float(c.y_px))
+            // Same placement as the pixels the texture holds: only the rows
+            // that changed are drawn over them (splitPanePartial).
+            let partial = !forceAll && previous == signature
+                && splitPanePartial(&f, c, tex: tex, cmd: cmd, cellW: cw, cellH: ch)
+            if ZonvieCore.appLogEnabled {
+                splitPaneReasons += partial ? "/part\(splitPartialRows.count)" : "/full"
+            }
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = tex
-            rpd.colorAttachments[0].loadAction = .clear
+            rpd.colorAttachments[0].loadAction = partial ? .load : .clear
             rpd.colorAttachments[0].clearColor = makeSurfaceClearColor(bgRGB: f.bgRGB, blurEnabled: blurEnabled)
             rpd.colorAttachments[0].storeAction = .store
             guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
             enc.label = "SplitPane"
-            let extent = simd_float2(Float(w), Float(h))
-            // The surface's origin in the card's coordinates.
-            let origin = simd_float2(-Float(c.x_px), -Float(c.y_px))
             beginWindowChainLayerPass(f, enc: enc, extentPx: extent, separatorFadePx: 0)
+            if partial {
+                encodeSplitPaneRows(f, enc: enc, c, origin: origin, extent: extent, cellW: cw)
+            }
             // The window, then the floats wholly inside its card, back to
             // front, each whole and clipped to its own rect.
-            for entry in layerSnapshot.dropFirst() {
+            for entry in layerSnapshot.dropFirst() where !partial {
                 let layer = entry.layer
                 let rows = f.layerResolvableRowCount(entry)
                 guard rows > 0 else { continue }
@@ -6115,6 +6254,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         splitOverlayTexture = target
         let recreated = target !== held
         if !recreated, !splitFrameForceAll, !owes, splitOverlaySignature == signature { return true }
+        if ZonvieCore.appLogEnabled {
+            let why = recreated ? "new" : splitFrameForceAll ? "force" : owes ? "rows" : "hash"
+            ZonvieCore.appLog("[split_islands] overlay redrawn reason=\(why)")
+        }
         splitOverlaySignature = signature
         let extent = simd_float2(Float(full.width), Float(full.height))
         let origin = simd_float2(Float(inset.left), Float(inset.top))
