@@ -5618,15 +5618,24 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
         // The full-width rows: grid 1 runs on in plain cells from the
         // segment's cell, which the back buffer holds at its lattice place.
+        // Each row spans the cards' outer edges, so it lines up with them on
+        // both sides; past its cells it shows the default background.
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
+        var spanLeft = Int32.max, spanRight = Int32.min
+        for c in split.cards {
+            spanLeft = min(spanLeft, c.x_px)
+            spanRight = max(spanRight, c.x_px + c.w_px)
+        }
         forEachRootSegment(split) { s, inCard in
             guard inCard == nil, panes.count < surfacePanesMax else { return }
+            let texX = Int(s.x_px) - Int(s.col) * cw
             panes.append(SurfacePane(
                 texture: content,
-                contentRectPx: SIMD4(ox + Float(s.x_px), oy + Float(s.y_px),
-                                     ox + Float(Int(s.x_px) + Int(s.cols) * cw), oy + Float(Int(s.y_px) + Int(s.rows) * ch)),
-                texRectPx: SIMD4(ox + Float(Int(s.x_px) - Int(s.col) * cw), oy + Float(Int(s.y_px) - Int(s.row) * ch),
-                                 Float(grid.width), Float(grid.height)),
+                contentRectPx: SIMD4(ox + Float(min(spanLeft, s.x_px)), oy + Float(s.y_px),
+                                     ox + Float(max(Int(spanRight), Int(s.x_px) + Int(s.cols) * cw)),
+                                     oy + Float(Int(s.y_px) + Int(s.rows) * ch)),
+                texRectPx: SIMD4(ox + Float(texX), oy + Float(Int(s.y_px) - Int(s.row) * ch),
+                                 Float(Int(s.col + s.cols) * cw), Float(grid.height)),
                 cardRectPx: nil, radiusPx: 0))
         }
     }

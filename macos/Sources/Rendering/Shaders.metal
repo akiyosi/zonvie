@@ -801,7 +801,9 @@ fragment float4 ps_panes(CopyVSOut in [[stage_in]],
         PaneEntry e = panes[i];
         float4 inside = h.bg;
         bool inContent = all(p >= e.content.xy) && all(p < e.content.zw);
-        if (inContent) {
+        // The texture where it reaches; the default background in the rest
+        // of the content rect (a full-width row widened to the cards).
+        if (inContent && all(p >= e.texRect.xy) && all(p < e.texRect.xy + e.texRect.zw)) {
             float2 uv = (p - e.texRect.xy) / e.texRect.zw * e.uvScale;
             inside = textures[uint(e.texIndex)].sample(samp, uv);
         }
