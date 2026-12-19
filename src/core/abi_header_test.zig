@@ -31,6 +31,7 @@ const pairs = .{
     .{ c.zonvie_split_boundary, c_api.split_islands.Boundary },
     .{ c.zonvie_split_axis, c_api.split_islands.AxisMap },
     .{ c.zonvie_split_window, c_api.split_islands.MapWindow },
+    .{ c.zonvie_root_segment, c_api.split_islands.Segment },
     .{ c.zonvie_split_map, c_api.split_islands.Map },
     .{ c.zonvie_split_islands_metrics, c_api.zonvie_split_islands_metrics },
     .{ c.zonvie_cmdline_chunk, c_api.CmdlineChunk },

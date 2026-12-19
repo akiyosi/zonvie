@@ -533,12 +533,26 @@ typedef struct zonvie_split_window {
     uint32_t status;                /* 1: statusline row in the card */
     int32_t status_y_px;
 } zonvie_split_window;
+/* A block of grid 1 cells the frontend draws as one piece: cell (row, col)
+   at surface pixel (x_px, y_px), the rest running on from it in plain cells
+   (clip to rows x cols, translate). Each statusline goes in its card; the
+   full-width rows above and below all windows (tabline, global statusline,
+   cmdline) follow the map's x origin. Grid 1 cells in no segment are the
+   separators: the gaps, left undrawn. Segments never overlap a window grid. */
+#define ZONVIE_ROOT_SEGMENT_MAX (ZONVIE_SPLIT_MAX + 2)
+typedef struct zonvie_root_segment {
+    uint32_t row, rows, col, cols;
+    int32_t x_px, y_px;
+} zonvie_root_segment;
 typedef struct zonvie_split_map {
     zonvie_split_axis x;
     zonvie_split_axis y;
     uint32_t count;
     uint32_t _pad;
     zonvie_split_window windows[ZONVIE_SPLIT_MAX];
+    uint32_t segment_count;
+    uint32_t _pad2;
+    zonvie_root_segment segments[ZONVIE_ROOT_SEGMENT_MAX];
 } zonvie_split_map;
 
 /* The Neovim cell (grid 1 row/col) under surface pixel (x_px, y_px) of the

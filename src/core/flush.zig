@@ -5163,7 +5163,7 @@ fn emitSurfaceCards(self: *Core) bool {
             cards[n] = .{ .grid_id = c.grid_id, .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
             n += 1;
         }
-        map = split_islands.toMap(l, self.split_rects[0..n]);
+        map = split_islands.toMap(l, self.split_rects[0..n], root.rows, root.cols);
     }
     // The map follows from the same layout as the cards and the extent, so
     // those two decide whether anything changed.

@@ -177,12 +177,62 @@ pub const Map = extern struct {
     len: u32 = 0,
     _pad: u32 = 0,
     windows: [max_splits]MapWindow = undefined,
+    segments_len: u32 = 0,
+    _pad2: u32 = 0,
+    segments: [max_segments]Segment = undefined,
 };
 
+/// Each statusline, plus the rows above and below all windows.
+pub const max_segments: usize = max_splits + 2;
+
+/// A block of grid 1 cells drawn as one piece: cell (`row`, `col`) goes at
+/// (`x_px`, `y_px`) and the rest run on from it in plain cells. Grid 1 cells
+/// in no segment (separators) are not drawn: they are the gaps.
+/// Extern: zonvie_root_segment.
+pub const Segment = extern struct {
+    row: u32,
+    rows: u32,
+    col: u32,
+    cols: u32,
+    x_px: i32,
+    y_px: i32,
+};
+
+/// The grid 1 segments of `l`: each window's statusline in its card, and the
+/// full-width rows above the top windows (a tabline) and below the bottom
+/// ones (a global statusline, the cmdline), which cross no column boundary
+/// and so run on from the map's x origin.
+/// Post: segments do not overlap, and none covers a window's grid cell.
+pub fn rootSegments(l: *const Layout, splits: []const SplitRect, grid_rows: u32, grid_cols: u32, out: *[max_segments]Segment) u32 {
+    std.debug.assert(splits.len == l.cards_len);
+    var n: u32 = 0;
+    var top: u32 = grid_rows;
+    var bottom: u32 = 0;
+    for (l.cards(), splits) |c, s| {
+        top = @min(top, s.row);
+        bottom = @max(bottom, s.row + s.rows + @intFromBool(s.has_status));
+        if (c.status_y_px) |sy| {
+            out[n] = .{ .row = s.row + s.rows, .rows = 1, .col = s.col, .cols = s.cols, .x_px = c.status_x_px.?, .y_px = sy };
+            n += 1;
+        }
+    }
+    if (splits.len == 0) return 0;
+    if (top > 0) {
+        out[n] = .{ .row = 0, .rows = top, .col = 0, .cols = grid_cols, .x_px = l.x.origin_px, .y_px = l.y.edgePx(0) };
+        n += 1;
+    }
+    if (bottom < grid_rows) {
+        out[n] = .{ .row = bottom, .rows = grid_rows - bottom, .col = 0, .cols = grid_cols, .x_px = l.x.origin_px, .y_px = l.y.edgePx(bottom) };
+        n += 1;
+    }
+    return n;
+}
+
 /// `l`'s pointer map; `splits` are the windows `l` was made from, in order.
-pub fn toMap(l: *const Layout, splits: []const SplitRect) Map {
+pub fn toMap(l: *const Layout, splits: []const SplitRect, grid_rows: u32, grid_cols: u32) Map {
     std.debug.assert(splits.len == l.cards_len);
     var m: Map = .{ .x = l.x, .y = l.y, .len = @intCast(l.cards_len) };
+    m.segments_len = rootSegments(l, splits, grid_rows, grid_cols, &m.segments);
     for (l.cards(), splits, 0..) |c, s, i| m.windows[i] = .{
         .grid_id = s.grid_id,
         .row = s.row,
@@ -386,7 +436,7 @@ test "the gap and both paddings map to the separator cell" {
     // From the left grid's last pixel + 1 to the right grid's first pixel - 1.
     var x = left.grid_x_px + 40 * test_m.cell_w_px;
     while (x < right.grid_x_px) : (x += 1) try std.testing.expectEqual(@as(u32, 40), l.x.cellAt(x));
-    const m = toMap(&l, &side_by_side);
+    const m = toMap(&l, &side_by_side, 30, 81);
     const in_gap = cellAtPx(&m, left.x_px + left.w_px + 1, left.grid_y_px + 3 * 20);
     try std.testing.expectEqual(@as(u32, 3), in_gap.row);
     try std.testing.expectEqual(@as(u32, 40), in_gap.col);
@@ -416,7 +466,7 @@ test "a statusline row between stacked windows keeps its cell and is followed by
     try std.testing.expectEqual(test_m.gap_px, bottom.y_px - (top.y_px + top.h_px));
     // A drag in the gap is a drag on the upper window's statusline row.
     try std.testing.expectEqual(@as(u32, 10), l.y.cellAt(top.y_px + top.h_px + 1));
-    const m = toMap(&l, &stacked);
+    const m = toMap(&l, &stacked, 30, 80);
     try std.testing.expectEqual(@as(u32, 11), cellAtPx(&m, bottom.grid_x_px, bottom.grid_y_px).row);
     // The upper window's statusline, at its card's bottom, is row 10.
     try std.testing.expectEqual(@as(u32, 10), cellAtPx(&m, top.grid_x_px + 5, top.status_y_px.? + 1).row);
@@ -489,7 +539,7 @@ test "a statusline at its card's bottom below a shorter grid still hits its own 
         .{ .grid_id = 4, .row = 14, .col = 41, .rows = 14, .cols = 39, .has_status = true },
     };
     const l = try layout(&tree, 30, 80, test_m, .{});
-    const m = toMap(&l, &tree);
+    const m = toMap(&l, &tree, 30, 80);
     const left = l.cardFor(2).?;
     // The left status lies a boundary below its grid's last row.
     try std.testing.expect(left.status_y_px.? > left.grid_y_px + 28 * 20);
@@ -528,4 +578,33 @@ test "a separator cell larger than gap and paddings still maps monotonically" {
     }
     const left = l.cardFor(2).?;
     try std.testing.expectEqual(big.gap_px, l.cardFor(3).?.x_px - (left.x_px + left.w_px));
+}
+
+test "rootSegments: each statusline in its card, the cmdline rows below at the x origin" {
+    const l = try layout(&side_by_side, 30, 81, test_m, .{});
+    var segs: [max_segments]Segment = undefined;
+    const n = rootSegments(&l, &side_by_side, 30, 81, &segs);
+    try std.testing.expectEqual(@as(u32, 3), n);
+    const right = l.cardFor(3).?;
+    try std.testing.expectEqual(Segment{ .row = 28, .rows = 1, .col = 41, .cols = 40, .x_px = right.status_x_px.?, .y_px = right.status_y_px.? }, segs[1]);
+    // Row 29 (cmdline) spans the separator column, so it runs on unmapped.
+    try std.testing.expectEqual(Segment{ .row = 29, .rows = 1, .col = 0, .cols = 81, .x_px = l.x.origin_px, .y_px = l.y.edgePx(29) }, segs[2]);
+    // Below both cards, past the padding.
+    try std.testing.expect(segs[2].y_px >= right.y_px + right.h_px);
+}
+
+test "rootSegments: a tabline above, a laststatus=3 statusline below, no separator row" {
+    const stacked = [_]SplitRect{
+        .{ .grid_id = 2, .row = 1, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+        .{ .grid_id = 3, .row = 12, .col = 0, .rows = 16, .cols = 80, .has_status = false },
+    };
+    const l = try layout(&stacked, 30, 80, test_m, .{});
+    var segs: [max_segments]Segment = undefined;
+    const n = rootSegments(&l, &stacked, 30, 80, &segs);
+    try std.testing.expectEqual(@as(u32, 2), n);
+    try std.testing.expectEqual(@as(u32, 0), segs[0].row);
+    try std.testing.expectEqual(@as(u32, 1), segs[0].rows);
+    try std.testing.expectEqual(@as(u32, 28), segs[1].row);
+    try std.testing.expectEqual(@as(u32, 2), segs[1].rows);
+    try std.testing.expectEqual(@as(u32, 2), toMap(&l, &stacked, 30, 80).segments_len);
 }
