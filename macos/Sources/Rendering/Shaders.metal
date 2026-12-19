@@ -774,7 +774,8 @@ struct PaneEntry {
     float4 content;  // where the pane's texture shows
     float4 texRect;  // where the texture's logical (0, 0) lands (xy) and its logical size (zw)
     float2 uvScale;
-    float framed;    // 1: card with border; 0: content rect only; 2: overlay
+    float framed;    // 1: card with border; 0: content rect only; 2: overlay;
+                     // 3: content rect, cells only in card.x..card.z, edges run on
     float texIndex;  // slot in `textures`
 };
 
@@ -831,13 +832,18 @@ fragment float4 ps_panes(PaneVSOut in [[stage_in]],
         return o;
     }
     float4 inside = h.bg;
+    // A row whose cells span only card.x..card.z: past them its edge
+    // cells' pixel columns run on to the content rect's edges, so a
+    // highlighted row reaches them.
+    float2 tp = p;
+    if (e.framed == 3.0) tp.x = clamp(p.x, e.card.x + 0.5, e.card.z - 0.5);
     // The texture where it reaches; the default background in the rest
-    // of the content rect (a full-width row widened to the cards).
-    if (inContent && all(p >= e.texRect.xy) && all(p < e.texRect.xy + e.texRect.zw)) {
-        float2 uv = (p - e.texRect.xy) / e.texRect.zw * e.uvScale;
+    // of the content rect.
+    if (inContent && all(tp >= e.texRect.xy) && all(tp < e.texRect.xy + e.texRect.zw)) {
+        float2 uv = (tp - e.texRect.xy) / e.texRect.zw * e.uvScale;
         inside = textures[uint(e.texIndex)].sample(samp, uv);
     }
-    if (e.framed == 0.0) {
+    if (e.framed == 0.0 || e.framed == 3.0) {
         if (!inContent) discard_fragment();
         return inside;
     }

@@ -5604,6 +5604,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         /// A rounded, bordered card, drawable px; nil draws the pane frameless.
         var cardRectPx: SIMD4<Float>?
         var radiusPx: Float
+        /// A frameless pane whose cells span only this x range (minX, maxX):
+        /// past it the edge cell's colours run on to the content rect's edge.
+        var cellSpanPx: SIMD2<Float>? = nil
     }
     /// The panes of the frame being composited, reused so a frame does not
     /// allocate. Draw thread only.
@@ -5658,11 +5661,26 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         forEachRootSegment(split) { s, inCard in
             guard inCard == nil, panes.count < surfacePanesMax else { return }
             let texX = Int(s.x_px) - Int(s.col) * cw
-            // Only rows above or below every card span the cards' edges; a
-            // statusline in a gap between cards keeps its own columns.
+            // Rows above or below every card span the cards' outer edges; a
+            // statusline in a gap spans the card above it. Past its cells the
+            // row's edge cells run on (cellSpanPx), so a highlighted row
+            // reaches those edges.
+            let cellsRight = Int(s.x_px) + Int(s.cols) * cw
             let fullWidth = s.y_px < cardsTop || s.y_px >= cardsBottom
-            let left = fullWidth ? min(spanLeft, s.x_px) : s.x_px
-            let right = fullWidth ? max(Int(spanRight), Int(s.x_px) + Int(s.cols) * cw) : Int(s.x_px) + Int(s.cols) * cw
+            var left = Int(s.x_px), right = cellsRight
+            if fullWidth {
+                left = min(Int(spanLeft), left)
+                right = max(Int(spanRight), right)
+            } else {
+                var above: zonvie_card? = nil
+                for c in split.cards where c.x_px <= s.x_px && s.x_px < c.x_px + c.w_px && c.y_px + c.h_px <= s.y_px {
+                    if above == nil || c.y_px + c.h_px > above!.y_px + above!.h_px { above = c }
+                }
+                if let above {
+                    left = min(Int(above.x_px), left)
+                    right = max(Int(above.x_px + above.w_px), right)
+                }
+            }
             panes.append(SurfacePane(
                 texture: content,
                 contentRectPx: SIMD4(ox + Float(left), oy + Float(s.y_px),
@@ -5670,7 +5688,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                                      oy + Float(Int(s.y_px) + Int(s.rows) * ch)),
                 texRectPx: SIMD4(ox + Float(texX), oy + Float(Int(s.y_px) - Int(s.row) * ch),
                                  Float(Int(s.col + s.cols) * cw), Float(grid.height)),
-                cardRectPx: nil, radiusPx: 0))
+                cardRectPx: nil, radiusPx: 0,
+                cellSpanPx: SIMD2(ox + Float(s.x_px), ox + Float(cellsRight))))
         }
     }
 
@@ -5725,13 +5744,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // the first pane is to win where two quads meet.
         for i in 0..<count {
             let pane = panes[count - 1 - i]
+            let span = pane.cellSpanPx
             paneEntriesScratch[i] = PaneEntry(
-                card: pane.cardRectPx ?? pane.contentRectPx,
+                card: pane.cardRectPx ?? span.map { SIMD4($0.x, 0, $0.y, 0) } ?? pane.contentRectPx,
                 content: pane.contentRectPx,
                 texRect: pane.texRectPx,
                 uvScale: surfaceUVScale(logicalSize: CGSize(width: CGFloat(pane.texRectPx.z), height: CGFloat(pane.texRectPx.w)),
                                         capacity: pane.texture),
-                framed: pane.cardRectPx == nil ? 0 : 1,
+                framed: pane.cardRectPx != nil ? 1 : span != nil ? 3 : 0,
                 texIndex: slot(pane.texture))
         }
         var instances = count
