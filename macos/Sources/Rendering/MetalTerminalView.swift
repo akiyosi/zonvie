@@ -289,7 +289,7 @@ final class MetalTerminalView: GridInputView {
         let wanted: zonvie_split_islands_metrics? = splitIslandsEnabled ? zonvie_split_islands_metrics(
             margin_px: Int32((EditorCardLayout.marginPt * backingScale).rounded()),
             padding_px: Int32((EditorCardLayout.paddingPt * backingScale).rounded()),
-            gap_px: Int32((EditorCardLayout.scrollbarGapPt * backingScale).rounded())) : nil
+            gap_px: Int32((EditorCardLayout.splitGapPt * backingScale).rounded())) : nil
         let same: Bool
         switch (wanted, appliedSplitIslandsPx) {
         case (nil, nil): same = true

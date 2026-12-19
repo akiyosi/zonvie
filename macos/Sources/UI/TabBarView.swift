@@ -214,6 +214,8 @@ struct EditorCardLayout: Equatable {
     static let radiusPt: CGFloat = 10
     /// Card background between the scrollbar and the card's right edge.
     static let scrollbarGapPt: CGFloat = 2
+    /// Ground between two split islands' cards (window.island_mode = "split").
+    static let splitGapPt: CGFloat = 8
     /// How far the border moves from the bg toward white (dark bg) or black
     /// (light bg): ISLAND_BORDER_MIX in Shaders.metal.
     static let borderMix: CGFloat = 0.12
