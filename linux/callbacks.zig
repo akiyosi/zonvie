@@ -29,6 +29,7 @@ const font_spec = @import("font_spec.zig");
 const layer_geom = @import("layer_geom.zig");
 const session = @import("ui.zig").session;
 const shader_inputs = @import("shader_inputs.zig");
+const split_plan = @import("split_plan.zig");
 
 pub fn makeCallbacks() core.Callbacks {
     return .{
@@ -535,6 +536,11 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // The text the committed rows show, published with them under
             // App.mu, which each draw holds to read both.
             app.cell_text.commit(1);
+            // The split islands' pieces and run-on strips for the rows just
+            // committed: once here, not in every frame.
+            if (app.splitActive() and app.cell_w_px != 0 and app.cell_h_px != 0) {
+                if (app.surface.committedGrid(1)) |g| split_plan.prepare(&app.split_draw, &app.split, g.committedRows(), @intCast(app.cell_w_px), @intCast(app.cell_h_px));
+            }
             var ext_it = app.surface.others.keyIterator();
             while (ext_it.next()) |id| app.cell_text.commit(id.*);
             scrollbar.commitViews(app);

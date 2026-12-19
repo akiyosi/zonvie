@@ -44,6 +44,74 @@ pub const State = struct {
     }
 };
 
+pub const max_segments = max_cards + 2;
+/// Run-on strips kept per commit: two per row of the rows outside the cards.
+pub const max_strips = 64;
+
+/// A run-on strip and the edge cell background it is filled with.
+pub const Strip = struct { rect: Rect, color: [4]f32 };
+
+/// What a frame draws for split islands, worked out once per commit
+/// (prepare) instead of per frame: the pieces of grid 1, the run-on strips
+/// with their edge colours resolved from the committed rows, and grid 1's
+/// bottom. Guarded by App.mu.
+pub const Prepared = struct {
+    pieces: [max_segments]Piece = undefined,
+    pieces_len: usize = 0,
+    strips: [max_strips]Strip = undefined,
+    strips_len: usize = 0,
+    root_bottom: i32 = 0,
+
+    pub fn pieceSlice(self: *const Prepared) []const Piece {
+        return self.pieces[0..self.pieces_len];
+    }
+    pub fn stripSlice(self: *const Prepared) []const Strip {
+        return self.strips[0..self.strips_len];
+    }
+};
+
+/// Fill `out` from `st` and grid 1's committed rows (`rows[i].verts.items`
+/// the vertices of row i). Pre: cell sizes > 0.
+pub fn prepare(out: *Prepared, st: *const State, rows: anytype, cell_w: i32, cell_h: i32) void {
+    out.pieces_len = 0;
+    out.strips_len = 0;
+    out.root_bottom = rootBottomPx(st, cell_h);
+    for (st.segments()) |s| {
+        if (out.pieces_len == out.pieces.len) break;
+        const p = piece(st, s, cell_w, cell_h);
+        out.pieces[out.pieces_len] = p;
+        out.pieces_len += 1;
+        if (p.fill == null) continue;
+        var r: u32 = 0;
+        while (r < p.rows) : (r += 1) {
+            const row = p.row + r;
+            if (row >= rows.len) break;
+            const verts = rows[row].verts.items;
+            const sides = runOnStrips(p, p.cells.y + @as(i32, @intCast(r)) * cell_h, cell_h);
+            if (sides.left) |l| if (cellBg(verts, s.col, cell_w)) |c| addStrip(out, l, c);
+            if (sides.right) |rr| if (cellBg(verts, s.col + s.cols - 1, cell_w)) |c| addStrip(out, rr, c);
+        }
+    }
+}
+
+fn addStrip(out: *Prepared, r: Rect, c: [4]f32) void {
+    if (out.strips_len == out.strips.len) return;
+    out.strips[out.strips_len] = .{ .rect = r, .color = c };
+    out.strips_len += 1;
+}
+
+/// Rows [lo, hi) of piece `p` whose pixel rows meet the band [top, bottom)
+/// (view px); all of them for a null band. Empty when it misses.
+pub fn pieceRowsInBand(p: Piece, row_h: i32, band: ?[2]i32) [2]u32 {
+    const b = band orelse return .{ 0, p.rows };
+    const top = @max(b[0], p.cells.y);
+    const bottom = @min(b[1], p.cells.y + @as(i32, @intCast(p.rows)) * row_h);
+    if (top >= bottom) return .{ 0, 0 };
+    const lo: u32 = @intCast(@divFloor(top - p.cells.y, row_h));
+    const hi: u32 = @intCast(@divFloor(bottom - p.cells.y + row_h - 1, row_h));
+    return .{ lo, @min(hi, p.rows) };
+}
+
 pub const Rect = struct {
     x: i32,
     y: i32,
@@ -332,4 +400,27 @@ test "rootRowBands: grid 1 rows go to their segments' places; rows in none damag
     try std.testing.expectEqual(@as(usize, 0), rootRowBands(&segs, 0, 10, 20, &out));
     // Across both segments: one band each.
     try std.testing.expectEqual(@as(usize, 2), rootRowBands(&segs, 0, 30, 20, &out));
+}
+
+test "prepare: pieces, strips with resolved edge colours, and grid 1's bottom, once" {
+    const st = testState(&two_cards, &.{.{ .row = 1, .rows = 1, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }});
+    const red = [4]f32{ 1, 0, 0, 1 };
+    const Row = struct { verts: std.ArrayListUnmanaged(core.Vertex) };
+    var bg = quad(0, 800, red, -1, 0);
+    var rows = [_]Row{ .{ .verts = .empty }, .{ .verts = .{ .items = &bg, .capacity = bg.len } } };
+    var out: Prepared = .{};
+    prepare(&out, &st, &rows, 10, 20);
+    try std.testing.expectEqual(@as(usize, 1), out.pieces_len);
+    try std.testing.expectEqual(@as(usize, 2), out.strips_len);
+    try std.testing.expectEqual(Rect{ .x = 12, .y = 640, .w = 12, .h = 20 }, out.strips[0].rect);
+    try std.testing.expectEqual(red, out.strips[1].color);
+    try std.testing.expectEqual(@as(i32, 660), out.root_bottom);
+}
+
+test "pieceRowsInBand: only the rows a band meets" {
+    const p: Piece = .{ .row = 28, .rows = 3, .cells = .{ .x = 0, .y = 600, .w = 100, .h = 60 }, .dx = 0, .dy = 0, .fill = null };
+    try std.testing.expectEqual([2]u32{ 0, 3 }, pieceRowsInBand(p, 20, null));
+    try std.testing.expectEqual([2]u32{ 1, 2 }, pieceRowsInBand(p, 20, .{ 620, 640 }));
+    try std.testing.expectEqual([2]u32{ 1, 3 }, pieceRowsInBand(p, 20, .{ 625, 700 }));
+    try std.testing.expectEqual([2]u32{ 0, 0 }, pieceRowsInBand(p, 20, .{ 0, 600 }));
 }

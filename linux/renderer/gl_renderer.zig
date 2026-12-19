@@ -85,6 +85,10 @@ pub const Target = struct {
     /// progress: the view is cleared to the ground, the cards drawn over it
     /// and grid 1 in pieces (renderMainLocked sets it).
     split_scene: bool = false,
+    /// The split islands' card vertices, and the cards, colours and scale
+    /// they were built for (drawSplitCards).
+    split_cards_verts: std.ArrayListUnmanaged(core.Vertex) = .empty,
+    split_cards_key: u64 = 0,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -112,6 +116,7 @@ pub const Target = struct {
 
     pub fn deinit(self: *Target, alloc: std.mem.Allocator) void {
         self.scratch.deinit(alloc);
+        self.split_cards_verts.deinit(alloc);
     }
 };
 
@@ -448,8 +453,30 @@ fn islandGround(bg: u32) [3]f32 {
 /// pipeline bound.
 fn drawSplitCards(app: *App, t: *Target) void {
     const scale: i32 = @max(1, @as(i32, @intFromFloat(app.scale)));
-    const radius: f32 = @floatFromInt(rules.island_radius_pt * scale);
     const a = std.math.clamp(app.window_cfg.opacity, 0, 1);
+    // The cards' vertices are built only when the cards, the colours or the
+    // scale change (the outlines take trigonometry per corner).
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.sliceAsBytes(app.split.slice()));
+    h.update(std.mem.asBytes(&app.default_bg));
+    h.update(std.mem.asBytes(&a));
+    h.update(std.mem.asBytes(&scale));
+    const key = h.final();
+    if (key != t.split_cards_key or t.split_cards_verts.items.len == 0) {
+        buildSplitCards(app, t, scale, a);
+        t.split_cards_verts.clearRetainingCapacity();
+        t.split_cards_verts.appendSlice(app.alloc, t.scratch.items) catch {
+            t.split_cards_key = 0;
+            return drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+        };
+        t.split_cards_key = key;
+    }
+    drawVerts(app, t, t.split_cards_verts.items, shifted(t, surface_layer), 0);
+}
+
+/// The cards' vertices into the target's scratch buffer.
+fn buildSplitCards(app: *App, t: *Target, scale: i32, a: f32) void {
+    const radius: f32 = @floatFromInt(rules.island_radius_pt * scale);
     const bg3 = rgb3(app.default_bg);
     const edge3 = rules.islandBorder(bg3);
     const fill: [4]f32 = .{ bg3[0] * a, bg3[1] * a, bg3[2] * a, a };
@@ -466,7 +493,6 @@ fn drawSplitCards(app: *App, t: *Target) void {
         pushFan(app, t, centre, in_outline, fill);
         pushRing(app, t, out_outline, in_outline, edge);
     }
-    drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
 }
 
 /// A translucent window without blur: its default-background cells carry the
@@ -491,32 +517,32 @@ fn clearRectTransparent(t: *const Target, x: i32, y: i32, w: i32, h: i32) void {
 /// separator cells, the gaps, are left undrawn. Caller holds App.mu, with
 /// the pipeline bound.
 fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows) usize {
-    const cw: i32 = @intCast(app.cell_w_px);
     const ch: i32 = @intCast(app.cell_h_px);
     const rows = grid.committedRows();
+    const prep = &app.split_draw;
+    const band: ?[2]i32 = if (t.band) |b| .{ b.top_px, b.bottom_px } else null;
     var total: usize = 0;
-    for (app.split.segments()) |s| {
-        const p = split_plan.piece(&app.split, s, cw, ch);
-        const r0: usize = @min(p.row, rows.len);
-        const r1: usize = @min(p.row + p.rows, rows.len);
+    // Translucent: what each piece covers is cleared first, so its cells'
+    // and strips' alpha does not compound with the ground or card under.
+    if (translucentClear(app)) for (prep.pieceSlice()) |p| {
+        const r = p.fill orelse p.cells;
+        if (!bandMeets(band, r.y, r.bottom())) continue;
+        clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
+    };
+    // Every run-on strip the band meets, in one draw, under the cells they
+    // meet. Their colours were resolved at the commit (split_plan.prepare).
+    t.scratch.clearRetainingCapacity();
+    for (prep.stripSlice()) |s| {
+        if (!bandMeets(band, s.rect.y, s.rect.bottom())) continue;
+        pushRect(app, t, s.rect.x, s.rect.y, s.rect.w, s.rect.h, s.color);
+    }
+    drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+    for (prep.pieceSlice()) |p| {
+        // Only the piece's rows the band meets (all of them in a whole frame).
+        const in_band = split_plan.pieceRowsInBand(p, ch, band);
+        const r0: usize = @min(p.row + in_band[0], rows.len);
+        const r1: usize = @min(p.row + in_band[1], rows.len);
         if (r0 >= r1) continue;
-        // Translucent: what the piece covers is cleared first, so its cells'
-        // and strips' alpha does not compound with the ground or card under.
-        if (translucentClear(app)) {
-            const r = p.fill orelse p.cells;
-            clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
-        }
-        // The run-on strips first, under the cells they meet.
-        if (p.fill != null) {
-            t.scratch.clearRetainingCapacity();
-            for (rows[r0..r1], r0..) |row, i| {
-                const y = p.cells.y + @as(i32, @intCast(i - r0)) * ch;
-                const strips = split_plan.runOnStrips(p, y, ch);
-                if (strips.left) |l| if (split_plan.cellBg(row.verts.items, s.col, cw)) |c| pushRect(app, t, l.x, l.y, l.w, l.h, c);
-                if (strips.right) |rr| if (split_plan.cellBg(row.verts.items, s.col + s.cols - 1, cw)) |c| pushRect(app, t, rr.x, rr.y, rr.w, rr.h, c);
-            }
-            drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
-        }
         t.scratch.clearRetainingCapacity();
         gatherRows(app, t, rows, r0, r1);
         total += t.scratch.items.len;
@@ -529,6 +555,13 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
         endScissor(t);
     }
     return total;
+}
+
+/// The band a partial frame repaints meets view px rows [top, bottom); any
+/// rows do in a whole frame (null band).
+fn bandMeets(band: ?[2]i32, top: i32, bottom: i32) bool {
+    const b = band orelse return true;
+    return top < b[1] and bottom > b[0];
 }
 
 /// The editor card's padding (App.island): the editor's background around
@@ -603,7 +636,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         endScissor(t);
     }
     if (split) drawSplitCards(app, t);
-    const root_bottom = if (split) split_plan.rootBottomPx(&app.split, @intCast(app.cell_h_px)) else 0;
+    const root_bottom = if (split) app.split_draw.root_bottom else 0;
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;

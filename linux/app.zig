@@ -85,6 +85,9 @@ pub const App = struct {
     /// (on_surface_cards), and those committed with its layers.
     split_staged: split_plan.State = .{},
     split: split_plan.State = .{},
+    /// What the frames draw for `split`, worked out at each commit
+    /// (split_plan.prepare).
+    split_draw: split_plan.Prepared = .{},
     /// The metrics last handed to zonvie_core_set_split_islands; null while
     /// off. Main thread.
     split_metrics_sent: ?core.zonvie_split_islands_metrics = null,
