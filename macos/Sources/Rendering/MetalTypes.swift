@@ -920,20 +920,35 @@ func packSurfaceBgRGB(red: Double, green: Double, blue: Double) -> UInt32 {
     return (r << 16) | (g << 8) | b
 }
 
-/// Mirrors `PaneUniforms` in Shaders.metal. Rects are (minX, minY, maxX,
-/// maxY) in drawable px from the top-left.
-struct PaneUniforms {
-    /// The rounded card; the whole drawable for a frameless pane.
-    var card: SIMD4<Float>
-    /// Where the pane texture lands.
-    var content: SIMD4<Float>
-    var uvScale: SIMD2<Float>
-    var radius: Float
-    /// 1: draw the card (ground, border); 0: frameless.
-    var framed: Float
+/// Mirrors `PanesHeader` in Shaders.metal (ps_panes, fragment buffer 0).
+struct PanesHeader {
     var bg: SIMD4<Float>
+    /// What shows where no pane does.
     var ground: SIMD4<Float>
+    var radius: Float
+    var count: UInt32
+    var pad0: UInt32 = 0
+    var pad1: UInt32 = 0
 }
+
+/// Mirrors `PaneEntry` in Shaders.metal (ps_panes, fragment buffer 1). Rects
+/// are (minX, minY, maxX, maxY) in drawable px from the top-left.
+struct PaneEntry {
+    /// The rounded card of a framed pane.
+    var card: SIMD4<Float>
+    /// Where the pane's texture shows.
+    var content: SIMD4<Float>
+    /// Where the texture's logical (0, 0) lands (x, y) and its logical size (z, w).
+    var texRect: SIMD4<Float>
+    var uvScale: SIMD2<Float>
+    /// 1: a card with its border; 0: the content rect alone.
+    var framed: Float
+    /// The texture slot (fragment texture index).
+    var texIndex: Float
+}
+
+/// ps_panes' texture array length: 32 split cards and the full-width rows.
+let surfacePanesMax = 34
 
 /// The clear colour a surface's load action uses: its 8-bit background plus
 /// the alpha its kind resolves to. GridSurfaceRenderer resolves that alpha

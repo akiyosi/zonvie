@@ -758,49 +758,73 @@ fragment float4 ps_copy(CopyVSOut in [[stage_in]],
     return srcTexture.sample(samp, in.uv);
 }
 
-/// Mirrors PaneUniforms in MetalTypes.swift.
-struct PaneUniforms {
-    float4 card;     // rounded card rect (minX, minY, maxX, maxY), px
-    float4 content;  // pane texture rect, px
-    float2 uvScale;
-    float radius;
-    float framed;    // 1: card with ground and border; 0: frameless
+/// Mirrors PanesHeader in MetalTypes.swift.
+struct PanesHeader {
     float4 bg;
-    float4 ground;
+    float4 ground;   // shows where no pane does
+    float radius;    // card corner radius, px
+    uint count;
+    uint pad0;
+    uint pad1;
 };
+
+/// Mirrors PaneEntry in MetalTypes.swift. Rects are (minX, minY, maxX,
+/// maxY) in drawable px.
+struct PaneEntry {
+    float4 card;     // the rounded card of a framed pane
+    float4 content;  // where the pane's texture shows
+    float4 texRect;  // where the texture's logical (0, 0) lands (xy) and its logical size (zw)
+    float2 uvScale;
+    float framed;    // 1: card with border; 0: content rect only
+    float texIndex;  // slot in `textures`
+};
+
+#define PANES_MAX 34
 
 // How far the card's border moves from the bg toward white or black.
 // main.hlsl's ISLAND_BORDER_MIX is the same value.
 #define ISLAND_BORDER_MIX 0.12
 
-/// The composite of a surface's pane: its texture at the content rect over
-/// the default background. A framed pane is the editor card on its ground: a
-/// rounded rect (1px anti-aliased edge) filled with the default background
-/// inside a 1px border. A frameless pane is that inside alone, as the plain
-/// inset copy drew it.
+/// The composite of a surface's panes over the ground. A framed pane is a
+/// card: a rounded rect (1px anti-aliased edge) filled with the default
+/// background inside a 1px border, its texture at the content rect. A
+/// frameless pane shows its texture over its content rect only. Panes never
+/// overlap, so the first one a pixel touches decides it. One frameless pane
+/// on a bg ground is the plain inset copy; one framed pane the editor card.
 fragment float4 ps_panes(CopyVSOut in [[stage_in]],
-                         texture2d<float> srcTexture [[texture(0)]],
+                         array<texture2d<float>, PANES_MAX> textures [[texture(0)]],
                          sampler samp [[sampler(0)]],
-                         constant PaneUniforms& u [[buffer(0)]]) {
+                         constant PanesHeader& h [[buffer(0)]],
+                         constant PaneEntry* panes [[buffer(1)]]) {
     float2 p = in.position.xy;
-    float4 inside = u.bg;
-    if (all(p >= u.content.xy) && all(p < u.content.zw)) {
-        float2 uv = (p - u.content.xy) / (u.content.zw - u.content.xy) * u.uvScale;
-        inside = srcTexture.sample(samp, uv);
+    for (uint i = 0; i < h.count; i++) {
+        PaneEntry e = panes[i];
+        float4 inside = h.bg;
+        bool inContent = all(p >= e.content.xy) && all(p < e.content.zw);
+        if (inContent) {
+            float2 uv = (p - e.texRect.xy) / e.texRect.zw * e.uvScale;
+            inside = textures[uint(e.texIndex)].sample(samp, uv);
+        }
+        if (e.framed == 0.0) {
+            if (inContent) return inside;
+            continue;
+        }
+        if (any(p < e.card.xy - 1.0) || any(p > e.card.zw + 1.0)) continue;
+        float2 center = (e.card.xy + e.card.zw) * 0.5;
+        float2 half_size = (e.card.zw - e.card.xy) * 0.5;
+        float2 q = abs(p - center) - half_size + h.radius;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - h.radius;
+        float coverage = clamp(0.5 - d, 0.0, 1.0);
+        if (coverage <= 0.0) continue;
+        // The card less its outermost pixel, which is the border.
+        float inner = clamp(-0.5 - d, 0.0, 1.0);
+        // A faint line: the bg a step toward white on a dark bg, black on a
+        // light one.
+        float toward = dot(h.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;
+        float4 border = float4(mix(h.bg.rgb, float3(toward), ISLAND_BORDER_MIX), h.bg.a);
+        return h.ground * (1.0 - coverage) + border * (coverage - inner) + inside * inner;
     }
-    if (u.framed == 0.0) return inside;
-    float2 center = (u.card.xy + u.card.zw) * 0.5;
-    float2 half_size = (u.card.zw - u.card.xy) * 0.5;
-    float2 q = abs(p - center) - half_size + u.radius;
-    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u.radius;
-    float coverage = clamp(0.5 - d, 0.0, 1.0);
-    // The card less its outermost pixel, which is the border.
-    float inner = clamp(-0.5 - d, 0.0, 1.0);
-    // A faint line: the bg a step toward white on a dark bg, black on a
-    // light one.
-    float toward = dot(u.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;
-    float4 border = float4(mix(u.bg.rgb, float3(toward), ISLAND_BORDER_MIX), u.bg.a);
-    return u.ground * (1.0 - coverage) + border * (coverage - inner) + inside * inner;
+    return h.ground;
 }
 
 // Vertex shader paired with user-supplied fragment shaders compiled from
