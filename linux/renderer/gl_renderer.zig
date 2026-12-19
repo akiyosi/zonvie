@@ -593,7 +593,13 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
         const r1: usize = @min(p.row + in_band[1], rows.len);
         if (r0 >= r1) continue;
         t.scratch.clearRetainingCapacity();
-        gatherRows(app, t, rows, r0, r1);
+        // Only the triangles in the piece's columns (the rows run the whole
+        // grid width); the scissor below still cuts those across its edges.
+        const cols_x0 = @as(f32, @floatFromInt(p.cells.x - p.dx));
+        const cols_x1 = cols_x0 + @as(f32, @floatFromInt(p.cells.w));
+        for (rows[r0..r1]) |row| {
+            split_plan.appendInColumns(&t.scratch, app.alloc, row.verts.items, cols_x0, cols_x1) catch break;
+        }
         total += t.scratch.items.len;
         var moved = root;
         moved.x_px += p.dx;

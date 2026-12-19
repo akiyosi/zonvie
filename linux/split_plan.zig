@@ -260,6 +260,22 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
+/// Appends the triangles of one grid 1 row that reach into x range
+/// [x0, x1) (the row's own px): a piece's columns. The others belong to
+/// another piece or a gap and would only be scissored away. A triangle
+/// across an edge is kept whole; the piece's scissor cuts it, so its pixels
+/// stay exact. One compare per triangle, no vertex touched.
+pub fn appendInColumns(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, verts: []const core.Vertex, x0: f32, x1: f32) !void {
+    var i: usize = 0;
+    while (i + 2 < verts.len) : (i += 3) {
+        const a = verts[i].position[0];
+        const b = verts[i + 1].position[0];
+        const c = verts[i + 2].position[0];
+        if (@max(a, b, c) <= x0 or @min(a, b, c) >= x1) continue;
+        try list.appendSlice(alloc, verts[i .. i + 3]);
+    }
+}
+
 /// A partial frame's band [top, bottom) (view px) meets some card. The band
 /// is cleared to the ground across the view before it is drawn, so a card it
 /// meets is drawn again (its padding at the sides at least is in the band);
@@ -525,4 +541,27 @@ test "bandMeetsCards: a band over the rows under the cards leaves them alone" {
     try std.testing.expect(bandMeetsCards(&st, 600, 640));
     try std.testing.expect(!bandMeetsCards(&st, 640, 680));
     try std.testing.expect(!bandMeetsCards(&st, 0, 12));
+}
+
+test "appendInColumns: inside kept, outside dropped, across an edge kept whole" {
+    var list: std.ArrayListUnmanaged(core.Vertex) = .empty;
+    defer list.deinit(std.testing.allocator);
+    const red = [4]f32{ 1, 0, 0, 1 };
+    const inside = quad(10, 20, red, 0.5, 0);
+    const outside = quad(60, 70, red, 0.5, 0);
+    const across = quad(45, 55, red, 0.5, 0); // an overhanging glyph
+    var row: [18]core.Vertex = undefined;
+    @memcpy(row[0..6], &inside);
+    @memcpy(row[6..12], &outside);
+    @memcpy(row[12..18], &across);
+    try appendInColumns(&list, std.testing.allocator, &row, 0, 50);
+    try std.testing.expectEqual(@as(usize, 12), list.items.len);
+    try std.testing.expectEqualSlices(core.Vertex, &inside, list.items[0..6]);
+    // Untouched: the scissor cuts what lies past the edge.
+    try std.testing.expectEqualSlices(core.Vertex, &across, list.items[6..12]);
+    // Touching the edge from outside is not in.
+    list.clearRetainingCapacity();
+    const touching = quad(50, 60, red, 0.5, 0);
+    try appendInColumns(&list, std.testing.allocator, &touching, 0, 50);
+    try std.testing.expectEqual(@as(usize, 0), list.items.len);
 }
