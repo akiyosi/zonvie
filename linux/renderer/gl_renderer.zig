@@ -565,7 +565,7 @@ fn clearRectTransparent(t: *const Target, x: i32, y: i32, w: i32, h: i32) void {
 /// run on to the cards' outer edges in their edge cells' backgrounds. The
 /// separator cells, the gaps, are left undrawn. Caller holds App.mu, with
 /// the pipeline bound.
-fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows) usize {
+fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows, clears: bool) usize {
     const ch: i32 = @intCast(app.cell_h_px);
     const rows = grid.committedRows();
     const prep = &app.split_draw;
@@ -573,7 +573,7 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
     var total: usize = 0;
     // Translucent: what each piece covers is cleared first, so its cells'
     // and strips' alpha does not compound with the ground or card under.
-    if (translucentClear(app)) for (prep.pieceSlice()) |p| {
+    if (clears and translucentClear(app)) for (prep.pieceSlice()) |p| {
         const r = p.fill orelse p.cells;
         if (!bandMeets(band, r.y, r.bottom())) continue;
         clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
@@ -674,8 +674,10 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // under that layer. Not under blur, where the core drops those cells
     // and the clear is their background.
     // Split islands on the main view (Target.split_scene): the cards over
-    // the ground, grid 1 in pieces, nothing past grid 1's bottom.
-    const split = t.split_scene and t.only_grid == null and t.below_z == null;
+    // the ground, grid 1 in pieces, nothing past grid 1's bottom. Also the
+    // frame under a chained window (below_z), which shows what the window
+    // sits over; not a window's own pass (only_grid), which has no cards.
+    const split = t.split_scene and t.only_grid == null;
     if (!split and layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
         scissorRows(app, t, shifted(t, layers[0]), 0, layers[0].rows);
@@ -695,7 +697,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
         if (split and layer.grid_id == 1) {
-            out.verts += drawSplitRoot(app, t, shifted(t, layer), grid);
+            out.verts += drawSplitRoot(app, t, shifted(t, layer), grid, true);
             continue;
         }
         // A float or the message grid stops at grid 1's mapped bottom: past
@@ -829,8 +831,15 @@ pub fn drawGlowExtract(app: *App, t: *Target, scale: f32, surface_id: i64) void 
     t.px_scale = scale;
     defer t.px_scale = 1;
     const layers = app.surface.committedSurfaceLayers(surface_id);
+    // Under split islands grid 1's glyphs glow where its pieces put them
+    // (the windows' layers are at their cards already).
+    const split = surface_id == 1 and app.splitActive();
     for (layers) |layer| {
         const grid = app.surface.committedGrid(layer.grid_id) orelse continue;
+        if (split and layer.grid_id == 1) {
+            _ = drawSplitRoot(app, t, layer, grid, false);
+            continue;
+        }
         const ease = app.surface.gridEase(layer.grid_id).?;
         _ = drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px);
     }
@@ -1176,7 +1185,10 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
 /// hold, with `t.skip_floats` and `t.skip_cursor` set by the caller. False
 /// when nothing could be drawn.
 pub fn renderBelowFloatsLocked(app: *App, t: *Target, surface_id: i64) bool {
-    if (t.program == 0 or !begin(app, t, false)) return false;
+    if (t.program == 0) return false;
+    t.split_scene = surface_id == 1 and app.splitActive();
+    defer t.split_scene = false;
+    if (!begin(app, t, t.split_scene)) return false;
     _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
 }
@@ -1256,7 +1268,12 @@ pub fn redrawLayerClippedLocked(app: *App, t: *Target, surface_id: i64, grid_id:
 /// the caller). This frame's eases, as the scene pass planned them. False
 /// when nothing could be drawn. Caller holds App.mu.
 pub fn renderUnderLocked(app: *App, t: *Target, surface_id: i64, z: i32, origin_px: [2]i32) bool {
-    if (t.program == 0 or !begin(app, t, false)) return false;
+    if (t.program == 0) return false;
+    // Under split islands what a window sits over is its card on the
+    // ground, with grid 1 in pieces: drawn as the frame draws it.
+    t.split_scene = surface_id == 1 and app.splitActive();
+    defer t.split_scene = false;
+    if (!begin(app, t, t.split_scene)) return false;
     bindAtlas(app);
     t.below_z = z;
     t.origin_px = origin_px;
