@@ -4195,7 +4195,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         f.csi = committedSetIndex
         f.cci = committedCursorSetIndex
         f.commitRevision = commitRevision
-        f.splitCards = committedSplitCards
         gpuInFlightCount[f.csi] += 1  // Prevent beginFlush from using this set
         cursorGpuInFlightCount[f.cci] += 1
         // surfaceInflightRowBuffers reports at most two in-flight sets; a
@@ -5202,7 +5201,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // with the blink.
         let cursorInInput = surfaceCursorGoesInShaderInput(
             runsChain: runsChain, chainIsEmpty: chain.isEmpty, shaderDrawsCursor: shared.shaderDrawsCursorNow())
-        if gridDrawableSize(view) != view.drawableSize || cursorInInput || hasWindowChains || f.splitCards != nil {
+        if gridDrawableSize(view) != view.drawableSize || cursorInInput || hasWindowChains {
             guard let padded = encodeGridInsetPad(f, cmd: cmd, backTex: backTex, view: view, inset: inset) else {
                 return .notEncoded
             }
@@ -5463,9 +5462,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
         guard let padded = belowFloatsPadTexture else { return nil }
         // The island's ground outside the card, as iChannel0 has it.
-        if let cards = f.splitCards, shared.splitIslandsPipeline != nil {
-            return encodeSplitIslands(cards, f, cmd: cmd, backTex: below, padded: padded, view: view, inset: inset)
-        }
         if let island, shared.islandPipeline != nil {
             return encodeIsland(island, f, cmd: cmd, backTex: below, padded: padded, view: view, inset: inset)
         }
@@ -5508,9 +5504,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         guard let padded = insetPadTexture else { return nil }
         // Without its pipeline the card is left undrawn: the plain pad below
         // still puts the grid at its inset.
-        if let cards = f.splitCards, shared.splitIslandsPipeline != nil {
-            return encodeSplitIslands(cards, f, cmd: cmd, backTex: backTex, padded: padded, view: view, inset: inset)
-        }
         if let island, shared.islandPipeline != nil {
             return encodeIsland(island, f, cmd: cmd, backTex: backTex, padded: padded, view: view, inset: inset)
         }
@@ -5577,91 +5570,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(backTex, index: 0)
         enc.setFragmentSamplerState(samp, index: 0)
         enc.setFragmentBytes(&u, length: MemoryLayout<IslandUniforms>.stride, index: 0)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
-        enc.endEncoding()
-        return padded
-    }
-
-    /// Room for every card plus the full-width rows outside them
-    /// (ZONVIE_ROOT_SEGMENT_MAX covers both); filled in place every frame.
-    private static let splitRectCapacity = Int(ZONVIE_SPLIT_MAX) + 2
-    private var splitRectsScratch = [SIMD4<Float>](repeating: .zero, count: GridSurfaceRenderer.splitRectCapacity)
-
-    /// encodeIsland for split islands: one full-drawable pass with a
-    /// rounded card per split window and the back buffer square under the
-    /// root rows that lie outside every card (tabline, cmdline, global
-    /// statusline). Card pixels are grid-area relative, so offset by the
-    /// inset. Every pixel is written, so the pass needs no clear.
-    private func encodeSplitIslands(
-        _ split: SplitCards, _ f: MainSurfaceFrame, cmd: MTLCommandBuffer, backTex: MTLTexture,
-        padded: MTLTexture, view: MTKView, inset: (left: CGFloat, right: CGFloat, top: CGFloat)
-    ) -> MTLTexture? {
-        guard let pipe = shared.splitIslandsPipeline, let copyVB = shared.copyVertexBuffer,
-              let samp = shared.sampler else { return nil }
-        let full = view.drawableSize
-        let grid = gridDrawableSize(view)
-        let alpha = Float(resolveSurfaceClearAlpha(blurEnabled: blurEnabled, decoratedSurface: false))
-        let ground: UInt32
-        if let cached = islandGroundForBg, cached.bg == f.bgRGB {
-            ground = cached.ground
-        } else {
-            ground = TabSidebarView.islandGroundRGB(bgRGB: f.bgRGB)
-            islandGroundForBg = (f.bgRGB, ground)
-        }
-        func rgba(_ c: UInt32) -> SIMD4<Float> {
-            SIMD4(Float((c >> 16) & 0xFF) / 255, Float((c >> 8) & 0xFF) / 255, Float(c & 0xFF) / 255, alpha)
-        }
-        let ox = Float(inset.left), oy = Float(inset.top)
-        let capacity = Self.splitRectCapacity
-        var n = 0
-        for c in split.cards where n < Int(ZONVIE_SPLIT_MAX) {
-            splitRectsScratch[n] = SIMD4(ox + Float(c.x_px), oy + Float(c.y_px),
-                                         ox + Float(c.x_px + c.w_px), oy + Float(c.y_px + c.h_px))
-            n += 1
-        }
-        let cardCount = n
-        // A segment inside a card (a window's statusline) shows through
-        // that card; only the ones outside every card need their own rect.
-        let cw = Float(f.cellWi), ch = Float(f.cellHi)
-        withUnsafeBytes(of: split.map.segments) { raw in
-            let segs = raw.bindMemory(to: zonvie_root_segment.self)
-            for i in 0..<min(Int(split.map.segment_count), segs.count) where n < capacity {
-                let s = segs[i]
-                let r = SIMD4(ox + Float(s.x_px), oy + Float(s.y_px),
-                              ox + Float(s.x_px) + Float(s.cols) * cw, oy + Float(s.y_px) + Float(s.rows) * ch)
-                var inCard = false
-                for k in 0..<cardCount {
-                    let c = splitRectsScratch[k]
-                    if r.x >= c.x && r.y >= c.y && r.z <= c.z && r.w <= c.w { inCard = true; break }
-                }
-                if !inCard {
-                    splitRectsScratch[n] = r
-                    n += 1
-                }
-            }
-        }
-        var u = SplitIslandsUniforms(
-            grid: SIMD4(ox, oy, ox + Float(grid.width), oy + Float(grid.height)),
-            uvScale: surfaceUVScale(logicalSize: grid, capacity: backTex),
-            radius: Float((EditorCardLayout.radiusPt * backingScale).rounded()),
-            cardCount: UInt32(cardCount), rectCount: UInt32(n),
-            bg: rgba(f.bgRGB), ground: rgba(ground))
-        let rpd = MTLRenderPassDescriptor()
-        rpd.colorAttachments[0].texture = padded
-        rpd.colorAttachments[0].loadAction = .dontCare
-        rpd.colorAttachments[0].storeAction = .store
-        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
-        enc.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(full.width), height: Double(full.height), znear: 0, zfar: 1))
-        enc.setRenderPipelineState(pipe)
-        enc.setVertexBuffer(copyVB, offset: 0, index: 0)
-        var unitScale = SIMD2<Float>(1, 1)
-        enc.setVertexBytes(&unitScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
-        enc.setFragmentTexture(backTex, index: 0)
-        enc.setFragmentSamplerState(samp, index: 0)
-        enc.setFragmentBytes(&u, length: MemoryLayout<SplitIslandsUniforms>.stride, index: 0)
-        splitRectsScratch.withUnsafeBytes { raw in
-            enc.setFragmentBytes(raw.baseAddress!, length: max(1, n) * MemoryLayout<SIMD4<Float>>.stride, index: 1)
-        }
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         enc.endEncoding()
         return padded
@@ -6271,8 +6179,6 @@ struct MainSurfaceFrame {
     var csi = 0
     var cci = 0
     var commitRevision: UInt64 = 0
-    /// The committed split islands' cards; nil draws as without them.
-    var splitCards: GridSurfaceRenderer.SplitCards?
     var atlasTex: MTLTexture?
     var dirtyRectPx: CGRect?
     /// Swapped with `dirtyRowsScratch`, so a frame allocates no row list.

@@ -932,21 +932,6 @@ struct IslandUniforms {
     var ground: SIMD4<Float>
 }
 
-/// Mirrors `SplitIslandsUniforms` in Shaders.metal; the rects go in a
-/// separate fragment buffer (index 1), cards first, then plain rects.
-struct SplitIslandsUniforms {
-    var grid: SIMD4<Float>
-    var uvScale: SIMD2<Float>
-    var radius: Float
-    var cardCount: UInt32
-    var rectCount: UInt32
-    var pad0: UInt32 = 0
-    var pad1: UInt32 = 0
-    var pad2: UInt32 = 0
-    var bg: SIMD4<Float>
-    var ground: SIMD4<Float>
-}
-
 /// The clear colour a surface's load action uses: its 8-bit background plus
 /// the alpha its kind resolves to. GridSurfaceRenderer resolves that alpha
 /// from `blurEnabled` on every draw; ExternalGridView is handed it by the app,
