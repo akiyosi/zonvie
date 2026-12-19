@@ -933,14 +933,14 @@ struct IslandUniforms {
 }
 
 /// Mirrors `SplitIslandsUniforms` in Shaders.metal; the rects go in a
-/// separate fragment buffer (index 1), cards first, then plain rects.
+/// separate fragment buffer (index 1): floats, then cards, then plain rects.
 struct SplitIslandsUniforms {
     var grid: SIMD4<Float>
     var uvScale: SIMD2<Float>
     var radius: Float
     var cardCount: UInt32
     var rectCount: UInt32
-    var pad0: UInt32 = 0
+    var floatCount: UInt32
     var pad1: UInt32 = 0
     var pad2: UInt32 = 0
     var bg: SIMD4<Float>
