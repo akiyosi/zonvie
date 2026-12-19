@@ -5228,17 +5228,18 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // with the blink.
         let cursorInInput = surfaceCursorGoesInShaderInput(
             runsChain: runsChain, chainIsEmpty: chain.isEmpty, shaderDrawsCursor: shared.shaderDrawsCursorNow())
+        // Split islands: the floats no single pane holds go to the retained
+        // overlay, which the composite shows over the panes.
+        if let split = f.splitCards {
+            guard updateSplitOverlay(&f, split, cmd: cmd, view: view, inset: inset) else { return .notEncoded }
+        } else {
+            splitOverlayActive = false
+        }
         if gridDrawableSize(view) != view.drawableSize || cursorInInput || hasWindowChains || f.splitCards != nil {
             guard let padded = encodeGridInsetPad(f, cmd: cmd, backTex: backTex, view: view, inset: inset) else {
                 return .notEncoded
             }
             source = padded
-            // Split islands: the floats no single pane holds go over the
-            // composite; panes take the rest.
-            if let split = f.splitCards,
-               !encodeSplitOverlay(&f, split, cmd: cmd, target: padded, view: view, inset: inset) {
-                return .notEncoded
-            }
             if let below = belowFloats {
                 belowFloats = padBelowFloats(f, cmd: cmd, below: below, view: view, inset: inset)
             }
@@ -5709,10 +5710,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 framed: pane.cardRectPx == nil ? 0 : 1,
                 texIndex: Float(slot!))
         }
+        let overlay = f.splitCards != nil && splitOverlayActive ? splitOverlayTexture : nil
         var header = PanesHeader(
             bg: rgba(f.bgRGB), ground: rgba(ground),
             radius: panes.first(where: { $0.cardRectPx != nil })?.radiusPx ?? 0,
-            count: UInt32(count))
+            count: UInt32(count),
+            hasOverlay: overlay == nil ? 0 : 1,
+            overlayTexelScale: overlay.map { SIMD2(1 / Float($0.width), 1 / Float($0.height)) } ?? .zero)
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -5724,6 +5728,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var unitScale = SIMD2<Float>(1, 1)
         enc.setVertexBytes(&unitScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
         for (i, tex) in paneTexturesScratch.enumerated() { enc.setFragmentTexture(tex, index: i) }
+        if let overlay { enc.setFragmentTexture(overlay, index: surfacePanesMax) }
         enc.setFragmentSamplerState(samp, index: 0)
         enc.setFragmentBytes(&header, length: MemoryLayout<PanesHeader>.stride, index: 0)
         paneEntriesScratch.withUnsafeBytes { raw in
@@ -5827,6 +5832,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let forceAll = splitPanesStale || f.bgClear || f.drawableSizeChanged || !f.hasPresentedOnce
             || f.smoothScrolling || f.hadActiveScrollOffset || !f.retained.isEmpty || f.dirtyRectPx != nil
         splitPanesStale = false
+        splitFrameForceAll = forceAll
         var redrawn = 0
         defer {
             if ZonvieCore.appLogEnabled {
@@ -5913,46 +5919,96 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    /// Split islands: the floats no single card holds (they span cards or
-    /// gaps, or lie on the full-width rows), drawn whole every frame over the
-    /// composite `target` in surface coordinates. Encodes nothing when there
-    /// is none. Returns false when the pass could not be encoded.
-    private func encodeSplitOverlay(
-        _ f: inout MainSurfaceFrame, _ split: SplitCards, cmd: MTLCommandBuffer, target: MTLTexture,
+    /// The retained overlay of split islands: the floats no single card holds,
+    /// in drawable px over a transparent clear. ps_panes shows a texel of it
+    /// wherever it is covered (alpha > 0). Draw thread only.
+    private var splitOverlayTexture: MTLTexture?
+    /// The overlay floats' placement terms as of the last overlay redraw;
+    /// nil when the overlay holds nothing.
+    private var splitOverlaySignature: Int?
+    /// The overlay holds a float this frame (ps_panes samples it).
+    private var splitOverlayActive = false
+    /// splitPanes' whole-surface term of this frame, for the overlay after it.
+    private var splitFrameForceAll = false
+
+    /// Whether a float layer goes to the overlay: on screen, and inside no card.
+    private func isSplitOverlayFloat(_ f: MainSurfaceFrame, _ split: SplitCards, _ entry: SurfaceLayerFrame, cellW: Int, cellH: Int) -> Bool {
+        let layer = entry.layer
+        guard layer.isFloat || layer.isMsg else { return false }
+        let rows = f.layerResolvableRowCount(entry)
+        guard rows > 0 else { return false }
+        return !split.cards.contains { self.layer(layer, rows: rows, isInside: $0, cellW: cellW, cellH: cellH) }
+    }
+
+    /// Split islands: bring the retained overlay up to date. It is redrawn
+    /// only when an overlay float owes rows, the set or the placement of the
+    /// overlay floats changed, or the whole surface changed; otherwise the
+    /// texture stands. Sets splitOverlayActive. Returns false when a pass
+    /// could not be encoded.
+    private func updateSplitOverlay(
+        _ f: inout MainSurfaceFrame, _ split: SplitCards, cmd: MTLCommandBuffer,
         view: MTKView, inset: (left: CGFloat, right: CGFloat, top: CGFloat)
     ) -> Bool {
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
-        var enc: MTLRenderCommandEncoder? = nil
         let full = view.drawableSize
+        var h = Hasher()
+        var any = false, owes = false
+        for entry in layerSnapshot.dropFirst() where isSplitOverlayFloat(f, split, entry, cellW: cw, cellH: ch) {
+            let layer = entry.layer
+            any = true
+            h.combine(layer.gridId); h.combine(f.layerResolvableRowCount(entry)); h.combine(layer.cols)
+            h.combine(layer.originPx.x); h.combine(layer.originPx.y)
+            if let s = entry.state {
+                if s.drawAllRows || s.drawScroll != nil || !s.drawRows.isEmpty { owes = true }
+            } else {
+                owes = true
+            }
+        }
+        splitOverlayActive = any
+        guard any else {
+            splitOverlaySignature = nil
+            return true
+        }
+        h.combine(Int(full.width)); h.combine(Int(full.height)); h.combine(Int(inset.left)); h.combine(Int(inset.top))
+        h.combine(f.bgRGB); h.combine(cw); h.combine(ch)
+        let signature = h.finalize()
+        var target = splitOverlayTexture
+        let w = Int(full.width), hh = Int(full.height)
+        let recreated = target == nil || target!.width != w || target!.height != hh || target!.pixelFormat != view.colorPixelFormat
+        if recreated {
+            target = shared.device.makeTexture(descriptor: makeSurfaceTextureDescriptor(
+                size: full, pixelFormat: view.colorPixelFormat, usage: [.renderTarget, .shaderRead]))
+            target?.label = "SplitOverlay"
+            splitOverlayTexture = target
+            ZonvieCore.appLog("[split_islands] overlay texture \(w)x\(hh)")
+        }
+        guard let target else { return false }
+        if !recreated, !splitFrameForceAll, !owes, splitOverlaySignature == signature { return true }
+        splitOverlaySignature = signature
         let extent = simd_float2(Float(full.width), Float(full.height))
         let origin = simd_float2(Float(inset.left), Float(inset.top))
-        for entry in layerSnapshot.dropFirst() {
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        rpd.colorAttachments[0].storeAction = .store
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
+        enc.label = "SplitOverlay"
+        beginWindowChainLayerPass(f, enc: enc, extentPx: extent, separatorFadePx: 0)
+        for entry in layerSnapshot.dropFirst() where isSplitOverlayFloat(f, split, entry, cellW: cw, cellH: ch) {
             let layer = entry.layer
-            guard layer.isFloat || layer.isMsg else { continue }
             let rows = f.layerResolvableRowCount(entry)
-            guard rows > 0 else { continue }
-            if split.cards.contains(where: { self.layer(layer, rows: rows, isInside: $0, cellW: cw, cellH: ch) }) { continue }
             guard let clip = clampScissor(
                 x: Int(layer.originPx.x.rounded(.down)) + Int(inset.left),
                 y: Int(layer.originPx.y.rounded(.down)) + Int(inset.top),
                 width: layer.drawWidthPx(surfaceCellWidthPx: cw),
                 height: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: ch),
                 targetWidth: Int(full.width), targetHeight: Int(full.height)) else { continue }
-            if enc == nil {
-                let rpd = MTLRenderPassDescriptor()
-                rpd.colorAttachments[0].texture = target
-                rpd.colorAttachments[0].loadAction = .load
-                rpd.colorAttachments[0].storeAction = .store
-                guard let e = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
-                e.label = "SplitOverlay"
-                beginWindowChainLayerPass(f, enc: e, extentPx: extent, separatorFadePx: 0)
-                enc = e
-            }
-            encodeLayerPass(&f, enc: enc!, backTex: target, loadActionIsClear: false,
+            encodeLayerPass(&f, enc: enc, backTex: target, loadActionIsClear: true,
                             select: .redraw(gridId: layer.gridId, clip: clip),
                             redrawTarget: (originPx: origin, extentPx: extent))
         }
-        enc?.endEncoding()
+        enc.endEncoding()
         return true
     }
 

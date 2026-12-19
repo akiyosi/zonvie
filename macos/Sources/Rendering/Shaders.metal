@@ -764,8 +764,9 @@ struct PanesHeader {
     float4 ground;   // shows where no pane does
     float radius;    // card corner radius, px
     uint count;
-    uint pad0;
+    uint hasOverlay; // 1: `overlay` shows over the panes where covered
     uint pad1;
+    float2 overlayTexelScale; // 1 / overlay size: a drawable px is its texel
 };
 
 /// Mirrors PaneEntry in MetalTypes.swift. Rects are (minX, minY, maxX,
@@ -791,12 +792,19 @@ struct PaneEntry {
 /// frameless pane shows its texture over its content rect only. Panes never
 /// overlap, so the first one a pixel touches decides it. One frameless pane
 /// on a bg ground is the plain inset copy; one framed pane the editor card.
+/// The overlay (floats no pane holds) replaces whatever is under a texel it
+/// covers, as those floats' backgrounds replace what they are drawn over.
 fragment float4 ps_panes(CopyVSOut in [[stage_in]],
                          array<texture2d<float>, PANES_MAX> textures [[texture(0)]],
+                         texture2d<float> overlay [[texture(PANES_MAX)]],
                          sampler samp [[sampler(0)]],
                          constant PanesHeader& h [[buffer(0)]],
                          constant PaneEntry* panes [[buffer(1)]]) {
     float2 p = in.position.xy;
+    if (h.hasOverlay != 0) {
+        float4 o = overlay.sample(samp, p * h.overlayTexelScale);
+        if (o.a > 0.0) return o;
+    }
     for (uint i = 0; i < h.count; i++) {
         PaneEntry e = panes[i];
         float4 inside = h.bg;

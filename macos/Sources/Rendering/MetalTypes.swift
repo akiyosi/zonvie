@@ -927,8 +927,12 @@ struct PanesHeader {
     var ground: SIMD4<Float>
     var radius: Float
     var count: UInt32
-    var pad0: UInt32 = 0
+    /// 1: the overlay texture (fragment texture `surfacePanesMax`) shows over
+    /// the panes wherever it is covered.
+    var hasOverlay: UInt32 = 0
     var pad1: UInt32 = 0
+    /// 1 / the overlay texture's size: a drawable pixel is its texel.
+    var overlayTexelScale: SIMD2<Float> = .zero
 }
 
 /// Mirrors `PaneEntry` in Shaders.metal (ps_panes, fragment buffer 1). Rects
