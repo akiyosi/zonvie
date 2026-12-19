@@ -5768,7 +5768,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private static let splitTexturePoolMax = 6
     /// How far past a pane's size its texture may run: live resize reuses one
     /// texture over steps within it, and a new one is made this much larger.
-    private static let splitTextureSlackPx = 128
+    /// Small: every pass over a pane loads or clears and stores its whole
+    /// texture, slack included.
+    private static let splitTextureSlackPx = 32
 
     private static func splitTexture(_ t: MTLTexture, fits w: Int, _ h: Int, _ format: MTLPixelFormat) -> Bool {
         t.pixelFormat == format && t.width >= w && t.height >= h
