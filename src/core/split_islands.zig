@@ -46,7 +46,10 @@ pub const SplitRect = struct {
     status_in_gap: bool = false,
 };
 
-pub const BoundaryKind = enum(u32) { replace = 0, after = 1 };
+/// `.edge`: as `.after`, for the boundary between the bottom cards and the
+/// full-width rows under them (a global statusline, the cmdline); its step is
+/// the axis' `edge_step_px`, a tighter one than between two cards.
+pub const BoundaryKind = enum(u32) { replace = 0, after = 1, edge = 2 };
 
 /// Extern: zonvie_split_boundary in include/zonvie_core.h.
 pub const Boundary = extern struct {
@@ -74,6 +77,9 @@ pub const AxisMap = extern struct {
     cell_px: i32,
     /// gap + 2 * padding: the step over any boundary cell.
     boundary_step_px: i32,
+    /// gap + padding: the step over an `.edge` boundary (the card's bottom
+    /// padding, then the gap, and no padding on the row below).
+    edge_step_px: i32,
     len: u32 = 0,
     buf: [max_boundaries]Boundary = undefined,
 
@@ -87,6 +93,7 @@ pub const AxisMap = extern struct {
         return switch (kind) {
             .replace => self.boundary_step_px - self.cell_px,
             .after => self.boundary_step_px,
+            .edge => self.edge_step_px,
         };
     }
 
@@ -334,9 +341,10 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
     if (splits.len > max_splits) return error.TooManySplits;
 
     const step = m.gap_px + 2 * m.padding_px;
+    const edge_step = m.gap_px + m.padding_px;
     var out: Layout = .{
-        .x = .{ .origin_px = area.left + m.margin_px + m.padding_px, .cell_px = m.cell_w_px, .boundary_step_px = step },
-        .y = .{ .origin_px = area.top + m.margin_px + m.padding_px, .cell_px = m.cell_h_px, .boundary_step_px = step },
+        .x = .{ .origin_px = area.left + m.margin_px + m.padding_px, .cell_px = m.cell_w_px, .boundary_step_px = step, .edge_step_px = edge_step },
+        .y = .{ .origin_px = area.top + m.margin_px + m.padding_px, .cell_px = m.cell_h_px, .boundary_step_px = step, .edge_step_px = edge_step },
     };
 
     for (splits, 0..) |s, i| {
@@ -358,11 +366,12 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
             try insertBoundary(&out.y, .{ .cell = below - 1, .kind = .after });
             if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = .after });
         } else if (s.has_status) {
-            if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = .after });
+            const kind: BoundaryKind = if (windowBelow(splits, s)) .after else .edge;
+            if (below + 1 < grid_rows) try insertBoundary(&out.y, .{ .cell = below, .kind = kind });
         } else if (windowBelow(splits, s)) {
             try insertBoundary(&out.y, .{ .cell = below, .kind = .replace });
         } else if (below < grid_rows) {
-            try insertBoundary(&out.y, .{ .cell = below - 1, .kind = .after });
+            try insertBoundary(&out.y, .{ .cell = below - 1, .kind = .edge });
         }
     }
 
@@ -699,7 +708,7 @@ test "laststatus=3: a separator row between windows, the global statusline keeps
     // The separator row, and the gap after the bottom window's last row.
     try std.testing.expectEqual(@as(usize, 2), l.y.boundaries().len);
     try std.testing.expectEqual(Boundary{ .cell = 10, .kind = .replace }, l.y.boundaries()[0]);
-    try std.testing.expectEqual(Boundary{ .cell = 27, .kind = .after }, l.y.boundaries()[1]);
+    try std.testing.expectEqual(Boundary{ .cell = 27, .kind = .edge }, l.y.boundaries()[1]);
     const top = l.cardFor(2).?;
     try std.testing.expectEqual(test_m.gap_px, l.cardFor(3).?.y_px - (top.y_px + top.h_px));
     // The global statusline row is a whole cell right after the last grid.
@@ -788,9 +797,9 @@ test "laststatus=3: the cards end a gap above the global statusline" {
     try std.testing.expectEqual(@as(u32, 1), n);
     try std.testing.expectEqual(@as(u32, 28), segs[0].row);
     for (l.cards()) |c| {
-        // The grid keeps its height; row 28 starts past the card's padding
-        // by the gap and a padding, as the cmdline below a statusline does.
+        // The grid keeps its height; row 28 starts the gap past the card,
+        // with no padding of its own above it.
         try std.testing.expectEqual(c.grid_y_px + 28 * test_m.cell_h_px + test_m.padding_px, c.y_px + c.h_px);
-        try std.testing.expectEqual(c.y_px + c.h_px + test_m.gap_px + test_m.padding_px, segs[0].y_px);
+        try std.testing.expectEqual(c.y_px + c.h_px + test_m.gap_px, segs[0].y_px);
     }
 }

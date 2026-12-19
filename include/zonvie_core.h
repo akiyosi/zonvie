@@ -517,13 +517,14 @@ typedef struct zonvie_card {
 #define ZONVIE_SPLIT_MAX 32
 typedef struct zonvie_split_boundary {
     uint32_t cell;
-    uint32_t kind;  /* 0: the cell becomes the gap; 1: the gap follows it */
+    uint32_t kind;  /* 0: the cell becomes the gap; 1: the gap follows it; 2: as 1, below the bottom cards (edge_step_px) */
     int32_t extra_px; /* pixels the step over it runs past its kind's (slack before the rows under the windows) */
 } zonvie_split_boundary;
 typedef struct zonvie_split_axis {
     int32_t origin_px;
     int32_t cell_px;
     int32_t boundary_step_px;
+    int32_t edge_step_px;
     uint32_t count;
     zonvie_split_boundary boundaries[ZONVIE_SPLIT_MAX];
 } zonvie_split_axis;
