@@ -610,7 +610,13 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     if (t.only_grid) |g| if (cur.grid_id != g) return out;
     for (layers) |placed| {
         if (placed.grid_id != cur.grid_id) continue;
-        const layer = shifted(t, followed(app, placed, layers));
+        var layer = shifted(t, followed(app, placed, layers));
+        // On grid 1 under split islands: moved with the piece its cell is in.
+        if (split and cur.grid_id == 1) {
+            const d = split_plan.cursorShift(&app.split, cur.verts, @intCast(app.cell_w_px), @intCast(app.cell_h_px));
+            layer.x_px += d[0];
+            layer.y_px += d[1];
+        }
         out.verts += cur.verts.len;
         // The cursor rides its grid's ease, clipped like the region.
         const ease = app.surface.gridEase(layer.grid_id);

@@ -157,6 +157,25 @@ pub fn cellBg(verts: []const core.Vertex, col: u32, cell_w: i32) ?[4]f32 {
     return found;
 }
 
+/// How far a cursor on grid 1 moves (dx, dy): with the piece that holds its
+/// cell, whose top-left vertex it reads; none in a gap, where no piece is.
+pub fn cursorShift(st: *const State, verts: []const core.Vertex, cell_w: i32, cell_h: i32) [2]i32 {
+    if (verts.len == 0) return .{ 0, 0 };
+    var x: f32 = verts[0].position[0];
+    var y: f32 = verts[0].position[1];
+    for (verts) |v| {
+        x = @min(x, v.position[0]);
+        y = @min(y, v.position[1]);
+    }
+    const row: i64 = @intFromFloat(@floor(y / @as(f32, @floatFromInt(cell_h))));
+    const col: i64 = @intFromFloat(@floor(x / @as(f32, @floatFromInt(cell_w))));
+    for (st.segments()) |s| {
+        if (row < s.row or row >= s.row + s.rows or col < s.col or col >= s.col + s.cols) continue;
+        return .{ s.x_px - @as(i32, @intCast(s.col)) * cell_w, s.y_px - @as(i32, @intCast(s.row)) * cell_h };
+    }
+    return .{ 0, 0 };
+}
+
 /// The strips of `p.fill` left and right of its cells for one row starting at
 /// `y` (each null when empty).
 pub fn runOnStrips(p: Piece, y: i32, row_h: i32) struct { left: ?Rect, right: ?Rect } {
@@ -268,4 +287,15 @@ test "metrics: margin, padding and the macOS gap, scaled" {
     try std.testing.expectEqual(@as(i32, 12), m.margin_px);
     try std.testing.expectEqual(@as(i32, 12), m.padding_px);
     try std.testing.expectEqual(@as(i32, 16), m.gap_px);
+}
+
+test "cursorShift: a grid 1 cursor moves with the piece holding its cell" {
+    const st = testState(&two_cards, &.{.{ .row = 29, .rows = 1, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }});
+    // A cursor at cell (29, 3): its top-left vertex at (30, 580).
+    var verts: [6]core.Vertex = quad(30, 40, .{ 1, 1, 1, 1 }, -1, 1 << 6);
+    for (&verts) |*v| v.position[1] = 580;
+    try std.testing.expectEqual([2]i32{ 24, 60 }, cursorShift(&st, &verts, 10, 20));
+    // In no piece: where it is.
+    for (&verts) |*v| v.position[1] = 100;
+    try std.testing.expectEqual([2]i32{ 0, 0 }, cursorShift(&st, &verts, 10, 20));
 }
