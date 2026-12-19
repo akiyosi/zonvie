@@ -20,6 +20,7 @@ const scrollbar = @import("scrollbar.zig");
 const window_size = @import("ui.zig").window_size;
 const lifecycle = @import("lifecycle.zig");
 const tray = @import("ui.zig").tray;
+const split_plan = @import("split_plan.zig");
 
 pub const AtlasUpload = struct { x: u32, y: u32, w: u32, h: u32, offset: usize };
 
@@ -80,6 +81,13 @@ pub const App = struct {
     mu: std.Io.Mutex = .init,
     surface: SurfaceStore = .{},
     corep: ?*core.zonvie_core = null,
+    /// Split islands (splitIslands): the cards the current flush staged
+    /// (on_surface_cards), and those committed with its layers.
+    split_staged: split_plan.State = .{},
+    split: split_plan.State = .{},
+    /// The metrics last handed to zonvie_core_set_split_islands; null while
+    /// off. Main thread.
+    split_metrics_sent: ?core.zonvie_split_islands_metrics = null,
 
     cell_w_px: u32 = 0,
     /// Font cell height plus linespace, as sent to the core.
@@ -397,6 +405,18 @@ pub const App = struct {
     /// linux/chrome.zig's). Fixed at startup.
     pub fn island(self: *const App) bool {
         return self.titlebarLayout().island();
+    }
+
+    /// Every split window in a card of its own ([window] island_mode =
+    /// "split"), which only an island layout draws. Fixed at startup.
+    pub fn splitIslands(self: *const App) bool {
+        return self.island() and self.window_cfg.island_mode == .split;
+    }
+
+    /// The committed split cards are drawn (splitIslands and a layout the
+    /// core accepted). Caller holds `mu`.
+    pub fn splitActive(self: *const App) bool {
+        return self.splitIslands() and self.split.active;
     }
 
     /// No caption band: the editor reaches the window top under the band

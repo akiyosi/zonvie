@@ -22,6 +22,7 @@ const layer_geom = @import("../layer_geom.zig");
 const chrome = @import("../ui.zig").chrome;
 const frame_damage = @import("../frame_damage.zig");
 const Band = frame_damage.Band;
+const split_plan = @import("../split_plan.zig");
 
 const shader_src = @embedFile("../shaders/main.glsl");
 const initial_vbo_bytes: usize = 64 * 1024;
@@ -80,6 +81,10 @@ pub const Target = struct {
     /// The scene leaves out its scrollbar and ext UI overlays: the
     /// window-chain stage draws them over its result (drawChromeLocked).
     defer_chrome: bool = false,
+    /// The main scene under split islands (App.splitActive), for the draw in
+    /// progress: the view is cleared to the ground, the cards drawn over it
+    /// and grid 1 in pieces (renderMainLocked sets it).
+    split_scene: bool = false,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -401,32 +406,107 @@ pub fn viewport(t: *const Target) void {
 }
 
 /// Clears the target and binds its pipeline. False when there is nothing to
-/// draw with yet.
-fn begin(app: *App, t: *Target) bool {
+/// draw with yet. `ground`: the split islands' main view, cleared to the
+/// cards' ground (drawSplitCards draws the cards over it).
+fn begin(app: *App, t: *Target, ground: bool) bool {
     viewport(t);
     // The clear takes the view alone: the window around it is the UI
     // layer's (drawUi).
     gl.glEnable(gl.GL_SCISSOR_TEST);
     scissor(t, 0, 0, @intCast(t.w_px), @intCast(t.h_px));
     defer endScissor(t);
-    clearToBg(app);
+    if (ground) clearTo(app, islandGround(app.default_bg)) else clearToBg(app);
     return bind(app, t);
 }
 
 /// Clears what the scissor leaves to the editor's background. Caller holds
 /// App.mu.
 fn clearToBg(app: *const App) void {
-    const bg = app.default_bg;
+    clearTo(app, rgb3(app.default_bg));
+}
+
+/// Clears what the scissor leaves to `c`, at the window's opacity.
+fn clearTo(app: *const App, c: [3]f32) void {
     // Premultiplied: [window] opacity is the background's alpha, as Windows
     // clears its swapchain.
     const a = std.math.clamp(app.window_cfg.opacity, 0, 1);
-    gl.glClearColor(
-        @as(f32, @floatFromInt((bg >> 16) & 0xff)) / 255.0 * a,
-        @as(f32, @floatFromInt((bg >> 8) & 0xff)) / 255.0 * a,
-        @as(f32, @floatFromInt(bg & 0xff)) / 255.0 * a,
-        a,
-    );
+    gl.glClearColor(c[0] * a, c[1] * a, c[2] * a, a);
     gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+}
+
+fn rgb3(c: u32) [3]f32 {
+    return .{ @as(f32, @floatFromInt((c >> 16) & 0xff)) / 255.0, @as(f32, @floatFromInt((c >> 8) & 0xff)) / 255.0, @as(f32, @floatFromInt(c & 0xff)) / 255.0 };
+}
+
+fn islandGround(bg: u32) [3]f32 {
+    return rules.oklabLightnessShifted(rgb3(bg), .island_ground);
+}
+
+/// Split islands' cards over the ground the clear laid: each a rounded rect
+/// in the editor's background inside a 1px border, as the editor card
+/// (chrome.card) and macOS's ps_panes draw it. Caller holds App.mu, with the
+/// pipeline bound.
+fn drawSplitCards(app: *App, t: *Target) void {
+    const scale: i32 = @max(1, @as(i32, @intFromFloat(app.scale)));
+    const radius: f32 = @floatFromInt(rules.island_radius_pt * scale);
+    const a = std.math.clamp(app.window_cfg.opacity, 0, 1);
+    const bg3 = rgb3(app.default_bg);
+    const edge3 = rules.islandBorder(bg3);
+    const fill: [4]f32 = .{ bg3[0] * a, bg3[1] * a, bg3[2] * a, a };
+    const edge: [4]f32 = .{ edge3[0] * a, edge3[1] * a, edge3[2] * a, a };
+    t.scratch.clearRetainingCapacity();
+    for (app.split.slice()) |c| {
+        const r = split_plan.cardRect(c);
+        // The card less its outermost pixel, which is the border.
+        const inner: overlay_layout.Rect = .{ .x = r.x + 1, .y = r.y + 1, .w = r.w - 2, .h = r.h - 2 };
+        if (inner.w <= 0 or inner.h <= 0) continue;
+        const in_outline = overlay_layout.panelOutline(inner, 0, @max(0, radius - 1));
+        const out_outline = overlay_layout.panelOutline(inner, 1, @max(0, radius - 1));
+        const centre: [2]f32 = .{ @as(f32, @floatFromInt(inner.x)) + @as(f32, @floatFromInt(inner.w)) / 2, @as(f32, @floatFromInt(inner.y)) + @as(f32, @floatFromInt(inner.h)) / 2 };
+        pushFan(app, t, centre, in_outline, fill);
+        pushRing(app, t, out_outline, in_outline, edge);
+    }
+    drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+}
+
+/// Grid 1 under split islands, in the pieces the map moves it to
+/// (split_plan.piece): each clipped to its cells, the rows outside the cards
+/// run on to the cards' outer edges in their edge cells' backgrounds. The
+/// separator cells, the gaps, are left undrawn. Caller holds App.mu, with
+/// the pipeline bound.
+fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows) usize {
+    const cw: i32 = @intCast(app.cell_w_px);
+    const ch: i32 = @intCast(app.cell_h_px);
+    const rows = grid.committedRows();
+    var total: usize = 0;
+    for (app.split.segments()) |s| {
+        const p = split_plan.piece(&app.split, s, cw, ch);
+        const r0: usize = @min(p.row, rows.len);
+        const r1: usize = @min(p.row + p.rows, rows.len);
+        if (r0 >= r1) continue;
+        // The run-on strips first, under the cells they meet.
+        if (p.fill != null) {
+            t.scratch.clearRetainingCapacity();
+            for (rows[r0..r1], r0..) |row, i| {
+                const y = p.cells.y + @as(i32, @intCast(i - r0)) * ch;
+                const strips = split_plan.runOnStrips(p, y, ch);
+                if (strips.left) |l| if (split_plan.cellBg(row.verts.items, s.col, cw)) |c| pushRect(app, t, l.x, l.y, l.w, l.h, c);
+                if (strips.right) |rr| if (split_plan.cellBg(row.verts.items, s.col + s.cols - 1, cw)) |c| pushRect(app, t, rr.x, rr.y, rr.w, rr.h, c);
+            }
+            drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
+        }
+        t.scratch.clearRetainingCapacity();
+        gatherRows(app, t, rows, r0, r1);
+        total += t.scratch.items.len;
+        var moved = root;
+        moved.x_px += p.dx;
+        moved.y_px += p.dy;
+        gl.glEnable(gl.GL_SCISSOR_TEST);
+        scissor(t, p.cells.x - t.origin_px[0], p.cells.y - t.origin_px[1], p.cells.w, p.cells.h);
+        drawVerts(app, t, t.scratch.items, shifted(t, moved), 0);
+        endScissor(t);
+    }
+    return total;
 }
 
 /// The editor card's padding (App.island): the editor's background around
@@ -490,13 +570,18 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     // drawn over the clear the two would compound, so the clear goes from
     // under that layer. Not under blur, where the core drops those cells
     // and the clear is their background.
-    if (layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
+    // Split islands on the main view (Target.split_scene): the cards over
+    // the ground, grid 1 in pieces, nothing past grid 1's bottom.
+    const split = t.split_scene and t.only_grid == null and t.below_z == null;
+    if (!split and layers.len != 0 and !app.window_cfg.blur and app.window_cfg.opacity < 1.0 and t.only_grid == null) {
         gl.glEnable(gl.GL_SCISSOR_TEST);
         scissorRows(app, t, shifted(t, layers[0]), 0, layers[0].rows);
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         endScissor(t);
     }
+    if (split) drawSplitCards(app, t);
+    const root_bottom = if (split) split_plan.rootBottomPx(&app.split, @intCast(app.cell_h_px)) else 0;
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
@@ -506,7 +591,19 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         const ease = app.surface.gridEase(layer.grid_id).?;
         if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
+        if (split and layer.grid_id == 1) {
+            out.verts += drawSplitRoot(app, t, shifted(t, layer), grid);
+            continue;
+        }
+        // A float or the message grid stops at grid 1's mapped bottom: past
+        // it lie the cards' padding and margin.
+        const cut = split and layer.flags & (core.LAYER_FLOAT | core.LAYER_MSG) != 0;
+        if (cut) {
+            gl.glEnable(gl.GL_SCISSOR_TEST);
+            scissor(t, -t.origin_px[0], -t.origin_px[1], @intCast(t.w_px), root_bottom);
+        }
         out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
+        if (cut) endScissor(t);
     }
     const cur = app.surface.committedCursor();
     if (cur.verts.len == 0 or !app.cursor_blink.visible or t.skip_cursor) return out;
@@ -552,7 +649,9 @@ pub fn renderMain(app: *App, t: *Target) Frame {
 pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
     if (t.program == 0) return .{};
     syncAtlas(app);
-    if (!begin(app, t)) return .{};
+    t.split_scene = app.splitActive();
+    defer t.split_scene = false;
+    if (!begin(app, t, t.split_scene)) return .{};
     if (!t.warmed) {
         // A driver may finish compiling the program only at its first draw.
         // One zero-area triangle makes that happen in the frame before
@@ -641,7 +740,7 @@ pub fn render(app: *App, buffer_age: u32) Swap {
     switch (plan) {
         .kept => unreachable,
         .whole => |own| {
-            if (app.island()) clearCardPadding(app, t);
+            if (app.island() and !app.splitIslands()) clearCardPadding(app, t);
             const f = if (fx) postfx.renderFrame(app, t, &app.postfx, 1) else renderMain(app, t);
             drawUi(app, t);
             // Drawn whole for a buffer that missed more, it still changed
@@ -705,7 +804,7 @@ fn renderKeptBands(app: *App, t: *Target, owed: frame_damage.Pending, buffer_age
     } else {
         // A back buffer that missed more takes the whole composed frame;
         // it still changed only its own bands.
-        if (app.island()) clearCardPadding(app, t);
+        if (app.island() and !app.splitIslands()) clearCardPadding(app, t);
         postfx.blitComposed(&app.postfx, t);
         drawUi(app, t);
     }
@@ -765,6 +864,13 @@ fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan 
     const whole_next = t.whole_next;
     t.whole_next = false;
     if (owed.full or key_changed or whole_next or (fx and !kept) or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
+    // Split islands move grid 1's rows off its lattice (split_plan.piece),
+    // where the row damage cannot follow them: the frame is drawn whole
+    // whenever anything changed.
+    if (app.splitActive()) {
+        if (owed.isEmpty()) return .none;
+        return .{ .whole = null };
+    }
     // A scroll moves rows no commit sends, and so does the frame that ends it.
     for (app.surface.committedLayers()) |l| {
         const e = app.surface.gridEase(l.grid_id) orelse continue;
@@ -828,11 +934,14 @@ fn frameKey(app: *App, t: *const Target, fx: bool) u64 {
         // The UI layer and the textures the frame samples.
         app.chrome_gen,             app.ui_atlas.gen,        app.atlas_pending.gen,
         sb != null,                 view.grid,               view.topline,         view.botline,   view.line_count,  app.scrollbar.alpha,
+        app.split.active,
     };
     inline for (parts) |v| {
         const x = v;
         h.update(std.mem.asBytes(&x));
     }
+    // The cards: a layout change moves pixels no row damage names.
+    h.update(std.mem.sliceAsBytes(app.split.slice()));
     return h.final();
 }
 
@@ -922,7 +1031,7 @@ pub fn renderExternalScene(app: *App, t: *Target, surface_id: i64) Frame {
 pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i128) Frame {
     if (t.program == 0) return .{};
     syncAtlas(app);
-    if (!begin(app, t)) return .{};
+    if (!begin(app, t, false)) return .{};
     const d = drawSurface(app, t, app.surface.committedSurfaceLayers(surface_id), @intCast(t0));
     if (!t.defer_chrome) _ = drawChrome(app, t, surface_id);
     return .{ .moving = d.moving };
@@ -934,7 +1043,7 @@ pub fn renderExternalSceneLocked(app: *App, t: *Target, surface_id: i64, t0: i12
 /// hold, with `t.skip_floats` and `t.skip_cursor` set by the caller. False
 /// when nothing could be drawn.
 pub fn renderBelowFloatsLocked(app: *App, t: *Target, surface_id: i64) bool {
-    if (t.program == 0 or !begin(app, t)) return false;
+    if (t.program == 0 or !begin(app, t, false)) return false;
     _ = drawSurface(app, t, surfaceLayers(app, surface_id), 0);
     return true;
 }
@@ -969,7 +1078,7 @@ pub fn renderLayerAloneLocked(app: *App, t: *Target, surface_id: i64, grid_id: i
         gl.glClearColor(0, 0, 0, 0);
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         if (!bind(app, t)) return false;
-    } else if (!begin(app, t)) return false;
+    } else if (!begin(app, t, false)) return false;
     bindAtlas(app);
     t.only_grid = grid_id;
     t.origin_px = origin_px;
@@ -1014,7 +1123,7 @@ pub fn redrawLayerClippedLocked(app: *App, t: *Target, surface_id: i64, grid_id:
 /// the caller). This frame's eases, as the scene pass planned them. False
 /// when nothing could be drawn. Caller holds App.mu.
 pub fn renderUnderLocked(app: *App, t: *Target, surface_id: i64, z: i32, origin_px: [2]i32) bool {
-    if (t.program == 0 or !begin(app, t)) return false;
+    if (t.program == 0 or !begin(app, t, false)) return false;
     bindAtlas(app);
     t.below_z = z;
     t.origin_px = origin_px;

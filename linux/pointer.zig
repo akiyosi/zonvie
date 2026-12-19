@@ -70,15 +70,30 @@ fn refreshGrids(app: *App, cp: *core.zonvie_core) void {
     if (n >= 0) app.pointer_grids_len = @intCast(n);
 }
 
-/// Surface cell under logical surface px (x, y).
-fn surfaceCell(app: *App, x: f64, y: f64) ?@TypeOf(transform.pxToCell(0, 0, 1, 1)) {
+/// Surface cell under logical surface px (x, y). On the main surface under
+/// split islands, the cell the split map puts there (splitCell): a gap is
+/// the separator or statusline cell next to it, so a drag there resizes.
+fn surfaceCell(app: *App, surface_id: i64, x: f64, y: f64) ?@TypeOf(transform.pxToCell(0, 0, 1, 1)) {
     app.mu.lockUncancelable(clock.io());
     const cw = app.cell_w_px;
     const ch = app.cell_h_px;
     const s: f64 = app.scale;
+    const split = surface_id == 1 and app.splitActive();
+    var cell: @TypeOf(transform.pxToCell(0, 0, 1, 1)) = undefined;
+    if (split) cell = splitCell(&app.split.map, x * s, y * s);
     app.mu.unlock(clock.io());
     if (cw == 0 or ch == 0) return null;
+    if (split) return cell;
     return transform.pxToCell(x * s, y * s, cw, ch);
+}
+
+/// The grid 1 cell the split map puts at device px (x, y) of the main view
+/// (zonvie_split_map_cell_at). Pure.
+pub fn splitCell(map: *const core.SplitMap, x: f64, y: f64) @TypeOf(transform.pxToCell(0, 0, 1, 1)) {
+    var row: i32 = 0;
+    var col: i32 = 0;
+    core.zonvie_split_map_cell_at(map, @intFromFloat(@floor(x)), @intFromFloat(@floor(y)), &row, &col);
+    return .{ .row = row, .col = col };
 }
 
 /// The cell logical surface px (x, y) names in `grid_id`, by the core's rule:
@@ -132,8 +147,12 @@ fn gridCell(p: *Pointer, grid_id: i64, x: f64, y: f64) ?Cell {
 /// keeps a cell above or left of its first: Neovim scrolls a drag selection
 /// by how far past the edge it is, and "row 0" would stop that scroll.
 fn rootCell(p: *Pointer, x: f64, y: f64, allow_negative: bool) ?Cell {
-    const c = gridCell(p, p.surface_id, x, y) orelse blk: {
-        const sc = surfaceCell(p.app, x, y) orelse return null;
+    // Under split islands grid 1 is off its lattice: the split map names
+    // its cell (surfaceCell).
+    const split = p.surface_id == 1 and splitActive(p.app);
+    const lattice = if (split) null else gridCell(p, p.surface_id, x, y);
+    const c = lattice orelse blk: {
+        const sc = surfaceCell(p.app, p.surface_id, x, y) orelse return null;
         break :blk Cell{ .grid_id = p.surface_id, .row = sc.row, .col = sc.col };
     };
     if (allow_negative) return c;
@@ -141,9 +160,15 @@ fn rootCell(p: *Pointer, x: f64, y: f64, allow_negative: bool) ?Cell {
 }
 
 /// On a miss the surface's own root grid takes the position.
+fn splitActive(app: *App) bool {
+    app.mu.lockUncancelable(clock.io());
+    defer app.mu.unlock(clock.io());
+    return app.splitActive();
+}
+
 pub fn resolve(p: *Pointer, cp: *core.zonvie_core, x: f64, y: f64, require_scrollable: c_int) ?Cell {
     const app = p.app;
-    const c = surfaceCell(app, x, y) orelse return null;
+    const c = surfaceCell(app, p.surface_id, x, y) orelse return null;
     refreshGrids(app, cp);
     var hit: core.zonvie_pointer_hit = undefined;
     if (core.zonvie_core_resolve_pointer_grid(&app.pointer_grids, app.pointer_grids_len, p.surface_id, c.row, c.col, require_scrollable, &hit) != 0) {
@@ -316,4 +341,19 @@ pub fn refreshPanelHover(app: *App) void {
     const p = &app.pointer;
     const at = p.hover_at orelse return;
     panelHover(p, at);
+}
+
+test "splitCell: the split map's cell, a boundary's whole step naming the boundary cell" {
+    var map = std.mem.zeroes(core.SplitMap);
+    map.x = .{ .origin_px = 24, .cell_px = 10, .boundary_step_px = 36, .edge_step_px = 24 };
+    map.y = .{ .origin_px = 24, .cell_px = 20, .boundary_step_px = 36, .edge_step_px = 24 };
+    // A separator column at col 40 (its cell becomes the gap: step 36).
+    map.x.len = 1;
+    map.x.buf[0] = .{ .cell = 40, .kind = .replace };
+    try std.testing.expectEqual(@as(i32, 0), splitCell(&map, 24, 24).col);
+    try std.testing.expectEqual(@as(i32, 39), splitCell(&map, 24 + 395, 24).col);
+    // Anywhere in the gap: the separator, so a drag there resizes.
+    try std.testing.expectEqual(@as(i32, 40), splitCell(&map, 24 + 400 + 30, 24).col);
+    try std.testing.expectEqual(@as(i32, 41), splitCell(&map, 24 + 400 + 36, 24).col);
+    try std.testing.expectEqual(@as(i32, 2), splitCell(&map, 30, 24 + 45).row);
 }

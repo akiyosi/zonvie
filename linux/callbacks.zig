@@ -37,6 +37,7 @@ pub fn makeCallbacks() core.Callbacks {
         .on_flush_begin = onFlushBegin,
         .on_flush_end = onFlushEnd,
         .on_surface_layout = onSurfaceLayout,
+        .on_surface_cards = onSurfaceCards,
         .on_grid_destroy = onGridDestroy,
         .on_grid_row_scroll = onGridRowScroll,
         .on_external_window = onExternalWindow,
@@ -195,6 +196,19 @@ fn onSurfaceLayout(
     lock(app);
     defer unlock(app);
     app.surface.stageLayers(app.alloc, surface_id, layers[0..count]) catch failFlush(app);
+}
+
+/// Split islands' cards and map (zonvie_core.h on_surface_cards), staged
+/// with the flush's layers and committed with them. Sent only on a change,
+/// so the staged copy stays the latest whatever happens to one flush.
+fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const core.SplitMap) callconv(.c) void {
+    _ = extent_w_px;
+    _ = extent_h_px;
+    if (surface_id != 1) return;
+    const app = appFrom(ctx);
+    lock(app);
+    defer unlock(app);
+    app.split_staged.set(cards[0..count], map);
 }
 
 /// Immediate (zonvie_core.h): applied now and kept if the flush is refused.
@@ -516,6 +530,8 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // The text the committed rows show, published with them under
             // App.mu, which each draw holds to read both.
             app.cell_text.commit(1);
+            // The cards placed with these layers.
+            app.split = app.split_staged;
             var ext_it = app.surface.others.keyIterator();
             while (ext_it.next()) |id| app.cell_text.commit(id.*);
             scrollbar.commitViews(app);

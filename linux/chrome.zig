@@ -252,7 +252,9 @@ pub fn insets(app: *App, tabline_visible: bool) struct { top: i32, left: i32, ri
         if (sidebarRight(app)) right = w else left = w;
     }
     var bottom: i32 = 0;
-    if (app.island()) {
+    // Split islands: the core lays the cards out in the whole area, margin
+    // and padding included (split_plan.metrics).
+    if (app.island() and !app.splitIslands()) {
         // The card's margin of ground, then its padding, on every side.
         // Titlebar tabs sit on the card's top edge, with no ground between.
         const pad = cardPaddingPx(app);
@@ -518,6 +520,18 @@ pub fn card(b: *Builder, view: Rect, pad_px: i32, win_w: i32, win_h: i32, scale:
     }
 }
 
+/// The card's ground round `view` (device px), for split islands, whose
+/// cards are inside the view.
+fn groundAround(b: *Builder, view: Rect, win_w: i32, win_h: i32, bg: u32) void {
+    const ground = op(rules.oklabLightnessShifted(rgb3(bg), .island_ground));
+    const x1 = view.x + view.w;
+    const y1 = view.y + view.h;
+    b.rect(.{ .x = 0, .y = 0, .w = win_w, .h = view.y }, ground);
+    b.rect(.{ .x = 0, .y = y1, .w = win_w, .h = win_h - y1 }, ground);
+    b.rect(.{ .x = 0, .y = view.y, .w = view.x, .h = view.h }, ground);
+    b.rect(.{ .x = x1, .y = view.y, .w = win_w - x1, .h = view.h }, ground);
+}
+
 /// Draws the chrome around `in.view` and its hit regions. Returns where it
 /// drew the tabs, which the caller keeps for a drop (State.tabs).
 pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
@@ -531,7 +545,11 @@ pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
     const header_h = header_pt * scale;
 
     // Under everything else: the sidebar and the header are on its ground.
-    if (island) card(b, in.view, cardPaddingPx(app), in.win_w, in.win_h, scale, in.bg);
+    // Split islands: the ground round the view; the renderer draws the cards
+    // inside it (gl_renderer drawSplitCards).
+    if (island and app.splitIslands()) {
+        groundAround(b, in.view, in.win_w, in.win_h, in.bg);
+    } else if (island) card(b, in.view, cardPaddingPx(app), in.win_w, in.win_h, scale, in.bg);
 
     // The sidebar: the strip's ground, its tabs, its toggle and width handle.
     if (sidebarStyle(app) and tabs_shown and st.sidebar_shown) {

@@ -38,6 +38,7 @@ const tray = @import("tray.zig");
 const ext_window = @import("ext_window.zig");
 const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
+const split_plan = @import("split_plan.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -297,6 +298,7 @@ fn pushLayout(app: *App) void {
     const scale = app.scale;
     unlock(app);
     if (w == 0 or h == 0 or cw == 0 or ch == 0) return;
+    syncSplitIslands(app, cp, scale);
     const cols = callbacks.cmdlineCols(app, w, cw);
     const grid_w = scrollbar.gridWidthPx(app.scrollbar_cfg, w, scale);
     // The core holds its grid lock through a flush: asked again shortly.
@@ -312,6 +314,19 @@ fn pushLayout(app: *App) void {
         const g = scrollbar.gridFor(app.scrollbar_cfg, w, h, cw, ch, scale);
         core.zonvie_core_notify_layout_ready(cp, g.rows, g.cols);
     }
+}
+
+/// Hand the core the split islands' card sizes in device px, or turn them
+/// off (App.splitIslands); only on a change, as the core relayouts the main
+/// grid on every call. Main thread.
+fn syncSplitIslands(app: *App, cp: *core.zonvie_core, scale: f32) void {
+    const wanted: ?core.zonvie_split_islands_metrics = if (app.splitIslands())
+        split_plan.metrics(@intFromFloat(scale), core.frontend_rules.island_margin_pt, core.frontend_rules.island_padding_pt)
+    else
+        null;
+    if (std.meta.eql(wanted, app.split_metrics_sent)) return;
+    app.split_metrics_sent = wanted;
+    core.zonvie_core_set_split_islands(cp, if (wanted) |*m| m else null);
 }
 
 fn onConfigure(_: ?*anyopaque, w_logical: i32, h_logical: i32) callconv(.c) void {
