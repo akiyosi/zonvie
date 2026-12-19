@@ -3977,11 +3977,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // changes no backTex pixel either; without it this surface would
             // need a dirty row to keep the frame alive, and that row drags a
             // background band and every layer under it into the redraw.
+            // Under split islands the back buffer holds grid 1 alone: layer
+            // work and smooth scroll are the panes', and a commit that dirties
+            // no grid 1 row changes none of its pixels.
+            let rootOnly = f.splitCards != nil
             let frameDecision = SurfaceFrameDecision.make(terms: SurfaceFrameTerms(
                 rowMode: f.rowMode,
                 hasPresentedOnce: f.hasPresentedOnce,
                 drawableSizeChanged: f.drawableSizeChanged,
-                isSmoothScrolling: f.smoothScrolling,
+                isSmoothScrolling: f.smoothScrolling && !rootOnly,
                 blurEnabled: blurEnabled,
                 useTwoPass: f.use2Pass,
                 glowEnabled: f.glowEnabled,
@@ -3989,8 +3993,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 hasLayoutDamage: f.bgClear,
                 hasDirtyRect: f.dirtyRectPx != nil,
                 hasDirtyRows: !f.dirtyRows.isEmpty,
-                hasLayerWork: f.anyLayerWork,
-                commitChangesNoPixels: !f.hasNewCommit || f.cursorOnlyCommit,
+                hasLayerWork: f.anyLayerWork && !rootOnly,
+                commitChangesNoPixels: !f.hasNewCommit || f.cursorOnlyCommit || (rootOnly && f.dirtyRows.isEmpty),
                 scrollBlitKeptBackTexture: f.useGpuScrollCopy
             ))
             f.backgroundAlpha = frameDecision.backgroundAlpha
@@ -4643,9 +4647,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         damageBands.reset()
         guard f.drawsBands else { return }
         let rootOriginYPx = Int(f.rootLayerOrigin.y.rounded(.down))
-        damageBands.addPlacementChanges(layerSnapshot, rowHeightPx: bandRowHeightPx)
+        // Under split islands the back buffer holds grid 1 alone: the layers
+        // are drawn in panes and the overlay, so none of them damages its
+        // rows, and its rows damage none of them.
+        let rootOnly = f.splitCards != nil
+        if !rootOnly { damageBands.addPlacementChanges(layerSnapshot, rowHeightPx: bandRowHeightPx) }
         damageBands.addRows(f.dirtyRows, originYPx: rootOriginYPx, rowHeightPx: bandRowHeightPx)
-        for entry in layerSnapshot.dropFirst() {
+        for entry in layerSnapshot.dropFirst() where !rootOnly {
             let layer = entry.layer
             let rowCount = f.layerResolvableRowCount(entry)
             guard rowCount > 0 else { continue }
@@ -4680,7 +4688,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 originYPx: rootOriginYPx, rowCount: f.safeRowCount,
                 rowHeightPx: bandRowHeightPx, into: &f.dirtyRows)
         }
-        for entry in layerSnapshot.dropFirst() {
+        for entry in layerSnapshot.dropFirst() where !rootOnly {
             guard let state = entry.state else { continue }
             damageBands.layerRows(
                 entry.layer,
@@ -5726,7 +5734,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             radius: panes.first(where: { $0.cardRectPx != nil })?.radiusPx ?? 0,
             count: UInt32(count),
             hasOverlay: overlay == nil ? 0 : 1,
-            overlayTexelScale: overlay.map { SIMD2(1 / Float($0.width), 1 / Float($0.height)) } ?? .zero)
+            overlayTexelScale: overlay.map { SIMD2(1 / Float($0.width), 1 / Float($0.height)) } ?? .zero,
+            overlayRect: splitOverlayRect)
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
         rpd.colorAttachments[0].loadAction = .dontCare
@@ -6202,6 +6211,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var splitOverlaySignature: Int?
     /// The overlay holds a float this frame (ps_panes samples it).
     private var splitOverlayActive = false
+    /// The overlay floats' union in drawable px (minX, minY, maxX, maxY):
+    /// ps_panes reads the overlay only inside it.
+    private var splitOverlayRect = SIMD4<Float>(0, 0, 0, 0)
     /// splitPanes' whole-surface term of this frame, for the overlay after it.
     private var splitFrameForceAll = false
 
@@ -6226,10 +6238,21 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
         let full = view.drawableSize
         var h = Hasher()
-        var any = false, owes = false
+        var any = false, owes = false, anyTranslucent = false
+        var bounds = SIMD4<Float>(.greatestFiniteMagnitude, .greatestFiniteMagnitude, -.greatestFiniteMagnitude, -.greatestFiniteMagnitude)
         for entry in layerSnapshot.dropFirst() where isSplitOverlayFloat(f, split, entry, cellW: cw, cellH: ch) {
             let layer = entry.layer
             any = true
+            if layer.isTranslucent { anyTranslucent = true }
+            let x = layer.originPx.x.rounded(.down) + Float(inset.left)
+            let y = layer.originPx.y.rounded(.down) + Float(inset.top)
+            bounds = SIMD4(min(bounds.x, x), min(bounds.y, y),
+                           max(bounds.z, x + Float(layer.drawWidthPx(surfaceCellWidthPx: cw))),
+                           max(bounds.w, y + Float(layer.drawHeightPx(rows: f.layerResolvableRowCount(entry), surfaceCellHeightPx: ch))))
+            // A float the scroll moves bodily is drawn away from its origin.
+            if surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets) != nil {
+                bounds = SIMD4(-.greatestFiniteMagnitude, -.greatestFiniteMagnitude, .greatestFiniteMagnitude, .greatestFiniteMagnitude)
+            }
             h.combine(layer.gridId); h.combine(f.layerResolvableRowCount(entry)); h.combine(layer.cols)
             h.combine(layer.originPx.x); h.combine(layer.originPx.y)
             combineScrollTerms(&h, f, gridId: layer.gridId)
@@ -6239,16 +6262,22 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 owes = true
             }
         }
-        splitOverlayActive = any
-        guard any else {
+        // The overlay texture covers the floats' union on the drawable only:
+        // a pass over it loads and stores just that much.
+        let rx0 = Int(max(0, bounds.x).rounded(.down)), ry0 = Int(max(0, bounds.y).rounded(.down))
+        let rx1 = Int(min(Float(full.width), bounds.z).rounded(.up)), ry1 = Int(min(Float(full.height), bounds.w).rounded(.up))
+        splitOverlayActive = any && rx1 > rx0 && ry1 > ry0
+        guard splitOverlayActive else {
             splitOverlaySignature = nil
             return true
         }
+        splitOverlayRect = SIMD4(Float(rx0), Float(ry0), Float(rx1), Float(ry1))
         h.combine(Int(full.width)); h.combine(Int(full.height)); h.combine(Int(inset.left)); h.combine(Int(inset.top))
+        h.combine(rx0); h.combine(ry0); h.combine(rx1); h.combine(ry1)
         h.combine(f.bgRGB); h.combine(cw); h.combine(ch)
         let signature = h.finalize()
         let held = splitOverlayTexture
-        guard let target = splitTexture(replacing: held, width: Int(full.width), height: Int(full.height),
+        guard let target = splitTexture(replacing: held, width: rx1 - rx0, height: ry1 - ry0,
                                         pixelFormat: view.colorPixelFormat, label: "SplitOverlay")
         else { return false }
         splitOverlayTexture = target
@@ -6256,14 +6285,24 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if !recreated, !splitFrameForceAll, !owes, splitOverlaySignature == signature { return true }
         if ZonvieCore.appLogEnabled {
             let why = recreated ? "new" : splitFrameForceAll ? "force" : owes ? "rows" : "hash"
-            ZonvieCore.appLog("[split_islands] overlay redrawn reason=\(why)")
+            var grids = ""
+            for e in layerSnapshot.dropFirst() where isSplitOverlayFloat(f, split, e, cellW: cw, cellH: ch) {
+                grids += " g\(e.layer.gridId):\(f.layerResolvableRowCount(e))x\(e.layer.cols)@\(Int(e.layer.originPx.x)),\(Int(e.layer.originPx.y))"
+            }
+            ZonvieCore.appLog("[split_islands] overlay redrawn reason=\(why) floats=\(grids)")
         }
+        // Same floats at the same places: each one's background covers its
+        // own rect again, so the texture is drawn over, not cleared. A
+        // translucent one would blend over its old pixels: clear then.
+        let drawOver = !recreated && !splitFrameForceAll && splitOverlaySignature == signature && !anyTranslucent
         splitOverlaySignature = signature
-        let extent = simd_float2(Float(full.width), Float(full.height))
-        let origin = simd_float2(Float(inset.left), Float(inset.top))
+        // The texture's (0, 0) is the drawable's (rx0, ry0).
+        let tw = rx1 - rx0, th = ry1 - ry0
+        let extent = simd_float2(Float(tw), Float(th))
+        let origin = simd_float2(Float(inset.left) - Float(rx0), Float(inset.top) - Float(ry0))
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = target
-        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].loadAction = drawOver ? .load : .clear
         rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         rpd.colorAttachments[0].storeAction = .store
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
@@ -6273,11 +6312,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
             guard let clip = clampScissor(
-                x: Int(layer.originPx.x.rounded(.down)) + Int(inset.left),
-                y: Int(layer.originPx.y.rounded(.down)) + Int(inset.top),
+                x: Int(layer.originPx.x.rounded(.down)) + Int(inset.left) - rx0,
+                y: Int(layer.originPx.y.rounded(.down)) + Int(inset.top) - ry0,
                 width: layer.drawWidthPx(surfaceCellWidthPx: cw),
                 height: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: ch),
-                targetWidth: Int(full.width), targetHeight: Int(full.height)) else { continue }
+                targetWidth: tw, targetHeight: th) else { continue }
             encodeLayerPass(&f, enc: enc, backTex: target, loadActionIsClear: true,
                             select: .redraw(gridId: layer.gridId, clip: clip),
                             redrawTarget: (originPx: origin, extentPx: extent))
@@ -6844,6 +6883,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let bufCount = bufferSets[committedSetIndex].rowState.buffers.count
         let known = bufferSets[committedSetIndex].knownTotalRows
         let rowCount = known > 0 ? min(bufCount, known) : bufCount
+        // Under split islands no layer is drawn over grid 1's rows in the
+        // back buffer, so a scroll offset under them changes none of them.
+        if !contentChanged && committedSplitCards != nil { return }
         if rowCount > 0 {
             pendingDirtyRows.insert(integersIn: 0..<rowCount)
             if contentChanged { pendingRootContentRows.insert(integersIn: 0..<rowCount) }

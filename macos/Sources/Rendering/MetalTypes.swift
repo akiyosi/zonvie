@@ -933,6 +933,8 @@ struct PanesHeader {
     var pad1: UInt32 = 0
     /// 1 / the overlay texture's size: a drawable pixel is its texel.
     var overlayTexelScale: SIMD2<Float> = .zero
+    /// Where the overlay can be covered (minX, minY, maxX, maxY), drawable px.
+    var overlayRect: SIMD4<Float> = .zero
 }
 
 /// Mirrors `PaneEntry` in Shaders.metal (ps_panes, fragment buffer 1). Rects

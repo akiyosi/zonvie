@@ -767,6 +767,7 @@ struct PanesHeader {
     uint hasOverlay; // 1: `overlay` shows over the panes where covered
     uint pad1;
     float2 overlayTexelScale; // 1 / overlay size: a drawable px is its texel
+    float4 overlayRect;       // where the overlay can be covered, drawable px
 };
 
 /// Mirrors PaneEntry in MetalTypes.swift. Rects are (minX, minY, maxX,
@@ -801,8 +802,8 @@ fragment float4 ps_panes(CopyVSOut in [[stage_in]],
                          constant PanesHeader& h [[buffer(0)]],
                          constant PaneEntry* panes [[buffer(1)]]) {
     float2 p = in.position.xy;
-    if (h.hasOverlay != 0) {
-        float4 o = overlay.sample(samp, p * h.overlayTexelScale);
+    if (h.hasOverlay != 0 && all(p >= h.overlayRect.xy) && all(p < h.overlayRect.zw)) {
+        float4 o = overlay.sample(samp, (p - h.overlayRect.xy) * h.overlayTexelScale);
         if (o.a > 0.0) return o;
     }
     for (uint i = 0; i < h.count; i++) {
