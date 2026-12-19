@@ -704,10 +704,17 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         // A translucent window's default-background cells carry the
         // window's alpha, as the card under them does: the card goes from
         // under the grid so the two do not compound (as for layer 0 above).
-        if (split and !cut and translucentClear(app)) {
+        // The message grid lies over grid 1's rows under the cards (the
+        // cmdline row), which already carry the window's alpha: what it
+        // covers, down to grid 1's bottom, is cleared too. Floats stack
+        // over cells as they do without split islands.
+        const msg = layer.flags & core.LAYER_MSG != 0;
+        if (split and (!cut or msg) and translucentClear(app)) {
             const placed = shifted(t, layer);
             const g = layerGeom(app, placed);
-            clearRectTransparent(t, placed.x_px, placed.y_px, @intCast(g.widthPx()), @intCast(g.heightPx()));
+            var h: i32 = @intCast(g.heightPx());
+            if (msg) h = @min(h, root_bottom - t.origin_px[1] - placed.y_px);
+            clearRectTransparent(t, placed.x_px, placed.y_px, @intCast(g.widthPx()), h);
         }
         if (cut) {
             gl.glEnable(gl.GL_SCISSOR_TEST);
