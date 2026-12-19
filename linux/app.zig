@@ -391,7 +391,6 @@ pub const App = struct {
         // After the last face: the faces borrow the mapped bytes.
         font_mod.releaseMappedFiles(self.alloc);
         self.clipboard_text.deinit(self.alloc);
-        self.split_draw.deinit(self.alloc);
         self.ext_ops.deinit(self.alloc);
         self.ext_ops_main.deinit(self.alloc);
         self.chrome_layer.deinit(self.alloc);
