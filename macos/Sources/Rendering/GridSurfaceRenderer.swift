@@ -3392,11 +3392,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     }
 
     /// The viewport's span along one axis: whole cells, or with split
-    /// islands the extent the cards and grid 1 are laid out on (wider than
-    /// whole cells by the gaps), within the drawable.
+    /// islands the whole drawable: the cards and grid 1 run past whole cells
+    /// by the gaps, and the right cards reach the drawable's edge
+    /// (split_islands.stretchRightEdge), where a band clear clipped to the
+    /// cells' extent would leave stale pixels.
     static func viewportSpanPx(snappedPx: UInt32, splitExtentPx: Int32?, drawablePx: UInt32) -> UInt32 {
         guard let e = splitExtentPx, e > 0 else { return snappedPx }
-        return max(snappedPx, min(UInt32(e), drawablePx))
+        _ = e
+        return max(snappedPx, drawablePx)
     }
 
     /// - Parameters:
