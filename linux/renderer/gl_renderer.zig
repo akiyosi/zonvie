@@ -85,13 +85,14 @@ pub const Target = struct {
     /// progress: the view is cleared to the ground, the cards drawn over it
     /// and grid 1 in pieces (renderMainLocked sets it).
     split_scene: bool = false,
-    /// The split islands' cards in a buffer of their own (drawSplitCards):
-    /// its VAO, its vertex count, and what they were built for (0: nothing
-    /// uploaded).
-    cards_vao: u32 = 0,
-    cards_vbo: u32 = 0,
+    /// The split islands' cards, kept at the front of the main buffer
+    /// (drawSplitCards): their vertex count and what they were built for
+    /// (0: not uploaded, or dropped by the buffer growing).
     cards_count: usize = 0,
     split_cards_key: u64 = 0,
+    /// Vertices kept at the main buffer's front, which drawVerts writes
+    /// after: the cards in a split islands frame, else 0.
+    vbo_base: usize = 0,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -194,15 +195,6 @@ pub fn realize(t: *Target) bool {
     t.vbo_cap_bytes = initial_vbo_bytes;
     vertexAttribs();
 
-    // Split islands' cards (drawSplitCards): uploaded only when they change.
-    gl.glGenVertexArrays(1, &t.cards_vao);
-    gl.glBindVertexArray(t.cards_vao);
-    gl.glGenBuffers(1, &t.cards_vbo);
-    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.cards_vbo);
-    vertexAttribs();
-    gl.glBindVertexArray(t.vao);
-    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
-
     gl.glGenTextures(1, &t.ui_tex);
     gl.glBindTexture(gl.GL_TEXTURE_2D, t.ui_tex);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
@@ -226,8 +218,6 @@ fn vertexAttribs() void {
 }
 
 pub fn unrealize(t: *Target) void {
-    if (t.cards_vbo != 0) gl.glDeleteBuffers(1, &t.cards_vbo);
-    if (t.cards_vao != 0) gl.glDeleteVertexArrays(1, &t.cards_vao);
     if (t.ui_tex != 0) gl.glDeleteTextures(1, &t.ui_tex);
     if (t.vbo != 0) gl.glDeleteBuffers(1, &t.vbo);
     if (t.vao != 0) gl.glDeleteVertexArrays(1, &t.vao);
@@ -295,16 +285,25 @@ fn syncAtlas(app: *App) void {
 /// triangles, scrollable content `scroll_offset_px` lower.
 fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Layer, scroll_offset_px: f32) void {
     if (verts.len == 0) return;
-    const bytes = verts.len * @sizeOf(core.Vertex);
-    if (bytes > t.vbo_cap_bytes) {
-        var cap = @max(t.vbo_cap_bytes, initial_vbo_bytes);
-        while (cap < bytes) cap *= 2;
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap), null, gl.GL_DYNAMIC_DRAW);
-        t.vbo_cap_bytes = cap;
-    }
-    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(bytes), verts.ptr);
+    // Written after the vertices kept at the buffer's front (the split
+    // islands' cards, Target.vbo_base).
+    const base = t.vbo_base;
+    const stride = @sizeOf(core.Vertex);
+    ensureVbo(t, (base + verts.len) * stride);
+    gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(base * stride), @intCast(verts.len * stride), verts.ptr);
     layerUniforms(app, t, layer, scroll_offset_px);
-    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(verts.len));
+    gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(base), @intCast(verts.len));
+}
+
+/// The bound main buffer holds at least `bytes`. Growing it drops its
+/// contents, the kept front included, which the next frame uploads again.
+fn ensureVbo(t: *Target, bytes: usize) void {
+    if (bytes <= t.vbo_cap_bytes) return;
+    var cap = @max(t.vbo_cap_bytes, initial_vbo_bytes);
+    while (cap < bytes) cap *= 2;
+    gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(cap), null, gl.GL_DYNAMIC_DRAW);
+    t.vbo_cap_bytes = cap;
+    t.split_cards_key = 0;
 }
 
 /// The uniforms that place `layer`'s vertices on the target, scrollable
@@ -492,22 +491,22 @@ fn drawSplitCards(app: *App, t: *Target) void {
     const n = @min(app.split.map.len, app.split.map.windows.len);
     h.update(std.mem.sliceAsBytes(app.split.map.windows[0..n]));
     const key = h.final();
-    // Their own buffer, uploaded only when they change: a frame binds and
-    // draws, with no copy and no upload.
-    gl.glBindVertexArray(t.cards_vao);
-    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.cards_vbo);
-    defer {
-        gl.glBindVertexArray(t.vao);
-        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
-    }
+    // Kept at the front of the main buffer, uploaded only when they change
+    // (or the buffer grew): a frame draws them with no copy, no upload and
+    // no buffer switch, and every other draw writes after them.
     if (key != t.split_cards_key) {
         buildSplitCards(app, t, scale, a);
         const items = t.scratch.items;
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(items.len * @sizeOf(core.Vertex)), if (items.len == 0) null else items.ptr, gl.GL_DYNAMIC_DRAW);
+        t.vbo_base = 0;
+        ensureVbo(t, items.len * @sizeOf(core.Vertex));
+        if (items.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(items.len * @sizeOf(core.Vertex)), items.ptr);
         t.cards_count = items.len;
         t.split_cards_key = key;
     }
+    t.vbo_base = t.cards_count;
     if (t.cards_count == 0) return;
+    // A partial frame's band that meets no card leaves them as they are.
+    if (t.band) |b| if (!split_plan.bandMeetsCards(&app.split, b.top_px, b.bottom_px)) return;
     layerUniforms(app, t, shifted(t, surface_layer), 0);
     // Opaque cards (the fill and border at alpha 1) replace what is under
     // them: drawn without blending, which gives the same pixels for less
@@ -770,6 +769,12 @@ pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
     syncAtlas(app);
     t.split_scene = app.splitActive();
     defer t.split_scene = false;
+    if (!t.split_scene) {
+        // No cards at the buffer's front: draws write from its start, which
+        // drops any cards kept there.
+        t.vbo_base = 0;
+        t.split_cards_key = 0;
+    }
     if (!begin(app, t, t.split_scene)) return .{};
     if (!t.warmed) {
         // A driver may finish compiling the program only at its first draw.
@@ -779,6 +784,8 @@ pub fn renderMainLocked(app: *App, t: *Target, t0: i128) Frame {
         const zero: [3 * @sizeOf(core.Vertex)]u8 = @splat(0);
         gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, zero.len, &zero);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 3);
+        // Written over the buffer's front: the cards go up again.
+        t.split_cards_key = 0;
     }
 
     const layers = app.surface.committedLayers();

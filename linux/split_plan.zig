@@ -260,6 +260,17 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
+/// A partial frame's band [top, bottom) (view px) meets some card. The band
+/// is cleared to the ground across the view before it is drawn, so a card it
+/// meets is drawn again (its padding at the sides at least is in the band);
+/// one it misses keeps its pixels.
+pub fn bandMeetsCards(st: *const State, top: i32, bottom: i32) bool {
+    for (st.slice()) |c| {
+        if (top < c.y_px + c.h_px and bottom > c.y_px) return true;
+    }
+    return false;
+}
+
 /// What of card `c` its window's cells cover opaquely: the grid's drawn rect
 /// alone. Everything else in the card keeps the fill: the padding, a band a
 /// shared row map leaves between the grid and the statusline, and the
@@ -505,4 +516,13 @@ test "ringInner: each outline point carried to the hole's edge along its ray" {
     }
     // A centre outside the hole: no ring, the whole card is filled.
     try std.testing.expect(ringInner(outline.len, outline, .{ 5, 5 }, hole) == null);
+}
+
+test "bandMeetsCards: a band over the rows under the cards leaves them alone" {
+    const st = testState(&two_cards, &.{});
+    // Cards span y 12..612.
+    try std.testing.expect(bandMeetsCards(&st, 100, 140));
+    try std.testing.expect(bandMeetsCards(&st, 600, 640));
+    try std.testing.expect(!bandMeetsCards(&st, 640, 680));
+    try std.testing.expect(!bandMeetsCards(&st, 0, 12));
 }
