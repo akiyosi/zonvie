@@ -260,16 +260,16 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
-/// What of card `c` its window covers with cells drawn over it: the grid,
-/// and its statusline row when that is in the card (same columns, right
-/// below), as one rect. Null when the map names no window for the card.
+/// What of card `c` its window's cells cover opaquely: the grid's drawn rect
+/// alone. Everything else in the card keeps the fill: the padding, a band a
+/// shared row map leaves between the grid and the statusline, and the
+/// statusline row (its piece draws over the fill). Null when the map names
+/// no window for the card.
 pub fn cardHole(st: *const State, c: core.Card, cell_w: i32, cell_h: i32) ?Rect {
     const n = @min(st.map.len, st.map.windows.len);
     for (st.map.windows[0..n]) |w| {
         if (w.grid_id != c.grid_id) continue;
-        const rows: i32 = @intCast(w.rows);
-        const status_rows: i32 = if (w.status != 0) 1 else 0;
-        return .{ .x = w.grid_x_px, .y = w.grid_y_px, .w = @as(i32, @intCast(w.cols)) * cell_w, .h = (rows + status_rows) * cell_h };
+        return .{ .x = w.grid_x_px, .y = w.grid_y_px, .w = @as(i32, @intCast(w.cols)) * cell_w, .h = @as(i32, @intCast(w.rows)) * cell_h };
     }
     return null;
 }
@@ -469,12 +469,24 @@ test "pieceRowsInBand: only the rows a band meets" {
     try std.testing.expectEqual([2]u32{ 0, 0 }, pieceRowsInBand(p, 20, .{ 0, 600 }));
 }
 
-test "cardHole: the grid and its in-card statusline row, from the map" {
+test "cardHole: the grid's drawn rect alone, from the map" {
     var st = testState(&two_cards, &.{});
     st.map.len = 1;
     st.map.windows[0] = .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 38, .grid_x_px = 440, .grid_y_px = 24, .status = 1, .status_y_px = 584 };
-    try std.testing.expectEqual(Rect{ .x = 440, .y = 24, .w = 380, .h = 29 * 20 }, cardHole(&st, two_cards[1], 10, 20).?);
+    try std.testing.expectEqual(Rect{ .x = 440, .y = 24, .w = 380, .h = 28 * 20 }, cardHole(&st, two_cards[1], 10, 20).?);
     try std.testing.expect(cardHole(&st, two_cards[0], 10, 20) == null);
+}
+
+test "cardHole: a grid shorter than its card leaves the band below it and the statusline filled" {
+    // A card spanning taller windows beside it: 20 grid rows end at y 424,
+    // the statusline sits at 584, the card at 612.
+    var st = testState(&two_cards, &.{});
+    st.map.len = 1;
+    st.map.windows[0] = .{ .grid_id = 3, .row = 0, .col = 41, .rows = 20, .cols = 38, .grid_x_px = 440, .grid_y_px = 24, .status = 1, .status_y_px = 584 };
+    const hole = cardHole(&st, two_cards[1], 10, 20).?;
+    try std.testing.expectEqual(@as(i32, 424), hole.bottom());
+    // Nothing of the band [424, 584) or of the statusline row is in it.
+    try std.testing.expect(hole.bottom() <= 584);
 }
 
 test "ringInner: each outline point carried to the hole's edge along its ray" {

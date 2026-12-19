@@ -85,9 +85,12 @@ pub const Target = struct {
     /// progress: the view is cleared to the ground, the cards drawn over it
     /// and grid 1 in pieces (renderMainLocked sets it).
     split_scene: bool = false,
-    /// The split islands' card vertices, and the cards, colours and scale
-    /// they were built for (drawSplitCards).
-    split_cards_verts: std.ArrayListUnmanaged(core.Vertex) = .empty,
+    /// The split islands' cards in a buffer of their own (drawSplitCards):
+    /// its VAO, its vertex count, and what they were built for (0: nothing
+    /// uploaded).
+    cards_vao: u32 = 0,
+    cards_vbo: u32 = 0,
+    cards_count: usize = 0,
     split_cards_key: u64 = 0,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
@@ -116,7 +119,6 @@ pub const Target = struct {
 
     pub fn deinit(self: *Target, alloc: std.mem.Allocator) void {
         self.scratch.deinit(alloc);
-        self.split_cards_verts.deinit(alloc);
     }
 };
 
@@ -190,6 +192,26 @@ pub fn realize(t: *Target) bool {
     gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
     gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(initial_vbo_bytes), null, gl.GL_DYNAMIC_DRAW);
     t.vbo_cap_bytes = initial_vbo_bytes;
+    vertexAttribs();
+
+    // Split islands' cards (drawSplitCards): uploaded only when they change.
+    gl.glGenVertexArrays(1, &t.cards_vao);
+    gl.glBindVertexArray(t.cards_vao);
+    gl.glGenBuffers(1, &t.cards_vbo);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.cards_vbo);
+    vertexAttribs();
+    gl.glBindVertexArray(t.vao);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
+
+    gl.glGenTextures(1, &t.ui_tex);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, t.ui_tex);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+    return true;
+}
+
+/// core.Vertex's attributes on the bound VAO, from the bound buffer.
+fn vertexAttribs() void {
     const stride: gl.GLsizei = @sizeOf(core.Vertex);
     gl.glEnableVertexAttribArray(0);
     gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(core.Vertex, "position")));
@@ -201,15 +223,11 @@ pub fn realize(t: *Target) bool {
     gl.glVertexAttribIPointer(3, 1, gl.GL_UNSIGNED_INT, stride, @ptrFromInt(@offsetOf(core.Vertex, "deco_flags")));
     gl.glEnableVertexAttribArray(4);
     gl.glVertexAttribPointer(4, 1, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(core.Vertex, "deco_phase")));
-
-    gl.glGenTextures(1, &t.ui_tex);
-    gl.glBindTexture(gl.GL_TEXTURE_2D, t.ui_tex);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
-    return true;
 }
 
 pub fn unrealize(t: *Target) void {
+    if (t.cards_vbo != 0) gl.glDeleteBuffers(1, &t.cards_vbo);
+    if (t.cards_vao != 0) gl.glDeleteVertexArrays(1, &t.cards_vao);
     if (t.ui_tex != 0) gl.glDeleteTextures(1, &t.ui_tex);
     if (t.vbo != 0) gl.glDeleteBuffers(1, &t.vbo);
     if (t.vao != 0) gl.glDeleteVertexArrays(1, &t.vao);
@@ -285,6 +303,13 @@ fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Laye
         t.vbo_cap_bytes = cap;
     }
     gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(bytes), verts.ptr);
+    layerUniforms(app, t, layer, scroll_offset_px);
+    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(verts.len));
+}
+
+/// The uniforms that place `layer`'s vertices on the target, scrollable
+/// content `scroll_offset_px` lower.
+fn layerUniforms(app: *App, t: *Target, layer: core.Layer, scroll_offset_px: f32) void {
     const x = transform.layerXform(layer, app.cell_w_px, app.cell_h_px, t.w_px, t.h_px);
     const fy: f32 = if (t.flip_y) -1 else 1;
     gl.glUniform2f(t.u_scale, x.scale[0], fy * x.scale[1]);
@@ -294,7 +319,6 @@ fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Laye
     // Separators are the root grid's, which only the main view holds.
     const fade_px = if (layer.grid_id == 1) layer_geom.separatorFadePx(app.captionless(), chrome.band_pt, app.scale) else 0;
     gl.glUniform1f(t.u_separator_fade, fade_px);
-    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(verts.len));
 }
 
 /// Clips to a rect given top-down in surface px, within the band a partial
@@ -468,16 +492,30 @@ fn drawSplitCards(app: *App, t: *Target) void {
     const n = @min(app.split.map.len, app.split.map.windows.len);
     h.update(std.mem.sliceAsBytes(app.split.map.windows[0..n]));
     const key = h.final();
-    if (key != t.split_cards_key or t.split_cards_verts.items.len == 0) {
+    // Their own buffer, uploaded only when they change: a frame binds and
+    // draws, with no copy and no upload.
+    gl.glBindVertexArray(t.cards_vao);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.cards_vbo);
+    defer {
+        gl.glBindVertexArray(t.vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
+    }
+    if (key != t.split_cards_key) {
         buildSplitCards(app, t, scale, a);
-        t.split_cards_verts.clearRetainingCapacity();
-        t.split_cards_verts.appendSlice(app.alloc, t.scratch.items) catch {
-            t.split_cards_key = 0;
-            return drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
-        };
+        const items = t.scratch.items;
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(items.len * @sizeOf(core.Vertex)), if (items.len == 0) null else items.ptr, gl.GL_DYNAMIC_DRAW);
+        t.cards_count = items.len;
         t.split_cards_key = key;
     }
-    drawVerts(app, t, t.split_cards_verts.items, shifted(t, surface_layer), 0);
+    if (t.cards_count == 0) return;
+    layerUniforms(app, t, shifted(t, surface_layer), 0);
+    // Opaque cards (the fill and border at alpha 1) replace what is under
+    // them: drawn without blending, which gives the same pixels for less
+    // fill work. A translucent window's cards blend as before.
+    const solid = a >= 1;
+    if (solid) gl.glDisable(gl.GL_BLEND);
+    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(t.cards_count));
+    if (solid) gl.glEnable(gl.GL_BLEND);
 }
 
 /// The cards' vertices into the target's scratch buffer.
