@@ -1349,11 +1349,13 @@ pub const Core = struct {
     // Written only by flush.collectSurfaceLayers; grid_mu.
     split_layout: ?split_islands.Layout = null,
     split_rects: [split_islands.max_splits]split_islands.SplitRect = undefined,
-    // The cards and extent last published by flush.emitSurfaceCards, so it
-    // fires only on a change. grid_mu.
+    // The cards, extent, window cell rects and grid 1 size last published by
+    // flush.emitSurfaceCards, so it fires only on a change. grid_mu.
     last_cards: [split_islands.max_splits]c_api.Card = undefined,
     last_cards_len: usize = 0,
     last_cards_extent: [2]i32 = .{ 0, 0 },
+    last_cards_rects: [split_islands.max_splits]split_islands.SplitRect = undefined,
+    last_cards_grid: [2]u32 = .{ 0, 0 },
     last_cards_valid: bool = false,
     // The ids of the function and of the scope holding the cursor, as the
     // Tree-sitter layer numbers them on its cells (shader_ts_layer.lua);
