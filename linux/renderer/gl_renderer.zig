@@ -469,6 +469,22 @@ fn drawSplitCards(app: *App, t: *Target) void {
     drawVerts(app, t, t.scratch.items, shifted(t, surface_layer), 0);
 }
 
+/// A translucent window without blur: its default-background cells carry the
+/// window's alpha themselves, so what they are drawn over is cleared first.
+fn translucentClear(app: *const App) bool {
+    return !app.window_cfg.blur and app.window_cfg.opacity < 1.0;
+}
+
+/// Clears a rect (surface px, top-down) to transparent, within the band.
+fn clearRectTransparent(t: *const Target, x: i32, y: i32, w: i32, h: i32) void {
+    if (w <= 0 or h <= 0) return;
+    gl.glEnable(gl.GL_SCISSOR_TEST);
+    scissor(t, x, y, w, h);
+    gl.glClearColor(0, 0, 0, 0);
+    gl.glClear(gl.GL_COLOR_BUFFER_BIT);
+    endScissor(t);
+}
+
 /// Grid 1 under split islands, in the pieces the map moves it to
 /// (split_plan.piece): each clipped to its cells, the rows outside the cards
 /// run on to the cards' outer edges in their edge cells' backgrounds. The
@@ -484,6 +500,12 @@ fn drawSplitRoot(app: *App, t: *Target, root: core.Layer, grid: *const GridRows)
         const r0: usize = @min(p.row, rows.len);
         const r1: usize = @min(p.row + p.rows, rows.len);
         if (r0 >= r1) continue;
+        // Translucent: what the piece covers is cleared first, so its cells'
+        // and strips' alpha does not compound with the ground or card under.
+        if (translucentClear(app)) {
+            const r = p.fill orelse p.cells;
+            clearRectTransparent(t, r.x - t.origin_px[0], r.y - t.origin_px[1], r.w, r.h);
+        }
         // The run-on strips first, under the cells they meet.
         if (p.fill != null) {
             t.scratch.clearRetainingCapacity();
@@ -598,6 +620,14 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         // A float or the message grid stops at grid 1's mapped bottom: past
         // it lie the cards' padding and margin.
         const cut = split and layer.flags & (core.LAYER_FLOAT | core.LAYER_MSG) != 0;
+        // A translucent window's default-background cells carry the
+        // window's alpha, as the card under them does: the card goes from
+        // under the grid so the two do not compound (as for layer 0 above).
+        if (split and !cut and translucentClear(app)) {
+            const placed = shifted(t, layer);
+            const g = layerGeom(app, placed);
+            clearRectTransparent(t, placed.x_px, placed.y_px, @intCast(g.widthPx()), @intCast(g.heightPx()));
+        }
         if (cut) {
             gl.glEnable(gl.GL_SCISSOR_TEST);
             scissor(t, -t.origin_px[0], -t.origin_px[1], @intCast(t.w_px), root_bottom);
@@ -870,13 +900,10 @@ fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan 
     const whole_next = t.whole_next;
     t.whole_next = false;
     if (owed.full or key_changed or whole_next or (fx and !kept) or app.test_full_redraw or t.program == 0 or app.glyph_tex.w == 0) return .{ .whole = null };
-    // Split islands move grid 1's rows off its lattice (split_plan.piece),
-    // where the row damage cannot follow them: the frame is drawn whole
-    // whenever anything changed.
-    if (app.splitActive()) {
-        if (owed.isEmpty()) return .none;
-        return .{ .whole = null };
-    }
+    // Under split islands grid 1's row damage arrives at its segments'
+    // places already (SurfaceStore.root_segments), the windows' at their
+    // cards' (their layers' y_px), and a change of the cards draws whole
+    // (frameKey): the bands below hold.
     // A scroll moves rows no commit sends, and so does the frame that ends it.
     for (app.surface.committedLayers()) |l| {
         const e = app.surface.gridEase(l.grid_id) orelse continue;
@@ -905,7 +932,11 @@ fn cursorBand(app: *App, t: *const Target) ?Band {
     const layers = app.surface.committedLayers();
     for (layers) |placed| {
         if (placed.grid_id != cur.grid_id) continue;
-        const layer = followed(app, placed, layers);
+        var layer = followed(app, placed, layers);
+        // On grid 1 under split islands, where its piece moves it (as drawn).
+        if (cur.grid_id == 1 and app.splitActive() and !t.skip_cursor) {
+            layer.y_px += split_plan.cursorShift(&app.split, cur.verts, @intCast(app.cell_w_px), @intCast(app.cell_h_px))[1];
+        }
         var lo: f32 = std.math.inf(f32);
         var hi: f32 = -std.math.inf(f32);
         for (cur.verts) |v| {

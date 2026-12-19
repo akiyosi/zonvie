@@ -520,6 +520,11 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             app.msg_anchor = if (have_anchor) anchor else null;
             // The grids this commit frees, released with it.
             for (app.surface.destroyed.items) |id| traceRender(app, "event=destroy_release grid={d}\n", .{id});
+            // The cards placed with these layers, before the rows: grid 1's
+            // damage goes where their segments put its rows. A change of
+            // the cards themselves redraws whole (gl_renderer.frameKey).
+            app.split = app.split_staged;
+            app.surface.root_segments = if (app.splitActive()) app.split.segments() else null;
             app.surface.commit(app.alloc, .{
                 .now_ns = @intCast(clock.nowNs()),
                 .row_h_px = app.cell_h_px,
@@ -530,8 +535,6 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // The text the committed rows show, published with them under
             // App.mu, which each draw holds to read both.
             app.cell_text.commit(1);
-            // The cards placed with these layers.
-            app.split = app.split_staged;
             var ext_it = app.surface.others.keyIterator();
             while (ext_it.next()) |id| app.cell_text.commit(id.*);
             scrollbar.commitViews(app);

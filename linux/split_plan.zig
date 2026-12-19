@@ -176,6 +176,22 @@ pub fn cursorShift(st: *const State, verts: []const core.Vertex, cell_w: i32, ce
     return .{ 0, 0 };
 }
 
+/// The view px bands grid 1 rows [row_start, row_end) occupy under split
+/// islands: one per segment that holds any of them, at that segment's place.
+/// Rows in no segment (the separators, and the rows under the window grids)
+/// are not shown and damage nothing. Returns the number written to `out`.
+pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: i32, out: [][2]i32) usize {
+    var n: usize = 0;
+    for (segs) |s| {
+        const lo = @max(row_start, s.row);
+        const hi = @min(row_end, s.row + s.rows);
+        if (lo >= hi or n == out.len) continue;
+        out[n] = .{ s.y_px + @as(i32, @intCast(lo - s.row)) * row_h, s.y_px + @as(i32, @intCast(hi - s.row)) * row_h };
+        n += 1;
+    }
+    return n;
+}
+
 /// The strips of `p.fill` left and right of its cells for one row starting at
 /// `y` (each null when empty).
 pub fn runOnStrips(p: Piece, y: i32, row_h: i32) struct { left: ?Rect, right: ?Rect } {
@@ -298,4 +314,22 @@ test "cursorShift: a grid 1 cursor moves with the piece holding its cell" {
     // In no piece: where it is.
     for (&verts) |*v| v.position[1] = 100;
     try std.testing.expectEqual([2]i32{ 0, 0 }, cursorShift(&st, &verts, 10, 20));
+}
+
+test "rootRowBands: grid 1 rows go to their segments' places; rows in none damage nothing" {
+    const segs = [_]Segment{
+        .{ .row = 10, .rows = 1, .col = 0, .cols = 40, .x_px = 24, .y_px = 260 }, // a statusline
+        .{ .row = 28, .rows = 2, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }, // statusline + cmdline
+    };
+    var out: [4][2]i32 = undefined;
+    // Row 29 (the cmdline): the second row of the bottom segment.
+    try std.testing.expectEqual(@as(usize, 1), rootRowBands(&segs, 29, 30, 20, &out));
+    try std.testing.expectEqual([2]i32{ 660, 680 }, out[0]);
+    // Rows 5..11: only row 10 is shown, in its statusline segment.
+    try std.testing.expectEqual(@as(usize, 1), rootRowBands(&segs, 5, 11, 20, &out));
+    try std.testing.expectEqual([2]i32{ 260, 280 }, out[0]);
+    // Rows under the windows: nothing.
+    try std.testing.expectEqual(@as(usize, 0), rootRowBands(&segs, 0, 10, 20, &out));
+    // Across both segments: one band each.
+    try std.testing.expectEqual(@as(usize, 2), rootRowBands(&segs, 0, 30, 20, &out));
 }
