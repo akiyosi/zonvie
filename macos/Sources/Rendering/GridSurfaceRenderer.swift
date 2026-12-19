@@ -4736,12 +4736,40 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let t_encode_rows_start: CFAbsoluteTime = ZonvieCore.appLogEnabled ? CFAbsoluteTimeGetCurrent() : 0
         let encode_setup_us: Double = ZonvieCore.appLogEnabled ? (t_encode_rows_start - t_encode_start) * 1_000_000 : 0
 
-        if plan.encodesRootRows {
-            if let split = f.splitCards {
-                encodeSplitRootRows(f, split, enc: enc, backTex: backTex)
-            } else {
-                encodeRootRows(&f, enc: enc, rowPassPlan: plan.rowPassPlan, backTex: backTex, view: view)
+        if let split = f.splitCards {
+            // As the unsplit root's band clear does: every damage band (a
+            // dirty row, a layer moved, resized or removed) is cleared across
+            // the full width first, so nothing a closed float left in a gap
+            // or a card's padding survives. The segments and layers then
+            // redraw inside it; the segments are redrawn whole, so a band
+            // over one is always followed by its redraw.
+            let bandsToClear = plan.loadsPreviousContents && f.drawsBands && !damageBands.bands.isEmpty
+            if bandsToClear {
+                enc.setRenderPipelineState(f.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!)
+                let rootY = Int(f.rootLayerOrigin.y.rounded(.down))
+                let rootX = f.rootLayerOrigin.x
+                for band in damageBands.bands {
+                    guard let sr = clampScissor(
+                        x: 0, y: Int(band.top_px), width: backTex.width, height: Int(band.bottom_px - band.top_px),
+                        targetWidth: backTex.width, targetHeight: backTex.height
+                    ) else { continue }
+                    enc.setScissorRect(sr)
+                    drawSurfaceBackgroundClearBand(
+                        enc,
+                        clearBand: (clearTopPx: Int(band.top_px) - rootY, clearBottomPx: Int(band.bottom_px) - rootY),
+                        xRangePx: (leftPx: -rootX, rightPx: Float(backTex.width) - rootX),
+                        drawableHeight: f.viewportMetrics.fragmentHeight,
+                        bgRGB: f.bgRGB,
+                        gridId: Self.rootGridId
+                    )
+                }
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: backTex.width, height: backTex.height))
             }
+            if plan.encodesRootRows || bandsToClear {
+                encodeSplitRootRows(f, split, enc: enc, backTex: backTex)
+            }
+        } else if plan.encodesRootRows {
+            encodeRootRows(&f, enc: enc, rowPassPlan: plan.rowPassPlan, backTex: backTex, view: view)
         }
         if plan.encodesHostedLayers {
             encodeLayerPass(&f, enc: enc, backTex: backTex, loadActionIsClear: !plan.loadsPreviousContents)
@@ -5106,20 +5134,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                         targetWidth: backTex.width, targetHeight: backTex.height
                     ) else { continue }
                     enc.setScissorRect(sr)
-                    // Unsplit, the root's band clear erased this band under
-                    // the layer; split islands move a split off the root's
-                    // rows, so the split clears its own part of the band.
-                    if f.splitCards != nil, !layer.isFloat {
-                        enc.setRenderPipelineState(use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!)
-                        drawSurfaceBackgroundClearBand(
-                            enc,
-                            clearBand: (clearTopPx: 0, clearBottomPx: layerBottomPx - originY),
-                            xRangePx: (leftPx: 0, rightPx: Float(widthPx)),
-                            drawableHeight: Float(rowCount * cellHi),
-                            bgRGB: f.bgRGB,
-                            gridId: layer.gridId
-                        )
-                    }
                     encodedRows += clearEmptyLayerRows(rows)
                     encodedRows += encodeSurfaceRowDraws(
                         encoder: enc,
