@@ -3990,7 +3990,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 useTwoPass: f.use2Pass,
                 glowEnabled: f.glowEnabled,
                 configuredBlurAlpha: ZonvieConfig.shared.backgroundAlpha,
-                hasLayoutDamage: f.bgClear,
+                // A layout change (a 'laststatus' switch, a split) remaps grid
+                // 1's rows under the cards to new rows outside them without
+                // naming each one: the back buffer redraws whole then.
+                hasLayoutDamage: f.bgClear || (rootOnly && f.layerPlacementChanged),
                 hasDirtyRect: f.dirtyRectPx != nil,
                 hasDirtyRows: !f.dirtyRows.isEmpty,
                 hasLayerWork: f.anyLayerWork && !rootOnly,
@@ -4296,6 +4299,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         f.rowLogicalToSlot = bufferSets[f.csi].rowLogicalToSlot
         f.rowSlotSourceRows = bufferSets[f.csi].rowSlotSourceRows
         layerSnapshot.removeAll(keepingCapacity: true)
+        f.layerPlacementChanged = layoutDamagePending
         if layoutDamagePending {
             layoutDamagePending = false
             f.anyLayerWork = true
@@ -7010,6 +7014,8 @@ struct MainSurfaceFrame {
     /// shift, or a full redraw. The root grid's dirty rows do not stand in
     /// for that.
     var anyLayerWork = false
+    /// The committed layout moved, resized, added or removed a layer.
+    var layerPlacementChanged = false
     var bgClear = false
     var rowLogicalToSlot: [Int] = []
     var rowSlotSourceRows: [Int] = []
