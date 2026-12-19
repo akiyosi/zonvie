@@ -6235,6 +6235,18 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var splitFrameForceAll = false
 
     /// Whether a float layer goes to the overlay: on screen, and inside no card.
+    /// Where grid 1 ends under split islands (surface px): the bottom of its
+    /// last mapped row, card or row segment. A layer taller than the rows
+    /// left under it (the message grid, sized to all of grid 1 and placed at
+    /// the cmdline row) is cut there, as the grid's own edge cuts it without
+    /// cards; past it lie the padding and the margin.
+    private func splitRootBottomPx(_ split: SplitCards, cellH: Int) -> Int {
+        var bottom = 0
+        for c in split.cards { bottom = max(bottom, Int(c.y_px + c.h_px)) }
+        forEachRootSegment(split) { s, _ in bottom = max(bottom, Int(s.y_px) + Int(s.rows) * cellH) }
+        return bottom
+    }
+
     private func isSplitOverlayFloat(_ f: MainSurfaceFrame, _ split: SplitCards, _ entry: SurfaceLayerFrame, cellW: Int, cellH: Int) -> Bool {
         let layer = entry.layer
         guard layer.isFloat || layer.isMsg else { return false }
@@ -6279,6 +6291,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 owes = true
             }
         }
+        // Nothing of a float shows past grid 1's mapped bottom.
+        let rootBottom = splitRootBottomPx(split, cellH: ch)
+        bounds.w = min(bounds.w, Float(rootBottom) + Float(inset.top))
+        h.combine(rootBottom)
         // The overlay texture covers the floats' union on the drawable only:
         // a pass over it loads and stores just that much.
         // Clamped on both sides before the conversion: with no float the
