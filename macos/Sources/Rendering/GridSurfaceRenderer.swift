@@ -5727,11 +5727,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         return padded
     }
 
-    /// Room for up to 16 floats (more show cut by the gaps), every card
-    /// and the full-width rows outside the cards
+    /// Room for every card plus the full-width rows outside them
     /// (ZONVIE_ROOT_SEGMENT_MAX covers both); filled in place every frame.
-    private static let splitFloatCapacity = 16
-    private static let splitRectCapacity = splitFloatCapacity + Int(ZONVIE_SPLIT_MAX) + 2
+    private static let splitRectCapacity = Int(ZONVIE_SPLIT_MAX) + 2
     private var splitRectsScratch = [SIMD4<Float>](repeating: .zero, count: GridSurfaceRenderer.splitRectCapacity)
 
     /// encodeIsland for split islands: one full-drawable pass with a
@@ -5761,24 +5759,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let ox = Float(inset.left), oy = Float(inset.top)
         let capacity = Self.splitRectCapacity
         var n = 0
-        // Floats first and square: a float over several splits covers their
-        // gaps too and must stay whole. Placed where the layer pass draws
-        // them, a bodily scrolled one at its displaced origin.
-        for entry in layerSnapshot.dropFirst() where n < Self.splitFloatCapacity {
-            let layer = entry.layer
-            guard layer.isFloat || layer.isMsg else { continue }
-            let offset = surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets)
-            let o = (offset?.move_all ?? 0) != 0
-                ? displacedLayerOriginPx(originPx: layer.originPx, offset: offset!,
-                                         viewportHeightPx: f.viewportMetrics.fragmentHeight)
-                : layer.originPx
-            let w = Float(layer.drawWidthPx(surfaceCellWidthPx: Int(f.cellWi)))
-            let h = Float(layer.drawHeightPx(rows: layer.rows, surfaceCellHeightPx: Int(f.cellHi)))
-            splitRectsScratch[n] = SIMD4(ox + o.x, oy + o.y, ox + o.x + w, oy + o.y + h)
-            n += 1
-        }
-        let floatCount = n
-        for c in split.cards where n < floatCount + Int(ZONVIE_SPLIT_MAX) {
+        for c in split.cards where n < Int(ZONVIE_SPLIT_MAX) {
             splitRectsScratch[n] = SIMD4(ox + Float(c.x_px), oy + Float(c.y_px),
                                          ox + Float(c.x_px + c.w_px), oy + Float(c.y_px + c.h_px))
             n += 1
@@ -5794,7 +5775,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 let r = SIMD4(ox + Float(s.x_px), oy + Float(s.y_px),
                               ox + Float(s.x_px) + Float(s.cols) * cw, oy + Float(s.y_px) + Float(s.rows) * ch)
                 var inCard = false
-                for k in floatCount..<cardCount {
+                for k in 0..<cardCount {
                     let c = splitRectsScratch[k]
                     if r.x >= c.x && r.y >= c.y && r.z <= c.z && r.w <= c.w { inCard = true; break }
                 }
@@ -5808,7 +5789,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             grid: SIMD4(ox, oy, ox + Float(grid.width), oy + Float(grid.height)),
             uvScale: surfaceUVScale(logicalSize: grid, capacity: backTex),
             radius: Float((EditorCardLayout.radiusPt * backingScale).rounded()),
-            cardCount: UInt32(cardCount), rectCount: UInt32(n), floatCount: UInt32(floatCount),
+            cardCount: UInt32(cardCount), rectCount: UInt32(n),
             bg: rgba(f.bgRGB), ground: rgba(ground))
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = padded
