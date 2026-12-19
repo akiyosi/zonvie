@@ -260,6 +260,50 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
+/// What of card `c` its window covers with cells drawn over it: the grid,
+/// and its statusline row when that is in the card (same columns, right
+/// below), as one rect. Null when the map names no window for the card.
+pub fn cardHole(st: *const State, c: core.Card, cell_w: i32, cell_h: i32) ?Rect {
+    const n = @min(st.map.len, st.map.windows.len);
+    for (st.map.windows[0..n]) |w| {
+        if (w.grid_id != c.grid_id) continue;
+        const rows: i32 = @intCast(w.rows);
+        const status_rows: i32 = if (w.status != 0) 1 else 0;
+        return .{ .x = w.grid_x_px, .y = w.grid_y_px, .w = @as(i32, @intCast(w.cols)) * cell_w, .h = (rows + status_rows) * cell_h };
+    }
+    return null;
+}
+
+/// The inner edge of a card's fill ring: each point of the card's outline
+/// (`outline`, convex, around `centre`) carried along its ray from `centre`
+/// to where the ray leaves `hole`. The quads between `outline[i..i+1]` and
+/// these points (gl_renderer pushRing) then cover the card less the hole
+/// exactly once, each in its own wedge from the centre, with no fan under
+/// the window grid. Null when the centre is not inside the hole, where the
+/// rays would not meet it from inside: the caller fills the whole card.
+pub fn ringInner(comptime n: usize, outline: [n][2]f32, centre: [2]f32, hole: Rect) ?[n][2]f32 {
+    const hx0: f32 = @floatFromInt(hole.x);
+    const hy0: f32 = @floatFromInt(hole.y);
+    const hx1: f32 = @floatFromInt(hole.right());
+    const hy1: f32 = @floatFromInt(hole.bottom());
+    if (!(centre[0] > hx0 and centre[0] < hx1 and centre[1] > hy0 and centre[1] < hy1)) return null;
+    var out: [n][2]f32 = undefined;
+    for (outline, 0..) |p, i| {
+        const dx = p[0] - centre[0];
+        const dy = p[1] - centre[1];
+        // The smallest t > 0 at which centre + t * d meets an edge.
+        var t: f32 = std.math.inf(f32);
+        if (dx > 0) t = @min(t, (hx1 - centre[0]) / dx);
+        if (dx < 0) t = @min(t, (hx0 - centre[0]) / dx);
+        if (dy > 0) t = @min(t, (hy1 - centre[1]) / dy);
+        if (dy < 0) t = @min(t, (hy0 - centre[1]) / dy);
+        // The hole lies inside the outline: the ray meets it first.
+        t = @min(t, 1);
+        out[i] = .{ centre[0] + t * dx, centre[1] + t * dy };
+    }
+    return out;
+}
+
 /// The strips of `p.fill` left and right of its cells for one row starting at
 /// `y` (each null when empty).
 pub fn runOnStrips(p: Piece, y: i32, row_h: i32) struct { left: ?Rect, right: ?Rect } {
@@ -423,4 +467,30 @@ test "pieceRowsInBand: only the rows a band meets" {
     try std.testing.expectEqual([2]u32{ 1, 2 }, pieceRowsInBand(p, 20, .{ 620, 640 }));
     try std.testing.expectEqual([2]u32{ 1, 3 }, pieceRowsInBand(p, 20, .{ 625, 700 }));
     try std.testing.expectEqual([2]u32{ 0, 0 }, pieceRowsInBand(p, 20, .{ 0, 600 }));
+}
+
+test "cardHole: the grid and its in-card statusline row, from the map" {
+    var st = testState(&two_cards, &.{});
+    st.map.len = 1;
+    st.map.windows[0] = .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 38, .grid_x_px = 440, .grid_y_px = 24, .status = 1, .status_y_px = 584 };
+    try std.testing.expectEqual(Rect{ .x = 440, .y = 24, .w = 380, .h = 29 * 20 }, cardHole(&st, two_cards[1], 10, 20).?);
+    try std.testing.expect(cardHole(&st, two_cards[0], 10, 20) == null);
+}
+
+test "ringInner: each outline point carried to the hole's edge along its ray" {
+    const outline = [_][2]f32{ .{ 0, 0 }, .{ 50, -10 }, .{ 100, 0 }, .{ 110, 50 }, .{ 100, 100 }, .{ 50, 110 }, .{ 0, 100 }, .{ -10, 50 } };
+    const centre = [2]f32{ 50, 50 };
+    const hole: Rect = .{ .x = 10, .y = 10, .w = 80, .h = 80 };
+    const inner = ringInner(outline.len, outline, centre, hole).?;
+    // Corners go to the hole's corners, edge midpoints to its edges.
+    try std.testing.expectEqual([2]f32{ 10, 10 }, inner[0]);
+    try std.testing.expectEqual([2]f32{ 50, 10 }, inner[1]);
+    try std.testing.expectEqual([2]f32{ 90, 50 }, inner[3]);
+    try std.testing.expectEqual([2]f32{ 90, 90 }, inner[4]);
+    for (inner) |q| {
+        const on_edge = q[0] == 10 or q[0] == 90 or q[1] == 10 or q[1] == 90;
+        try std.testing.expect(on_edge);
+    }
+    // A centre outside the hole: no ring, the whole card is filled.
+    try std.testing.expect(ringInner(outline.len, outline, .{ 5, 5 }, hole) == null);
 }

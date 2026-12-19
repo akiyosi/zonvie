@@ -461,6 +461,12 @@ fn drawSplitCards(app: *App, t: *Target) void {
     h.update(std.mem.asBytes(&app.default_bg));
     h.update(std.mem.asBytes(&a));
     h.update(std.mem.asBytes(&scale));
+    // The cut-outs follow the windows' cells (buildSplitCards).
+    h.update(std.mem.asBytes(&app.window_cfg.blur));
+    h.update(std.mem.asBytes(&app.cell_w_px));
+    h.update(std.mem.asBytes(&app.cell_h_px));
+    const n = @min(app.split.map.len, app.split.map.windows.len);
+    h.update(std.mem.sliceAsBytes(app.split.map.windows[0..n]));
     const key = h.final();
     if (key != t.split_cards_key or t.split_cards_verts.items.len == 0) {
         buildSplitCards(app, t, scale, a);
@@ -490,7 +496,13 @@ fn buildSplitCards(app: *App, t: *Target, scale: i32, a: f32) void {
         const in_outline = overlay_layout.panelOutline(inner, 0, @max(0, radius - 1));
         const out_outline = overlay_layout.panelOutline(inner, 1, @max(0, radius - 1));
         const centre: [2]f32 = .{ @as(f32, @floatFromInt(inner.x)) + @as(f32, @floatFromInt(inner.w)) / 2, @as(f32, @floatFromInt(inner.y)) + @as(f32, @floatFromInt(inner.h)) / 2 };
-        pushFan(app, t, centre, in_outline, fill);
+        // The fill only where nothing is drawn over it: the card less its
+        // window's grid and statusline, whose cells cover them (and which a
+        // translucent frame clears before they are drawn). Under blur the
+        // core drops default-background cells, so the whole card is filled.
+        const hole = if (app.window_cfg.blur) null else split_plan.cardHole(&app.split, c, @intCast(app.cell_w_px), @intCast(app.cell_h_px));
+        const ring = if (hole) |hr| split_plan.ringInner(overlay_layout.outline_points, in_outline, centre, hr) else null;
+        if (ring) |r_in| pushRing(app, t, in_outline, r_in, fill) else pushFan(app, t, centre, in_outline, fill);
         pushRing(app, t, out_outline, in_outline, edge);
     }
 }
