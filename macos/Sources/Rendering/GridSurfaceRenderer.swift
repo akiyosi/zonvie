@@ -6266,8 +6266,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
         // The overlay texture covers the floats' union on the drawable only:
         // a pass over it loads and stores just that much.
-        let rx0 = Int(max(0, bounds.x).rounded(.down)), ry0 = Int(max(0, bounds.y).rounded(.down))
-        let rx1 = Int(min(Float(full.width), bounds.z).rounded(.up)), ry1 = Int(min(Float(full.height), bounds.w).rounded(.up))
+        // Clamped on both sides before the conversion: with no float the
+        // union is still its +-greatestFiniteMagnitude seed, past Int's range.
+        let fw = Float(full.width), fh = Float(full.height)
+        let rx0 = Int(min(fw, max(0, bounds.x)).rounded(.down)), ry0 = Int(min(fh, max(0, bounds.y)).rounded(.down))
+        let rx1 = Int(min(fw, max(0, bounds.z)).rounded(.up)), ry1 = Int(min(fh, max(0, bounds.w)).rounded(.up))
         splitOverlayActive = any && rx1 > rx0 && ry1 > ry0
         guard splitOverlayActive else {
             splitOverlaySignature = nil
