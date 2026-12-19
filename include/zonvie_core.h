@@ -518,6 +518,7 @@ typedef struct zonvie_card {
 typedef struct zonvie_split_boundary {
     uint32_t cell;
     uint32_t kind;  /* 0: the cell becomes the gap; 1: the gap follows it */
+    int32_t extra_px; /* pixels the step over it runs past its kind's (slack before the rows under the windows) */
 } zonvie_split_boundary;
 typedef struct zonvie_split_axis {
     int32_t origin_px;
@@ -562,6 +563,12 @@ typedef struct zonvie_split_map {
    for any cell (zonvie_core_resolve_pointer_grid). Pure; any thread. */
 ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
                                          int32_t *out_row, int32_t *out_col);
+
+/* The surface pixel of grid 1 cell edge `cell` (the left edge of column
+   `cell` for axis 0, the top edge of row `cell` for axis 1) as `map` lays
+   grid 1 out: the inverse of zonvie_split_map_cell_at at cell starts. 0 for
+   a NULL map. Pure; any thread. */
+ZONVIE_API int32_t zonvie_split_map_edge_px(const zonvie_split_map *map, int32_t axis, uint32_t cell);
 
 /* Full replacement of the layer list for one surface. Fired inside the flush
    bracket, after on_external_window for a new surface, and only when the list

@@ -4852,6 +4852,9 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
     if (self.drawable_w_px > 0) {
         split_islands.stretchRightEdge(&self.split_layout.?, rects, grid_cols, @intCast(self.drawable_w_px), m, .{});
     }
+    if (self.drawable_h_px > 0) {
+        split_islands.stretchBottomEdge(&self.split_layout.?, rects, grid_rows, @intCast(self.drawable_h_px), m, .{});
+    }
 }
 
 /// Collect one surface's layers, back-to-front, into `core.layout_scratch`.

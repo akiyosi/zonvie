@@ -48,6 +48,10 @@ pub const BoundaryKind = enum(u32) { replace = 0, after = 1 };
 pub const Boundary = extern struct {
     cell: u32,
     kind: BoundaryKind,
+    /// Pixels the step over this boundary runs past its kind's: the slack a
+    /// drawable leaves below the windows, put before the rows under them
+    /// (stretchBottomEdge). Not part of the grid's fit (gridSizeFor).
+    extra_px: i32 = 0,
 };
 
 pub const Metrics = struct {
@@ -75,11 +79,15 @@ pub const AxisMap = extern struct {
         return self.buf[0..@min(self.len, max_boundaries)];
     }
 
-    fn extraPx(self: *const AxisMap, kind: BoundaryKind) i32 {
+    fn kindExtraPx(self: *const AxisMap, kind: BoundaryKind) i32 {
         return switch (kind) {
             .replace => self.boundary_step_px - self.cell_px,
             .after => self.boundary_step_px,
         };
+    }
+
+    fn extraPx(self: *const AxisMap, b: Boundary) i32 {
+        return self.kindExtraPx(b.kind) + @max(0, b.extra_px);
     }
 
     /// The pixel of cell edge `c` (the left/top edge of cell `c`).
@@ -88,7 +96,18 @@ pub const AxisMap = extern struct {
         var px = self.origin_px + @as(i32, @intCast(c)) * self.cell_px;
         for (self.boundaries()) |b| {
             if (b.cell >= c) break;
-            px += self.extraPx(b.kind);
+            px += self.extraPx(b);
+        }
+        return px;
+    }
+
+    /// edgePx without the boundaries' `extra_px`: the cells and gaps alone,
+    /// which is what a grid size is fitted by.
+    fn edgeBasePx(self: *const AxisMap, c: u32) i32 {
+        var px = self.origin_px + @as(i32, @intCast(c)) * self.cell_px;
+        for (self.boundaries()) |b| {
+            if (b.cell >= c) break;
+            px += self.kindExtraPx(b.kind);
         }
         return px;
     }
@@ -105,7 +124,7 @@ pub const AxisMap = extern struct {
             // Plain cells before the boundary, then the boundary's own step.
             const plain_end = base_px + @as(i32, @intCast(b.cell - base_cell)) * self.cell_px;
             if (x < plain_end) return base_cell + @as(u32, @intCast(@divFloor(x - base_px, self.cell_px)));
-            const step = self.cell_px + self.extraPx(b.kind);
+            const step = self.cell_px + self.extraPx(b);
             if (x < plain_end + step) return b.cell;
             base_px = plain_end + step;
             base_cell = b.cell + 1;
@@ -391,10 +410,46 @@ pub fn stretchRightEdge(l: *Layout, splits: []const SplitRect, grid_cols: u32, d
     }
 }
 
+/// The vertical counterpart of stretchRightEdge. gridSizeFor leaves up to a
+/// cell of slack under the last row. When grid 1 has rows under the bottom
+/// windows (a global statusline, the cmdline), the slack goes before them:
+/// added to the step over the boundary after the bottom windows (its
+/// `extra_px`, so the map, the segments and the pointer follow), and the
+/// bottom cards grow down by it. Those rows then end where a full drawable
+/// would put them. With no row under the windows the bottom cards grow to
+/// the drawable's bottom, less the margin and the area. The grids stay
+/// where they are.
+/// Pre: `l` is layout(splits, grid_rows, _, m, area), not stretched before.
+pub fn stretchBottomEdge(l: *Layout, splits: []const SplitRect, grid_rows: u32, drawable_h_px: i32, m: Metrics, area: Area) void {
+    std.debug.assert(splits.len == l.cards_len);
+    var bottom: u32 = 0;
+    for (splits) |s| bottom = @max(bottom, s.row + s.rows + @intFromBool(s.has_status));
+    if (bottom == 0) return;
+    var grow_px: i32 = 0;
+    if (bottom < grid_rows) {
+        const slack_px = drawable_h_px - l.y.extentPx(grid_rows, m.padding_px + m.margin_px + area.bottom);
+        if (slack_px <= 0) return;
+        const b = for (l.y.buf[0..@min(l.y.len, max_boundaries)]) |*b| {
+            if (b.cell == bottom - 1) break b;
+        } else return;
+        b.extra_px += slack_px;
+        grow_px = slack_px;
+    }
+    const bottom_px = drawable_h_px - area.bottom - m.margin_px;
+    for (splits, l.cards_buf[0..l.cards_len]) |s, *c| {
+        if (s.row + s.rows + @intFromBool(s.has_status) != bottom) continue;
+        if (grow_px > 0) {
+            c.h_px += grow_px;
+        } else if (bottom_px > c.y_px + c.h_px) {
+            c.h_px = bottom_px - c.y_px;
+        }
+    }
+}
+
 fn fitCells(axis: *const AxisMap, drawable_px: i32, end_px: i32) u32 {
     // Boundaries past the fitted count do not apply: count only those below.
     var cells: u32 = 1;
-    while (axis.extentPx(cells + 1, end_px) <= drawable_px) : (cells += 1) {}
+    while (axis.edgeBasePx(cells + 1) + end_px <= drawable_px) : (cells += 1) {}
     return cells;
 }
 
@@ -551,6 +606,42 @@ test "stretchRightEdge takes the slack after the last column into the right card
     try std.testing.expectEqual(w - test_m.margin_px, r.x_px + r.w_px);
     try std.testing.expectEqual(right_before.w_px + 7, r.w_px);
     try std.testing.expectEqual(right_before.grid_x_px, r.grid_x_px);
+}
+
+test "stretchBottomEdge puts the slack before the rows under the windows" {
+    var l = try layout(&side_by_side, 30, 81, test_m, .{});
+    const end = test_m.padding_px + test_m.margin_px;
+    // A drawable 9 px taller than 30 rows need.
+    const h = l.y.extentPx(30, end) + 9;
+    const before_cmdline = l.y.edgePx(29);
+    const cards_before = l.cards_buf;
+    stretchBottomEdge(&l, &side_by_side, 30, h, test_m, .{});
+    // The cmdline (row 29) moves down by the slack and ends where the
+    // drawable does, less the padding and margin; the grid fit ignores it.
+    try std.testing.expectEqual(before_cmdline + 9, l.y.edgePx(29));
+    try std.testing.expectEqual(h, l.y.extentPx(30, end));
+    try std.testing.expectEqual(@as(u32, 30), gridSizeFor(&l, 1000, h, test_m, .{}).rows);
+    // Both cards grow down by the slack; their grids stay.
+    for (l.cards(), cards_before[0..2]) |c, b| {
+        try std.testing.expectEqual(b.h_px + 9, c.h_px);
+        try std.testing.expectEqual(b.grid_y_px, c.grid_y_px);
+        try std.testing.expectEqual(b.status_y_px, c.status_y_px);
+    }
+    // The pointer: the cmdline's first pixel is row 29, the slack the
+    // statusline row's.
+    try std.testing.expectEqual(@as(u32, 29), l.y.cellAt(l.y.edgePx(29)));
+    try std.testing.expectEqual(@as(u32, 28), l.y.cellAt(l.y.edgePx(29) - 1));
+}
+
+test "stretchBottomEdge grows the bottom cards to the margin with no row under them" {
+    const full = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 30, .cols = 40, .has_status = false },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 30, .cols = 40, .has_status = false },
+    };
+    var l = try layout(&full, 30, 81, test_m, .{});
+    const h = l.y.extentPx(30, test_m.padding_px + test_m.margin_px) + 5;
+    stretchBottomEdge(&l, &full, 30, h, test_m, .{});
+    for (l.cards()) |c| try std.testing.expectEqual(h - test_m.margin_px, c.y_px + c.h_px);
 }
 
 test "hasStatus follows laststatus" {

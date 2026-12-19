@@ -6999,8 +6999,9 @@ final class ZonvieCore {
         var anchor = Self.cellScreenRect(content: referenceFrame, row: anchorRow, col: anchorCol, rows: 0, cols: 0,
                                          cellWPt: cellW / scale, cellHPt: cellHeight)
         if let split {
-            let xPx = Self.splitEdgePx(split.map.x, UInt32(max(0, anchorCol)))
-            let yPx = Self.splitEdgePx(split.map.y, UInt32(max(0, anchorRow)))
+            var map = split.map
+            let xPx = zonvie_split_map_edge_px(&map, 0, UInt32(max(0, anchorCol)))
+            let yPx = zonvie_split_map_edge_px(&map, 1, UInt32(max(0, anchorRow)))
             anchor = NSRect(x: referenceFrame.minX + CGFloat(xPx) / scale,
                             y: referenceFrame.maxY - CGFloat(yPx) / scale, width: 0, height: 0)
         }
@@ -8710,22 +8711,6 @@ final class ZonvieCore {
         grid.origin.y += mainView.gridInsetsPt.bottom
         grid.size.height -= mainView.gridInsetsPt.top + mainView.gridInsetsPt.bottom
         return window.convertToScreen(mainView.convert(grid, to: nil))
-    }
-
-    /// Pixel of grid 1 cell edge `c` on one axis of a split map: mirrors
-    /// AxisMap.edgePx in src/core/split_islands.zig (the C API exports only
-    /// the inverse, zonvie_split_map_cell_at).
-    private static func splitEdgePx(_ axis: zonvie_split_axis, _ c: UInt32) -> Int32 {
-        var px = axis.origin_px + Int32(clamping: c) * axis.cell_px
-        withUnsafeBytes(of: axis.boundaries) { raw in
-            let bs = raw.bindMemory(to: zonvie_split_boundary.self)
-            for i in 0..<min(Int(axis.count), bs.count) {
-                let b = bs[i]
-                if b.cell >= c { break }
-                px += b.kind == 0 ? axis.boundary_step_px - axis.cell_px : axis.boundary_step_px
-            }
-        }
-        return px
     }
 
     /// Cells `rows` x `cols` from (`row`, `col`) of a grid whose content

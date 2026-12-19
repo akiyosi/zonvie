@@ -120,6 +120,12 @@ pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_map_edge_px: split_islands.AxisMap.edgePx of axis 0 (x) or 1 (y).
+pub export fn zonvie_split_map_edge_px(map: ?*const SplitMap, axis: i32, cell: u32) callconv(.c) i32 {
+    const m = map orelse return 0;
+    return if (axis == 0) m.x.edgePx(cell) else m.y.edgePx(cell);
+}
+
 pub const Vertex = extern struct {
     position: [2]f32,
     texCoord: [2]f32,
