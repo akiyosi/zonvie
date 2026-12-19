@@ -6823,7 +6823,11 @@ final class ZonvieCore {
         guard let anchorWindow = (win > 0 ? self.externalWindows[win] : nil) ?? mainView.window else {
             return nil
         }
+        // An anchor on the main window under split islands sits where the
+        // split map draws its cell, not on the plain lattice.
+        let split = win > 0 && self.externalWindows[win] != nil ? nil : mainView.renderer?.committedSplitCardsSnapshot()
         return popupmenuWindowRect(
+            split: split,
             anchorRow: startRow,
             anchorCol: startCol,
             windowWidth: windowWidth,
@@ -6979,6 +6983,7 @@ final class ZonvieCore {
     /// Default: place the popup directly below that row.
     /// Flip above if it would exceed the reference frame bottom.
     private func popupmenuWindowRect(
+        split: GridSurfaceRenderer.SplitCards? = nil,
         anchorRow: Int32,
         anchorCol: Int32,
         windowWidth: CGFloat,
@@ -6991,8 +6996,14 @@ final class ZonvieCore {
     ) -> NSRect {
         let cellHeight = cellH / scale
         // The anchor cell's top-left, in screen points.
-        let anchor = Self.cellScreenRect(content: referenceFrame, row: anchorRow, col: anchorCol, rows: 0, cols: 0,
+        var anchor = Self.cellScreenRect(content: referenceFrame, row: anchorRow, col: anchorCol, rows: 0, cols: 0,
                                          cellWPt: cellW / scale, cellHPt: cellHeight)
+        if let split {
+            let xPx = Self.splitEdgePx(split.map.x, UInt32(max(0, anchorCol)))
+            let yPx = Self.splitEdgePx(split.map.y, UInt32(max(0, anchorRow)))
+            anchor = NSRect(x: referenceFrame.minX + CGFloat(xPx) / scale,
+                            y: referenceFrame.maxY - CGFloat(yPx) / scale, width: 0, height: 0)
+        }
 
         // The popup's text inset is taken off here too: it was only on the
         // cmdline path, so an anchored popup's text sat one inset right of the
@@ -8699,6 +8710,22 @@ final class ZonvieCore {
         grid.origin.y += mainView.gridInsetsPt.bottom
         grid.size.height -= mainView.gridInsetsPt.top + mainView.gridInsetsPt.bottom
         return window.convertToScreen(mainView.convert(grid, to: nil))
+    }
+
+    /// Pixel of grid 1 cell edge `c` on one axis of a split map: mirrors
+    /// AxisMap.edgePx in src/core/split_islands.zig (the C API exports only
+    /// the inverse, zonvie_split_map_cell_at).
+    private static func splitEdgePx(_ axis: zonvie_split_axis, _ c: UInt32) -> Int32 {
+        var px = axis.origin_px + Int32(clamping: c) * axis.cell_px
+        withUnsafeBytes(of: axis.boundaries) { raw in
+            let bs = raw.bindMemory(to: zonvie_split_boundary.self)
+            for i in 0..<min(Int(axis.count), bs.count) {
+                let b = bs[i]
+                if b.cell >= c { break }
+                px += b.kind == 0 ? axis.boundary_step_px - axis.cell_px : axis.boundary_step_px
+            }
+        }
+        return px
     }
 
     /// Cells `rows` x `cols` from (`row`, `col`) of a grid whose content

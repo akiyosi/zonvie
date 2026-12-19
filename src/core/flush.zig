@@ -6598,6 +6598,25 @@ pub fn notifyTablineChanges(self: *Core) void {
 /// the frontend can style the container background without inspecting vertices.
 pub const PopupmenuAnchorPlacement = struct { win: i64, row: i32, col: i32 };
 
+/// A grid's pixel origin under split islands and its placement in grid 1
+/// cells, for a float anchored on it: a split at its card's grid origin, a
+/// float on one from its own anchor the same way, an editor float through
+/// the map. Null for an anchor with no placement, or a chain past `depth`.
+const SplitAnchor = struct { x_px: i64, y_px: i64, row: i64, col: i64 };
+fn splitAnchorOriginPx(g: *const grid_mod.Grid, l: *const split_islands.Layout, anchor: i64, cell_w_px: i64, cell_h_px: i64, depth: u32) ?SplitAnchor {
+    const p = g.win_pos.get(anchor) orelse return null;
+    if (l.cardFor(anchor)) |c| return .{ .x_px = c.grid_x_px, .y_px = c.grid_y_px, .row = p.row, .col = p.col };
+    if (p.anchor_grid == 1 or p.anchor_grid == anchor or depth == 0)
+        return .{ .x_px = l.x.edgePx(p.col), .y_px = l.y.edgePx(p.row), .row = p.row, .col = p.col };
+    const a = splitAnchorOriginPx(g, l, p.anchor_grid, cell_w_px, cell_h_px, depth - 1) orelse return null;
+    return .{
+        .x_px = a.x_px + (@as(i64, p.col) - a.col) * cell_w_px,
+        .y_px = a.y_px + (@as(i64, p.row) - a.row) * cell_h_px,
+        .row = p.row,
+        .col = p.col,
+    };
+}
+
 /// Where a placed grid's layer starts on its surface, in pixels: its
 /// placement in surface cells, except that an east-anchored float in a view
 /// mode keeps its right edge where Neovim put it. The layout and every
@@ -6608,6 +6627,14 @@ pub const PopupmenuAnchorPlacement = struct { win: i64, row: i32, col: i32 };
 /// grid origin, and a float anchored in a split at the same cell of that card.
 pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.GridPos, placed: grid_mod.SurfacePlacement, cols: u32, cell_w_px: i64, cell_h_px: i64, split: ?*const split_islands.Layout) [2]i64 {
     if (split) |l| if (placed.surface == 1) {
+        // A float on a window (or on a float on one) keeps its place
+        // relative to its anchor as without split islands: mapping its own
+        // top-left cell through the map would add a boundary step whenever
+        // it sits past the anchor window's edge (a popup below the last line).
+        if (pos.anchor_grid != 1 and pos.anchor_grid != grid_id) {
+            if (splitAnchorOriginPx(g, l, pos.anchor_grid, cell_w_px, cell_h_px, 8)) |a|
+                return .{ a.x_px + (placed.col - a.col) * cell_w_px, a.y_px + (placed.row - a.row) * cell_h_px };
+        }
         const row = std.math.lossyCast(u32, placed.row);
         const col = std.math.lossyCast(u32, placed.col);
         return .{ l.x.edgePx(col), l.y.edgePx(row) };
@@ -20149,6 +20176,55 @@ test "popupmenu anchor is published in the coordinates of the window that shows 
     try std.testing.expectEqual(@as(i64, 2), p.win);
     try std.testing.expectEqual(@as(i32, 5), p.row);
     try std.testing.expectEqual(@as(i32, 4), p.col);
+}
+
+test "under split islands a float keeps its place relative to the window it is anchored on" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    const g = &core.grid;
+    // Two windows side by side on 81 x 30 (separator column 40), statuslines
+    // on row 28; cell 10 x 20, margin = padding = gap = 12.
+    const m: split_islands.Metrics = .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 30, 81, m, .{});
+    try g.win_pos.put(g.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try g.win_pos.put(g.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    const right = l.cardFor(3).?;
+    const left = l.cardFor(2).?;
+
+    // A float on the left window whose top-left sits past its right edge
+    // (global col 42, past the separator at 40): at the left card's
+    // grid origin plus its cells, as without split islands.
+    const f4: grid_mod.GridPos = .{ .row = 5, .col = 42, .anchor_grid = 2 };
+    const o4 = placedGridOriginPx(g, 4, f4, .{ .surface = 1, .row = 5, .col = 42 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ left.grid_x_px + 42 * 10, left.grid_y_px + 5 * 20 }, o4);
+    try std.testing.expect(o4[0] != l.x.edgePx(42));
+
+    // A float on the right window whose top-left sits past the left
+    // window's boundary: relative to the right card, not the map's step.
+    const f5: grid_mod.GridPos = .{ .row = 27, .col = 45, .anchor_grid = 3 };
+    const o5 = placedGridOriginPx(g, 5, f5, .{ .surface = 1, .row = 27, .col = 45 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ right.grid_x_px + 4 * 10, right.grid_y_px + 27 * 20 }, o5);
+    // A popup two rows below the left window's last line (row 29, past
+    // the statusline boundary) stays there instead of jumping the gap.
+    const f6: grid_mod.GridPos = .{ .row = 29, .col = 3, .anchor_grid = 2 };
+    const o6 = placedGridOriginPx(g, 6, f6, .{ .surface = 1, .row = 29, .col = 3 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ left.grid_x_px + 3 * 10, left.grid_y_px + 29 * 20 }, o6);
+    try std.testing.expect(o6[1] != l.y.edgePx(29));
+
+    // A float on that float follows it.
+    try g.win_pos.put(g.alloc, 6, f6);
+    const f7: grid_mod.GridPos = .{ .row = 30, .col = 4, .anchor_grid = 6 };
+    const o7 = placedGridOriginPx(g, 7, f7, .{ .surface = 1, .row = 30, .col = 4 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ o6[0] + 10, o6[1] + 20 }, o7);
+
+    // An editor float maps its cell through the layout, as before.
+    const f8: grid_mod.GridPos = .{ .row = 2, .col = 45, .anchor_grid = 1 };
+    const o8 = placedGridOriginPx(g, 8, f8, .{ .surface = 1, .row = 2, .col = 45 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ l.x.edgePx(45), l.y.edgePx(2) }, o8);
 }
 
 test "a popupmenu anchored in a grid with its own font is published in global cells" {
