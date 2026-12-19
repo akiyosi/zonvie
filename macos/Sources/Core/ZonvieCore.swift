@@ -3145,6 +3145,16 @@ final class ZonvieCore {
         return zonvie_core_external_resize_outstanding(core, gridId, rows, cols) != 0
     }
 
+    /// Split islands on with `metrics` (device px), or off with nil.
+    func setSplitIslands(_ metrics: zonvie_split_islands_metrics?) {
+        guard let core else { return }
+        if var m = metrics {
+            zonvie_core_set_split_islands(core, &m)
+        } else {
+            zonvie_core_set_split_islands(core, nil)
+        }
+    }
+
     func updateLayoutPx(drawableW: UInt32, drawableH: UInt32, cellW: UInt32, cellH: UInt32) {
         guard let core else { return }
         zonvie_core_update_layout_px(core, drawableW, drawableH, cellW, cellH)

@@ -267,6 +267,38 @@ final class MetalTerminalView: GridInputView {
                 radiusPx: (EditorCardLayout.radiusPt * backingScale).rounded())
         }
         renderer.setIsland(island)
+        syncSplitIslands()
+    }
+
+    /// Split islands (ViewController.setGridArea): every split window gets
+    /// its own card, laid out by the core from EditorCardLayout's sizes.
+    var splitIslandsEnabled = false {
+        didSet {
+            guard splitIslandsEnabled != oldValue else { return }
+            syncSplitIslands()
+            requestRedraw()
+        }
+    }
+    /// The metrics last handed to the core; nil while off. Main thread.
+    private var appliedSplitIslandsPx: zonvie_split_islands_metrics?
+
+    /// Hand the core the card sizes in device pixels, or turn the cards off.
+    /// Only on a change: the core relayouts the main grid on every call.
+    private func syncSplitIslands() {
+        guard let core else { return }
+        let wanted: zonvie_split_islands_metrics? = splitIslandsEnabled ? zonvie_split_islands_metrics(
+            margin_px: Int32((EditorCardLayout.marginPt * backingScale).rounded()),
+            padding_px: Int32((EditorCardLayout.paddingPt * backingScale).rounded()),
+            gap_px: Int32((EditorCardLayout.scrollbarGapPt * backingScale).rounded())) : nil
+        let same: Bool
+        switch (wanted, appliedSplitIslandsPx) {
+        case (nil, nil): same = true
+        case let (w?, a?): same = w.margin_px == a.margin_px && w.padding_px == a.padding_px && w.gap_px == a.gap_px
+        default: same = false
+        }
+        if same { return }
+        appliedSplitIslandsPx = wanted
+        core.setSplitIslands(wanted)
     }
 
     /// Insets of the rounded editor card from the drawable edges; nil draws
@@ -293,6 +325,8 @@ final class MetalTerminalView: GridInputView {
 
     override weak var core: ZonvieCore? {
         didSet {
+            appliedSplitIslandsPx = nil
+            syncSplitIslands()
             core?.requestRedraw = { [weak self] in
                 DispatchQueue.main.async {
                     self?.setNeedsDisplay(self?.bounds ?? .zero)

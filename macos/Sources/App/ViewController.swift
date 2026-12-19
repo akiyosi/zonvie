@@ -512,7 +512,12 @@ final class ViewController: NSViewController {
     /// band above already holds it off the top) and the grid sits inside it
     /// past the padding.
     private func setGridArea(left: CGFloat, right: CGFloat, top: CGFloat, column: CGFloat) {
-        guard titlebarLayout.island else {
+        // Split islands: the core lays the cards out in the whole area the
+        // chrome leaves (it takes the margin, paddings and gaps itself), and
+        // the renderer draws the cards it reports instead of one editor card.
+        let splitIslands = titlebarLayout.island && ZonvieConfig.shared.window.splitIslands
+        terminalView.splitIslandsEnabled = splitIslands
+        guard titlebarLayout.island, !splitIslands else {
             terminalView.islandInsetsPt = nil
             terminalView.scrollbarCardInsetsPt = (0, 0, 0)
             terminalView.gridInsetsPt = (left, right + column, top, 0)
