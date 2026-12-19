@@ -5872,12 +5872,58 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             return .rows(layer.gridId)
         }
         if f.rootContentRows.isEmpty { return .none }
+        // Grid 1 dirt is per row, and side-by-side statuslines share one:
+        // a changed row counts for this pane only when its cells in this
+        // statusline's columns differ from what the pane last drew.
         var owes = false
         forEachRootSegment(split) { s, card in
             guard !owes, card?.grid_id == c.grid_id else { return }
-            owes = f.rootContentRows.intersects(integersIn: Int(s.row)..<Int(s.row + s.rows))
+            for row in Int(s.row)..<Int(s.row + s.rows) where f.rootContentRows.contains(row) {
+                let key = Self.segmentKey(row: row, col: Int(s.col))
+                if splitSegmentSignatures[key] != rootCellsSignature(f, row: row, col: Int(s.col), cols: Int(s.cols), cellW: cellW) {
+                    owes = true
+                    return
+                }
+            }
         }
         return owes ? .statusline : .none
+    }
+
+    /// What each pane last drew of its statusline cells, by segmentKey.
+    private var splitSegmentSignatures: [Int: Int] = [:]
+
+    private static func segmentKey(row: Int, col: Int) -> Int { row << 20 | col }
+
+    /// A digest of the triangles of grid 1 row `row` that overlap columns
+    /// `col..<col+cols` (x in grid px; a background run wider than the span
+    /// counts too). Equal digests draw equal pixels there.
+    private func rootCellsSignature(_ f: MainSurfaceFrame, row: Int, col: Int, cols: Int, cellW: Int) -> Int {
+        var h = Hasher()
+        guard let r = f.resolveRow(row) else { return h.finalize() }
+        let left = Float(col * cellW), right = Float((col + cols) * cellW)
+        let v = r.vb.contents().bindMemory(to: Vertex.self, capacity: r.vc)
+        var i = 0
+        while i + 2 < r.vc {
+            let a = v[i].position.x, b = v[i + 1].position.x, c = v[i + 2].position.x
+            if max(a, b, c) > left && min(a, b, c) < right {
+                withUnsafeBytes(of: v[i]) { h.combine(bytes: $0) }
+                withUnsafeBytes(of: v[i + 1]) { h.combine(bytes: $0) }
+                withUnsafeBytes(of: v[i + 2]) { h.combine(bytes: $0) }
+            }
+            i += 3
+        }
+        return h.finalize()
+    }
+
+    /// Record card `c`'s statusline cells as the pane now draws them.
+    private func recordSplitSegments(_ f: MainSurfaceFrame, _ split: SplitCards, _ c: zonvie_card, cellW: Int) {
+        forEachRootSegment(split) { s, card in
+            guard card?.grid_id == c.grid_id else { return }
+            for row in Int(s.row)..<Int(s.row + s.rows) {
+                splitSegmentSignatures[Self.segmentKey(row: row, col: Int(s.col))] =
+                    rootCellsSignature(f, row: row, col: Int(s.col), cols: Int(s.cols), cellW: cellW)
+            }
+        }
     }
 
     /// Whether `layer` lies wholly inside `card` (surface px).
@@ -5943,9 +5989,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             let owe = splitPaneOwesWork(f, split, c, cellW: cw, cellH: ch)
             if !forceAll, previous == signature, owe == .none { continue }
             splitPaneSignatures[c.grid_id] = signature
+            recordSplitSegments(f, split, c, cellW: cw)
             redrawn += 1
             if ZonvieCore.appLogEnabled {
-                let why = forceAll ? "force" : previous == nil ? "new" : previous != signature ? "hash" : "\(owe)"
+                let why = forceAll ? "force" : previous == nil ? "new" : owe != .none ? "\(owe)" : "hash"
                 splitPaneReasons += "\(splitPaneReasons.isEmpty ? "" : ",")g\(c.grid_id):\(why)"
             }
             let rpd = MTLRenderPassDescriptor()
