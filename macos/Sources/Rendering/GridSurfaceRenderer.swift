@@ -4312,7 +4312,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 state.drawBlitClearBand = nil
                 state.drawAllRows = state.needsFullRedraw
                 state.needsFullRedraw = false
-                if !state.drawRows.isEmpty || state.drawScroll != nil || state.drawAllRows {
+                state.drawOwnWork = !state.drawRows.isEmpty || state.drawScroll != nil || state.drawAllRows
+                if state.drawOwnWork {
                     f.anyLayerWork = true
                 }
             }
@@ -5833,26 +5834,50 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         h.combine(retained)
     }
 
+    /// Why a pane owes rows this frame (logged as the redraw reason).
+    enum SplitPaneOwe: Equatable, CustomStringConvertible {
+        case none
+        case noState(Int64), all(Int64), scroll(Int64), rows(Int64)
+        case statusline
+        var description: String {
+            switch self {
+            case .none: return "none"
+            case .noState(let g): return "g\(g)-nostate"
+            case .all(let g): return "g\(g)-all"
+            case .scroll(let g): return "g\(g)-scroll"
+            case .rows(let g): return "g\(g)-rows"
+            case .statusline: return "statusline"
+            }
+        }
+    }
+    /// The reasons of this frame's redrawn panes; built only while logging.
+    private var splitPaneReasons = ""
+
     /// Whether card `c`'s pane owes rows this frame: its window or a float
     /// it holds has dirty rows, a scroll or a full redraw, or a grid 1 row
-    /// of its statusline is dirty.
-    private func splitPaneOwesWork(_ f: MainSurfaceFrame, _ split: SplitCards, _ c: zonvie_card, cellW: Int, cellH: Int) -> Bool {
+    /// of its statusline changed.
+    private func splitPaneOwesWork(_ f: MainSurfaceFrame, _ split: SplitCards, _ c: zonvie_card, cellW: Int, cellH: Int) -> SplitPaneOwe {
         for entry in layerSnapshot.dropFirst() {
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
             guard rows > 0 else { continue }
             guard layer.gridId == c.grid_id || ((layer.isFloat || layer.isMsg)
                 && self.layer(layer, rows: rows, isInside: c, cellW: cellW, cellH: cellH)) else { continue }
-            guard let state = entry.state else { return true }
-            if state.drawAllRows || state.drawScroll != nil || !state.drawRows.isEmpty { return true }
+            guard let state = entry.state else { return .noState(layer.gridId) }
+            // Its own work only: drawRows by now also holds rows the surface
+            // damage bands add for other layers, which share no pane pixels.
+            guard state.drawOwnWork else { continue }
+            if state.drawAllRows { return .all(layer.gridId) }
+            if state.drawScroll != nil { return .scroll(layer.gridId) }
+            return .rows(layer.gridId)
         }
-        if f.rootContentRows.isEmpty { return false }
+        if f.rootContentRows.isEmpty { return .none }
         var owes = false
         forEachRootSegment(split) { s, card in
             guard !owes, card?.grid_id == c.grid_id else { return }
             owes = f.rootContentRows.intersects(integersIn: Int(s.row)..<Int(s.row + s.rows))
         }
-        return owes
+        return owes ? .statusline : .none
     }
 
     /// Whether `layer` lies wholly inside `card` (surface px).
@@ -5898,7 +5923,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var redrawn = 0
         defer {
             if ZonvieCore.appLogEnabled {
-                ZonvieCore.appLog("[split_islands] panes redrawn=\(redrawn)/\(split.cards.count) force=\(forceAll)")
+                ZonvieCore.appLog("[split_islands] panes redrawn=\(redrawn)/\(split.cards.count) force=\(forceAll) reasons=\(splitPaneReasons)")
+                splitPaneReasons.removeAll(keepingCapacity: true)
             }
         }
         for c in split.cards {
@@ -5913,12 +5939,15 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
             // A pane keeps its pixels until something drawn in it changes.
             let signature = splitPaneSignature(f, c, cellW: cw, cellH: ch)
-            if !forceAll, splitPaneSignatures[c.grid_id] == signature,
-               !splitPaneOwesWork(f, split, c, cellW: cw, cellH: ch) {
-                continue
-            }
+            let previous = splitPaneSignatures[c.grid_id]
+            let owe = splitPaneOwesWork(f, split, c, cellW: cw, cellH: ch)
+            if !forceAll, previous == signature, owe == .none { continue }
             splitPaneSignatures[c.grid_id] = signature
             redrawn += 1
+            if ZonvieCore.appLogEnabled {
+                let why = forceAll ? "force" : previous == nil ? "new" : previous != signature ? "hash" : "\(owe)"
+                splitPaneReasons += "\(splitPaneReasons.isEmpty ? "" : ",")g\(c.grid_id):\(why)"
+            }
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = tex
             rpd.colorAttachments[0].loadAction = .clear
@@ -6019,7 +6048,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             h.combine(layer.originPx.x); h.combine(layer.originPx.y)
             combineScrollTerms(&h, f, gridId: layer.gridId)
             if let s = entry.state {
-                if s.drawAllRows || s.drawScroll != nil || !s.drawRows.isEmpty { owes = true }
+                if s.drawOwnWork { owes = true }
             } else {
                 owes = true
             }

@@ -1533,6 +1533,10 @@ final class SurfaceLayerDrawState {
     var drawRows: [Int] = []
     var drawScroll: SurfaceRowScroll? = nil
     var drawAllRows = false
+    /// The grid's own work this frame as consumed (rows, a shift or a full
+    /// redraw), before surface damage bands widen `drawRows` with rows other
+    /// layers expose. Split panes redraw for this, as they share no pixels.
+    var drawOwnWork = false
     /// The band this frame's accepted GPU scroll copy vacated, in the layer's
     /// own pixel space, or nil when no blit ran for this layer.
     var drawBlitClearBand: (clearTopPx: Int, clearBottomPx: Int)? = nil
