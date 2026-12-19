@@ -4628,7 +4628,23 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         guard f.drawsBands else { return }
         let rootOriginYPx = Int(f.rootLayerOrigin.y.rounded(.down))
         damageBands.addPlacementChanges(layerSnapshot, rowHeightPx: bandRowHeightPx)
-        damageBands.addRows(f.dirtyRows, originYPx: rootOriginYPx, rowHeightPx: bandRowHeightPx)
+        if let split = f.splitCards {
+            // Split islands draw grid 1 at its segments, not on its own rows:
+            // a dirty row damages the segment that holds it, where it is
+            // drawn, so the layers over that segment (a float) are redrawn
+            // on top of it.
+            withUnsafeBytes(of: split.map.segments) { raw in
+                let segs = raw.bindMemory(to: zonvie_root_segment.self)
+                for i in 0..<min(Int(split.map.segment_count), segs.count) {
+                    let s = segs[i]
+                    let lo = Int(s.row), hi = Int(s.row + s.rows)
+                    guard f.dirtyRows.contains(where: { $0 >= lo && $0 < hi }) else { continue }
+                    damageBands.addSpan(topPx: Int(s.y_px), bottomPx: Int(s.y_px) + Int(s.rows) * bandRowHeightPx)
+                }
+            }
+        } else {
+            damageBands.addRows(f.dirtyRows, originYPx: rootOriginYPx, rowHeightPx: bandRowHeightPx)
+        }
         for entry in layerSnapshot.dropFirst() {
             let layer = entry.layer
             let rowCount = f.layerResolvableRowCount(entry)
@@ -4741,8 +4757,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // dirty row, a layer moved, resized or removed) is cleared across
             // the full width first, so nothing a closed float left in a gap
             // or a card's padding survives. The segments and layers then
-            // redraw inside it; the segments are redrawn whole, so a band
-            // over one is always followed by its redraw.
+            // redraw inside it: the segments where a band crosses them
+            // (collectDamageBands bands a dirty row at its segment).
             let bandsToClear = plan.loadsPreviousContents && f.drawsBands && !damageBands.bands.isEmpty
             if bandsToClear {
                 enc.setRenderPipelineState(f.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!)
@@ -4766,7 +4782,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: backTex.width, height: backTex.height))
             }
             if plan.encodesRootRows || bandsToClear {
-                encodeSplitRootRows(f, split, enc: enc, backTex: backTex)
+                encodeSplitRootRows(f, split, enc: enc, backTex: backTex,
+                                    bands: plan.loadsPreviousContents && f.drawsBands ? damageBands.bands : nil)
             }
         } else if plan.encodesRootRows {
             encodeRootRows(&f, enc: enc, rowPassPlan: plan.rowPassPlan, backTex: backTex, view: view)
@@ -4847,11 +4864,16 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// with the encoder clipped to the segment's rect and its transform
     /// moving cell (row, col) to the segment's pixel origin. Grid 1 cells in
     /// no segment are the gaps and are never drawn. `scale` is the target's
-    /// size relative to the surface (the glow extract's half size). Restores
-    /// the full-target scissor and the root's transform afterwards.
+    /// size relative to the surface (the glow extract's half size). With
+    /// `bands`, only the parts of segments inside a damage band are drawn,
+    /// once per band under the band's clip: the layers over a segment (a
+    /// float) are redrawn only inside the bands, so a segment drawn past
+    /// one would paint over them. Restores the full-target scissor and the
+    /// root's transform afterwards.
     private func forEachSplitRootSegment(
         _ f: MainSurfaceFrame, _ split: SplitCards, enc: MTLRenderCommandEncoder,
         scale: Float, targetWidth: Int, targetHeight: Int,
+        bands: [zonvie_damage_band]? = nil,
         _ body: (_ rows: Range<Int>, _ cols: Range<Int>) -> Void
     ) {
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
@@ -4862,17 +4884,26 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 let s = segs[i]
                 let row = Int(s.row), col = Int(s.col), rows = Int(s.rows), cols = Int(s.cols)
                 guard rows > 0, cols > 0 else { continue }
-                guard let sr = clampScissor(
-                    x: Int((Float(s.x_px) * scale).rounded(.down)),
-                    y: Int((Float(s.y_px) * scale).rounded(.down)),
-                    width: Int((Float(cols * cw) * scale).rounded(.up)),
-                    height: Int((Float(rows * ch) * scale).rounded(.up)),
-                    targetWidth: targetWidth, targetHeight: targetHeight
-                ) else { continue }
-                enc.setScissorRect(sr)
+                let x = Int((Float(s.x_px) * scale).rounded(.down))
+                let w = Int((Float(cols * cw) * scale).rounded(.up))
+                let top = Int((Float(s.y_px) * scale).rounded(.down))
+                let bottom = top + Int((Float(rows * ch) * scale).rounded(.up))
                 let origin = f.rootLayerOrigin + simd_float2(Float(Int(s.x_px) - col * cw), Float(Int(s.y_px) - row * ch))
-                bindLayerTransform(encoder: enc, LayerTransform(originPx: origin, extentPx: extent))
-                body(row..<(row + rows), col..<(col + cols))
+                func draw(_ y0: Int, _ y1: Int) {
+                    guard let sr = clampScissor(x: x, y: y0, width: w, height: y1 - y0,
+                                                targetWidth: targetWidth, targetHeight: targetHeight) else { return }
+                    enc.setScissorRect(sr)
+                    bindLayerTransform(encoder: enc, LayerTransform(originPx: origin, extentPx: extent))
+                    body(row..<(row + rows), col..<(col + cols))
+                }
+                guard let bands else {
+                    draw(top, bottom)
+                    continue
+                }
+                for band in bands {
+                    let y0 = max(top, Int(band.top_px)), y1 = min(bottom, Int(band.bottom_px))
+                    if y1 > y0 { draw(y0, y1) }
+                }
             }
         }
         enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
@@ -4905,19 +4936,20 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// encodeRootRows under split islands. Every segment is redrawn whole on
-    /// each frame that draws root rows, whatever the dirty rows: they are a
-    /// few rows (tabline, statuslines, cmdline), and the band logic of the
-    /// unsplit pass describes full-width rows these blocks no longer are.
+    /// encodeRootRows under split islands: every segment, or with `bands`
+    /// (a loaded back texture) the parts of segments inside them, which
+    /// covers the dirty rows (collectDamageBands bands them at their
+    /// segments) and whatever the band clear erased.
     /// The bg goes under each block first: an empty row draws nothing, and a
     /// loaded back texture would keep its old glyphs.
     private func encodeSplitRootRows(
-        _ frame: MainSurfaceFrame, _ split: SplitCards, enc: MTLRenderCommandEncoder, backTex: MTLTexture
+        _ frame: MainSurfaceFrame, _ split: SplitCards, enc: MTLRenderCommandEncoder, backTex: MTLTexture,
+        bands: [zonvie_damage_band]? = nil
     ) {
         let cw = Float(frame.cellWi), ch = Int(frame.cellHi)
         let bgPipe = frame.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!
         forEachSplitRootSegment(frame, split, enc: enc, scale: 1,
-                                targetWidth: backTex.width, targetHeight: backTex.height) { rows, cols in
+                                targetWidth: backTex.width, targetHeight: backTex.height, bands: bands) { rows, cols in
             enc.setRenderPipelineState(bgPipe)
             drawSurfaceBackgroundClearBand(
                 enc,
