@@ -800,6 +800,57 @@ fragment float4 ps_island(CopyVSOut in [[stage_in]],
     return u.ground * (1.0 - coverage) + border * (coverage - inner) + inside * inner;
 }
 
+/// Mirrors SplitIslandsUniforms in MetalTypes.swift.
+struct SplitIslandsUniforms {
+    float4 grid;      // back buffer rect, px
+    float2 uvScale;
+    float radius;
+    uint cardCount;   // rects[0 ..< cardCount] are rounded cards
+    uint rectCount;   // rects[cardCount ..< rectCount] are plain rects
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    float4 bg;
+    float4 ground;
+};
+
+/// Split islands: every card as ps_island draws its one card (ground, 1px
+/// border, rounded edge), but the back buffer shows through the whole card,
+/// whose padding the back buffer holds at the bg; plain rects (the rows
+/// outside every card) show the back buffer square; the rest is ground.
+/// Cards never overlap, so the first one a pixel touches decides it.
+fragment float4 ps_split_islands(CopyVSOut in [[stage_in]],
+                                 texture2d<float> srcTexture [[texture(0)]],
+                                 sampler samp [[sampler(0)]],
+                                 constant SplitIslandsUniforms& u [[buffer(0)]],
+                                 constant float4* rects [[buffer(1)]]) {
+    float2 p = in.position.xy;
+    float4 back = u.bg;
+    if (all(p >= u.grid.xy) && all(p < u.grid.zw)) {
+        float2 uv = (p - u.grid.xy) / (u.grid.zw - u.grid.xy) * u.uvScale;
+        back = srcTexture.sample(samp, uv);
+    }
+    for (uint i = 0; i < u.cardCount; i++) {
+        float4 r = rects[i];
+        if (any(p < r.xy - 1.0) || any(p > r.zw + 1.0)) continue;
+        float2 center = (r.xy + r.zw) * 0.5;
+        float2 half_size = (r.zw - r.xy) * 0.5;
+        float2 q = abs(p - center) - half_size + u.radius;
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - u.radius;
+        float coverage = clamp(0.5 - d, 0.0, 1.0);
+        if (coverage <= 0.0) continue;
+        float inner = clamp(-0.5 - d, 0.0, 1.0);
+        float toward = dot(u.bg.rgb, float3(0.299, 0.587, 0.114)) < 0.5 ? 1.0 : 0.0;
+        float4 border = float4(mix(u.bg.rgb, float3(toward), ISLAND_BORDER_MIX), u.bg.a);
+        return u.ground * (1.0 - coverage) + border * (coverage - inner) + back * inner;
+    }
+    for (uint i = u.cardCount; i < u.rectCount; i++) {
+        float4 r = rects[i];
+        if (all(p >= r.xy) && all(p < r.zw)) return back;
+    }
+    return u.ground;
+}
+
 // Vertex shader paired with user-supplied fragment shaders compiled from
 // GLSL via glslang + SPIRV-Cross. SPIRV-Cross emits fragment inputs with
 // explicit `[[user(locnN)]]` attributes derived from `layout(location=N)` in

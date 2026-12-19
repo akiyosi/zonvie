@@ -254,6 +254,8 @@ final class SharedRenderResources {
     /// The main surface's rounded editor card (ps_island); nil leaves the
     /// card undrawn and the composite falls back to the plain inset pad.
     var islandPipeline: MTLRenderPipelineState?
+    /// Split islands' cards (ps_split_islands); nil falls back to the plain inset pad.
+    var splitIslandsPipeline: MTLRenderPipelineState?
 
     /// The bloom chain: extract, the Dual Kawase down/up pair, the composite,
     /// the occlusion pass that keeps glow off covered rows, and the bilinear
@@ -1729,6 +1731,17 @@ extension SharedRenderResources {
             islandPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             ZonvieCore.appLog("WARNING: Failed to make island pipeline: \(error)")
+        }
+        guard let splitFs = lib.makeFunction(name: "ps_split_islands") else {
+            ZonvieCore.appLog("WARNING: Missing ps_split_islands shader (split cards disabled)")
+            return
+        }
+        let splitDesc = Self.makeCopyPipelineDescriptor(
+            vsCopy: vsCopy, fsCopy: splitFs, vertexDescriptor: copyVertexDesc, pixelFormat: pixelFormat)
+        do {
+            splitIslandsPipeline = try device.makeRenderPipelineState(descriptor: splitDesc)
+        } catch {
+            ZonvieCore.appLog("WARNING: Failed to make split islands pipeline: \(error)")
         }
     }
 
