@@ -530,7 +530,7 @@ fn drawSplitStatic(app: *App, t: *Target) usize {
     if (key != t.split_uploaded_key or prep.gen != t.split_uploaded_gen) {
         buildSplitCards(app, t, scale, a);
         t.scratch.appendSlice(app.alloc, prep.verts.items) catch {};
-        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(t.scratch.items.len * @sizeOf(core.Vertex)), if (t.scratch.items.len == 0) null else t.scratch.items.ptr, gl.GL_STATIC_DRAW);
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(t.scratch.items.len * @sizeOf(core.Vertex)), if (t.scratch.items.len == 0) null else t.scratch.items.ptr, gl.GL_DYNAMIC_DRAW);
         t.split_count = t.scratch.items.len;
         t.split_uploaded_key = key;
         t.split_uploaded_gen = prep.gen;
