@@ -590,6 +590,17 @@ final class MetalTerminalView: GridInputView {
         renderer?.committedLayerCells(gridId)
     }
 
+    override func splitRootCellAt(_ pointPx: CGPoint) -> (row: Int32, col: Int32)? {
+        guard let split = renderer?.committedSplitCardsSnapshot() else { return nil }
+        var row: Int32 = 0, col: Int32 = 0
+        withUnsafePointer(to: split.map) {
+            zonvie_split_map_cell_at($0, Int32(pointPx.x.rounded(.down)), Int32(pointPx.y.rounded(.down)), &row, &col)
+        }
+        return (row, col)
+    }
+
+    override var hasSplitLayout: Bool { renderer?.committedSplitCardsSnapshot() != nil }
+
     override func layout() {
         super.layout()
         ZonvieCore.appLog("[DEBUG-LAYOUT] bounds=\(bounds) drawableSize=\(drawableSize)")
@@ -1212,6 +1223,13 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     func committedLayerOriginPx(_ gridId: Int64) -> CGPoint? { nil }
 
+    /// Split islands: the grid 1 cell under `pointPx` (grid-area pixels) by
+    /// the committed pointer map; nil without a split layout.
+    func splitRootCellAt(_ pointPx: CGPoint) -> (row: Int32, col: Int32)? { nil }
+
+    /// Whether a split layout is committed (splitRootCellAt answers).
+    var hasSplitLayout: Bool { false }
+
     /// The layer's rows and columns in its own cells, as the hit test clamps by.
     func committedLayerCells(_ gridId: Int64) -> (rows: Int32, cols: Int32)? { nil }
 
@@ -1233,8 +1251,12 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, requireScrollable: Bool
     ) -> (gridId: Int64, row: Int32, col: Int32) {
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
-        let latticeRow = Int32((pointPx.y / cellH).rounded(.down))
-        let latticeCol = Int32((pointPx.x / cellW).rounded(.down))
+        // Under split islands grid 1's cells are not a plain lattice: the map
+        // names the cell, and a gap names the separator or statusline beside
+        // it, so a drag there resizes windows.
+        let splitCell = splitRootCellAt(pointPx)
+        let latticeRow = splitCell?.row ?? Int32((pointPx.y / cellH).rounded(.down))
+        let latticeCol = splitCell?.col ?? Int32((pointPx.x / cellW).rounded(.down))
         // Refreshes the snapshot resolvePointerGrid reads.
         let grids = core.getVisibleGridsCached()
         var hit = core.resolvePointerGrid(surfaceId: surfaceId, row: latticeRow, col: latticeCol,
@@ -1259,6 +1281,10 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             break
         }
         let target = hit?.gridId ?? surfaceId
+        if let splitCell, target == surfaceId {
+            ZonvieCore.appLog("[hitTest] surface=\(surfaceId) split root row=\(splitCell.row) col=\(splitCell.col)")
+            return (target, splitCell.row, splitCell.col)
+        }
         guard let info = grids.first(where: { $0.gridId == target }) else {
             return hit.map { ($0.gridId, $0.row, $0.col) } ?? (surfaceId, latticeRow, latticeCol)
         }
@@ -1277,7 +1303,13 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, pinned: Int64
     ) -> (gridId: Int64, row: Int32, col: Int32) {
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
+        // A drag pinned to grid 1 under split islands (a separator or
+        // statusline press) follows the map, gaps included.
+        if pinned == surfaceId, let splitCell = splitRootCellAt(pointPx) {
+            return (surfaceId, splitCell.row, splitCell.col)
+        }
         guard let info = core.getVisibleGridsCached().first(where: { $0.gridId == pinned }) else {
+            if let splitCell = splitRootCellAt(pointPx) { return (surfaceId, splitCell.row, splitCell.col) }
             return (surfaceId, Int32((pointPx.y / cellH).rounded(.down)), Int32((pointPx.x / cellW).rounded(.down)))
         }
         let displacedPx = drawnFollowerOffsetsPx(cellH: cellH)[pinned] ?? 0
@@ -1293,7 +1325,10 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, grid: ZonvieCore.GridInfo,
         scrollOffsetPx: CGFloat
     ) -> (row: Int32, col: Int32) {
-        let lattice = CGPoint(x: CGFloat(grid.startCol) * cellW, y: CGFloat(grid.startRow) * cellH)
+        // Under split islands a split sits in its card, off the lattice: its
+        // cells count from the committed layer's origin.
+        let lattice = (hasSplitLayout ? committedLayerOriginPx(grid.gridId) : nil)
+            ?? CGPoint(x: CGFloat(grid.startCol) * cellW, y: CGFloat(grid.startRow) * cellH)
         if let gf = core?.gridCellPx(grid.gridId) {
             let origin = committedLayerOriginPx(grid.gridId) ?? lattice
             return fontGridCellAt(localX: pointPx.x - origin.x, localY: pointPx.y - origin.y,
