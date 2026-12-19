@@ -61,6 +61,17 @@ pub const Prepared = struct {
     strips: [max_strips]Strip = undefined,
     strips_len: usize = 0,
     root_bottom: i32 = 0,
+    /// The strips, then every piece's rows, as one vertex list in view px:
+    /// each piece's rows moved to its place and cut to its cells (bake), so
+    /// a frame draws all of grid 1 in one call with no scissor. Capacity
+    /// reused across commits.
+    verts: std.ArrayListUnmanaged(core.Vertex) = .empty,
+    /// Bumped by every prepare: the renderer uploads `verts` again.
+    gen: u64 = 0,
+
+    pub fn deinit(self: *Prepared, alloc: std.mem.Allocator) void {
+        self.verts.deinit(alloc);
+    }
 
     pub fn pieceSlice(self: *const Prepared) []const Piece {
         return self.pieces[0..self.pieces_len];
@@ -71,8 +82,68 @@ pub const Prepared = struct {
 };
 
 /// Fill `out` from `st` and grid 1's committed rows (`rows[i].verts.items`
-/// the vertices of row i). Pre: cell sizes > 0.
-pub fn prepare(out: *Prepared, st: *const State, rows: anytype, cell_w: i32, cell_h: i32) void {
+/// the vertices of row i), baking the vertex list. On allocation failure the
+/// list is left empty (the pieces and strips still hold). Pre: cell sizes > 0.
+pub fn prepare(out: *Prepared, alloc: std.mem.Allocator, st: *const State, rows: anytype, cell_w: i32, cell_h: i32) void {
+    prepareGeometry(out, st, rows, cell_w, cell_h);
+    out.gen +%= 1;
+    out.verts.clearRetainingCapacity();
+    for (out.stripSlice()) |s| appendRect(&out.verts, alloc, s.rect, s.color) catch return out.verts.clearRetainingCapacity();
+    for (out.pieceSlice()) |p| {
+        var r: u32 = 0;
+        while (r < p.rows) : (r += 1) {
+            const row = p.row + r;
+            if (row >= rows.len) break;
+            bake(&out.verts, alloc, rows[row].verts.items, p) catch return out.verts.clearRetainingCapacity();
+        }
+    }
+}
+
+/// A solid rect as two background triangles (texCoord.x < 0).
+fn appendRect(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, r: Rect, color: [4]f32) !void {
+    const x0: f32 = @floatFromInt(r.x);
+    const y0: f32 = @floatFromInt(r.y);
+    const x1: f32 = @floatFromInt(r.right());
+    const y1: f32 = @floatFromInt(r.bottom());
+    const pts = [_][2]f32{ .{ x0, y0 }, .{ x1, y0 }, .{ x0, y1 }, .{ x1, y0 }, .{ x1, y1 }, .{ x0, y1 } };
+    for (pts) |p| try list.append(alloc, .{ .position = p, .texCoord = .{ -1, -1 }, .color = color, .grid_id = 0, .deco_flags = 0, .deco_phase = 0 });
+}
+
+/// One grid 1 row's triangles moved to piece `p`'s place and cut to its
+/// cells, as its scissor cut them: a background triangle is clamped to the
+/// cells (a background run is an axis-aligned rect, so clamping its corners
+/// clips it exactly); any other triangle (glyph, decoration) is kept whole
+/// when it lies inside the cells' columns and dropped when it reaches past
+/// them, so another window's cells on the same row never show.
+pub fn bake(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, verts: []const core.Vertex, p: Piece) !void {
+    const dx: f32 = @floatFromInt(p.dx);
+    const dy: f32 = @floatFromInt(p.dy);
+    const x0: f32 = @floatFromInt(p.cells.x);
+    const x1: f32 = @floatFromInt(p.cells.right());
+    const y0: f32 = @floatFromInt(p.cells.y);
+    const y1: f32 = @floatFromInt(p.cells.bottom());
+    var i: usize = 0;
+    while (i + 2 < verts.len) : (i += 3) {
+        var tri = [3]core.Vertex{ verts[i], verts[i + 1], verts[i + 2] };
+        for (&tri) |*v| {
+            v.position[0] += dx;
+            v.position[1] += dy;
+        }
+        const lo = @min(tri[0].position[0], tri[1].position[0], tri[2].position[0]);
+        const hi = @max(tri[0].position[0], tri[1].position[0], tri[2].position[0]);
+        if (hi <= x0 or lo >= x1) continue;
+        const plain_bg = tri[0].texCoord[0] < 0 and tri[0].deco_flags & deco_visual_mask == 0;
+        if (plain_bg) {
+            for (&tri) |*v| {
+                v.position[0] = std.math.clamp(v.position[0], x0, x1);
+                v.position[1] = std.math.clamp(v.position[1], y0, y1);
+            }
+        } else if (lo < x0 or hi > x1) continue;
+        try list.appendSlice(alloc, &tri);
+    }
+}
+
+fn prepareGeometry(out: *Prepared, st: *const State, rows: anytype, cell_w: i32, cell_h: i32) void {
     out.pieces_len = 0;
     out.strips_len = 0;
     out.root_bottom = rootBottomPx(st, cell_h);
@@ -409,7 +480,10 @@ test "prepare: pieces, strips with resolved edge colours, and grid 1's bottom, o
     var bg = quad(0, 800, red, -1, 0);
     var rows = [_]Row{ .{ .verts = .empty }, .{ .verts = .{ .items = &bg, .capacity = bg.len } } };
     var out: Prepared = .{};
-    prepare(&out, &st, &rows, 10, 20);
+    defer out.deinit(std.testing.allocator);
+    prepare(&out, std.testing.allocator, &st, &rows, 10, 20);
+    // Two strips (6 vertices each), then the row cut to the cells.
+    try std.testing.expectEqual(@as(usize, 2 * 6 + 6), out.verts.items.len);
     try std.testing.expectEqual(@as(usize, 1), out.pieces_len);
     try std.testing.expectEqual(@as(usize, 2), out.strips_len);
     try std.testing.expectEqual(Rect{ .x = 12, .y = 640, .w = 12, .h = 20 }, out.strips[0].rect);
@@ -423,4 +497,27 @@ test "pieceRowsInBand: only the rows a band meets" {
     try std.testing.expectEqual([2]u32{ 1, 2 }, pieceRowsInBand(p, 20, .{ 620, 640 }));
     try std.testing.expectEqual([2]u32{ 1, 3 }, pieceRowsInBand(p, 20, .{ 625, 700 }));
     try std.testing.expectEqual([2]u32{ 0, 0 }, pieceRowsInBand(p, 20, .{ 0, 600 }));
+}
+
+test "bake: rows moved to the piece, backgrounds clamped to its cells, glyphs past them dropped" {
+    const p: Piece = .{ .row = 0, .rows = 1, .cells = .{ .x = 100, .y = 500, .w = 50, .h = 20 }, .dx = 100, .dy = 500, .fill = null };
+    var list: std.ArrayListUnmanaged(core.Vertex) = .empty;
+    defer list.deinit(std.testing.allocator);
+    const red = [4]f32{ 1, 0, 0, 1 };
+    // A background run over cells 0..9 (x 0..100), wider than the piece's 5.
+    const bg = quad(0, 100, red, -1, 0);
+    try bake(&list, std.testing.allocator, &bg, p);
+    try std.testing.expectEqual(@as(usize, 6), list.items.len);
+    for (list.items) |v| {
+        try std.testing.expect(v.position[0] >= 100 and v.position[0] <= 150);
+        try std.testing.expectEqual(@as(f32, 500), v.position[1]);
+    }
+    list.clearRetainingCapacity();
+    // A glyph inside the cells is kept, moved; one reaching past them dropped.
+    const inside = quad(10, 20, red, 0.5, 0);
+    const across = quad(45, 55, red, 0.5, 0);
+    try bake(&list, std.testing.allocator, &inside, p);
+    try bake(&list, std.testing.allocator, &across, p);
+    try std.testing.expectEqual(@as(usize, 6), list.items.len);
+    try std.testing.expectEqual(@as(f32, 110), list.items[0].position[0]);
 }

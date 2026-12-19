@@ -89,6 +89,13 @@ pub const Target = struct {
     /// they were built for (drawSplitCards).
     split_cards_verts: std.ArrayListUnmanaged(core.Vertex) = .empty,
     split_cards_key: u64 = 0,
+    /// The split islands' own buffer (drawSplitStatic): the cards, then
+    /// split_plan.Prepared.verts, uploaded when either changes.
+    split_vao: u32 = 0,
+    split_vbo: u32 = 0,
+    split_count: usize = 0,
+    split_uploaded_key: u64 = 0,
+    split_uploaded_gen: u64 = 0,
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
@@ -190,6 +197,27 @@ pub fn realize(t: *Target) bool {
     gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
     gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(initial_vbo_bytes), null, gl.GL_DYNAMIC_DRAW);
     t.vbo_cap_bytes = initial_vbo_bytes;
+    vertexAttribs();
+
+    // Split islands' cards, strips and grid 1 pieces (drawSplitStatic): a
+    // buffer of its own, uploaded only when they change.
+    gl.glGenVertexArrays(1, &t.split_vao);
+    gl.glBindVertexArray(t.split_vao);
+    gl.glGenBuffers(1, &t.split_vbo);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.split_vbo);
+    vertexAttribs();
+    gl.glBindVertexArray(t.vao);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
+
+    gl.glGenTextures(1, &t.ui_tex);
+    gl.glBindTexture(gl.GL_TEXTURE_2D, t.ui_tex);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
+    return true;
+}
+
+/// core.Vertex's attributes on the bound VAO, from the bound buffer.
+fn vertexAttribs() void {
     const stride: gl.GLsizei = @sizeOf(core.Vertex);
     gl.glEnableVertexAttribArray(0);
     gl.glVertexAttribPointer(0, 2, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(core.Vertex, "position")));
@@ -201,15 +229,11 @@ pub fn realize(t: *Target) bool {
     gl.glVertexAttribIPointer(3, 1, gl.GL_UNSIGNED_INT, stride, @ptrFromInt(@offsetOf(core.Vertex, "deco_flags")));
     gl.glEnableVertexAttribArray(4);
     gl.glVertexAttribPointer(4, 1, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(@offsetOf(core.Vertex, "deco_phase")));
-
-    gl.glGenTextures(1, &t.ui_tex);
-    gl.glBindTexture(gl.GL_TEXTURE_2D, t.ui_tex);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_NEAREST);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_NEAREST);
-    return true;
 }
 
 pub fn unrealize(t: *Target) void {
+    if (t.split_vbo != 0) gl.glDeleteBuffers(1, &t.split_vbo);
+    if (t.split_vao != 0) gl.glDeleteVertexArrays(1, &t.split_vao);
     if (t.ui_tex != 0) gl.glDeleteTextures(1, &t.ui_tex);
     if (t.vbo != 0) gl.glDeleteBuffers(1, &t.vbo);
     if (t.vao != 0) gl.glDeleteVertexArrays(1, &t.vao);
@@ -218,7 +242,9 @@ pub fn unrealize(t: *Target) void {
     const h = t.h_px;
     const flip = t.flip_y;
     const scratch = t.scratch;
-    t.* = .{ .w_px = w, .h_px = h, .flip_y = flip, .scratch = scratch };
+    var cards = t.split_cards_verts;
+    cards.clearRetainingCapacity();
+    t.* = .{ .w_px = w, .h_px = h, .flip_y = flip, .scratch = scratch, .split_cards_verts = cards };
 }
 
 /// Binds the glyph atlas texture to unit 0 with the queued uploads applied,
@@ -285,6 +311,13 @@ fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Laye
         t.vbo_cap_bytes = cap;
     }
     gl.glBufferSubData(gl.GL_ARRAY_BUFFER, 0, @intCast(bytes), verts.ptr);
+    layerUniforms(app, t, layer, scroll_offset_px);
+    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(verts.len));
+}
+
+/// The uniforms that place `layer`'s vertices on the target, scrollable
+/// content `scroll_offset_px` lower.
+fn layerUniforms(app: *App, t: *Target, layer: core.Layer, scroll_offset_px: f32) void {
     const x = transform.layerXform(layer, app.cell_w_px, app.cell_h_px, t.w_px, t.h_px);
     const fy: f32 = if (t.flip_y) -1 else 1;
     gl.glUniform2f(t.u_scale, x.scale[0], fy * x.scale[1]);
@@ -294,7 +327,6 @@ fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Laye
     // Separators are the root grid's, which only the main view holds.
     const fade_px = if (layer.grid_id == 1) layer_geom.separatorFadePx(app.captionless(), chrome.band_pt, app.scale) else 0;
     gl.glUniform1f(t.u_separator_fade, fade_px);
-    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(verts.len));
 }
 
 /// Clips to a rect given top-down in surface px, within the band a partial
@@ -474,6 +506,41 @@ fn drawSplitCards(app: *App, t: *Target) void {
     drawVerts(app, t, t.split_cards_verts.items, shifted(t, surface_layer), 0);
 }
 
+/// The cards, the run-on strips and all of grid 1's pieces in one draw from
+/// the split islands' own buffer, uploaded only when the cards or the
+/// prepared pieces changed (split_plan.Prepared.gen): a frame that changes
+/// neither binds and draws, with no copy, no upload and no scissor. Caller
+/// holds App.mu, with the pipeline bound; leaves the main VAO bound.
+fn drawSplitStatic(app: *App, t: *Target) usize {
+    const scale: i32 = @max(1, @as(i32, @intFromFloat(app.scale)));
+    const a = std.math.clamp(app.window_cfg.opacity, 0, 1);
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.sliceAsBytes(app.split.slice()));
+    h.update(std.mem.asBytes(&app.default_bg));
+    h.update(std.mem.asBytes(&a));
+    h.update(std.mem.asBytes(&scale));
+    const key = h.final();
+    const prep = &app.split_draw;
+    gl.glBindVertexArray(t.split_vao);
+    gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.split_vbo);
+    defer {
+        gl.glBindVertexArray(t.vao);
+        gl.glBindBuffer(gl.GL_ARRAY_BUFFER, t.vbo);
+    }
+    if (key != t.split_uploaded_key or prep.gen != t.split_uploaded_gen) {
+        buildSplitCards(app, t, scale, a);
+        t.scratch.appendSlice(app.alloc, prep.verts.items) catch {};
+        gl.glBufferData(gl.GL_ARRAY_BUFFER, @intCast(t.scratch.items.len * @sizeOf(core.Vertex)), if (t.scratch.items.len == 0) null else t.scratch.items.ptr, gl.GL_STATIC_DRAW);
+        t.split_count = t.scratch.items.len;
+        t.split_uploaded_key = key;
+        t.split_uploaded_gen = prep.gen;
+    }
+    if (t.split_count == 0) return 0;
+    layerUniforms(app, t, shifted(t, surface_layer), 0);
+    gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(t.split_count));
+    return t.split_count;
+}
+
 /// The cards' vertices into the target's scratch buffer.
 fn buildSplitCards(app: *App, t: *Target, scale: i32, a: f32) void {
     const radius: f32 = @floatFromInt(rules.island_radius_pt * scale);
@@ -635,7 +702,11 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         gl.glClear(gl.GL_COLOR_BUFFER_BIT);
         endScissor(t);
     }
-    if (split) drawSplitCards(app, t);
+    // Translucent: the cards first, then each window and piece cleared and
+    // drawn apart (drawSplitRoot). Opaque: cards, strips and pieces in one
+    // retained draw at grid 1 (drawSplitStatic).
+    const split_apart = split and translucentClear(app);
+    if (split_apart) drawSplitCards(app, t);
     const root_bottom = if (split) app.split_draw.root_bottom else 0;
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
@@ -647,7 +718,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
         if (ease.moving()) out.moving = true;
         if (split and layer.grid_id == 1) {
-            out.verts += drawSplitRoot(app, t, shifted(t, layer), grid);
+            out.verts += if (split_apart) drawSplitRoot(app, t, shifted(t, layer), grid) else drawSplitStatic(app, t);
             continue;
         }
         // A float or the message grid stops at grid 1's mapped bottom: past
