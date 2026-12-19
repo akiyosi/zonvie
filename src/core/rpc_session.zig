@@ -1936,6 +1936,11 @@ pub fn setupLastStatusReporter(self: *Core) void {
         \\  pattern = 'laststatus',
         \\  callback = function() report() end,
         \\})
+        \\-- OptionSet does not fire while startup sources the user's config,
+        \\-- which runs after the UI attaches: report the value it left.
+        \\if vim.v.vim_did_enter == 0 then
+        \\  vim.api.nvim_create_autocmd('VimEnter', { group = grp, once = true, callback = function() report() end })
+        \\end
     ;
     self.requestExecLua(lua_code) catch |e| {
         self.log.write("setupLastStatusReporter: requestExecLua failed: {any}\n", .{e});
