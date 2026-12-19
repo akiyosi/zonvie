@@ -3386,17 +3386,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     func committedViewportHeightPx(liveHeight: UInt32, cellHi: UInt32) -> UInt32 {
         lock.lock()
         let height = committedExtent.resolved(liveWidth: 1, liveHeight: liveHeight).height
-        let splitExtentH = committedSplitCards?.extentHPx
         lock.unlock()
-        return Self.viewportSpanPx(snappedPx: (height / cellHi) * cellHi, splitExtentPx: splitExtentH, drawablePx: height)
-    }
-
-    /// The viewport's span along one axis: whole cells, or with split
-    /// islands the extent the cards and grid 1 are laid out on (wider than
-    /// whole cells by the gaps), within the drawable.
-    static func viewportSpanPx(snappedPx: UInt32, splitExtentPx: Int32?, drawablePx: UInt32) -> UInt32 {
-        guard let e = splitExtentPx, e > 0 else { return snappedPx }
-        return max(snappedPx, min(UInt32(e), drawablePx))
+        return (height / cellHi) * cellHi
     }
 
     /// - Parameters:
@@ -3759,12 +3750,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
 
             let cw = shared.cellWidthPx
             let ch = shared.cellHeightPx
-            if let split = f.splitCards, f.cursorOwnerGridId == Self.rootGridId,
-               f.cursorCount > 0, let cvb = committedCursor.vertexBuffer {
-                f.cursorLayerOrigin = Self.splitRootCursorOriginPx(
-                    split, vertices: cvb, count: f.cursorCount, rootOriginPx: f.cursorLayerOrigin,
-                    cellWPx: Int(max(1, cw.rounded(.up))), cellHPx: Int(max(1, ch.rounded(.up))))
-            }
 
             f.blinkStateChanged = f.cursorBlink != blink.lastRendered
 
@@ -3876,10 +3861,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 liveHeight: max(1, UInt32(gridDrawableSize(view).height))
             )
             f.drawableHi = drawableHi
-            let vpWidth = Double(Self.viewportSpanPx(
-                snappedPx: (drawableWi / f.cellWi) * f.cellWi, splitExtentPx: f.splitCards?.extentWPx, drawablePx: drawableWi))
-            let vpHeight = Double(Self.viewportSpanPx(
-                snappedPx: (drawableHi / f.cellHi) * f.cellHi, splitExtentPx: f.splitCards?.extentHPx, drawablePx: drawableHi))
+            let vpWidth = Double((drawableWi / f.cellWi) * f.cellWi)
+            let vpHeight = Double((drawableHi / f.cellHi) * f.cellHi)
             // The root layer drives the pixel space core vertices arrive in.
             f.rootLayerOrigin = layerSnapshot.first?.layer.originPx ?? simd_float2(0, 0)
             f.viewportMetrics = SurfaceViewportMetrics(
@@ -4737,11 +4720,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let encode_setup_us: Double = ZonvieCore.appLogEnabled ? (t_encode_rows_start - t_encode_start) * 1_000_000 : 0
 
         if plan.encodesRootRows {
-            if let split = f.splitCards {
-                encodeSplitRootRows(f, split, enc: enc, backTex: backTex)
-            } else {
-                encodeRootRows(&f, enc: enc, rowPassPlan: plan.rowPassPlan, backTex: backTex, view: view)
-            }
+            encodeRootRows(&f, enc: enc, rowPassPlan: plan.rowPassPlan, backTex: backTex, view: view)
         }
         if plan.encodesHostedLayers {
             encodeLayerPass(&f, enc: enc, backTex: backTex, loadActionIsClear: !plan.loadsPreviousContents)
@@ -4813,104 +4792,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             gridId: Self.rootGridId,
             damageBands: f.drawsBands ? damageBands.bands : []
         )
-    }
-
-    /// Split islands: run `body` once per segment of grid 1 (zonvie_root_segment)
-    /// with the encoder clipped to the segment's rect and its transform
-    /// moving cell (row, col) to the segment's pixel origin. Grid 1 cells in
-    /// no segment are the gaps and are never drawn. `scale` is the target's
-    /// size relative to the surface (the glow extract's half size). Restores
-    /// the full-target scissor and the root's transform afterwards.
-    private func forEachSplitRootSegment(
-        _ f: MainSurfaceFrame, _ split: SplitCards, enc: MTLRenderCommandEncoder,
-        scale: Float, targetWidth: Int, targetHeight: Int,
-        _ body: (_ rows: Range<Int>, _ cols: Range<Int>) -> Void
-    ) {
-        let cw = Int(f.cellWi), ch = Int(f.cellHi)
-        let extent = simd_float2(f.viewportMetrics.fragmentWidth, f.viewportMetrics.fragmentHeight)
-        withUnsafeBytes(of: split.map.segments) { raw in
-            let segs = raw.bindMemory(to: zonvie_root_segment.self)
-            for i in 0..<min(Int(split.map.segment_count), segs.count) {
-                let s = segs[i]
-                let row = Int(s.row), col = Int(s.col), rows = Int(s.rows), cols = Int(s.cols)
-                guard rows > 0, cols > 0 else { continue }
-                guard let sr = clampScissor(
-                    x: Int((Float(s.x_px) * scale).rounded(.down)),
-                    y: Int((Float(s.y_px) * scale).rounded(.down)),
-                    width: Int((Float(cols * cw) * scale).rounded(.up)),
-                    height: Int((Float(rows * ch) * scale).rounded(.up)),
-                    targetWidth: targetWidth, targetHeight: targetHeight
-                ) else { continue }
-                enc.setScissorRect(sr)
-                let origin = f.rootLayerOrigin + simd_float2(Float(Int(s.x_px) - col * cw), Float(Int(s.y_px) - row * ch))
-                bindLayerTransform(encoder: enc, LayerTransform(originPx: origin, extentPx: extent))
-                body(row..<(row + rows), col..<(col + cols))
-            }
-        }
-        enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        bindLayerTransform(encoder: enc, f.viewportMetrics.layerTransform)
-    }
-
-    /// Where a cursor on grid 1 is placed under split islands: moved with the
-    /// segment that holds its cell, as encodeSplitRootRows moves the rows.
-    /// The cell is the cursor's top-left vertex (grid-local px; the slot is
-    /// shared storage the core thread no longer writes). A cell in no segment
-    /// is a gap: the cursor stays at the root's origin.
-    static func splitRootCursorOriginPx(
-        _ split: SplitCards, vertices: MTLBuffer, count: Int, rootOriginPx: simd_float2,
-        cellWPx: Int, cellHPx: Int
-    ) -> simd_float2 {
-        let v = vertices.contents().bindMemory(to: Vertex.self, capacity: count)
-        var minPx = v[0].position
-        for i in 1..<count { minPx = simd_min(minPx, v[i].position) }
-        let row = Int((minPx.y / Float(cellHPx)).rounded(.down))
-        let col = Int((minPx.x / Float(cellWPx)).rounded(.down))
-        return withUnsafeBytes(of: split.map.segments) { raw in
-            let segs = raw.bindMemory(to: zonvie_root_segment.self)
-            for i in 0..<min(Int(split.map.segment_count), segs.count) {
-                let s = segs[i]
-                guard row >= Int(s.row), row < Int(s.row + s.rows), col >= Int(s.col), col < Int(s.col + s.cols) else { continue }
-                return rootOriginPx + simd_float2(Float(Int(s.x_px) - Int(s.col) * cellWPx),
-                                                  Float(Int(s.y_px) - Int(s.row) * cellHPx))
-            }
-            return rootOriginPx
-        }
-    }
-
-    /// encodeRootRows under split islands. Every segment is redrawn whole on
-    /// each frame that draws root rows, whatever the dirty rows: they are a
-    /// few rows (tabline, statuslines, cmdline), and the band logic of the
-    /// unsplit pass describes full-width rows these blocks no longer are.
-    /// The bg goes under each block first: an empty row draws nothing, and a
-    /// loaded back texture would keep its old glyphs.
-    private func encodeSplitRootRows(
-        _ frame: MainSurfaceFrame, _ split: SplitCards, enc: MTLRenderCommandEncoder, backTex: MTLTexture
-    ) {
-        let cw = Float(frame.cellWi), ch = Int(frame.cellHi)
-        let bgPipe = frame.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!
-        forEachSplitRootSegment(frame, split, enc: enc, scale: 1,
-                                targetWidth: backTex.width, targetHeight: backTex.height) { rows, cols in
-            enc.setRenderPipelineState(bgPipe)
-            drawSurfaceBackgroundClearBand(
-                enc,
-                clearBand: (clearTopPx: rows.lowerBound * ch, clearBottomPx: rows.upperBound * ch),
-                xRangePx: (leftPx: Float(cols.lowerBound) * cw, rightPx: Float(cols.upperBound) * cw),
-                drawableHeight: frame.viewportMetrics.fragmentHeight,
-                bgRGB: frame.bgRGB,
-                gridId: Self.rootGridId
-            )
-            _ = encodeSurfaceRowDraws(
-                encoder: enc,
-                rows: rows,
-                resolve: { frame.resolveRow($0) },
-                pipeline: shared.pipeline!,
-                backgroundPipeline: shared.backgroundPipeline,
-                glyphPipeline: shared.glyphPipeline,
-                useTwoPass: frame.use2Pass,
-                unifiedBlurPipeline: shared.unifiedBlurPipeline
-            )
-        }
-        enc.setRenderPipelineState(shared.pipeline!)
     }
 
     /// Non-root layers, back-to-front, on top of the root grid. Each
@@ -5106,20 +4987,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                         targetWidth: backTex.width, targetHeight: backTex.height
                     ) else { continue }
                     enc.setScissorRect(sr)
-                    // Unsplit, the root's band clear erased this band under
-                    // the layer; split islands move a split off the root's
-                    // rows, so the split clears its own part of the band.
-                    if f.splitCards != nil, !layer.isFloat {
-                        enc.setRenderPipelineState(use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!)
-                        drawSurfaceBackgroundClearBand(
-                            enc,
-                            clearBand: (clearTopPx: 0, clearBottomPx: layerBottomPx - originY),
-                            xRangePx: (leftPx: 0, rightPx: Float(widthPx)),
-                            drawableHeight: Float(rowCount * cellHi),
-                            bgRGB: f.bgRGB,
-                            gridId: layer.gridId
-                        )
-                    }
                     encodedRows += clearEmptyLayerRows(rows)
                     encodedRows += encodeSurfaceRowDraws(
                         encoder: enc,
@@ -5172,15 +5039,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             bindScrollOffsets: { bindSurfaceScrollOffsets(encoder: $0, offsets: f.scrollOffsets) }
         )
 
-        if f.rowMode, let split = f.splitCards {
-            // Placed and clipped as encodeSplitRootRows draws them.
-            let frame = f
-            forEachSplitRootSegment(frame, split, enc: enc, scale: 0.5,
-                                    targetWidth: glowTextures.extractTex?.width ?? 1,
-                                    targetHeight: glowTextures.extractTex?.height ?? 1) { rows, _ in
-                encodeSurfaceResolvedRows(encoder: enc, rows: rows, resolve: { frame.resolveRow($0) })
-            }
-        } else if f.rowMode {
+        if f.rowMode {
             func resolvedSmoothRowState(_ logicalRow: Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)? {
                 resolveSurfaceSmoothRow(
                     logicalRow: logicalRow,
@@ -5576,11 +5435,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             bindScrollOffsets: { bindSurfaceScrollOffsets(encoder: $0, offsets: f.scrollOffsets) }
         )
         if f.rowMode {
-            if let split = f.splitCards {
-                encodeSplitRootRows(f, split, enc: enc, backTex: below)
-            } else {
-                encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: below, view: view)
-            }
+            encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: below, view: view)
         }
         if layerSnapshot.count > 1 {
             encodeLayerPass(&f, enc: enc, backTex: below, loadActionIsClear: true, select: .belowFloats)
