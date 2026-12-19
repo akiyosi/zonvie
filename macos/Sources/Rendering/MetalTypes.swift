@@ -943,8 +943,9 @@ struct PaneEntry {
     var uvScale: SIMD2<Float>
     /// 1: a card with its border; 0: the content rect alone; 2: the overlay
     /// (shown where covered; `texRect.xy` its origin, `uvScale` 1 / its size);
-    /// 3: the content rect, its cells only in `card.x..card.z`, the edge
-    /// cells' pixel columns running on past them.
+    /// 3: the content rect, its cells only in `card.x..card.z`, past them the
+    /// edge cells' backgrounds (RGBA8 bit patterns in `card.y` / `card.w`,
+    /// 0 for the default background).
     var framed: Float
     /// The texture slot (fragment texture index).
     var texIndex: Float

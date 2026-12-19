@@ -5605,8 +5605,12 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var cardRectPx: SIMD4<Float>?
         var radiusPx: Float
         /// A frameless pane whose cells span only this x range (minX, maxX):
-        /// past it the edge cell's colours run on to the content rect's edge.
+        /// past it, to the content rect's edges, the edge cells' background
+        /// colours (`edgeBg`) run on.
         var cellSpanPx: SIMD2<Float>? = nil
+        /// The left and right edge cells' backgrounds, RGBA8; 0 is the
+        /// default background.
+        var edgeBg: SIMD2<UInt32> = .zero
     }
     /// The panes of the frame being composited, reused so a frame does not
     /// allocate. Draw thread only.
@@ -5681,16 +5685,51 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                     right = max(Int(above.x_px + above.w_px), right)
                 }
             }
-            panes.append(SurfacePane(
-                texture: content,
-                contentRectPx: SIMD4(ox + Float(left), oy + Float(s.y_px),
-                                     ox + Float(right),
-                                     oy + Float(Int(s.y_px) + Int(s.rows) * ch)),
-                texRectPx: SIMD4(ox + Float(texX), oy + Float(Int(s.y_px) - Int(s.row) * ch),
-                                 Float(Int(s.col + s.cols) * cw), Float(grid.height)),
-                cardRectPx: nil, radiusPx: 0,
-                cellSpanPx: SIMD2(ox + Float(s.x_px), ox + Float(cellsRight))))
+            // One pane per row: each row runs on in its own edge cells'
+            // background colours (never their glyph ink).
+            for r in 0..<Int(s.rows) where panes.count < surfacePanesMax {
+                let row = Int(s.row) + r
+                let top = Int(s.y_px) + r * ch
+                panes.append(SurfacePane(
+                    texture: content,
+                    contentRectPx: SIMD4(ox + Float(left), oy + Float(top), ox + Float(right), oy + Float(top + ch)),
+                    texRectPx: SIMD4(ox + Float(texX), oy + Float(Int(s.y_px) - Int(s.row) * ch),
+                                     Float(Int(s.col + s.cols) * cw), Float(grid.height)),
+                    cardRectPx: nil, radiusPx: 0,
+                    cellSpanPx: SIMD2(ox + Float(s.x_px), ox + Float(cellsRight)),
+                    edgeBg: SIMD2(rootCellBgPacked(f, row: row, col: Int(s.col), cellW: cw),
+                                  rootCellBgPacked(f, row: row, col: Int(s.col + s.cols) - 1, cellW: cw))))
+            }
         }
+    }
+
+    /// DECO_VISUAL_MASK in Shaders.metal: ZONVIE_DECO_UNDERCURL..CURSOR (bits
+    /// 0-6), OVERLINE (8), SOLID_GLYPH (11). A quad with none of them and
+    /// uv.x < 0 is a plain background.
+    private static let decoVisualMask: UInt32 = 0x7F | (1 << 8) | (1 << 11)
+
+    /// Grid 1 cell (row, col)'s background colour as RGB8 (top byte 1), from
+    /// the row's plain background quad over the cell's centre; 0 when the row
+    /// has none there (the default background is drawn by the clear).
+    private func rootCellBgPacked(_ f: MainSurfaceFrame, row: Int, col: Int, cellW: Int) -> UInt32 {
+        guard col >= 0, let r = f.resolveRow(row) else { return 0 }
+        let cx = (Float(col) + 0.5) * Float(cellW)
+        let v = r.vb.contents().bindMemory(to: Vertex.self, capacity: max(1, r.vc))
+        var i = 0
+        var found: SIMD4<Float>? = nil
+        while i + 2 < r.vc {
+            let a = v[i], b = v[i + 1], c = v[i + 2]
+            i += 3
+            guard a.texCoord.x < 0, a.deco_flags & Self.decoVisualMask == 0 else { continue }
+            if min(a.position.x, b.position.x, c.position.x) <= cx && cx < max(a.position.x, b.position.x, c.position.x) {
+                found = a.color   // a later quad over the same cell wins, as it draws later
+            }
+        }
+        guard let col4 = found else { return 0 }
+        func byte(_ x: Float) -> UInt32 { UInt32(max(0, min(255, (x * 255).rounded()))) }
+        // Top byte 1 marks a colour: it keeps the word from reading as 0
+        // and, carried as a float's bits, from a NaN pattern.
+        return byte(col4.x) | byte(col4.y) << 8 | byte(col4.z) << 16 | 1 << 24
     }
 
     /// Each grid 1 segment of `split` with the card that holds it (a
@@ -5746,7 +5785,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             let pane = panes[count - 1 - i]
             let span = pane.cellSpanPx
             paneEntriesScratch[i] = PaneEntry(
-                card: pane.cardRectPx ?? span.map { SIMD4($0.x, 0, $0.y, 0) } ?? pane.contentRectPx,
+                card: pane.cardRectPx ?? span.map {
+                    SIMD4($0.x, Float(bitPattern: pane.edgeBg.x), $0.y, Float(bitPattern: pane.edgeBg.y))
+                } ?? pane.contentRectPx,
                 content: pane.contentRectPx,
                 texRect: pane.texRectPx,
                 uvScale: surfaceUVScale(logicalSize: CGSize(width: CGFloat(pane.texRectPx.z), height: CGFloat(pane.texRectPx.w)),
