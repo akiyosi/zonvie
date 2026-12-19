@@ -4036,8 +4036,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // --- Post-process bloom (neon glow) ---
             // Shared with ExternalGridView; only where the intensity and the
             // radius are read from differs.
-            // Split islands: every window's pane, whole (glow is off while
-            // the surface has several panes).
+            // Split islands: each window's pane that owes pixels, redrawn
+            // whole (glow is off while the surface has several panes).
+            // A frame drawn as one pane leaves the split panes' pixels behind.
+            if f.splitCards == nil { splitPanesStale = true }
             if let split = f.splitCards,
                !encodeSplitPanes(&f, split, cmd: cmd, pixelFormat: view.colorPixelFormat) {
                 abandonSubmittedFrame("split pane encoder creation failed", cmd: cmd, release: releaseFrameState, &f, host: host)
@@ -4381,6 +4383,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         ZonvieCore.appLog("[WARNING] draw bailed (\(reason)); restoring dirty state for retry")
         markAllRowsDirty()
         markAllLayersDirty()
+        splitPanesStale = true
         if let r = f.dirtyRectPx {
             lock.lock()
             pendingDirtyRectPx = pendingDirtyRectPx?.union(r) ?? r
@@ -5736,6 +5739,53 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var splitPaneGoneScratch: [Int64] = []
     /// Whether the skips of glow and window chains under several panes were logged.
     private var loggedSplitPaneSkips = false
+    /// Each pane's placement terms as of its last redraw (splitPaneSignature).
+    private var splitPaneSignatures: [Int64: Int] = [:]
+    /// Set when a frame is given up: its panes may have been encoded but
+    /// never ran, so every pane is redrawn next frame.
+    private var splitPanesStale = false
+
+    /// The placement terms of what card `c`'s pane draws: the card, the
+    /// window layer and the floats it holds (in draw order), the colours and
+    /// cell size. A change in any of them moves pixels no dirty row names.
+    private func splitPaneSignature(_ f: MainSurfaceFrame, _ c: zonvie_card, cellW: Int, cellH: Int) -> Int {
+        var h = Hasher()
+        h.combine(c.x_px); h.combine(c.y_px); h.combine(c.w_px); h.combine(c.h_px)
+        h.combine(f.bgRGB); h.combine(f.use2Pass); h.combine(cellW); h.combine(cellH)
+        for entry in layerSnapshot.dropFirst() {
+            let layer = entry.layer
+            let rows = f.layerResolvableRowCount(entry)
+            guard rows > 0 else { continue }
+            guard layer.gridId == c.grid_id || ((layer.isFloat || layer.isMsg)
+                && self.layer(layer, rows: rows, isInside: c, cellW: cellW, cellH: cellH)) else { continue }
+            h.combine(layer.gridId); h.combine(rows); h.combine(layer.cols)
+            h.combine(layer.originPx.x); h.combine(layer.originPx.y)
+        }
+        return h.finalize()
+    }
+
+    /// Whether card `c`'s pane owes rows this frame: its window or a float
+    /// it holds has dirty rows, a scroll or a full redraw, or a grid 1 row
+    /// of its statusline is dirty.
+    private func splitPaneOwesWork(_ f: MainSurfaceFrame, _ split: SplitCards, _ c: zonvie_card, cellW: Int, cellH: Int) -> Bool {
+        for entry in layerSnapshot.dropFirst() {
+            let layer = entry.layer
+            let rows = f.layerResolvableRowCount(entry)
+            guard rows > 0 else { continue }
+            guard layer.gridId == c.grid_id || ((layer.isFloat || layer.isMsg)
+                && self.layer(layer, rows: rows, isInside: c, cellW: cellW, cellH: cellH)) else { continue }
+            guard let state = entry.state else { return true }
+            if state.drawAllRows || state.drawScroll != nil || !state.drawRows.isEmpty { return true }
+        }
+        if f.dirtyRows.isEmpty { return false }
+        var owes = false
+        forEachRootSegment(split) { s, card in
+            guard !owes, card?.grid_id == c.grid_id else { return }
+            let rows = Int(s.row)..<Int(s.row + s.rows)
+            owes = f.dirtyRows.contains { rows.contains($0) }
+        }
+        return owes
+    }
 
     /// Whether `layer` lies wholly inside `card` (surface px).
     private func layer(_ layer: SurfaceLayer, rows: Int, isInside card: zonvie_card, cellW: Int, cellH: Int) -> Bool {
@@ -5749,9 +5799,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// Split islands: every split window's pane texture, drawn whole in the
     /// card's own, gap-free coordinates (the card's top-left at 0, 0): the
     /// window's layer, its statusline rows of grid 1, and the floats that lie
-    /// wholly inside the card. Each texture is made only when its card's size
-    /// or the pixel format changes. Returns false when a pass could not be
-    /// encoded.
+    /// wholly inside the card. A pane is redrawn only when it owes pixels
+    /// (splitPaneOwesWork, a changed splitPaneSignature, or a whole-surface
+    /// change); otherwise its texture is composited as it stands. Each
+    /// texture is made only when its card's size or the pixel format
+    /// changes. Returns false when a pass could not be encoded.
     private func encodeSplitPanes(
         _ f: inout MainSurfaceFrame, _ split: SplitCards, cmd: MTLCommandBuffer, pixelFormat: MTLPixelFormat
     ) -> Bool {
@@ -5763,9 +5815,24 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         for id in splitPaneTextures.keys where !split.cards.contains(where: { $0.grid_id == id }) {
             splitPaneGoneScratch.append(id)
         }
-        for id in splitPaneGoneScratch { splitPaneTextures.removeValue(forKey: id) }
+        for id in splitPaneGoneScratch {
+            splitPaneTextures.removeValue(forKey: id)
+            splitPaneSignatures.removeValue(forKey: id)
+        }
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
         let bgPipe = f.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!
+        // What every pane draws from at once: a whole-surface change, a
+        // scroll transform (shader offsets and retained rows are not in the
+        // per-pane terms), or a frame given up after its panes were encoded.
+        let forceAll = splitPanesStale || f.bgClear || f.drawableSizeChanged || !f.hasPresentedOnce
+            || f.smoothScrolling || f.hadActiveScrollOffset || !f.retained.isEmpty || f.dirtyRectPx != nil
+        splitPanesStale = false
+        var redrawn = 0
+        defer {
+            if ZonvieCore.appLogEnabled {
+                ZonvieCore.appLog("[split_islands] panes redrawn=\(redrawn)/\(split.cards.count)")
+            }
+        }
         for c in split.cards {
             let w = Int(c.w_px), h = Int(c.h_px)
             guard w > 0, h > 0 else { continue }
@@ -5776,8 +5843,17 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 tex?.label = "SplitPane"
                 splitPaneTextures[c.grid_id] = tex
                 ZonvieCore.appLog("[split_islands] pane texture grid=\(c.grid_id) \(w)x\(h)")
+                splitPaneSignatures.removeValue(forKey: c.grid_id)
             }
             guard let tex else { return false }
+            // A pane keeps its pixels until something drawn in it changes.
+            let signature = splitPaneSignature(f, c, cellW: cw, cellH: ch)
+            if !forceAll, splitPaneSignatures[c.grid_id] == signature,
+               !splitPaneOwesWork(f, split, c, cellW: cw, cellH: ch) {
+                continue
+            }
+            splitPaneSignatures[c.grid_id] = signature
+            redrawn += 1
             let rpd = MTLRenderPassDescriptor()
             rpd.colorAttachments[0].texture = tex
             rpd.colorAttachments[0].loadAction = .clear
