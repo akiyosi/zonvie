@@ -300,7 +300,7 @@ fn pushLayout(app: *App) void {
     if (w == 0 or h == 0 or cw == 0 or ch == 0) return;
     syncSplitIslands(app, cp, scale);
     const cols = callbacks.cmdlineCols(app, w, cw);
-    const grid_w = scrollbar.gridWidthPx(app.scrollbar_cfg, w, scale);
+    const grid_w = callbacks.layoutWidthPx(app, w, scale);
     // The core holds its grid lock through a flush: asked again shortly.
     if (!core.zonvie_core_try_update_layout_px(cp, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols)) {
         if (!window.layout_retry_queued) {

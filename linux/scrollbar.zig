@@ -39,6 +39,19 @@ pub fn gridWidthPx(cfg: core.config.Config.ScrollbarConfig, w_px: u32, scale: f3
     return if (w_px > strip) w_px - strip else @min(w_px, 1);
 }
 
+/// The width the core lays split islands' cards out in for a surface of
+/// `w_px` (App.splitIslands): the bar always beside the cards, never over
+/// them, so its strip comes off whatever the layout; and the core's margin
+/// after the last card is handed back, so the cards stop just the bar's own
+/// margin short of its track, as macOS's split cards stop scrollbarGapPt
+/// short of its scroller. The whole width with the bar disabled.
+pub fn splitGridWidthPx(cfg: core.config.Config.ScrollbarConfig, w_px: u32, scale: f32, core_margin_px: u32) u32 {
+    if (!cfg.enabled) return w_px;
+    const strip: u32 = @intFromFloat(@round((width_pt + 2 * margin_pt) * scale));
+    if (w_px <= strip) return @min(w_px, 1);
+    return w_px - strip + core_margin_px;
+}
+
 pub const Grid = struct { rows: u32, cols: u32 };
 
 /// The grid a surface of `w_px` x `h_px` holds at a cell of `cell_w_px` x
@@ -461,4 +474,17 @@ test "a surface's grid is whole cells of what the strip leaves, at least one" {
     try std.testing.expectEqual(Grid{ .rows = 1, .cols = 1 }, gridFor(cfg, 20, 5, 10, 19, 2));
     cfg.layout = .overlay;
     try std.testing.expectEqual(Grid{ .rows = 21, .cols = 80 }, gridFor(cfg, 800, 400, 10, 19, 2));
+}
+
+test "splitGridWidthPx: the cards stop the bar's margin short of its track, whatever the layout" {
+    var cfg: core.config.Config.ScrollbarConfig = .{ .enabled = true, .layout = .overlay };
+    // Scale 2: strip 32 px; the core's 12 px margin after the cards is given
+    // back, so the cards end at 1000 - 32 = 968 and the track starts at 972.
+    try std.testing.expectEqual(@as(u32, 1000 - 32 + 12), splitGridWidthPx(cfg, 1000, 2, 12));
+    cfg.layout = .column;
+    try std.testing.expectEqual(@as(u32, 1000 - 32 + 12), splitGridWidthPx(cfg, 1000, 2, 12));
+    const g = geometry(.{ .topline = 0, .botline = 10, .line_count = 100 }, 1000, 500, 2);
+    try std.testing.expectEqual(@as(f32, 1000 - 32 + 4), g.track_left);
+    cfg.enabled = false;
+    try std.testing.expectEqual(@as(u32, 1000), splitGridWidthPx(cfg, 1000, 2, 12));
 }

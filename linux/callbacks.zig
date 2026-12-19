@@ -1014,9 +1014,20 @@ fn sendLayout(app: *App) void {
     unlock(app);
     if (w == 0 or h == 0 or cw == 0) return;
     const cols = cmdlineCols(app, w, cw);
-    const grid_w = scrollbar.gridWidthPx(app.scrollbar_cfg, w, scale);
+    const grid_w = layoutWidthPx(app, w, scale);
     // On the redraw thread the core applies this under the grid_mu it holds.
     _ = core.zonvie_core_try_update_layout_px(app.corep, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols);
+}
+
+/// The width the main view hands the core for its layout: under split
+/// islands the cards keep clear of the scrollbar (scrollbar.splitGridWidthPx),
+/// else the grid takes what the column strip leaves.
+pub fn layoutWidthPx(app: *App, w_px: u32, scale: f32) u32 {
+    if (app.splitIslands()) {
+        const margin: u32 = @intCast(rules.island_margin_pt * @max(1, @as(i32, @intFromFloat(scale))));
+        return scrollbar.splitGridWidthPx(app.scrollbar_cfg, w_px, scale, margin);
+    }
+    return scrollbar.gridWidthPx(app.scrollbar_cfg, w_px, scale);
 }
 
 /// The cmdline's width budget, less the panel chrome and the screen margin:
