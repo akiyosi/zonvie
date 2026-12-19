@@ -1,0 +1,271 @@
+//! Split islands (`[window] island_mode = "split"`) on the main view: what
+//! the renderer draws from the core's on_surface_cards, as plain geometry.
+//! Pure: no GL, no App; gl_renderer.zig draws it and pointer.zig maps
+//! through the same map.
+//!
+//! The core places every window grid at its card already (its layer's
+//! x_px/y_px). What is left to the frontend: the cards themselves, grid 1 in
+//! pieces (each statusline and the full-width rows moved to where the map
+//! puts them, the separators left undrawn as the gaps), the rows outside the
+//! cards run on to the cards' outer edges in their edge cells' backgrounds,
+//! and nothing drawn past grid 1's mapped bottom.
+
+const std = @import("std");
+const core = @import("zonvie_core");
+
+pub const max_cards = 32;
+
+/// zonvie_root_segment: a block of grid 1 cells and where the map puts it.
+pub const Segment = std.meta.Elem(@FieldType(core.SplitMap, "segments"));
+
+/// The last on_surface_cards of the main surface. Inactive with no cards.
+/// Guarded by App.mu.
+pub const State = struct {
+    active: bool = false,
+    len: usize = 0,
+    cards: [max_cards]core.Card = undefined,
+    map: core.SplitMap = undefined,
+
+    pub fn slice(self: *const State) []const core.Card {
+        return self.cards[0..self.len];
+    }
+
+    /// Take a callback's cards and map; none turns the cards off.
+    pub fn set(self: *State, cards: []const core.Card, map: ?*const core.SplitMap) void {
+        const n = @min(cards.len, max_cards);
+        self.len = n;
+        @memcpy(self.cards[0..n], cards[0..n]);
+        if (map) |m| self.map = m.*;
+        self.active = n != 0 and map != null;
+    }
+
+    pub fn segments(self: *const State) []const Segment {
+        return self.map.segments[0..@min(self.map.segments_len, self.map.segments.len)];
+    }
+};
+
+pub const Rect = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+
+    pub fn right(self: Rect) i32 {
+        return self.x + self.w;
+    }
+    pub fn bottom(self: Rect) i32 {
+        return self.y + self.h;
+    }
+};
+
+pub fn cardRect(c: core.Card) Rect {
+    return .{ .x = c.x_px, .y = c.y_px, .w = c.w_px, .h = c.h_px };
+}
+
+/// One piece of grid 1: rows [row, row + rows) drawn with the root layer
+/// moved by (dx, dy) and clipped to `cells`. A piece outside the cards also
+/// owns `fill`, the strip it spans (the cards' outer edges for a row above or
+/// below them all, the card above for a statusline in a gap): past its cells
+/// there the row's edge cells' backgrounds run on.
+pub const Piece = struct {
+    row: u32,
+    rows: u32,
+    cells: Rect,
+    dx: i32,
+    dy: i32,
+    /// Null for a piece inside a card (a window's statusline).
+    fill: ?Rect,
+};
+
+/// How segment `s` of `st` is drawn. Pre: cell sizes > 0.
+pub fn piece(st: *const State, s: Segment, cell_w: i32, cell_h: i32) Piece {
+    const cells: Rect = .{ .x = s.x_px, .y = s.y_px, .w = @as(i32, @intCast(s.cols)) * cell_w, .h = @as(i32, @intCast(s.rows)) * cell_h };
+    var out: Piece = .{
+        .row = s.row,
+        .rows = s.rows,
+        .cells = cells,
+        .dx = s.x_px - @as(i32, @intCast(s.col)) * cell_w,
+        .dy = s.y_px - @as(i32, @intCast(s.row)) * cell_h,
+        .fill = null,
+    };
+    var top: i32 = std.math.maxInt(i32);
+    var bottom: i32 = std.math.minInt(i32);
+    var left: i32 = std.math.maxInt(i32);
+    var right_edge: i32 = std.math.minInt(i32);
+    for (st.slice()) |c| {
+        const r = cardRect(c);
+        // Inside a card: its statusline, drawn with the card.
+        if (cells.x >= r.x and cells.y >= r.y and cells.right() <= r.right() and cells.bottom() <= r.bottom()) return out;
+        top = @min(top, r.y);
+        bottom = @max(bottom, r.bottom());
+        left = @min(left, r.x);
+        right_edge = @max(right_edge, r.right());
+    }
+    if (st.len == 0) return out;
+    var fill = cells;
+    if (cells.y < top or cells.y >= bottom) {
+        fill.x = @min(left, cells.x);
+        fill.w = @max(right_edge, cells.right()) - fill.x;
+    } else {
+        // A statusline in a gap spans the card above it.
+        var above: ?Rect = null;
+        for (st.slice()) |c| {
+            const r = cardRect(c);
+            if (r.x <= cells.x and cells.x < r.right() and r.bottom() <= cells.y) {
+                if (above == null or r.bottom() > above.?.bottom()) above = r;
+            }
+        }
+        if (above) |a| {
+            fill.x = @min(a.x, cells.x);
+            fill.w = @max(a.right(), cells.right()) - fill.x;
+        }
+    }
+    out.fill = fill;
+    return out;
+}
+
+/// Where grid 1 ends (surface px): the bottom of its last card or piece.
+/// A layer reaching past it (the message grid, as tall as grid 1 and placed
+/// at the cmdline row) is cut there, as the grid's own edge cuts it without
+/// cards.
+pub fn rootBottomPx(st: *const State, cell_h: i32) i32 {
+    var b: i32 = 0;
+    for (st.slice()) |c| b = @max(b, c.y_px + c.h_px);
+    for (st.segments()) |s| b = @max(b, s.y_px + @as(i32, @intCast(s.rows)) * cell_h);
+    return b;
+}
+
+/// DECO_VISUAL_MASK (Shaders.metal, main.glsl): a quad with none of these
+/// and texCoord.x < 0 is a plain background.
+const deco_visual_mask: u32 = 0x7F | (1 << 8) | (1 << 11);
+
+/// The background colour of cell `col` in one row's vertices (cell `cell_w`
+/// px wide, x from the row's left): the plain background quad over the
+/// cell's centre, the last one when several overlap, as the last draws on
+/// top. Null when none covers it (the default background, from the clear).
+pub fn cellBg(verts: []const core.Vertex, col: u32, cell_w: i32) ?[4]f32 {
+    const cx = (@as(f32, @floatFromInt(col)) + 0.5) * @as(f32, @floatFromInt(cell_w));
+    var found: ?[4]f32 = null;
+    var i: usize = 0;
+    while (i + 2 < verts.len) : (i += 3) {
+        const a = verts[i];
+        if (a.texCoord[0] >= 0 or a.deco_flags & deco_visual_mask != 0) continue;
+        const x0 = @min(a.position[0], verts[i + 1].position[0], verts[i + 2].position[0]);
+        const x1 = @max(a.position[0], verts[i + 1].position[0], verts[i + 2].position[0]);
+        if (x0 <= cx and cx < x1) found = a.color;
+    }
+    return found;
+}
+
+/// The strips of `p.fill` left and right of its cells for one row starting at
+/// `y` (each null when empty).
+pub fn runOnStrips(p: Piece, y: i32, row_h: i32) struct { left: ?Rect, right: ?Rect } {
+    const f = p.fill orelse return .{ .left = null, .right = null };
+    const l: Rect = .{ .x = f.x, .y = y, .w = p.cells.x - f.x, .h = row_h };
+    const r: Rect = .{ .x = p.cells.right(), .y = y, .w = f.right() - p.cells.right(), .h = row_h };
+    return .{ .left = if (l.w > 0) l else null, .right = if (r.w > 0) r else null };
+}
+
+/// The split islands metrics the core lays the cards out with, device px:
+/// the editor card's margin and padding, and macOS's gap between two cards
+/// (EditorCardLayout.splitGapPt), each times the integer scale.
+pub fn metrics(scale: i32, margin_pt: i32, padding_pt: i32) core.zonvie_split_islands_metrics {
+    const s = @max(1, scale);
+    return .{ .margin_px = margin_pt * s, .padding_px = padding_pt * s, .gap_px = split_gap_pt * s };
+}
+
+/// Ground between two split islands' cards (macOS EditorCardLayout.splitGapPt).
+pub const split_gap_pt: i32 = 8;
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+fn testState(cards: []const core.Card, segs: []const Segment) State {
+    var st: State = .{};
+    var map: core.SplitMap = std.mem.zeroes(core.SplitMap);
+    map.segments_len = @intCast(segs.len);
+    @memcpy(map.segments[0..segs.len], segs);
+    st.set(cards, &map);
+    return st;
+}
+
+const two_cards = [_]core.Card{
+    .{ .grid_id = 2, .x_px = 12, .y_px = 12, .w_px = 400, .h_px = 600 },
+    .{ .grid_id = 3, .x_px = 428, .y_px = 12, .w_px = 400, .h_px = 600 },
+};
+
+test "piece: a statusline inside its card is drawn with the card, moved to its place" {
+    const st = testState(&two_cards, &.{.{ .row = 28, .rows = 1, .col = 41, .cols = 38, .x_px = 440, .y_px = 580 }});
+    const p = piece(&st, st.segments()[0], 10, 20);
+    try std.testing.expect(p.fill == null);
+    // Cell (28, 41) lands at (440, 580).
+    try std.testing.expectEqual(@as(i32, 440 - 410), p.dx);
+    try std.testing.expectEqual(@as(i32, 580 - 560), p.dy);
+    try std.testing.expectEqual(Rect{ .x = 440, .y = 580, .w = 380, .h = 20 }, p.cells);
+}
+
+test "piece: a row under all cards spans their outer edges" {
+    const st = testState(&two_cards, &.{.{ .row = 29, .rows = 1, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }});
+    const p = piece(&st, st.segments()[0], 10, 20);
+    try std.testing.expectEqual(Rect{ .x = 12, .y = 640, .w = 828 - 12, .h = 20 }, p.fill.?);
+    const s = runOnStrips(p, 640, 20);
+    try std.testing.expectEqual(Rect{ .x = 12, .y = 640, .w = 12, .h = 20 }, s.left.?);
+    try std.testing.expectEqual(Rect{ .x = 824, .y = 640, .w = 4, .h = 20 }, s.right.?);
+}
+
+test "piece: a statusline in a gap spans the card above it" {
+    const cards = [_]core.Card{
+        .{ .grid_id = 2, .x_px = 12, .y_px = 12, .w_px = 400, .h_px = 200 },
+        .{ .grid_id = 4, .x_px = 12, .y_px = 260, .w_px = 400, .h_px = 200 },
+        .{ .grid_id = 3, .x_px = 428, .y_px = 12, .w_px = 400, .h_px = 448 },
+    };
+    const st = testState(&cards, &.{.{ .row = 10, .rows = 1, .col = 0, .cols = 38, .x_px = 24, .y_px = 224 }});
+    const p = piece(&st, st.segments()[0], 10, 20);
+    try std.testing.expectEqual(Rect{ .x = 12, .y = 224, .w = 400, .h = 20 }, p.fill.?);
+}
+
+test "rootBottomPx: the lowest card or piece" {
+    const st = testState(&two_cards, &.{.{ .row = 29, .rows = 2, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }});
+    try std.testing.expectEqual(@as(i32, 680), rootBottomPx(&st, 20));
+}
+
+test "set: no cards or no map turns the islands off" {
+    var st: State = .{};
+    st.set(&two_cards, null);
+    try std.testing.expect(!st.active);
+    var map = std.mem.zeroes(core.SplitMap);
+    st.set(&two_cards, &map);
+    try std.testing.expect(st.active);
+    st.set(&.{}, &map);
+    try std.testing.expect(!st.active);
+}
+
+fn quad(x0: f32, x1: f32, color: [4]f32, uv_x: f32, deco: u32) [6]core.Vertex {
+    var out: [6]core.Vertex = undefined;
+    const xs = [6]f32{ x0, x1, x0, x1, x1, x0 };
+    for (&out, xs) |*v, x| v.* = .{ .position = .{ x, 0 }, .texCoord = .{ uv_x, 0 }, .color = color, .grid_id = 1, .deco_flags = deco, .deco_phase = 0 };
+    return out;
+}
+
+test "cellBg: the plain background over the cell, never glyph ink or a decoration" {
+    const red = [4]f32{ 1, 0, 0, 1 };
+    const green = [4]f32{ 0, 1, 0, 1 };
+    var verts: [18]core.Vertex = undefined;
+    const bg = quad(0, 100, red, -1, 0); // cells 0..9
+    const glyph = quad(90, 100, green, 0.5, 0); // ink over cell 9
+    const under = quad(90, 100, green, -1, 1 << 1); // an underline
+    @memcpy(verts[0..6], &bg);
+    @memcpy(verts[6..12], &glyph);
+    @memcpy(verts[12..18], &under);
+    try std.testing.expectEqual(red, cellBg(&verts, 9, 10).?);
+    try std.testing.expectEqual(red, cellBg(&verts, 0, 10).?);
+    try std.testing.expect(cellBg(&verts, 10, 10) == null);
+}
+
+test "metrics: margin, padding and the macOS gap, scaled" {
+    const m = metrics(2, 6, 6);
+    try std.testing.expectEqual(@as(i32, 12), m.margin_px);
+    try std.testing.expectEqual(@as(i32, 12), m.padding_px);
+    try std.testing.expectEqual(@as(i32, 16), m.gap_px);
+}
