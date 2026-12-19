@@ -260,62 +260,6 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
-/// Appends one grid 1 row's triangles moved by (dx, dy) and clipped to
-/// `clip` (view px), as a scissor would show them, so every piece goes out in
-/// one draw. The core's quads are axis-aligned with their texture
-/// coordinates linear across them, so a quad cut at an edge keeps the pixels
-/// inside exactly: each vertex past the edge moves onto it, its texture
-/// coordinate taken where the edge crosses the quad. A triangle wholly
-/// outside is left out.
-pub fn appendClipped(list: *std.ArrayListUnmanaged(core.Vertex), alloc: std.mem.Allocator, verts: []const core.Vertex, dx: f32, dy: f32, clip: Rect) !void {
-    const cx0: f32 = @floatFromInt(clip.x);
-    const cx1: f32 = @floatFromInt(clip.right());
-    const cy0: f32 = @floatFromInt(clip.y);
-    const cy1: f32 = @floatFromInt(clip.bottom());
-    var i: usize = 0;
-    while (i + 2 < verts.len) : (i += 3) {
-        var tri = [3]core.Vertex{ verts[i], verts[i + 1], verts[i + 2] };
-        for (&tri) |*v| {
-            v.position[0] += dx;
-            v.position[1] += dy;
-        }
-        const ax = axisSpan(tri, 0);
-        const ay = axisSpan(tri, 1);
-        if (ax.hi <= cx0 or ax.lo >= cx1 or ay.hi <= cy0 or ay.lo >= cy1) continue;
-        for (&tri) |*v| {
-            clampAxis(v, 0, cx0, cx1, ax);
-            clampAxis(v, 1, cy0, cy1, ay);
-        }
-        try list.appendSlice(alloc, &tri);
-    }
-}
-
-/// A triangle's extent along one axis and its texture coordinate at each end.
-const Span = struct { lo: f32, hi: f32, t_lo: f32, t_hi: f32 };
-
-fn axisSpan(tri: [3]core.Vertex, axis: usize) Span {
-    var s: Span = .{ .lo = tri[0].position[axis], .hi = tri[0].position[axis], .t_lo = tri[0].texCoord[axis], .t_hi = tri[0].texCoord[axis] };
-    for (tri[1..]) |v| {
-        if (v.position[axis] < s.lo) {
-            s.lo = v.position[axis];
-            s.t_lo = v.texCoord[axis];
-        }
-        if (v.position[axis] > s.hi) {
-            s.hi = v.position[axis];
-            s.t_hi = v.texCoord[axis];
-        }
-    }
-    return s;
-}
-
-fn clampAxis(v: *core.Vertex, axis: usize, lo: f32, hi: f32, s: Span) void {
-    const p = v.position[axis];
-    const at = std.math.clamp(p, lo, hi);
-    if (at == p) return;
-    v.position[axis] = at;
-    if (s.hi > s.lo) v.texCoord[axis] = s.t_lo + (at - s.lo) / (s.hi - s.lo) * (s.t_hi - s.t_lo);
-}
-
 /// The strips of `p.fill` left and right of its cells for one row starting at
 /// `y` (each null when empty).
 pub fn runOnStrips(p: Piece, y: i32, row_h: i32) struct { left: ?Rect, right: ?Rect } {
@@ -479,53 +423,4 @@ test "pieceRowsInBand: only the rows a band meets" {
     try std.testing.expectEqual([2]u32{ 1, 2 }, pieceRowsInBand(p, 20, .{ 620, 640 }));
     try std.testing.expectEqual([2]u32{ 1, 3 }, pieceRowsInBand(p, 20, .{ 625, 700 }));
     try std.testing.expectEqual([2]u32{ 0, 0 }, pieceRowsInBand(p, 20, .{ 0, 600 }));
-}
-
-fn glyphQuad(x0: f32, x1: f32, y0: f32, y1: f32, ua: f32, ub: f32, va: f32, vb: f32) [6]core.Vertex {
-    const P = struct { x: f32, y: f32, u: f32, v: f32 };
-    const corners = [6]P{
-        .{ .x = x0, .y = y0, .u = ua, .v = va }, .{ .x = x1, .y = y0, .u = ub, .v = va }, .{ .x = x0, .y = y1, .u = ua, .v = vb },
-        .{ .x = x1, .y = y0, .u = ub, .v = va }, .{ .x = x1, .y = y1, .u = ub, .v = vb }, .{ .x = x0, .y = y1, .u = ua, .v = vb },
-    };
-    var out: [6]core.Vertex = undefined;
-    for (&out, corners) |*o, c| o.* = .{ .position = .{ c.x, c.y }, .texCoord = .{ c.u, c.v }, .color = .{ 1, 1, 1, 1 }, .grid_id = 1, .deco_flags = 0, .deco_phase = 0 };
-    return out;
-}
-
-test "appendClipped: a glyph overhanging the piece's right edge keeps its in-cell pixels" {
-    var list: std.ArrayListUnmanaged(core.Vertex) = .empty;
-    defer list.deinit(std.testing.allocator);
-    // A '%' quad from x 90 to 104 (u 0.0..0.7) in a row whose last cell ends
-    // at 100; moved by (10, 500), the piece's cells end at x 110.
-    const q = glyphQuad(90, 104, 0, 20, 0.0, 0.7, 0.1, 0.2);
-    try appendClipped(&list, std.testing.allocator, &q, 10, 500, .{ .x = 10, .y = 500, .w = 100, .h = 20 });
-    try std.testing.expectEqual(@as(usize, 6), list.items.len);
-    for (list.items) |v| {
-        try std.testing.expect(v.position[0] >= 100 and v.position[0] <= 110);
-        // The texel at each kept x is the one the unclipped quad put there.
-        const u_expected = (v.position[0] - 100) / 14 * 0.7;
-        try std.testing.expectApproxEqAbs(u_expected, v.texCoord[0], 1e-5);
-    }
-    // The left edge is untouched.
-    try std.testing.expectEqual(@as(f32, 100), list.items[0].position[0]);
-    try std.testing.expectEqual(@as(f32, 0), list.items[0].texCoord[0]);
-}
-
-test "appendClipped: inside kept as is, outside left out, a background run clamped" {
-    var list: std.ArrayListUnmanaged(core.Vertex) = .empty;
-    defer list.deinit(std.testing.allocator);
-    const clip: Rect = .{ .x = 0, .y = 0, .w = 50, .h = 20 };
-    const inside = glyphQuad(10, 20, 0, 20, 0.1, 0.2, 0, 1);
-    try appendClipped(&list, std.testing.allocator, &inside, 0, 0, clip);
-    try std.testing.expectEqualSlices(core.Vertex, &inside, list.items);
-    list.clearRetainingCapacity();
-    const outside = glyphQuad(60, 70, 0, 20, 0.1, 0.2, 0, 1);
-    try appendClipped(&list, std.testing.allocator, &outside, 0, 0, clip);
-    try std.testing.expectEqual(@as(usize, 0), list.items.len);
-    const run = quad(0, 100, .{ 1, 0, 0, 1 }, -1, 0);
-    try appendClipped(&list, std.testing.allocator, &run, 0, 0, clip);
-    for (list.items) |v| {
-        try std.testing.expect(v.position[0] <= 50);
-        try std.testing.expectEqual(@as(f32, -1), v.texCoord[0]);
-    }
 }
