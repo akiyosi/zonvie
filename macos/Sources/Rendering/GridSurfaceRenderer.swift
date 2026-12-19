@@ -2324,6 +2324,10 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     // --- Dirty region tracking (drawable pixel coordinates) ---
     private var pendingDirtyRectPx: NSRect? = nil
     private var pendingDirtyRows: IndexSet = IndexSet()
+    /// The subset of pendingDirtyRows whose cells changed (not only redrawn
+    /// for a scroll offset over them): what split panes redraw grid 1 rows
+    /// for. Under `lock`.
+    private var pendingRootContentRows: IndexSet = IndexSet()
     /// The last commit carried a cursor and nothing else, and left no earlier
     /// damage undrawn. `ExternalGridView` reuses its surface for the same state
     /// (`reuseRootContents`) instead of clearing it; this is that state on the
@@ -3210,6 +3214,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // committed here would never be drawn (and lastCommitTime below
         // would not be updated). Idempotent when no draw() interleaved.
         pendingDirtyRows.formUnion(flushDirtyRows)
+        pendingRootContentRows.formUnion(flushDirtyRows)
         if let staged = flushDirtyRectPx {
             pendingDirtyRectPx = pendingDirtyRectPx?.union(staged) ?? staged
         }
@@ -4230,6 +4235,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         f.dirtyRows.removeAll(keepingCapacity: true)
         f.dirtyRows.append(contentsOf: pendingDirtyRows)
         f.cursorOnlyCommit = pendingCursorOnlyCommit
+        swap(&f.rootContentRows, &pendingRootContentRows)
+        pendingRootContentRows.removeAll()
         pendingDirtyRectPx = nil
         pendingDirtyRows.removeAll()
         pendingCursorOnlyCommit = false
@@ -5805,8 +5812,25 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 && self.layer(layer, rows: rows, isInside: c, cellW: cellW, cellH: cellH)) else { continue }
             h.combine(layer.gridId); h.combine(rows); h.combine(layer.cols)
             h.combine(layer.originPx.x); h.combine(layer.originPx.y)
+            combineScrollTerms(&h, f, gridId: layer.gridId)
         }
         return h.finalize()
+    }
+
+    /// A grid's smooth-scroll state as it moves pixels: its shader offset and
+    /// its retained rows. Easing changes the offset every frame; the offset
+    /// leaving, or the rows being retired, changes the terms once more, so the
+    /// pane holding the grid is redrawn at rest. Other panes keep theirs.
+    private func combineScrollTerms(_ h: inout Hasher, _ f: MainSurfaceFrame, gridId: Int64) {
+        if let o = surfaceScrollOffset(gridId: gridId, offsets: f.scrollOffsets) {
+            h.combine(o.offset_y); h.combine(o.content_top_y); h.combine(o.content_bottom_y)
+            h.combine(o.move_all); h.combine(o.pin_edges)
+        } else {
+            h.combine(0 as UInt8)
+        }
+        var retained = 0
+        for r in f.retained where r.gridId == gridId { retained += 1 }
+        h.combine(retained)
     }
 
     /// Whether card `c`'s pane owes rows this frame: its window or a float
@@ -5822,12 +5846,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             guard let state = entry.state else { return true }
             if state.drawAllRows || state.drawScroll != nil || !state.drawRows.isEmpty { return true }
         }
-        if f.dirtyRows.isEmpty { return false }
+        if f.rootContentRows.isEmpty { return false }
         var owes = false
         forEachRootSegment(split) { s, card in
             guard !owes, card?.grid_id == c.grid_id else { return }
-            let rows = Int(s.row)..<Int(s.row + s.rows)
-            owes = f.dirtyRows.contains { rows.contains($0) }
+            owes = f.rootContentRows.intersects(integersIn: Int(s.row)..<Int(s.row + s.rows))
         }
         return owes
     }
@@ -5866,17 +5889,16 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
         let cw = Int(f.cellWi), ch = Int(f.cellHi)
         let bgPipe = f.use2Pass ? (shared.backgroundPipeline ?? shared.pipeline!) : shared.pipeline!
-        // What every pane draws from at once: a whole-surface change, a
-        // scroll transform (shader offsets and retained rows are not in the
-        // per-pane terms), or a frame given up after its panes were encoded.
+        // What every pane draws from at once: a whole-surface change, or a
+        // frame given up after its panes were encoded. A smooth scroll is per
+        // grid and lives in the pane terms (combineScrollTerms).
         let forceAll = splitPanesStale || f.bgClear || f.drawableSizeChanged || !f.hasPresentedOnce
-            || f.smoothScrolling || f.hadActiveScrollOffset || !f.retained.isEmpty || f.dirtyRectPx != nil
         splitPanesStale = false
         splitFrameForceAll = forceAll
         var redrawn = 0
         defer {
             if ZonvieCore.appLogEnabled {
-                ZonvieCore.appLog("[split_islands] panes redrawn=\(redrawn)/\(split.cards.count)")
+                ZonvieCore.appLog("[split_islands] panes redrawn=\(redrawn)/\(split.cards.count) force=\(forceAll)")
             }
         }
         for c in split.cards {
@@ -5995,6 +6017,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             any = true
             h.combine(layer.gridId); h.combine(f.layerResolvableRowCount(entry)); h.combine(layer.cols)
             h.combine(layer.originPx.x); h.combine(layer.originPx.y)
+            combineScrollTerms(&h, f, gridId: layer.gridId)
             if let s = entry.state {
                 if s.drawAllRows || s.drawScroll != nil || !s.drawRows.isEmpty { owes = true }
             } else {
@@ -6544,6 +6567,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if rowCount > 0 {
             let end = max(rowStart, rowStart + rowCount)
             pendingDirtyRows.insert(integersIn: rowStart..<end)
+            pendingRootContentRows.insert(integersIn: rowStart..<end)
             // isInFlush is core-thread-only; all in-flush callers of this
             // method run on the core thread (row/partial submit paths).
             if isInFlush {
@@ -6572,6 +6596,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if rowCount > 0 {
             let end = max(rowStart, rowStart + rowCount)
             pendingDirtyRows.insert(integersIn: rowStart..<end)
+            pendingRootContentRows.insert(integersIn: rowStart..<end)
         }
 
         // isInFlush is core-thread-only; all in-flush callers of this
@@ -6589,8 +6614,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         }
     }
 
-    /// Mark all rows as dirty (for full redraw, e.g., during smooth scrolling)
-    func markAllRowsDirty() {
+    /// Mark all rows as dirty (for full redraw, e.g., during smooth scrolling).
+    /// `contentChanged` false: the rows are redrawn for the back buffer's
+    /// sake only (a layer's scroll offset under them), their cells are as
+    /// they were, so split panes holding them keep their pixels.
+    func markAllRowsDirty(contentChanged: Bool = true) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -6599,6 +6627,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let rowCount = known > 0 ? min(bufCount, known) : bufCount
         if rowCount > 0 {
             pendingDirtyRows.insert(integersIn: 0..<rowCount)
+            if contentChanged { pendingRootContentRows.insert(integersIn: 0..<rowCount) }
         }
         // Also clear the rect so full redraw happens
         pendingDirtyRectPx = nil
@@ -6684,6 +6713,9 @@ struct MainSurfaceFrame {
     var dirtyRectPx: CGRect?
     /// Swapped with `dirtyRowsScratch`, so a frame allocates no row list.
     var dirtyRows: [Int] = []
+    /// The grid 1 rows of `dirtyRows` whose cells changed; swapped with the
+    /// renderer's pending set.
+    var rootContentRows = IndexSet()
     var smoothScrolling = false
     /// Raw `scrollOffsetLatch.isActive` at snapshot time, NOT
     /// `smoothScrolling`: latched as the previous frame, so the one-frame

@@ -974,7 +974,7 @@ final class MetalTerminalView: GridInputView {
         renderer.updateScrollOffsets(scrollOffsetInfoScratch, drawableHeight: drawableHeight, cellHeightPx: cellHeightPx)
 
         if !scrollOffsetInfoScratch.isEmpty {
-            renderer.markAllRowsDirty()
+            renderer.markAllRowsDirty(contentChanged: false)
         }
     }
 
