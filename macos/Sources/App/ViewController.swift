@@ -520,7 +520,12 @@ final class ViewController: NSViewController {
         guard titlebarLayout.island, !splitIslands else {
             terminalView.islandInsetsPt = nil
             terminalView.scrollbarCardInsetsPt = (0, 0, 0)
-            terminalView.gridInsetsPt = (left, right + column, top, 0)
+            // The core puts a margin after the area's right edge; next to a
+            // scrollbar column the cards stand only the scrollbar gap off it.
+            let rightPt = splitIslands && column > 0
+                ? max(0, right + column + EditorCardLayout.scrollbarGapPt - EditorCardLayout.marginPt)
+                : right + column
+            terminalView.gridInsetsPt = (left, rightPt, top, 0)
             return
         }
         let l = EditorCardLayout(area: EdgeInsetsPt(left: left, right: right, top: top), columnPt: column)
