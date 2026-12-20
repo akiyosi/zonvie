@@ -398,12 +398,12 @@ pub const CellPos = struct { row: i32, col: i32 };
 /// the grid's size from the committed layers and the sub-row ease this frame
 /// drew it with. `gf` null = the global font, `cell_w` x `row_h`. Call
 /// outside app.mu (UI thread: the ease is UI-thread state).
-pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
+pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32, rule: CellRule) CellPos {
     // Grid 1 under split islands is off its lattice: the map names its cell.
     if (grid_id == 1 and sidebar_caption.splitIslands(app)) {
         app.mu.lockUncancelable(core.clock.io());
         defer app.mu.unlock(core.clock.io());
-        if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h);
+        if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h, rule);
     }
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     var margin_top: i32 = 0;
@@ -889,7 +889,7 @@ pub fn showUrlCursor(app: *App, target: ?MouseTarget) bool {
         const cell_w = app.cell_w_px;
         const row_h = app.rowHeightPx();
         app.mu.unlock(core.clock.io());
-        const cell = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h);
+        const cell = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h, .hit);
         const col = cell.col;
         const row = cell.row;
         const result = core.zonvie_core_try_cell_has_url(corep, t.grid_id, row, col);
@@ -1040,15 +1040,31 @@ pub fn resolveMouseTarget(
     return rebaseToGrid(layers, root_grid_id, hit.grid_id, x, y);
 }
 
+/// Which of the core's two pixel -> grid 1 cell rules under split islands a
+/// pointer event reads (include/zonvie_core.h). On the lattice they are one.
+pub const CellRule = enum {
+    /// A press, a wheel event, a hover: the cell that owns the pixel
+    /// (zonvie_split_map_hit_cell_at). A card's pixels are its window's.
+    hit,
+    /// A drag in progress and its release: the pixel's position
+    /// (zonvie_split_map_cell_at), where a separator's span is the gap and
+    /// the paddings on both sides, wider than a cell, so the separator
+    /// follows the pointer and stays under it.
+    position,
+};
+
 /// The root grid cell at surface px (x, y): on its lattice, or under split
-/// islands the cell the core's map puts there (zonvie_split_map_cell_at),
-/// where a gap is the separator or statusline cell beside it, so a press
-/// and drag there resize the windows as on the lattice. Pure.
-pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
+/// islands the cell the core's map gives by `rule`. By either rule the gap
+/// between two cards is the separator or statusline cell that parts them,
+/// so a press and drag there resize the windows as on the lattice. Pure.
+pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32, row_h: u32, rule: CellRule) CellPos {
     if (split_map) |m| {
         var row: i32 = 0;
         var col: i32 = 0;
-        core.zonvie_split_map_cell_at(m, x, y, &row, &col);
+        switch (rule) {
+            .hit => core.zonvie_split_map_hit_cell_at(m, x, y, &row, &col),
+            .position => core.zonvie_split_map_cell_at(m, x, y, &row, &col),
+        }
         return .{ .row = row, .col = col };
     }
     std.debug.assert(cell_w > 0 and row_h > 0);
@@ -1140,7 +1156,9 @@ pub fn sendMouseButton(
     app.mu.unlock(core.clock.io());
 
     const drag = action == .drag;
-    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h);
+    // A press names the cell that owns the pixel, as the hit test that chose
+    // `grid_id` did; the drag and release after it report positions.
+    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h, if (action == .press) .hit else .position);
     const mod_buf = buildMouseModifiers(wParam);
 
     core.zonvie_core_send_mouse_input(
@@ -1215,7 +1233,7 @@ pub fn handleMouseWheel(
             if (splitMapFor(app, grid_id)) |m| {
                 split_map = m.*;
                 have_split_map = true;
-                break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h);
+                break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h, .hit);
             }
         }
         break :blk cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
@@ -1264,7 +1282,7 @@ pub fn handleMouseWheel(
         const gf = app.gridCellPx(t.grid_id);
         app.mu.unlock(core.clock.io());
         if (gf != null and t.grid_id == target_grid_id) {
-            const local = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h);
+            const local = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h, .hit);
             target_row = @max(0, local.row);
             target_col = @max(0, local.col);
         }
