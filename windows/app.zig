@@ -4401,19 +4401,17 @@ pub const RootRowVerts = struct {
 };
 
 /// What a split islands frame owes to its own previous frame: the cards,
-/// the grid 1 segments, every layer's place and size, and where the surface
-/// sits in the client. Only a cleared frame draws the ground, the gaps and
-/// the cards' padding, so a frame whose key differs from the last presented
-/// one redraws everything (a float that closed over a gap leaves nothing
-/// else to erase it). Pure; no allocation.
-pub fn splitLayoutKey(cards: []const core.Card, segs: []const split_plan.Segment, layers: []const SurfaceLayer, origin_px: [2]i32, w_px: u32, h_px: u32) u64 {
+/// the grid 1 segments and where the surface sits in the client. Only a
+/// cleared frame draws the ground, the gaps and the cards' padding, so a
+/// frame whose key differs from the last presented one redraws everything.
+/// A float that moved or closed is not in the key: every commit of a new
+/// layer list already redraws the surface whole, in any mode
+/// (TripleBufferedSurface.commitFlush sets pending_paint_full). Pure; no
+/// allocation.
+pub fn splitLayoutKey(cards: []const core.Card, segs: []const split_plan.Segment, origin_px: [2]i32, w_px: u32, h_px: u32) u64 {
     var h = std.hash.Wyhash.init(0);
     h.update(std.mem.sliceAsBytes(cards));
     h.update(std.mem.sliceAsBytes(segs));
-    for (layers) |l| {
-        const geo = [_]i64{ l.grid_id, l.x_px, l.y_px, l.rows, l.cols, l.z };
-        h.update(std.mem.asBytes(&geo));
-    }
     const frame = [_]i64{ origin_px[0], origin_px[1], w_px, h_px };
     h.update(std.mem.asBytes(&frame));
     return h.final();
@@ -5768,6 +5766,20 @@ fn drawBloomRowBuffers(
     };
     set_viewport(d3d_ctx, 1, &base_viewport);
 
+    // Split islands: no layer glows past grid 1's mapped bottom, where the
+    // frame cut it (LayerRowDrawCtx.bottom_px); the cursor after keeps it.
+    if (ctx.split) |split| {
+        if (d3d_ctx.*.lpVtbl.*.RSSetScissorRects) |set_sc| {
+            var sc: c.D3D11_RECT = .{
+                .left = @intFromFloat(viewport_x),
+                .top = @intFromFloat(viewport_y),
+                .right = @intFromFloat(@ceil(viewport_x + viewport_w)),
+                .bottom = @intFromFloat(@ceil(viewport_y + @as(f32, @floatFromInt(split.prepared.root_bottom)) / 2.0)),
+            };
+            set_sc(d3d_ctx, 1, &sc);
+        }
+    }
+
     // Non-root layers glow too: under ext_multigrid the root grid holds only
     // chrome, so extracting root rows alone leaves the whole buffer unlit.
     // Same rows, same row-shift offset as drawSurfaceLayers, with each
@@ -5989,6 +6001,15 @@ fn drawRootRowsWhole(
                     ok = false;
                 };
             }
+        }
+        // The run-on strips, as the frame drew them (drawSplitRootRows), in
+        // the viewport's px like the rows.
+        for (split.prepared.stripSlice()) |s| {
+            var sc: c.D3D11_RECT = .{ .left = left + s.rect.x, .top = top + s.rect.y, .right = left + s.rect.right(), .bottom = top + s.rect.bottom() };
+            sc_fn(ctx, 1, &sc);
+            g.drawStripRect(@floatFromInt(s.rect.x), @floatFromInt(s.rect.y), @floatFromInt(s.rect.right()), @floatFromInt(s.rect.bottom()), vp_w, vp_h, s.color) catch {
+                ok = false;
+            };
         }
         return ok;
     }
@@ -7322,19 +7343,21 @@ pub const App = struct {
 
     /// Split islands (sidebar_caption.splitIslands): the main surface's
     /// cards and map from on_surface_cards. Staged by the flush and
-    /// committed with its layers in onFlushEnd, both under `mu`; a paint
-    /// copies a newer commit into `split_paint` when it pins the set, under
-    /// the same lock, so it draws the cards placed with its layers.
+    /// committed with its layers in onFlushEnd, both under `mu`.
     split_staged: split_plan.State = .{},
     /// split_staged holds cards no commit has published yet.
     split_staged_new: bool = false,
     split_committed: split_plan.State = .{},
     split_committed_gen: u64 = 0,
-    /// The UI thread's own copy, read lock-free while it paints.
-    split_paint: split_plan.State = .{},
-    split_paint_gen: u64 = 0,
+    /// The cards of each TBS vertex set, indexed like `surf.tbs.sets`: the
+    /// commit that publishes a set writes its cards here (onFlushEnd, under
+    /// `mu`), so a paint reads the cards of the very set it pinned
+    /// (splitOfSet), nested paints included. A pinned set is never the write
+    /// set, so its entry is not rewritten while a paint reads it lock-free.
+    split_sets: [TripleBufferedSurface.SET_COUNT]split_plan.State = @splat(.{}),
+    split_set_gen: [TripleBufferedSurface.SET_COUNT]u64 = @splat(0),
     /// What this paint draws for the cards (split_plan.prepareFrom), worked
-    /// out per paint from split_paint and the pinned grid 1 rows. UI thread.
+    /// out per paint from the pinned set's cards and grid 1 rows. UI thread.
     split_prepared: split_plan.Prepared = .{},
     /// The cards and layer placement the last presented frame drew, so a
     /// change redraws the whole surface (the gaps and padding are drawn
@@ -7768,6 +7791,30 @@ pub const App = struct {
         }
 
         return self.cached_visible_grids.items;
+    }
+
+    /// The split cards published with TBS set `committed_index`. Read it for
+    /// a set the caller pinned (acquireForPaint), or under `mu`.
+    pub fn splitOfSet(self: *const App, committed_index: u8) *const split_plan.State {
+        return &self.split_sets[committed_index];
+    }
+
+    /// Publish the committed cards with the set the main surface just
+    /// committed; a set that already holds them is left alone. Core thread,
+    /// under `mu`, right after app.surf.tbs.commitFlush.
+    pub fn publishSplitWithCommittedSet(self: *App) void {
+        const tbs = &self.surf.tbs;
+        // committed_index is written by this thread alone (commitFlush).
+        if (self.split_set_gen[tbs.committed_index] == self.split_committed_gen) return;
+        tbs.rotation_mu.lockUncancelable(core.clock.io());
+        const ci = tbs.committed_index;
+        // A commit of layers alone keeps the committed set, which a paint may
+        // hold: its cards wait for the next set rather than change under it.
+        const pinned = tbs.ui_read_refcount[ci] != 0;
+        tbs.rotation_mu.unlock(core.clock.io());
+        if (pinned or self.split_set_gen[ci] == self.split_committed_gen) return;
+        self.split_sets[ci] = self.split_committed;
+        self.split_set_gen[ci] = self.split_committed_gen;
     }
 
     /// Scale a pixel value by the current DPI factor.

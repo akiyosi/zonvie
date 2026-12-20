@@ -2038,13 +2038,6 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
     app.mu.lockUncancelable(core.clock.io());
     const tbs_snapshot = app.surf.tbs.acquireForPaint(app.alloc);
     if (app.renderer) |*r| r.snapshotCellInputs();
-    // The split cards committed with the layers just pinned; an outermost
-    // paint only, as a re-entrant one must not change what the outer one is
-    // drawing. paint_nesting is written by this thread alone.
-    if (app.split_paint_gen != app.split_committed_gen and app.surf.tbs.paint_nesting == 1) {
-        app.split_paint = app.split_committed;
-        app.split_paint_gen = app.split_committed_gen;
-    }
     app.mu.unlock(core.clock.io());
     defer if (app_mod.releasePaintSnapshot(
         &app.surf.tbs,
@@ -2461,7 +2454,7 @@ const MainContentGeom = struct {
     split_relayout: bool = false,
 };
 
-fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
+fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32, split_state: *const app_mod.split_plan.State) MainContentGeom {
     // Calculate content width for the "column" scrollbar layout
     var client_for_content: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client_for_content);
@@ -2538,8 +2531,8 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
                 row_h_px,
                 content_y_offset orelse 0,
             ),
-        .split = if (split_islands and app.split_paint.active) .{
-            .cards = app.split_paint.slice(),
+        .split = if (split_islands and split_state.active) .{
+            .cards = split_state.slice(),
             .origin_px = .{ @intCast(content_x_offset orelse 0), @intCast(content_y_offset orelse 0) },
             .radius_px = @intCast(app.scalePx(sidebar_caption.ISLAND_RADIUS_PT)),
             .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
@@ -2563,13 +2556,14 @@ fn planMainSplit(app: *App, in: MainFrameInputs, geom: *MainContentGeom, cards: 
     const committed = &app.surf.tbs.sets[in.tbs_snapshot.committed_index];
     const row_h: i32 = @intCast(@max(1, in.snap.row_h_px));
     const cell_w: i32 = @intCast(@max(1, app.cell_w_px));
-    app_mod.split_plan.prepareFrom(&app.split_prepared, &app.split_paint, app_mod.RootRowVerts{
+    const st = app.splitOfSet(in.tbs_snapshot.committed_index);
+    app_mod.split_plan.prepareFrom(&app.split_prepared, st, app_mod.RootRowVerts{
         .row_map = committed.row_map.items,
         .pool = &app.surf.tbs.pool,
     }, cell_w, row_h);
-    const segs = app.split_paint.segments();
+    const segs = st.segments();
     geom.split_draw = .{ .cards = cards, .prepared = &app.split_prepared, .segments = segs };
-    const key = app_mod.splitLayoutKey(cards.cards, segs, in.tbs_snapshot.layers.slice(), cards.origin_px, @intCast(@max(0, geom.content_right_i32)), geom.content_height);
+    const key = app_mod.splitLayoutKey(cards.cards, segs, cards.origin_px, @intCast(@max(0, geom.content_right_i32)), geom.content_height);
     geom.split_relayout = key != app.split_painted_key;
     app.split_painted_key = key;
 }
@@ -2614,7 +2608,7 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
         return .abort;
     };
 
-    var geom = mainContentGeom(hwnd, app, in.snap.row_h_px);
+    var geom = mainContentGeom(hwnd, app, in.snap.row_h_px, app.splitOfSet(in.tbs_snapshot.committed_index));
     renderMainChromeTextures(app, geom.client);
     if (geom.split) |cards| planMainSplit(app, in, &geom, cards);
 
@@ -2900,7 +2894,7 @@ fn planMainCursor(app: *App, in: MainFrameInputs, geom: MainContentGeom) MainCur
     // Under split islands a cursor on grid 1 (the cmdline, a statusline)
     // moves with the piece that shows its cell.
     if (geom.split_draw != null and tbs_snapshot.cursor_layer_grid_id == 1) {
-        const d = app_mod.split_plan.cursorShift(&app.split_paint, cursor_verts_snapshot, @intCast(@max(1, app.cell_w_px)), @intCast(@max(1, in.snap.row_h_px)));
+        const d = app_mod.split_plan.cursorShift(app.splitOfSet(tbs_snapshot.committed_index), cursor_verts_snapshot, @intCast(@max(1, app.cell_w_px)), @intCast(@max(1, in.snap.row_h_px)));
         cursor_layer_origin_px[0] += d[0];
         cursor_layer_origin_px[1] += d[1];
     }

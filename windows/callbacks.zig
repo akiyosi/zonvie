@@ -1583,6 +1583,7 @@ pub fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             app.split_committed_gen +%= 1;
             app.split_staged_new = false;
         }
+        app.publishSplitWithCommittedSet();
         if (app.pending_colorscheme_bg != 0xFFFFFFFF or app.pending_colorscheme_fg != 0xFFFFFFFF) {
             if (app.pending_colorscheme_bg != 0xFFFFFFFF and app.pending_colorscheme_bg != app.colorscheme_bg) {
                 app.colorscheme_bg = app.pending_colorscheme_bg;

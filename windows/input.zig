@@ -400,7 +400,11 @@ pub const CellPos = struct { row: i32, col: i32 };
 /// outside app.mu (UI thread: the ease is UI-thread state).
 pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
     // Grid 1 under split islands is off its lattice: the map names its cell.
-    if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h);
+    if (grid_id == 1 and sidebar_caption.splitIslands(app)) {
+        app.mu.lockUncancelable(core.clock.io());
+        defer app.mu.unlock(core.clock.io());
+        if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h);
+    }
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     var margin_top: i32 = 0;
     var margin_bottom: i32 = 0;
@@ -1047,11 +1051,14 @@ pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32,
     return .{ .row = @divFloor(y, @as(i32, @intCast(row_h))), .col = @divFloor(x, @as(i32, @intCast(cell_w))) };
 }
 
-/// The main surface's split map while split islands are drawn, else null.
-/// UI thread (app.split_paint is its own copy).
+/// The main surface's split map while split islands are drawn, else null:
+/// the one published with the committed set, which the next paint draws.
+/// Caller holds `app.mu` for as long as it reads the map.
 pub fn splitMapFor(app: *const App, root_grid_id: i64) ?*const core.SplitMap {
-    if (root_grid_id != 1 or !app.split_paint.active or !sidebar_caption.splitIslands(app)) return null;
-    return &app.split_paint.map;
+    if (root_grid_id != 1) return null;
+    const st = app.splitOfSet(app.surf.tbs.committed_index);
+    if (!st.active or !sidebar_caption.splitIslands(app)) return null;
+    return &st.map;
 }
 
 /// Rebase a surface-local point into the layer a press already chose, for the
