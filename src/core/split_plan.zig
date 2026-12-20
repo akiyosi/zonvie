@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const core = @import("c_api.zig");
+const damage_bands = @import("damage_bands.zig");
 
 pub const max_cards = 32;
 
@@ -75,6 +76,21 @@ pub const Prepared = struct {
 /// Fill `out` from `st` and grid 1's committed rows (`rows[i].verts.items`
 /// the vertices of row i). Pre: cell sizes > 0.
 pub fn prepare(out: *Prepared, st: *const State, rows: anytype, cell_w: i32, cell_h: i32) void {
+    const Rows = struct {
+        rows: @TypeOf(rows),
+        pub fn rowVerts(self: @This(), row: u32) ?[]const core.Vertex {
+            return if (row < self.rows.len) self.rows[row].verts.items else null;
+        }
+    };
+    prepareFrom(out, st, Rows{ .rows = rows }, cell_w, cell_h);
+}
+
+/// prepare over any store of grid 1's rows: `src.rowVerts(row)` is row's
+/// committed vertices (grid-local px), null past the grid. Reads only the
+/// rows of pieces outside the cards (at most a few per commit). No
+/// allocation. Pre: cell sizes > 0.
+pub fn prepareFrom(out: *Prepared, st: *const State, src: anytype, cell_w: i32, cell_h: i32) void {
+    std.debug.assert(cell_w > 0 and cell_h > 0);
     out.pieces_len = 0;
     out.strips_len = 0;
     out.root_bottom = rootBottomPx(st, cell_h);
@@ -86,9 +102,7 @@ pub fn prepare(out: *Prepared, st: *const State, rows: anytype, cell_w: i32, cel
         if (p.fill == null) continue;
         var r: u32 = 0;
         while (r < p.rows) : (r += 1) {
-            const row = p.row + r;
-            if (row >= rows.len) break;
-            const verts = rows[row].verts.items;
+            const verts = src.rowVerts(p.row + r) orelse break;
             const sides = runOnStrips(p, p.cells.y + @as(i32, @intCast(r)) * cell_h, cell_h);
             if (sides.left) |l| if (cellBg(verts, s.col, cell_w)) |c| addStrip(out, l, c);
             if (sides.right) |rr| if (cellBg(verts, s.col + s.cols - 1, cell_w)) |c| addStrip(out, rr, c);
@@ -260,6 +274,22 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
         n += 1;
     }
     return n;
+}
+
+/// The rows of segment `s` one damage band repaints: damage_bands' rule for
+/// a layer's rows (layerRowsForBand, one extra row each way), with the
+/// segment's rows at its place. Inclusive grid 1 rows inside the segment;
+/// null when the band reaches none. With rootRowBands this carries grid 1's
+/// damage both ways through the map, so a partial frame draws the rows it
+/// damaged where they are shown. Pre: row_h > 0.
+pub fn segmentRowsForBand(s: Segment, band: damage_bands.Band, row_h: i32) ?[2]u32 {
+    std.debug.assert(row_h > 0);
+    if (s.rows == 0) return null;
+    const origin = s.y_px - @as(i32, @intCast(s.row)) * row_h;
+    const r = damage_bands.layerRowsForBand(band, origin, s.row + s.rows, row_h) orelse return null;
+    const lo = @max(r[0], s.row);
+    if (lo > r[1]) return null;
+    return .{ lo, r[1] };
 }
 
 /// Appends one grid 1 row's triangles moved by (dx, dy) to a piece's place
@@ -516,6 +546,45 @@ test "rootRowBands: grid 1 rows go to their segments' places; rows in none damag
     try std.testing.expectEqual(@as(usize, 0), rootRowBands(&segs, 0, 10, 20, &out));
     // Across both segments: one band each.
     try std.testing.expectEqual(@as(usize, 2), rootRowBands(&segs, 0, 30, 20, &out));
+}
+
+test "segmentRowsForBand: a band at a segment's place names its rows, one extra each way, inside it" {
+    // Statusline + cmdline rows 28..29 shown at y 640 (rows 20 px).
+    const s: Segment = .{ .row = 28, .rows = 2, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 };
+    // A band over the cmdline's pixels: both rows (the statusline is its
+    // extra row), never a row outside the segment.
+    try std.testing.expectEqual([2]u32{ 28, 29 }, segmentRowsForBand(s, .{ .top_px = 660, .bottom_px = 680 }, 20).?);
+    // Just above the segment: its first row only, through the extra row.
+    try std.testing.expectEqual([2]u32{ 28, 28 }, segmentRowsForBand(s, .{ .top_px = 600, .bottom_px = 630 }, 20).?);
+    // Where grid 1's lattice would put rows 28..29 (560..600): nothing, as
+    // the rows are not shown there.
+    try std.testing.expect(segmentRowsForBand(s, .{ .top_px = 540, .bottom_px = 600 }, 20) == null);
+    // Round trip with rootRowBands: the band a row damages names that row.
+    var out: [1][2]i32 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), rootRowBands(&.{s}, 29, 30, 20, &out));
+    const back = segmentRowsForBand(s, .{ .top_px = out[0][0], .bottom_px = out[0][1] }, 20).?;
+    try std.testing.expect(back[0] <= 29 and 29 <= back[1]);
+}
+
+test "prepareFrom: any row store, the same plan as prepare" {
+    const st = testState(&two_cards, &.{.{ .row = 1, .rows = 1, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }});
+    const red = [4]f32{ 1, 0, 0, 1 };
+    const bg = quad(0, 800, red, -1, 0);
+    const Src = struct {
+        bg: []const core.Vertex,
+        pub fn rowVerts(self: @This(), row: u32) ?[]const core.Vertex {
+            return switch (row) {
+                0 => &.{},
+                1 => self.bg,
+                else => null,
+            };
+        }
+    };
+    var out: Prepared = .{};
+    prepareFrom(&out, &st, Src{ .bg = &bg }, 10, 20);
+    try std.testing.expectEqual(@as(usize, 1), out.pieces_len);
+    try std.testing.expectEqual(@as(usize, 2), out.strips_len);
+    try std.testing.expectEqual(red, out.strips[0].color);
 }
 
 test "prepare: pieces, strips with resolved edge colours, and grid 1's bottom, once" {
