@@ -4836,6 +4836,11 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
         n += 1;
     }
     const rects = self.split_rects[0..n];
+    // `entries` break zindex ties by the order of each grid's last grid_line,
+    // which flips whenever another window draws. Split windows never overlap,
+    // so that order means nothing to the cards; in screen order the cards
+    // only change, and are republished, when the layout does.
+    std.sort.insertion(split_islands.SplitRect, rects, {}, splitRectScreenLess);
     const laststatus = self.laststatus.load(.acquire);
     for (rects, 0..) |*r, i| {
         r.has_status = split_islands.hasStatus(rects, i, laststatus);
@@ -4859,6 +4864,11 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
     if (self.drawable_h_px > 0) {
         split_islands.stretchBottomEdge(&self.split_layout.?, rects, grid_rows, @intCast(self.drawable_h_px), m, .{});
     }
+}
+
+fn splitRectScreenLess(_: void, a: split_islands.SplitRect, b: split_islands.SplitRect) bool {
+    if (a.row != b.row) return a.row < b.row;
+    return a.col < b.col;
 }
 
 /// Collect one surface's layers, back-to-front, into `core.layout_scratch`.
@@ -21542,6 +21552,39 @@ test "split islands place split layers in their cards and publish the cards once
     try std.testing.expect(emitSurfaceCards(&core));
     try std.testing.expectEqual(@as(usize, 4), Sink.calls);
     try std.testing.expectEqual(@as(usize, 0), Sink.count);
+}
+
+test "split islands do not republish the cards when another window draws last" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(30, 81);
+    try core.grid.resizeGrid(2, 28, 40);
+    try core.grid.resizeGrid(3, 28, 40);
+    try core.grid.win_pos.put(core.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    try core.grid.win_layer.put(core.alloc, 2, .{ .zindex = 0, .compindex = 0, .order = 1 });
+    try core.grid.win_layer.put(core.alloc, 3, .{ .zindex = 0, .compindex = 0, .order = 2 });
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+
+    const Sink = struct {
+        var calls: usize = 0;
+        fn cards(_: ?*anyopaque, _: i64, _: [*]const c_api.Card, _: usize, _: i32, _: i32, _: ?*const c_api.SplitMap) callconv(.c) void {
+            calls += 1;
+        }
+    };
+    core.cb.on_surface_cards = Sink.cards;
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 1), Sink.calls);
+
+    // Window 2 draws last: the layers' tie-break order flips, the cards not.
+    core.grid.noteGridLine(2);
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 1), Sink.calls);
+    try std.testing.expectEqual(@as(i64, 2), core.split_rects[0].grid_id);
 }
 
 test "mainGridSize leaves the split layout's gaps out of the grid" {
