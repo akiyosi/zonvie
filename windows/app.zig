@@ -8484,6 +8484,37 @@ pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
     core.zonvie_core_update_layout_px(app.corep, w, h, cw, ch);
 }
 
+/// The main grid size the client area implies, or null when the core's
+/// settled size stands. Under split islands the core fits the grid to the
+/// drawable minus margins, paddings and gaps (split_islands.gridSizeFor) and
+/// publishes it as on_vertices_row's total_rows; whole cells of the drawable
+/// disagree with it, and overriding it re-armed the seed on every paint
+/// that consumed need_full_seed. Before the core has sent a size, the client
+/// size bootstraps it in either mode.
+pub fn clientGridSize(split_islands: bool, cur_rows: u32, cur_cols: u32, w_px: u32, h_px: u32, cell_w_px: u32, cell_h_px: u32) ?struct { rows: u32, cols: u32 } {
+    if (split_islands and cur_rows != 0 and cur_cols != 0) return null;
+    return .{
+        .rows = @max(1, h_px / @max(1, cell_h_px)),
+        .cols = @max(1, w_px / @max(1, cell_w_px)),
+    };
+}
+
+test "clientGridSize keeps the core's split size and bootstraps from the client" {
+    // Non-split: whole cells of the content area, as before.
+    const whole = clientGridSize(false, 33, 130, 1430, 792, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 36), whole.rows);
+    try std.testing.expectEqual(@as(u32, 130), whole.cols);
+    // Split with a size from the core: the core's stands.
+    try std.testing.expect(clientGridSize(true, 34, 126, 1430, 792, 11, 22) == null);
+    // Split before the core has sent a size: bootstrap from the client.
+    const boot = clientGridSize(true, 0, 0, 1430, 792, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 36), boot.rows);
+    // Degenerate sizes stay at least 1 x 1.
+    const tiny = clientGridSize(false, 0, 0, 1, 1, 11, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), tiny.rows);
+    try std.testing.expectEqual(@as(u32, 1), tiny.cols);
+}
+
 pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
     const content = contentSizePx(hwnd, app);
     const w = content.w;
@@ -8492,8 +8523,9 @@ pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
     const cw: u32 = @max(1, app.cell_w_px);
     const ch: u32 = app.rowHeightPx();
 
-    const rows: u32 = @intCast(@max(1, h / ch));
-    const cols: u32 = @intCast(@max(1, w / cw));
+    const size = clientGridSize(sidebar_caption.splitIslands(app), app.surf.surface.rows, app.surf.surface.cols, w, h, cw, ch) orelse return;
+    const rows = size.rows;
+    const cols = size.cols;
 
     if (rows != app.surf.surface.rows or cols != app.surf.surface.cols) {
         app.surf.surface.rows = rows;
