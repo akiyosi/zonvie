@@ -133,6 +133,22 @@ pub export fn zonvie_split_map_hit_cell_at(map: ?*const SplitMap, x_px: i32, y_p
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_map_drag_begin: the drag a press on grid 1 begins
+/// (split_islands.dragBegin).
+pub export fn zonvie_split_map_drag_begin(map: ?*const SplitMap, x_px: i32, y_px: i32, out_drag: ?*split_islands.Drag) callconv(.c) void {
+    const out = out_drag orelse return;
+    out.* = if (map) |m| split_islands.dragBegin(m, x_px, y_px) else .{};
+}
+
+/// zonvie_split_map_drag_cell_at: the grid 1 cell a drag in progress and its
+/// release report (split_islands.dragCellAtPx).
+pub export fn zonvie_split_map_drag_cell_at(map: ?*const SplitMap, drag: ?*const split_islands.Drag, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.dragCellAtPx(m, if (drag) |d| d.* else .{}, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
 /// zonvie_split_map_window_pointer_px: the surface pixel a split window's
 /// cell is read at (split_islands.windowPointerPx), with the window's card
 /// looked up in `cards`. Pure.

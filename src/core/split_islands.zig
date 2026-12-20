@@ -651,10 +651,9 @@ fn nearestCell(px: i32, origin_px: i32, cell_px: i32, cells: u32) u32 {
 /// Post: as cellAtPx (the cell lies inside grid 1), and
 /// hitCellAtPx(cellPx(m, root_grid_id, r, c)) == (r, c) for every cell of a
 /// window, a statusline or a full-width row.
-/// Not for the position of a drag in progress, which is cellAtPx's: a drag
-/// needs a map monotone in each axis whose separator span is wider than a
-/// cell. Pre for a resize by dragging: gap_px > 0 (with no gap between two
-/// cards, no pixel is the separator's).
+/// Not for the position of a drag in progress, which is dragCellAtPx's.
+/// Pre for a resize by dragging: gap_px > 0 (with no gap between two cards,
+/// no pixel is the separator's).
 pub fn hitCellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
     if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return .{ .row = 0, .col = 0 };
     for (mapWindows(m)) |w| {
@@ -669,9 +668,9 @@ pub fn hitCellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
 }
 
 /// The Neovim cell (grid 1 coordinates) under surface pixel (`x_px`,
-/// `y_px`), as a position: what a drag in progress reports, and the cell of
-/// a pixel hitCellAtPx gives to no card. Pure, and lock-free for a frontend
-/// holding a copy of `m`.
+/// `y_px`), as a position: what a drag in progress reports on an axis that
+/// moves no divider (dragCellAtPx), and the cell of a pixel hitCellAtPx gives
+/// to no card. Pure, and lock-free for a frontend holding a copy of `m`.
 /// The exact inverse of how grid 1 and the windows are drawn (cellPx):
 ///   - In a window's grid: that window's cell, on the plain lattice from the
 ///     grid's origin.
@@ -732,6 +731,100 @@ pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
     }
     if (m.grid_cols != 0) col = @min(col, m.grid_cols - 1);
     return .{ .row = row, .col = col };
+}
+
+/// A drag on grid 1, as its press began it (dragBegin): plain data a frontend
+/// keeps from the press to the release. All zero: a drag that moves no
+/// divider. Extern: zonvie_split_drag in include/zonvie_core.h.
+pub const Drag = extern struct {
+    /// The pressed cell (hitCellAtPx) and the surface pixel of the press.
+    row: u32 = 0,
+    col: u32 = 0,
+    x_px: i32 = 0,
+    y_px: i32 = 0,
+    /// 1: the press is on a statusline or a separator row, which the drag
+    /// moves up and down; the row then follows the pointer's travel.
+    by_row: u32 = 0,
+    /// 1: the same for a separator column, left and right.
+    by_col: u32 = 0,
+};
+
+fn boundaryKindAt(axis: *const AxisMap, cell: u32) ?BoundaryKind {
+    for (axis.boundaries()) |b| {
+        if (b.cell == cell) return b.kind;
+    }
+    return null;
+}
+
+/// The whole cells a pointer has travelled from `from_px` to `px` on an axis
+/// of `cell_px` cells, counted as from the middle of a cell.
+/// Post: 0 at `from_px`; non-decreasing in `px`; one more every `cell_px`
+/// pixels; the first step after at most cell_px / 2 + 1 pixels either way.
+fn travelCells(px: i32, from_px: i32, cell_px: i32) i64 {
+    return @divFloor(@as(i64, px) - from_px + @divTrunc(cell_px, 2), cell_px);
+}
+
+fn movedCell(cell: u32, by: i64, cells: u32) u32 {
+    const last: i64 = if (cells != 0) @as(i64, cells) - 1 else std.math.maxInt(u32);
+    return @intCast(std.math.clamp(@as(i64, cell) + by, 0, last));
+}
+
+/// The drag a press on grid 1 at surface pixel (`x_px`, `y_px`) begins: the
+/// cell the press owns (hitCellAtPx), and the axes on which that cell is a
+/// divider Neovim moves with the drag. Pure.
+///   - `by_row`: the cell is a window's statusline (in its card or in the gap
+///     below it; the separator cell right of it too), or a separator row
+///     between two stacked windows ('laststatus' 3).
+///   - `by_col`: the cell is a separator column's, drawn by no window and no
+///     segment.
+/// A cell of a window's grid (the editor card's too), of a full-width row
+/// (a tabline, a global statusline, the cmdline) or any other gives neither:
+/// such a cell is one cell high and wide where it is drawn, and a drag from
+/// it is a position (cellAtPx).
+pub fn dragBegin(m: *const Map, x_px: i32, y_px: i32) Drag {
+    const cell = hitCellAtPx(m, x_px, y_px);
+    var d: Drag = .{ .row = cell.row, .col = cell.col, .x_px = x_px, .y_px = y_px };
+    var status = false;
+    for (mapWindows(m)) |w| {
+        if (cell.row >= w.row and cell.row - w.row < w.rows and cell.col >= w.col and cell.col - w.col < w.cols) return d;
+        if (w.status != 0 and cell.row == w.row + w.rows and cell.col >= w.col and cell.col - w.col <= w.cols) status = true;
+    }
+    const drawn = for (mapSegments(m)) |s| {
+        if (cell.row >= s.row and cell.row - s.row < s.rows and cell.col >= s.col and cell.col - s.col < s.cols) break true;
+    } else false;
+    d.by_row = @intFromBool(status or (!drawn and boundaryKindAt(&m.y, cell.row) == .replace));
+    d.by_col = @intFromBool(!drawn and boundaryKindAt(&m.x, cell.col) != null);
+    return d;
+}
+
+/// The Neovim cell (grid 1 coordinates) a drag `d` in progress, or its
+/// release, reports with the pointer at surface pixel (`x_px`, `y_px`). Pure.
+///
+/// A divider's draggable span (the gap between two cards, with a statusline
+/// in it up to the whole space between them) is wider than the one cell
+/// Neovim gives it, so no map from the pixel alone moves the divider a cell
+/// per cell of travel from every pixel of the span. On an axis the drag moves
+/// a divider on, the cell is therefore the pressed one moved by the pointer's
+/// travel since the press, as on a plain lattice pressed in mid cell:
+///   - `d.by_row`: row = d.row + travelCells(y_px - d.y_px), inside grid 1;
+///   - `d.by_col`: the same for the column;
+///   - any other axis: cellAtPx's.
+/// Post:
+///   - at the press pixel, on a divider axis, the pressed cell: a press that
+///     does not move resizes nothing;
+///   - on a divider axis the cell does not depend on `m`'s layout (only on
+///     grid 1's size, which clamps it): Neovim moving the divider to the
+///     reported cell, and the cards with it, does not change the answer, so
+///     the divider never moves back under a resting pointer;
+///   - non-decreasing in each pixel coordinate on a divider axis, one cell
+///     per cell of travel, the first after at most half a cell and a pixel;
+///   - with neither axis a divider's (a zero `d`): cellAtPx(m, x_px, y_px).
+pub fn dragCellAtPx(m: *const Map, d: Drag, x_px: i32, y_px: i32) Cell {
+    var cell = cellAtPx(m, x_px, y_px);
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return cell;
+    if (d.by_row != 0) cell.row = movedCell(d.row, travelCells(y_px, d.y_px, m.y.cell_px), m.grid_rows);
+    if (d.by_col != 0) cell.col = movedCell(d.col, travelCells(x_px, d.x_px, m.x.cell_px), m.grid_cols);
+    return cell;
 }
 
 /// Where cell (`row`, `col`) of grid `grid_id` is drawn: its top-left, in
@@ -1773,4 +1866,162 @@ test "windowPointerPx: a band between a grid and its statusline, a statusline in
     try std.testing.expect(windowPointerPx(&mg, 1001, null, .owned, 8, 8) == null);
     try std.testing.expect(windowPointerPx(&mg, root_grid_id, null, .drag, 8, 8) == null);
     try std.testing.expect(windowPointerPx(&std.mem.zeroes(Map), 2, null, .owned, 8, 8) == null);
+}
+
+/// The layouts a divider is dragged in, on a 30 x 81 grid with the cmdline
+/// on row 29; `at` is the divider's cell on its axis.
+const DragScene = enum {
+    /// 'laststatus' 0: the upper window's statusline (row `at`) in the gap.
+    status_in_gap,
+    /// 'laststatus' 2: the upper window's statusline (row `at`) in its card.
+    status_in_card,
+    /// 'laststatus' 3: a separator row `at`, the global statusline on row 28.
+    separator_row,
+    /// Two windows side by side, the separator column `at`.
+    separator_col,
+
+    fn vertical(self: DragScene) bool {
+        return self == .separator_col;
+    }
+
+    fn splits(self: DragScene, at: u32) [2]SplitRect {
+        return switch (self) {
+            .status_in_gap => .{
+                .{ .grid_id = 2, .row = 0, .col = 0, .rows = at, .cols = 81, .has_status = true, .status_in_gap = true },
+                .{ .grid_id = 3, .row = at + 1, .col = 0, .rows = 28 - at, .cols = 81, .has_status = false },
+            },
+            .status_in_card => .{
+                .{ .grid_id = 2, .row = 0, .col = 0, .rows = at, .cols = 81, .has_status = true },
+                .{ .grid_id = 3, .row = at + 1, .col = 0, .rows = 27 - at, .cols = 81, .has_status = true },
+            },
+            .separator_row => .{
+                .{ .grid_id = 2, .row = 0, .col = 0, .rows = at, .cols = 81, .has_status = false },
+                .{ .grid_id = 3, .row = at + 1, .col = 0, .rows = 27 - at, .cols = 81, .has_status = false },
+            },
+            .separator_col => .{
+                .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = at, .has_status = true },
+                .{ .grid_id = 3, .row = 0, .col = at + 1, .rows = 28, .cols = 80 - at, .has_status = true },
+            },
+        };
+    }
+
+    fn map(self: DragScene, at: u32, metrics: Metrics) !Map {
+        const s = self.splits(at);
+        const l = try layout(&s, 30, 81, metrics, .{});
+        return toMap(&l, &s, 30, 81);
+    }
+};
+
+/// A drag of `scene`'s divider, pixel by pixel, from every pixel a press
+/// gives to the divider and in both directions, with Neovim's answer
+/// modelled: the divider moves to each cell the drag reports and the layout
+/// is made anew. The reported cell must
+///   - not change while the pointer rests (the press pixel, and the same
+///     pixel again after each move: no jitter);
+///   - never step back, and step by one cell;
+///   - step first within half a cell and a pixel, then once per cell.
+/// Returns the length of the pressable span, in pixels.
+fn expectDragFollows(scene: DragScene, metrics: Metrics) !i32 {
+    const from: u32 = if (scene.vertical()) 40 else 10;
+    const cell_px = if (scene.vertical()) metrics.cell_w_px else metrics.cell_h_px;
+    const m0 = try scene.map(from, metrics);
+    // The pixel line across the divider, through the middle of the windows.
+    const cross: i32 = if (scene.vertical()) 100 else 300;
+    const extent = if (scene.vertical()) m0.x.edgePx(81) else m0.y.edgePx(30);
+    var span_px: i32 = 0;
+    var p: i32 = 0;
+    while (p < extent) : (p += 1) {
+        const press: [2]i32 = if (scene.vertical()) .{ p, cross } else .{ cross, p };
+        const hit = hitCellAtPx(&m0, press[0], press[1]);
+        if ((if (scene.vertical()) hit.col else hit.row) != from) continue;
+        span_px += 1;
+        const drag = dragBegin(&m0, press[0], press[1]);
+        try std.testing.expectEqual(@as(u32, @intFromBool(!scene.vertical())), drag.by_row);
+        try std.testing.expectEqual(@as(u32, @intFromBool(scene.vertical())), drag.by_col);
+        for ([_]i32{ -1, 1 }) |dir| {
+            var at = from;
+            var last_step: ?i32 = null;
+            var steps: u32 = 0;
+            var t: i32 = 0;
+            while (t <= 4 * cell_px) : (t += 1) {
+                const x = if (scene.vertical()) p + dir * t else cross;
+                const y = if (scene.vertical()) cross else p + dir * t;
+                const m = try scene.map(at, metrics);
+                const cell = dragCellAtPx(&m, drag, x, y);
+                const now = if (scene.vertical()) cell.col else cell.row;
+                if (now == at) continue;
+                try std.testing.expectEqual(@as(i64, at) + dir, @as(i64, now));
+                if (last_step) |prev| {
+                    try std.testing.expectEqual(cell_px, t - prev);
+                } else {
+                    try std.testing.expect(t >= 1 and t <= @divTrunc(cell_px, 2) + 1);
+                }
+                last_step = t;
+                steps += 1;
+                at = now;
+                // Neovim has moved the divider: the same pixel, the new map.
+                const moved = try scene.map(at, metrics);
+                try std.testing.expectEqual(cell, dragCellAtPx(&moved, drag, x, y));
+            }
+            try std.testing.expectEqual(@as(u32, 4), steps);
+        }
+    }
+    return span_px;
+}
+
+test "dragCellAtPx: a divider follows the pointer a cell per cell, from every pixel of its span" {
+    // The first metrics are a Retina Mac's (17 x 33 px cells), where the
+    // statusline in the gap can be pressed on 89 px between the cards.
+    const mac: Metrics = .{ .cell_w_px = 17, .cell_h_px = 33, .margin_px = 12, .padding_px = 12, .gap_px = 16 };
+    try std.testing.expectEqual(@as(i32, 2 * (16 + 12) + 33), try expectDragFollows(.status_in_gap, mac));
+    try std.testing.expectEqual(@as(i32, 33 + 12 + 16), try expectDragFollows(.status_in_card, mac));
+    try std.testing.expectEqual(@as(i32, 16), try expectDragFollows(.separator_row, mac));
+    try std.testing.expectEqual(@as(i32, 16), try expectDragFollows(.separator_col, mac));
+    for ([_]Metrics{ test_m, win_m }) |metrics| {
+        for ([_]DragScene{ .status_in_gap, .status_in_card, .separator_row, .separator_col }) |scene| {
+            try std.testing.expect(try expectDragFollows(scene, metrics) >= metrics.gap_px);
+        }
+    }
+}
+
+test "dragBegin: only a divider's axis follows the travel, any other drag is a position" {
+    // A tabline over two windows side by side, their statuslines on row 28,
+    // the cmdline on row 29.
+    const l = try layout(&tabline_side, 30, 81, test_m, .{});
+    const m = toMap(&l, &tabline_side, 30, 81);
+    const left = l.cardFor(2).?;
+    const right = l.cardFor(3).?;
+    const gap_x = left.x_px + left.w_px + 1;
+    const Axes = struct { by_row: u32, by_col: u32 };
+    const axes = struct {
+        fn f(d: Drag) Axes {
+            return .{ .by_row = d.by_row, .by_col = d.by_col };
+        }
+    }.f;
+    // The separator column; beside the statuslines, their row as well.
+    try std.testing.expectEqual(Axes{ .by_row = 0, .by_col = 1 }, axes(dragBegin(&m, gap_x, left.grid_y_px + 50)));
+    try std.testing.expectEqual(Axes{ .by_row = 1, .by_col = 1 }, axes(dragBegin(&m, gap_x, left.status_y_px.? + 3)));
+    // A statusline in its card.
+    try std.testing.expectEqual(Axes{ .by_row = 1, .by_col = 0 }, axes(dragBegin(&m, right.grid_x_px + 30, right.status_y_px.? + 3)));
+    // A window's cell, the tabline (over the separator column too) and the
+    // cmdline: positions, whatever the pointer has travelled.
+    const cmdline_y = m.y.edgePx(29) + 3;
+    for ([_][2]i32{ .{ left.grid_x_px + 30, left.grid_y_px + 50 }, .{ gap_x, m.y.edgePx(0) + 3 }, .{ gap_x, cmdline_y } }) |press| {
+        const d = dragBegin(&m, press[0], press[1]);
+        try std.testing.expectEqual(Axes{ .by_row = 0, .by_col = 0 }, axes(d));
+        var x: i32 = 0;
+        while (x < 900) : (x += 7) {
+            var y: i32 = 0;
+            while (y < 700) : (y += 5) try std.testing.expectEqual(cellAtPx(&m, x, y), dragCellAtPx(&m, d, x, y));
+        }
+    }
+    // The editor card: grid 1 is one window, and a drag in it selects text.
+    const editor = [_]SplitRect{editorCardSplit(30, 81)};
+    const le = try layout(&editor, 30, 81, test_m, .{});
+    const me = toMap(&le, &editor, 30, 81);
+    try std.testing.expectEqual(Axes{ .by_row = 0, .by_col = 0 }, axes(dragBegin(&me, 300, 300)));
+    // A drag held past grid 1 stays inside it.
+    const sep = dragBegin(&m, gap_x, left.grid_y_px + 50);
+    try std.testing.expectEqual(@as(u32, 0), dragCellAtPx(&m, sep, -5000, 100).col);
+    try std.testing.expectEqual(@as(u32, 80), dragCellAtPx(&m, sep, 5000, 100).col);
 }

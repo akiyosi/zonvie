@@ -583,9 +583,9 @@ typedef struct zonvie_split_map {
 /* The Neovim cell (grid 1 row/col) under surface pixel (x_px, y_px) of the
    main surface laid out by `map`, as a POSITION: the exact inverse of how
    the surface is drawn (zonvie_split_map_cell_px), monotone in each axis.
-   Use it for the position of a drag in progress on grid 1 (and of its
-   release), and for a press or a wheel event that
-   zonvie_core_resolve_pointer_px gave to grid 1.
+   It is the cell of a pixel no card owns (zonvie_split_map_hit_cell_at), and
+   what a drag on grid 1 that moves no divider reports
+   (zonvie_split_map_drag_cell_at, which a frontend calls for every drag).
      - Over a window's grid: that window's cell.
      - Over a segment (a statusline, a full-width row): that segment's cell,
        in plain cells from the segment's origin. In the rows of a segment as
@@ -595,10 +595,8 @@ typedef struct zonvie_split_map {
        statusline cell.
      - Elsewhere (a gap, a padding, the margin): the separator or statusline
        cell next to the pixel: the gap between two cards AND the paddings on
-       both sides of it. A separator's span is so wider than a cell, which a
-       drag needs: Neovim moves the separator to the dragged cell, the cards
-       move with it, and the pointer must still be on the separator. Between
-       the rows above the windows and the top cards, the first window row.
+       both sides of it. Between the rows above the windows and the top
+       cards, the first window row.
    The cell is always inside grid 1. It is NOT the rule for which window a
    press or a wheel event belongs to: by this function a card's padding next
    to a gap is the separator, which Neovim counts to the window on its left
@@ -622,10 +620,55 @@ ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_
    The cell is always inside grid 1, and for every pixel inside a window's
    grid, a statusline's or a full-width row's cells it is
    zonvie_split_map_cell_at's. Not for a drag in progress: see
-   zonvie_split_map_cell_at. The outputs are left as they were for a NULL
-   map. Pure; any thread. */
+   zonvie_split_map_drag_cell_at. The outputs are left as they were for a
+   NULL map. Pure; any thread. */
 ZONVIE_API void zonvie_split_map_hit_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
                                              int32_t *out_row, int32_t *out_col);
+
+/* A drag on grid 1 of a split layout, as its press began it: plain data the
+   frontend keeps from the press to the release, beside the grid the press
+   chose. All zero is a drag that moves no divider. */
+typedef struct zonvie_split_drag {
+    uint32_t row, col;      /* the pressed cell (zonvie_split_map_hit_cell_at) */
+    int32_t x_px, y_px;     /* the surface pixel of the press */
+    uint32_t by_row;        /* 1: the press is on a statusline or a separator row */
+    uint32_t by_col;        /* 1: the press is on a separator column */
+} zonvie_split_drag;
+
+/* The drag a press at surface pixel (x_px, y_px) begins, for a press that
+   zonvie_core_resolve_pointer_px gave to grid 1 while `map` was the layout:
+   the cell the press owns and the axes on which that cell is a divider
+   Neovim moves with the drag.
+     - by_row: a window's statusline (in its card, or in the gap under it
+       with 'laststatus' 0) or the separator row between two stacked windows
+       ('laststatus' 3).
+     - by_col: a separator column.
+   Neither for any other cell (a full-width row: a tabline, a global
+   statusline, the cmdline; a cell of the editor card). *out_drag is all
+   zero for a NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_drag_begin(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
+                                            zonvie_split_drag *out_drag);
+
+/* The Neovim cell (grid 1 row/col) a drag in progress on grid 1, and its
+   release, report with the pointer at surface pixel (x_px, y_px). `drag` is
+   the press's (zonvie_split_map_drag_begin); `map` is the CURRENT layout,
+   which changes under the drag as Neovim resizes the windows.
+     - On an axis `drag` moves a divider on: the pressed cell moved by the
+       pointer's travel since the press in whole cells, counted as from the
+       middle of a cell, inside grid 1. A divider's draggable span (the gap,
+       with a statusline in it the whole space between two cards) is wider
+       than its one cell, so no rule from the pixel alone moves it one cell
+       per cell of travel from everywhere in the span. This one does: the
+       cell is the pressed one at the press pixel, never steps back while
+       the pointer goes on, steps once per cell of travel (the first step
+       within half a cell and a pixel), and does not depend on where the
+       layout has moved to, so a resting pointer moves nothing.
+     - On any other axis, and for a NULL or all-zero `drag`:
+       zonvie_split_map_cell_at's.
+   The outputs are left as they were for a NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_drag_cell_at(const zonvie_split_map *map, const zonvie_split_drag *drag,
+                                              int32_t x_px, int32_t y_px,
+                                              int32_t *out_row, int32_t *out_col);
 
 /* The surface pixel to read split window `grid_id`'s cell at, for a pointer
    at surface pixel (x_px, y_px): the one rule, for every frontend, of which

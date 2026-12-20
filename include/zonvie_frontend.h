@@ -304,7 +304,7 @@ ZONVIE_API int zonvie_core_resolve_pointer_grid(
          * anywhere else: zonvie_split_map_cell_at's cell. The gap between
            two cards is the separator or statusline cell that parts them
            (grid 1), so a press there starts Neovim's window resize; the
-           drag that follows reports zonvie_split_map_cell_at's cell.
+           drag that follows reports zonvie_split_map_drag_cell_at's cell.
            Needs a gap > 0 px: with none, no pixel is the separator's.
        Skipped grids, the wheel's rule and the front-most choice are
        zonvie_core_resolve_pointer_grid's.
