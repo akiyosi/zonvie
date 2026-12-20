@@ -2792,6 +2792,17 @@ fn queueExternalFontReframes(app: *App) void {
 /// under app.mu and committed with the flush's layers (onFlushEnd). Sent
 /// only on a change, so the staged copy stays the latest whatever happens
 /// to one flush. Only the main surface has split cards.
+///
+/// The contract as consumed here: while split islands are on and grid 1 has
+/// cells, `count` >= 1 with a map: one card per split window, or the one
+/// editor card (`grid_id` 1) when the windows cannot have their own. Both
+/// are drawn by the same code with no branch on the kind: the cards
+/// (drawSplitCards), grid 1's segments at their places (drawSplitRootRows;
+/// the editor card's one segment is all of grid 1), the layers at their
+/// x_px / y_px, and every pixel <-> cell conversion through the map
+/// (input.splitMapFor). `count` 0 with no map means split islands are off
+/// or grid 1 is empty: nothing is laid out (split_plan.State.active false)
+/// and the frame is drawn on the lattice. There is no other fallback here.
 pub fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const core.SplitMap) callconv(.c) void {
     _ = extent_w_px;
     _ = extent_h_px;

@@ -4810,6 +4810,11 @@ pub export fn WndProc(
                 // Do not resize a maximized window: SetWindowPos here would
                 // shrink it while Windows still reports it as zoomed.
                 if (c.IsZoomed(hwnd) != 0) return 0;
+                // Split islands: the drawable is no multiple of the cell
+                // (margins, paddings and gaps lie in it), and the core runs
+                // the edge cards on over what the grid leaves, so no strip
+                // is left uncovered and there is nothing to snap to.
+                if (sidebar_caption.splitIslands(app)) return 0;
 
                 var window_rc: c.RECT = undefined;
                 if (c.GetWindowRect(hwnd, &window_rc) == 0) return 0;
@@ -4860,9 +4865,14 @@ pub export fn WndProc(
 
         app_mod.WM_APP_RESIZE_TO_GRID => {
             // Neovim resized the global grid itself (`:set columns=` /
-            // `:set lines=`). Grow/shrink the main window by the delta between
-            // the current terminal content area and the requested cell grid,
-            // so sidebar/tabbar/scrollbar chrome keeps its size.
+            // `:set lines=`). Contract: the window becomes the one whose
+            // drawable is exactly what that grid needs, so the layout update
+            // the resize sends fits the same rows x cols and a repeat of the
+            // command changes nothing. The drawable is the cells on the
+            // lattice, and under split islands the core's size for the grid
+            // (drawableForGridPx: margins, paddings and gaps included); the
+            // client is that drawable plus the chrome (clientFromDrawablePx),
+            // and the frame keeps its size.
             // wParam = rows, lParam = cols.
             if (getApp(hwnd)) |app| {
                 const rows: u32 = @intCast(wParam);
@@ -4871,16 +4881,19 @@ pub export fn WndProc(
 
                 var window_rc: c.RECT = undefined;
                 if (c.GetWindowRect(hwnd, &window_rc) == 0) return 0;
+                var client_rc: c.RECT = undefined;
+                if (c.GetClientRect(hwnd, &client_rc) == 0) return 0;
 
                 app.mu.lockUncancelable(core.clock.io());
                 const cell_w: u32 = app.cell_w_px;
                 const cell_h: u32 = app.rowHeightPx();
+                const want = render_helpers.drawableForGridPx(app_mod.newestSplitMapLocked(app), rows, cols, cell_w, cell_h);
                 app.mu.unlock(core.clock.io());
                 if (cell_w == 0 or cell_h == 0) return 0;
 
-                const content = app_mod.contentSizePx(hwnd, app);
-                const dw: i32 = @as(i32, @intCast(cols * cell_w)) - @as(i32, @intCast(content.w));
-                const dh: i32 = @as(i32, @intCast(rows * cell_h)) - @as(i32, @intCast(content.h));
+                const client = render_helpers.clientFromDrawablePx(want, app_mod.mainChromePx(app));
+                const dw: i32 = @as(i32, @intCast(client.w)) - (client_rc.right - client_rc.left);
+                const dh: i32 = @as(i32, @intCast(client.h)) - (client_rc.bottom - client_rc.top);
                 if (dw == 0 and dh == 0) return 0;
 
                 const new_outer_w: c_int = (window_rc.right - window_rc.left) + dw;
@@ -4888,8 +4901,8 @@ pub export fn WndProc(
                 if (new_outer_w <= 0 or new_outer_h <= 0) return 0;
 
                 if (applog.isEnabled()) applog.appLog(
-                    "[win] WM_APP_RESIZE_TO_GRID: rows={d} cols={d} content=({d},{d}) delta=({d},{d}) outer=({d},{d})\n",
-                    .{ rows, cols, content.w, content.h, dw, dh, new_outer_w, new_outer_h },
+                    "[win] WM_APP_RESIZE_TO_GRID: rows={d} cols={d} drawable=({d},{d}) client=({d},{d}) delta=({d},{d}) outer=({d},{d})\n",
+                    .{ rows, cols, want.w, want.h, client.w, client.h, dw, dh, new_outer_w, new_outer_h },
                 );
                 _ = c.SetWindowPos(
                     hwnd,

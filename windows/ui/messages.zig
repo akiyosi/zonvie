@@ -23,15 +23,18 @@ fn mainSurfaceRect(client_screen: c.RECT, origin_x: c_int, origin_y: c_int, righ
     };
 }
 
-/// The anchor's cell rect on a surface whose cell (0,0) is `surface`'s top-left.
-fn anchorCellRect(surface: c.RECT, a: app_mod.MsgAnchor, cell_w: u32, cell_h: u32) c.RECT {
-    const cw: c_int = @intCast(cell_w);
-    const ch: c_int = @intCast(cell_h);
+/// The anchor's cell rect on a surface whose origin is `surface`'s top-left:
+/// its cells where the surface draws them (render_helpers.rootCellsRectPx).
+/// `split_map` is the main surface's map under split islands, where a
+/// window's cells are in its card; null for an external surface and on the
+/// lattice.
+fn anchorCellRect(surface: c.RECT, a: app_mod.MsgAnchor, cell_w: u32, cell_h: u32, split_map: ?*const core.SplitMap) c.RECT {
+    const r = render_helpers.rootCellsRectPx(split_map, a.start_row, a.start_col, a.rows, a.cols, @intCast(cell_w), @intCast(cell_h));
     return .{
-        .left = surface.left + a.start_col * cw,
-        .top = surface.top + a.start_row * ch,
-        .right = surface.left + (a.start_col + a.cols) * cw,
-        .bottom = surface.top + (a.start_row + a.rows) * ch,
+        .left = surface.left + r[0],
+        .top = surface.top + r[1],
+        .right = surface.left + r[2],
+        .bottom = surface.top + r[3],
     };
 }
 
@@ -67,6 +70,11 @@ pub fn msgTargetRect(app: *App, mode: app_mod.config_mod.MsgPosition) c.RECT {
     const bottom_chrome_px: c_int = if (card) insets.bottom else 0;
     const cell_w = app.cell_w_px;
     const cell_h = app.rowHeightPx();
+    // Copied: the map is the lock's, the screen queries below are not.
+    var split_map: ?core.SplitMap = null;
+    if (mode == .grid and surface_id == 1) {
+        if (input.splitMapFor(app, 1)) |m| split_map = m.*;
+    }
     app.mu.unlock(core.clock.io());
 
     // An external window's client area, as the main window's below and
@@ -79,7 +87,7 @@ pub fn msgTargetRect(app: *App, mode: app_mod.config_mod.MsgPosition) c.RECT {
         const client = clientScreenRect(main_hwnd) orelse return app_mod.monitorWorkArea(main_hwnd);
         break :blk mainSurfaceRect(client, origin.x, origin.y, right_chrome_px, bottom_chrome_px);
     };
-    if (mode == .grid and have_anchor) return anchorCellRect(surface, anchor, cell_w, cell_h);
+    if (mode == .grid and have_anchor) return anchorCellRect(surface, anchor, cell_w, cell_h, if (split_map) |*m| m else null);
     return surface;
 }
 
@@ -1103,7 +1111,7 @@ test "msg target: a .grid box covers the anchor's cells in surface space" {
     // Left sidebar 200px, titlebar-free; client at screen (100, 50), 1400x900.
     const surface = mainSurfaceRect(.{ .left = 100, .top = 50, .right = 1500, .bottom = 950 }, 200, 0, 0, 0);
     try std.testing.expectEqual(@as(c_int, 300), surface.left);
-    const r = anchorCellRect(surface, anchor, 10, 20);
+    const r = anchorCellRect(surface, anchor, 10, 20, null);
     try std.testing.expectEqual(@as(c_int, 300 + 61 * 10), r.left);
     try std.testing.expectEqual(@as(c_int, 300 + 120 * 10), r.right);
     try std.testing.expectEqual(@as(c_int, 50), r.top);

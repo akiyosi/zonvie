@@ -1169,6 +1169,174 @@ pub fn rootRowShift(row_dy_px: f32, eased: bool) RootRowShift {
 pub const MainWindowSnap = core.frontend_rules.MainWindowSnap;
 pub const snapMainWindowOuterSize = core.frontend_rules.snapMainWindowOuterSize;
 
+pub const SizePx = struct { w: u32, h: u32 };
+
+/// The client pixels of the main window that are not its drawable (the size
+/// handed to zonvie_core_update_layout_px), summed per axis: a sidebar, a
+/// "column" scrollbar's strip, a title band or titlebar tabs, an editor
+/// card's margin and padding.
+pub const MainChromePx = struct { w_px: u32 = 0, h_px: u32 = 0 };
+
+/// The main window's drawable for a client area: the one client -> drawable
+/// rule. At least 1 x 1, as the core needs.
+pub fn drawableFromClientPx(client: SizePx, chrome: MainChromePx) SizePx {
+    return .{
+        .w = if (client.w > chrome.w_px) client.w - chrome.w_px else 1,
+        .h = if (client.h > chrome.h_px) client.h - chrome.h_px else 1,
+    };
+}
+
+/// The client area whose drawable is `drawable`: drawableFromClientPx's
+/// inverse, for sizing the window to a drawable.
+/// Post: drawableFromClientPx(clientFromDrawablePx(d, c), c) == d for every
+/// d >= 1 x 1, and clientFromDrawablePx(drawableFromClientPx(k, c), c) == k
+/// for every client k larger than the chrome on both axes.
+pub fn clientFromDrawablePx(drawable: SizePx, chrome: MainChromePx) SizePx {
+    return .{ .w = drawable.w + chrome.w_px, .h = drawable.h + chrome.h_px };
+}
+
+/// The drawable a main grid of `rows` x `cols` needs. Under split islands
+/// (`split_map` the layout's map) the core's answer: the cells plus the
+/// margins, paddings and gaps (zonvie_split_map_size_px), so the grid the
+/// core fits back into it (zonvie_split_map_grid_size) is rows x cols again.
+/// On the lattice, whole cells.
+pub fn drawableForGridPx(split_map: ?*const core.SplitMap, rows: u32, cols: u32, cell_w_px: u32, cell_h_px: u32) SizePx {
+    if (split_map) |m| {
+        var w: i32 = 0;
+        var h: i32 = 0;
+        if (core.zonvie_split_map_size_px(m, rows, cols, &w, &h) != 0)
+            return .{ .w = @intCast(@max(1, w)), .h = @intCast(@max(1, h)) };
+    }
+    return .{ .w = @max(1, cols * cell_w_px), .h = @max(1, rows * cell_h_px) };
+}
+
+/// Where cell (`row`, `col`) of `grid_id` is drawn on a surface, in surface
+/// px. Under split islands (`split_map` the main surface's map) the core's
+/// rule for grid 1 and the split windows (zonvie_split_map_cell_px); a grid
+/// the map does not hold (a float), and every grid without a map, in plain
+/// cells from its layer's origin. Pass no map for a grid in its own font,
+/// whose cells are not the map's.
+pub fn surfaceCellPx(split_map: ?*const core.SplitMap, grid_id: i64, row: i32, col: i32, layer_origin_px: [2]i32, cell_w_px: i32, cell_h_px: i32) [2]i32 {
+    if (split_map) |m| {
+        var x: i32 = 0;
+        var y: i32 = 0;
+        if (core.zonvie_split_map_cell_px(m, grid_id, row, col, &x, &y) != 0) return .{ x, y };
+    }
+    return .{ layer_origin_px[0] + col * cell_w_px, layer_origin_px[1] + row * cell_h_px };
+}
+
+/// The surface px rect of the cells [row, row + rows) x [col, col + cols) of
+/// grid 1 (left, top, right, bottom): from its first cell's top-left to its
+/// last cell's bottom-right, each where surfaceCellPx puts it (a split
+/// window's cells: its grid, without its card's padding). Pre: rows, cols >= 1.
+pub fn rootCellsRectPx(split_map: ?*const core.SplitMap, row: i32, col: i32, rows: i32, cols: i32, cell_w_px: i32, cell_h_px: i32) [4]i32 {
+    const first = surfaceCellPx(split_map, 1, row, col, .{ 0, 0 }, cell_w_px, cell_h_px);
+    const last = surfaceCellPx(split_map, 1, row + rows - 1, col + cols - 1, .{ 0, 0 }, cell_w_px, cell_h_px);
+    return .{ first[0], first[1], last[0] + cell_w_px, last[1] + cell_h_px };
+}
+
+/// A split layout for the tests below: Windows at 1x (margin 6, padding 6,
+/// gap 8, cell 11 x 22), `splits` on a grid of rows x cols.
+fn testSplitMap(splits: []const core.split_islands.SplitRect, rows: u32, cols: u32) core.SplitMap {
+    const l = core.split_islands.layout(splits, rows, cols, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{}) catch unreachable;
+    return core.split_islands.toMap(&l, splits, rows, cols);
+}
+
+test "drawableFromClientPx and clientFromDrawablePx are inverse" {
+    // A left sidebar 200, a column scrollbar strip 16 less the 6 px split
+    // islands hand back, a title band 32.
+    const chrome: MainChromePx = .{ .w_px = 200 + 16 - 6, .h_px = 32 };
+    var w: u32 = 1;
+    while (w < 3000) : (w += 97) {
+        const d: SizePx = .{ .w = w, .h = w / 2 + 1 };
+        try std.testing.expectEqual(d, drawableFromClientPx(clientFromDrawablePx(d, chrome), chrome));
+    }
+    var k: u32 = 211;
+    while (k < 3000) : (k += 53) {
+        const client: SizePx = .{ .w = k, .h = k };
+        try std.testing.expectEqual(client, clientFromDrawablePx(drawableFromClientPx(client, chrome), chrome));
+    }
+    // A client no larger than the chrome still gives the core 1 x 1.
+    try std.testing.expectEqual(SizePx{ .w = 1, .h = 1 }, drawableFromClientPx(.{ .w = 210, .h = 10 }, chrome));
+    // No chrome: the client is the drawable.
+    try std.testing.expectEqual(SizePx{ .w = 1430, .h = 824 }, drawableFromClientPx(.{ .w = 1430, .h = 824 }, .{}));
+}
+
+test "drawableForGridPx: the window sized for a grid gives that grid back, on the lattice and under split islands" {
+    const fit = core.split_islands.mapGridSize;
+    // On the lattice: whole cells.
+    try std.testing.expectEqual(SizePx{ .w = 1100, .h = 792 }, drawableForGridPx(null, 36, 100, 11, 22));
+
+    // One window, its statusline, the cmdline: 36 x 130.
+    const one = [_]core.split_islands.SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = 34, .cols = 130, .has_status = true }};
+    const m = testSplitMap(&one, 36, 130);
+    // `:set columns=100` sized on the lattice: the core fits the grid inside
+    // the margins and paddings, 97 columns, and two rows fewer (the 32 px the
+    // rows need beside their cells cost two 22 px rows: 44 px a call).
+    const lattice = drawableForGridPx(null, 36, 100, 11, 22);
+    const short = fit(&m, @intCast(lattice.w), @intCast(lattice.h)).?;
+    try std.testing.expectEqual(@as(u32, 97), short.cols);
+    try std.testing.expectEqual(@as(u32, 34), short.rows);
+    // Sized by the map: exactly 36 x 100, and again on a second call.
+    const chrome: MainChromePx = .{ .w_px = 10, .h_px = 32 };
+    const want = drawableForGridPx(&m, 36, 100, 11, 22);
+    try std.testing.expectEqual(SizePx{ .w = 100 * 11 + 24, .h = 36 * 22 + 32 }, want);
+    const drawable = drawableFromClientPx(clientFromDrawablePx(want, chrome), chrome);
+    const got = fit(&m, @intCast(drawable.w), @intCast(drawable.h)).?;
+    try std.testing.expectEqual(@as(u32, 100), got.cols);
+    try std.testing.expectEqual(@as(u32, 36), got.rows);
+    try std.testing.expectEqual(want, drawableForGridPx(&m, got.rows, got.cols, 11, 22));
+
+    // Two windows side by side: the gap between the cards counts too.
+    const two = [_]core.split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 34, .cols = 64, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 65, .rows = 34, .cols = 65, .has_status = true },
+    };
+    const m2 = testSplitMap(&two, 36, 130);
+    const want2 = drawableForGridPx(&m2, 40, 100, 11, 22);
+    try std.testing.expectEqual(@as(u32, 100 * 11 + 24 + (8 + 12 - 11)), want2.w);
+    const got2 = fit(&m2, @intCast(want2.w), @intCast(want2.h)).?;
+    try std.testing.expectEqual(@as(u32, 100), got2.cols);
+    try std.testing.expectEqual(@as(u32, 40), got2.rows);
+    // One pixel less no longer holds it.
+    try std.testing.expectEqual(@as(u32, 99), fit(&m2, @intCast(want2.w - 1), @intCast(want2.h)).?.cols);
+}
+
+test "surfaceCellPx: the map's place under split islands, plain cells from the layer otherwise" {
+    const two = [_]core.split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 34, .cols = 64, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 65, .rows = 34, .cols = 65, .has_status = true },
+    };
+    const m = testSplitMap(&two, 36, 130);
+    // No map: the lattice from the layer's origin.
+    try std.testing.expectEqual([2]i32{ 30 + 70 * 11, 60 + 5 * 22 }, surfaceCellPx(null, 7, 5, 70, .{ 30, 60 }, 11, 22));
+    // Grid 1 cell (5, 70) lies in the right window, past one gap: the
+    // lattice plus margin and padding, plus the gap's 9 px over a cell.
+    try std.testing.expectEqual([2]i32{ 12 + 70 * 11 + 9, 12 + 5 * 22 }, surfaceCellPx(&m, 1, 5, 70, .{ 0, 0 }, 11, 22));
+    // The same cell named in its window, whose layer the core put there.
+    try std.testing.expectEqual(surfaceCellPx(&m, 1, 5, 70, .{ 0, 0 }, 11, 22), surfaceCellPx(&m, 3, 5, 5, .{ 999, 999 }, 11, 22));
+    // And it is the cell a pointer there names.
+    const px = surfaceCellPx(&m, 1, 5, 70, .{ 0, 0 }, 11, 22);
+    var row: i32 = -1;
+    var col: i32 = -1;
+    core.zonvie_split_map_cell_at(&m, px[0], px[1], &row, &col);
+    try std.testing.expectEqual([2]i32{ 5, 70 }, [2]i32{ row, col });
+    // A float is not the map's: its layer's origin.
+    try std.testing.expectEqual([2]i32{ 100 + 2 * 11, 200 + 22 }, surfaceCellPx(&m, 1001, 1, 2, .{ 100, 200 }, 11, 22));
+
+    // The right window's cells as a rect: its grid, clear of the left card.
+    const r = rootCellsRectPx(&m, 0, 65, 34, 65, 11, 22);
+    try std.testing.expectEqual([4]i32{ 12 + 65 * 11 + 9, 12, 12 + 130 * 11 + 9, 12 + 34 * 22 }, r);
+    try std.testing.expectEqual([4]i32{ 65 * 11, 0, 130 * 11, 34 * 22 }, rootCellsRectPx(null, 0, 65, 34, 65, 11, 22));
+
+    // The editor card (the core's fallback): grid 1 whole, on the lattice
+    // from the card's grid origin; a split layer keeps its layer origin.
+    const card = [_]core.split_islands.SplitRect{core.split_islands.editorCardSplit(36, 130)};
+    const e = testSplitMap(&card, 36, 130);
+    try std.testing.expectEqual([2]i32{ 12 + 70 * 11, 12 + 5 * 22 }, surfaceCellPx(&e, 1, 5, 70, .{ 0, 0 }, 11, 22));
+    try std.testing.expectEqual([2]i32{ 727 + 5 * 11, 12 + 5 * 22 }, surfaceCellPx(&e, 3, 5, 5, .{ 727, 12 }, 11, 22));
+}
+
 pub const PaintPolicyInputs = struct {
     /// The surface's own "repaint everything" request.
     force_full: bool,

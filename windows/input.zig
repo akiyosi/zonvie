@@ -1061,6 +1061,26 @@ pub fn splitMapFor(app: *const App, root_grid_id: i64) ?*const core.SplitMap {
     return &st.map;
 }
 
+/// Where cell (`row`, `col`) of `grid_id` is drawn on the main surface, in
+/// surface px (add surfaceOriginPx for client px): the one cell -> pixel rule
+/// for everything placed against a main-surface cell (the IME caret, an
+/// external popup's anchor). render_helpers.surfaceCellPx with the map the
+/// next paint draws and the grid's committed layer: under split islands the
+/// core's place for a grid 1 cell or a split window's, else plain cells of
+/// `cell_w` x `row_h` from the grid's layer. A grid in its own font is laid
+/// out in its font's cells, which the caller passes. `app.mu` held.
+pub fn mainSurfaceCellPxLocked(app: *const App, grid_id: i64, row: i32, col: i32, cell_w: u32, row_h: u32) [2]i32 {
+    return render_helpers.surfaceCellPx(
+        if (app.gridCellPx(grid_id) == null) splitMapFor(app, 1) else null,
+        grid_id,
+        row,
+        col,
+        render_helpers.layerOriginPx(app_mod.SurfaceLayer, app.surf.tbs.committed_layers.slice(), grid_id, 1),
+        @intCast(cell_w),
+        @intCast(row_h),
+    );
+}
+
 /// Rebase a surface-local point into the layer a press already chose, for the
 /// drag and release that follow it. The layer's CURRENT origin is used, so a
 /// float that moves mid-drag keeps receiving the right cells. A layer that has
@@ -1176,7 +1196,18 @@ pub fn handleMouseWheel(
     // Clicks there are the chrome's; a wheel clamped its negative cell to 0
     // and scrolled whatever window sat at row 0 or column 0.
     if (is_main_window and pointInMainChrome(app, hwnd, px, py)) return;
-    const cell = cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
+    // The surface cell under the pointer, as a click names it
+    // (resolveMouseTarget): under split islands the map's, so the wheel
+    // scrolls the window whose card the pointer is over and not the one the
+    // plain lattice would put there.
+    const cell = blk: {
+        if (is_main_window and sidebar_caption.splitIslands(app)) {
+            app.mu.lockUncancelable(core.clock.io());
+            defer app.mu.unlock(core.clock.io());
+            if (splitMapFor(app, grid_id)) |m| break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h);
+        }
+        break :blk cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
+    };
     const col = cell.col;
     const row = cell.row;
 
@@ -1333,7 +1364,9 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
     var row_h_px = global_row_h_px;
     var font_id: u32 = 0;
     var ease_px: i32 = 0;
-    var main_layer: [2]i32 = .{ 0, 0 };
+    // The cell's place on its surface: an external surface's layers are on
+    // the lattice; the main surface's by its own rule.
+    var cell_px: [2]i32 = .{ 0, 0 };
     const ext_surface = blk: {
         app.mu.lockUncancelable(core.clock.io());
         defer app.mu.unlock(core.clock.io());
@@ -1345,7 +1378,10 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
         }
         ease_px = @intFromFloat(@round(drawnEaseOffsetPxLocked(app, grid_id)));
         const es = imeExternalSurfaceLocked(app, grid_id);
-        if (es == null) main_layer = render_helpers.layerOriginPx(app_mod.SurfaceLayer, app.surf.tbs.committed_layers.slice(), grid_id, 1);
+        cell_px = if (es == null)
+            mainSurfaceCellPxLocked(app, grid_id, row, col, cell_w, row_h_px)
+        else
+            .{ col * @as(i32, @intCast(cell_w)), row * @as(i32, @intCast(row_h_px)) };
         break :blk es;
     };
     const decorated = imeDecoratedOrigin(app, ext_surface);
@@ -1358,11 +1394,11 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
         origin_y += es.y_px;
     } else {
         const origin = surfaceOriginPx(app, true);
-        origin_x += origin.x + main_layer[0];
-        origin_y += origin.y + main_layer[1];
+        origin_x += origin.x;
+        origin_y += origin.y;
     }
-    const x = origin_x + col * @as(c.LONG, @intCast(cell_w));
-    const y = origin_y + row * @as(c.LONG, @intCast(row_h_px)) + ease_px;
+    const x = origin_x + cell_px[0];
+    const y = origin_y + cell_px[1] + ease_px;
     return .{
         .coord_hwnd = coord_hwnd,
         .pt_cursor = .{ .x = x, .y = y },

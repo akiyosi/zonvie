@@ -1619,14 +1619,21 @@ fn anchoredOrigin(app: *App, req: app_mod.PendingExternalWindow, window_w: c_int
     const surface_origin = input.surfaceOriginPx(app, anchor_hwnd == null);
     const cell_w: c_int = @intCast(app.cell_w_px);
     const cell_h: c_int = @intCast(app.rowHeightPx());
+    // The anchor is a global (grid 1) cell of the main surface, drawn where
+    // the surface draws that cell: off the lattice under split islands. An
+    // external window's cells are on its lattice.
+    const cell_px: [2]i32 = if (anchor_hwnd == null)
+        input.mainSurfaceCellPxLocked(app, 1, req.start_row, req.start_col, app.cell_w_px, app.rowHeightPx())
+    else
+        .{ req.start_col * cell_w, req.start_row * cell_h };
     const main_hwnd = app.hwnd;
     app.mu.unlock(core.clock.io());
 
     const origin_hwnd: c.HWND = anchor_hwnd orelse (main_hwnd orelse return null);
     var client_origin: c.POINT = .{ .x = 0, .y = 0 };
     if (c.ClientToScreen(origin_hwnd, &client_origin) == 0) return null;
-    const x = client_origin.x + surface_origin.x + req.start_col * cell_w;
-    const y = client_origin.y + surface_origin.y + req.start_row * cell_h;
+    const x = client_origin.x + surface_origin.x + cell_px[0];
+    const y = client_origin.y + surface_origin.y + cell_px[1];
     if (!is_popupmenu) return .{ .x = x, .y = y };
     return .{
         .x = popupmenuPositionX(x, window_w, origin_hwnd),

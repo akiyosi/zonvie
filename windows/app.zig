@@ -4613,8 +4613,11 @@ pub const LayerFramePlanParams = struct {
     ease: ?LayerEaseInput = null,
     /// Split islands: where grid 1's rows are shown (SplitDraw.segments).
     /// Its damage then lies at those places, and a band redraws the rows
-    /// shown in it, not those its lattice would put there. Empty otherwise.
-    root_segments: []const split_plan.Segment = &.{},
+    /// shown in it, not those its lattice would put there. Null without
+    /// split islands; empty for a layout that shows no grid 1 row (windows
+    /// without statuslines and no row under them), whose grid 1 rows then
+    /// damage nothing and are drawn nowhere.
+    root_segments: ?[]const split_plan.Segment = null,
     /// The pieces drawn from those segments (SplitDraw.prepared), whose
     /// columns bound grid 1's present damage. Empty otherwise.
     root_pieces: []const split_plan.Piece = &.{},
@@ -4925,12 +4928,12 @@ pub fn planLayerFrame(
     spans.clearRetainingCapacity();
     const root = drawn[0];
     try spans.ensureUnusedCapacity(src.alloc, p.rows_to_draw.items.len + 3);
-    if (p.root_segments.len != 0) {
+    if (p.root_segments) |segs| {
         // Each row at every place a segment shows it (side-by-side
         // statuslines share a row); a row in none is not shown.
         var at: [split_plan.max_segments][2]i32 = undefined;
         for (p.rows_to_draw.items) |row| {
-            const k = split_plan.rootRowBands(p.root_segments, row, row + 1, root_h, &at);
+            const k = split_plan.rootRowBands(segs, row, row + 1, root_h, &at);
             for (at[0..k]) |b| try spans.append(src.alloc, .{ .top_px = root.y_px + b[0], .bottom_px = root.y_px + b[1] });
         }
     } else for (p.rows_to_draw.items) |row| {
@@ -4938,7 +4941,7 @@ pub fn planLayerFrame(
         spans.appendAssumeCapacity(.{ .top_px = top, .bottom_px = top + root_h });
     }
     if (p.root_scroll_rect) |sr| spans.appendAssumeCapacity(.{ .top_px = sr.top - p.y_offset, .bottom_px = sr.bottom - p.y_offset });
-    const split = p.root_segments.len != 0;
+    const split = p.root_segments != null;
     if (split) {
         // Grid 1's spans across the columns its pieces paint; a root scroll
         // moved the full width.
@@ -5004,8 +5007,8 @@ pub fn planLayerFrame(
             const rows = layer.rowsForBand(band, layer.y_px, @intCast(src.rows(layer).len), h) orelse continue;
             markDrawRows(state, rows[0], @as(usize, rows[1]) + 1);
         }
-        if (p.root_segments.len != 0) {
-            for (p.root_segments) |seg| {
+        if (p.root_segments) |segs| {
+            for (segs) |seg| {
                 var shown = seg;
                 shown.y_px += root.y_px;
                 const rows = split_plan.segmentRowsForBand(shown, band, root_h) orelse continue;
@@ -7038,7 +7041,7 @@ pub fn drawSurfaceRowPass(
             .root_rows = in.total_rows,
             .root_scroll_rect = scroll_damage,
             .ease = in.ease,
-            .root_segments = if (p.split) |s| s.segments else &.{},
+            .root_segments = if (p.split) |s| s.segments else null,
             .root_pieces = if (p.split) |s| s.prepared.pieceSlice() else &.{},
             .log_enabled = in.frame.log_enabled,
         });
@@ -8583,28 +8586,43 @@ pub fn syncSplitIslands(app: *App) void {
     core.zonvie_core_set_split_islands(cp, if (wanted) |*m| m else null);
 }
 
-/// Terminal content area in pixels (client rect minus sidebar/scrollbar/tabbar chrome).
-pub fn contentSizePx(hwnd: c.HWND, app: *App) struct { w: u32, h: u32 } {
+/// The main window's client pixels outside its drawable, for
+/// render_pipeline_helpers.drawableFromClientPx / clientFromDrawablePx: the
+/// sidebar's, a title band's or titlebar tabs' (the DWM custom titlebar is
+/// inside the client area), an editor card's margins and padding, and a
+/// "column" scrollbar's strip.
+pub fn mainChromePx(app: *App) render_pipeline_helpers.MainChromePx {
+    const insets = sidebar_caption.gridInsetsPx(app);
+    // What the scrollbar takes off any width past its strip, by the rule the
+    // renderer's viewport reads (getEffectiveContentWidth): under split
+    // islands the strip less the margin handed back.
+    const ref_w_px: u32 = 1 << 16;
+    const strip_px = ref_w_px - getEffectiveContentWidth(app, ref_w_px);
+    return .{
+        .w_px = @as(u32, @intCast(insets.left + insets.right)) + strip_px,
+        .h_px = @intCast(insets.top + insets.bottom),
+    };
+}
+
+/// The main window's drawable: what zonvie_core_update_layout_px is handed
+/// (drawableFromClientPx of the client area and mainChromePx).
+pub fn contentSizePx(hwnd: c.HWND, app: *App) render_pipeline_helpers.SizePx {
     var rc: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &rc);
+    return render_pipeline_helpers.drawableFromClientPx(.{
+        .w = @intCast(@max(1, rc.right - rc.left)),
+        .h = @intCast(@max(1, rc.bottom - rc.top)),
+    }, mainChromePx(app));
+}
 
-    const client_w: u32 = @intCast(@max(1, rc.right - rc.left));
-    const client_h: u32 = @intCast(@max(1, rc.bottom - rc.top));
-
-    // Subtract sidebar width for sidebar mode
-    const insets = sidebar_caption.gridInsetsPx(app);
-    const sidebar_w: u32 = @intCast(insets.left + insets.right);
-
-    // In "column" layout, reserve space for the scrollbar
-    const w_after_scrollbar = getEffectiveContentWidth(app, client_w);
-    const w = if (w_after_scrollbar > sidebar_w) w_after_scrollbar - sidebar_w else 1;
-
-    // The DWM custom titlebar is inside the client area: the tab bar's or the
-    // title band's rows are not Neovim's, nor an editor card's margins.
-    const chrome_h: u32 = @intCast(insets.top + insets.bottom);
-    const h = if (client_h > chrome_h) client_h - chrome_h else 1;
-
-    return .{ .w = w, .h = h };
+/// The split map the next paint or a later one draws with, while split
+/// islands are on: the one the open flush staged, else the committed one.
+/// For sizing the window to a grid Neovim chose, whose layout is the newest.
+/// `app.mu` held for as long as the map is read.
+pub fn newestSplitMapLocked(app: *const App) ?*const core.SplitMap {
+    if (!sidebar_caption.splitIslands(app)) return null;
+    const st = if (app.split_staged_new) &app.split_staged else &app.split_committed;
+    return if (st.active) &st.map else null;
 }
 
 pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
@@ -9464,7 +9482,7 @@ test "split islands: a partial frame restores what a translucent float blends on
             a: std.mem.Allocator,
             layers: []const SurfaceLayer,
             preserve_back: bool,
-            root_segments: []const split_plan.Segment,
+            root_segments: ?[]const split_plan.Segment,
             rows: *std.ArrayListUnmanaged(u32),
             scratch_: *std.ArrayListUnmanaged(u32),
         ) !void {
@@ -9519,8 +9537,15 @@ test "split islands: a partial frame restores what a translucent float blends on
     try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
 
     // Without split islands the root's rows are the base everywhere.
-    try plan(&fx, alloc, &base, true, &.{}, &rows_to_draw, &scratch);
+    try plan(&fx, alloc, &base, true, null, &rows_to_draw, &scratch);
     try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_damage.items.len);
+
+    // A split layout that shows no grid 1 row is still one: the window's
+    // damage is recorded in its columns, and the float's base is restored.
+    try plan(&fx, alloc, &base, true, &.{}, &rows_to_draw, &scratch);
+    try std.testing.expect(fx.paint.split_restore.items.len != 0);
+    try std.testing.expect(fx.paint.split_damage.items.len != 0);
 }
 
 test "a layer's accepted copy is present damage, and a layer without one adds none" {
