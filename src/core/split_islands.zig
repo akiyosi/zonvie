@@ -173,9 +173,19 @@ pub const Layout = struct {
     y: AxisMap,
     cards_buf: [max_splits]Card = undefined,
     cards_len: usize = 0,
+    /// Grid 1 has full-width rows under the bottom windows (a global
+    /// statusline, the cmdline). They sit in no card, so no padding follows
+    /// them: only the margin parts them from the drawable's bottom.
+    rows_below: bool = false,
 
     pub fn cards(self: *const Layout) []const Card {
         return self.cards_buf[0..self.cards_len];
+    }
+
+    /// The pixels after grid 1's last row: the margin, plus the bottom
+    /// card's padding when that row is in a card.
+    pub fn endHPx(self: *const Layout, m: Metrics, area: Area) i32 {
+        return (if (self.rows_below) 0 else m.padding_px) + m.margin_px + area.bottom;
     }
 
     pub fn cardFor(self: *const Layout, grid_id: i64) ?Card {
@@ -375,6 +385,10 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
         }
     }
 
+    var bottom_rows: u32 = 0;
+    for (splits) |s| bottom_rows = @max(bottom_rows, s.row + s.rows + @intFromBool(s.has_status));
+    out.rows_below = bottom_rows > 0 and bottom_rows < grid_rows;
+
     for (splits) |s| {
         const status_rows: u32 = @intFromBool(s.has_status and !s.status_in_gap);
         const gx = out.x.edgePx(s.col);
@@ -407,9 +421,8 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
 /// grid in proportion and keeps their number, so one answer settles it.
 pub fn gridSizeFor(l: *const Layout, drawable_w_px: i32, drawable_h_px: i32, m: Metrics, area: Area) struct { rows: u32, cols: u32 } {
     const end_w = m.padding_px + m.margin_px + area.right;
-    const end_h = m.padding_px + m.margin_px + area.bottom;
     return .{
-        .rows = fitCells(&l.y, drawable_h_px, end_h),
+        .rows = fitCells(&l.y, drawable_h_px, l.endHPx(m, area)),
         .cols = fitCells(&l.x, drawable_w_px, end_w),
     };
 }
@@ -445,7 +458,7 @@ pub fn stretchBottomEdge(l: *Layout, splits: []const SplitRect, grid_rows: u32, 
     if (bottom == 0) return;
     var grow_px: i32 = 0;
     if (bottom < grid_rows) {
-        const slack_px = drawable_h_px - l.y.extentPx(grid_rows, m.padding_px + m.margin_px + area.bottom);
+        const slack_px = drawable_h_px - l.y.extentPx(grid_rows, l.endHPx(m, area));
         if (slack_px <= 0) return;
         const b = for (l.y.buf[0..@min(l.y.len, max_boundaries)]) |*b| {
             if (b.cell == bottom - 1) break b;
@@ -628,14 +641,19 @@ test "stretchRightEdge takes the slack after the last column into the right card
 
 test "stretchBottomEdge puts the slack before the rows under the windows" {
     var l = try layout(&side_by_side, 30, 81, test_m, .{});
-    const end = test_m.padding_px + test_m.margin_px;
+    // The cmdline is in no card: only the margin follows it.
+    const end = test_m.margin_px;
+    try std.testing.expectEqual(end, l.endHPx(test_m, .{}));
     // A drawable 9 px taller than 30 rows need.
     const h = l.y.extentPx(30, end) + 9;
     const before_cmdline = l.y.edgePx(29);
     const cards_before = l.cards_buf;
     stretchBottomEdge(&l, &side_by_side, 30, h, test_m, .{});
     // The cmdline (row 29) moves down by the slack and ends where the
-    // drawable does, less the padding and margin; the grid fit ignores it.
+    // drawable does, less the margin, as far from it as the top card is
+    // from the top; the grid fit ignores it.
+    try std.testing.expectEqual(test_m.margin_px, l.cards()[0].y_px);
+    try std.testing.expectEqual(h - test_m.margin_px, l.y.edgePx(30));
     try std.testing.expectEqual(before_cmdline + 9, l.y.edgePx(29));
     try std.testing.expectEqual(h, l.y.extentPx(30, end));
     try std.testing.expectEqual(@as(u32, 30), gridSizeFor(&l, 1000, h, test_m, .{}).rows);
