@@ -5247,8 +5247,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         f.cursorInShaderInput = false
         // False on a surface no window of which has a chain: every use below
         // is a term that is then false, or a branch that is then not taken.
-        // Off while split islands give the surface several panes.
-        let hasWindowChains = !windowChains.isEmpty && f.splitCards == nil
+        // Under split islands too: the core puts each window at its card, so
+        // its plan rect in the pad is its grid area there.
+        let hasWindowChains = !windowChains.isEmpty
         let runsChain = shared.customShaderPostProcess == .afterBloom
         // The main window's iCellAge is screen-space cells covering the
         // drawable, indexed with the shader's own formula
@@ -5890,8 +5891,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// Split panes' textures by window grid id, card-sized. Draw thread only.
     private var splitPaneTextures: [Int64: MTLTexture] = [:]
     private var splitPaneGoneScratch: [Int64] = []
-    /// Whether the skip of window chains under several panes was logged.
-    private var loggedSplitPaneSkips = false
     /// Textures of closed or outgrown panes, kept for the next pane they fit.
     private var splitTexturePool: [MTLTexture] = []
     private static let splitTexturePoolMax = 6
@@ -6215,10 +6214,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private func encodeSplitPanes(
         _ f: inout MainSurfaceFrame, _ split: SplitCards, cmd: MTLCommandBuffer, pixelFormat: MTLPixelFormat
     ) -> Bool {
-        if !loggedSplitPaneSkips {
-            loggedSplitPaneSkips = true
-            ZonvieCore.appLog("[split_islands] window shader chains are off while the surface has several panes")
-        }
         splitPaneGoneScratch.removeAll(keepingCapacity: true)
         for id in splitPaneTextures.keys where !split.cards.contains(where: { $0.grid_id == id }) {
             splitPaneGoneScratch.append(id)
@@ -7544,7 +7539,23 @@ extension GridSurfaceRenderer: WindowChainStageHost {
             separatorFadePx: fadePx,
             bindScrollOffsets: { bindSingleSurfaceScrollOffset(encoder: $0, offset: rootOffset) }
         )
-        if f.rowMode {
+        // Under split islands grid 1 is on screen only in its segments (a
+        // window's own grid area shows its pane's clear, this pass's clear
+        // colour): drawn there, as the panes and the composite place them.
+        if f.rowMode, let split = f.splitCards {
+            let frame = f
+            forEachPlacedRootSegment(
+                split, enc: enc, surfaceOriginPx: surfaceOriginPx, extentPx: extentPx, scale: 1,
+                targetWidth: target.width, targetHeight: target.height
+            ) { rows in
+                _ = encodeSurfaceRowDraws(
+                    encoder: enc, rows: rows, resolve: { frame.resolveRow($0) },
+                    pipeline: shared.pipeline!, backgroundPipeline: shared.backgroundPipeline,
+                    glyphPipeline: shared.glyphPipeline, useTwoPass: frame.use2Pass,
+                    unifiedBlurPipeline: shared.unifiedBlurPipeline)
+            }
+            enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: target.width, height: target.height))
+        } else if f.rowMode {
             encodeRootRows(&f, enc: enc, rowPassPlan: .allRowsWithRetained, backTex: target, view: ctx.view)
         }
         encodeLayerPass(
