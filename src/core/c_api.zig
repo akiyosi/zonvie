@@ -133,6 +133,30 @@ pub export fn zonvie_split_map_hit_cell_at(map: ?*const SplitMap, x_px: i32, y_p
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_map_window_pointer_px: the surface pixel a split window's
+/// cell is read at (split_islands.windowPointerPx), with the window's card
+/// looked up in `cards`. Pure.
+pub export fn zonvie_split_map_window_pointer_px(
+    map: ?*const SplitMap,
+    cards: ?[*]const Card,
+    card_count: usize,
+    grid_id: i64,
+    rule: c_int,
+    x_px: i32,
+    y_px: i32,
+    out_x_px: ?*i32,
+    out_y_px: ?*i32,
+) callconv(.c) c_int {
+    const m = map orelse return 0;
+    const card: ?split_islands.RectPx = if (cards) |cs| for (cs[0..card_count]) |c| {
+        if (c.grid_id == grid_id) break .{ .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
+    } else null else null;
+    const px = split_islands.windowPointerPx(m, grid_id, card, if (rule == 0) .owned else .drag, x_px, y_px) orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
+}
+
 /// zonvie_split_map_cell_px: the pure cell -> pixel rule (split_islands.cellPx).
 pub export fn zonvie_split_map_cell_px(map: ?*const SplitMap, grid_id: i64, row: i32, col: i32, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
     const px = split_islands.cellPx(map orelse return 0, grid_id, row, col) orelse return 0;

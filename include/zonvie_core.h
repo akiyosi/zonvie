@@ -627,6 +627,50 @@ ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_
 ZONVIE_API void zonvie_split_map_hit_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
                                              int32_t *out_row, int32_t *out_col);
 
+/* The surface pixel to read split window `grid_id`'s cell at, for a pointer
+   at surface pixel (x_px, y_px): the one rule, for every frontend, of which
+   pixels of a window's card stand for the window's edge cells. The caller
+   then takes the cell from the returned pixel exactly as it takes a cell
+   from the grid's layer (the layer's origin, the grid's font, a scroll
+   ease: zonvie_core_pointer_cell_in_grid), so a pixel this function leaves
+   outside the grid still runs on, negative or past the end.
+
+   `cards` / `card_count` are the cards of the on_surface_cards call `map`
+   came with (the card as drawn, the slack of a stretched card included).
+   The window's grid is its zonvie_split_window: cols x rows cells from
+   (grid_x_px, grid_y_px).
+
+     - ZONVIE_SPLIT_POINTER_OWNED: a press, a wheel event or a hover that
+       zonvie_core_resolve_pointer_px gave to `grid_id`. The pixel clamped
+       into the grid: the result is always inside it, so the event carries
+       a cell of the window and never a row before or past it.
+     - ZONVIE_SPLIT_POINTER_DRAG: a drag in progress in the grid a press
+       chose, and its release. Each axis on its own:
+         * inside the grid: unchanged;
+         * in the card left of, above or right of the grid (the padding,
+           the slack): the grid's first or last pixel on that axis;
+         * in the card under the grid, down to the window's statusline row
+           when that row is in the card, else to the card's bottom: the
+           grid's last pixel. The statusline row and the pixels under it
+           are unchanged: a row past the window, as on the lattice;
+         * outside the card: unchanged. A drag held past the window keeps
+           its distance in cells from the grid's origin, which Neovim
+           scrolls the window by.
+       So a drag resting on the padding it was pressed on reports the cell
+       the press did.
+
+   Returns 1 and fills the outputs. Returns 0, outputs untouched, when
+   `grid_id` is no split window of `map` (a float, grid 1, the message
+   grid), or for a NULL map or one with no cell size: such a grid has no
+   card and its cell is read at the pixel itself. A window with no card in
+   `cards` is clamped for OWNED and unchanged for DRAG. Pure; any thread. */
+#define ZONVIE_SPLIT_POINTER_OWNED 0
+#define ZONVIE_SPLIT_POINTER_DRAG 1
+ZONVIE_API int zonvie_split_map_window_pointer_px(const zonvie_split_map *map,
+                                                  const zonvie_card *cards, size_t card_count,
+                                                  int64_t grid_id, int rule, int32_t x_px, int32_t y_px,
+                                                  int32_t *out_x_px, int32_t *out_y_px);
+
 /* Where cell (row, col) of grid `grid_id` is drawn on the main surface: its
    top-left in surface pixels. The one cell -> pixel rule under split
    islands for a cell of grid 1 or of a split window (a cursor, an IME

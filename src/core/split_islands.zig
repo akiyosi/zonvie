@@ -771,6 +771,83 @@ pub fn cellPx(m: *const Map, grid_id: i64, row: i32, col: i32) ?[2]i32 {
     return .{ m.x.edgePx(c), m.y.edgePx(r) };
 }
 
+/// A pixel rect, half-open: [x_px, x_px + w_px) x [y_px, y_px + h_px).
+pub const RectPx = struct { x_px: i32, y_px: i32, w_px: i32, h_px: i32 };
+
+/// Which pointer event asks windowPointerPx. Extern: ZONVIE_SPLIT_POINTER_*.
+pub const PointerRule = enum(c_int) {
+    /// A press, a wheel event, a hover that hitCellAtPx gave to the window:
+    /// every pixel names a cell of it.
+    owned = 0,
+    /// A drag in progress in the window a press chose, and its release.
+    drag = 1,
+};
+
+/// The surface pixel to read window `grid_id`'s cell at, for a pointer at
+/// surface pixel (`x_px`, `y_px`): the pixel itself, or the nearest pixel of
+/// the window's grid where the pointer is on the window's card and not on
+/// its cells. A frontend takes the cell from the returned pixel as it takes
+/// any cell from its layer (the layer's origin, the grid's font, the scroll
+/// ease), so the one rule here is which pixels of a card stand for the
+/// window's edge cells. Pure.
+///
+/// The grid is `cols` x `rows` of the map's cells from (grid_x_px,
+/// grid_y_px). `card` is the card as drawn (on_surface_cards), stretches
+/// included; null = no card, the grid alone.
+///   - `.owned`: the pixel clamped into the grid, on both axes.
+///     Post: the result is inside the grid.
+///   - `.drag`, each axis on its own:
+///       * inside the grid: unchanged;
+///       * between the card's left (top) edge and the grid: the grid's first
+///         pixel; between the grid and the card's right edge: its last;
+///       * between the grid and the card's bottom edge: its last pixel, up
+///         to the window's statusline row when that row is in the card. The
+///         statusline row and what lies under it are unchanged: the row is
+///         a row past the window, as on the lattice;
+///       * outside the card: unchanged, so the rows and columns run on from
+///         the grid's origin, negative or past the end, and a drag held past
+///         the window scrolls it.
+///     Post: a pixel in the card's padding or in the slack a stretched card
+///     covers gives a pixel of the grid's edge row or column, so a drag
+///     resting where it was pressed reports the cell the press did.
+/// Null when `grid_id` is no window of `m` with cells (a float, grid 1, the
+/// message grid) or `m` has no cell size: such a grid has no card, and its
+/// rows and columns run on from its layer on every side.
+pub fn windowPointerPx(m: *const Map, grid_id: i64, card: ?RectPx, rule: PointerRule, x_px: i32, y_px: i32) ?[2]i32 {
+    // Grid 1's cell is the map's own (cellAtPx, hitCellAtPx), also where it
+    // is the editor card's window.
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0 or grid_id == root_grid_id) return null;
+    const w = for (mapWindows(m)) |w| {
+        if (w.grid_id == grid_id and w.rows != 0 and w.cols != 0) break w;
+    } else return null;
+    const gx0: i64 = w.grid_x_px;
+    const gy0: i64 = w.grid_y_px;
+    const gx1: i64 = gx0 + @as(i64, w.cols) * m.x.cell_px;
+    const gy1: i64 = gy0 + @as(i64, w.rows) * m.y.cell_px;
+    if (rule == .owned) return .{
+        std.math.lossyCast(i32, std.math.clamp(@as(i64, x_px), gx0, gx1 - 1)),
+        std.math.lossyCast(i32, std.math.clamp(@as(i64, y_px), gy0, gy1 - 1)),
+    };
+    const c = card orelse return .{ x_px, y_px };
+    const cx1: i64 = @as(i64, c.x_px) + c.w_px;
+    const cy1: i64 = @as(i64, c.y_px) + c.h_px;
+    // The statusline row inside the card ends the pixels under the grid
+    // that are the window's own.
+    const below_end: i64 = if (w.status != 0 and w.status_y_px >= gy1 and w.status_y_px < cy1) w.status_y_px else cy1;
+    return .{
+        std.math.lossyCast(i32, snapAxis(x_px, gx0, gx1, c.x_px, cx1)),
+        std.math.lossyCast(i32, snapAxis(y_px, gy0, gy1, c.y_px, below_end)),
+    };
+}
+
+/// `px` moved to the first or last pixel of [lo, hi) when it lies in
+/// [outer_lo, lo) or [hi, outer_hi); else unchanged. Pre: lo < hi.
+fn snapAxis(px: i32, lo: i64, hi: i64, outer_lo: i64, outer_hi: i64) i64 {
+    if (px < lo) return if (px >= outer_lo) lo else px;
+    if (px >= hi) return if (px < outer_hi) hi - 1 else px;
+    return px;
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 
@@ -1502,4 +1579,198 @@ test "cellPx: a window's own cells run on from its grid origin, not through the 
     try std.testing.expectEqual([2]i32{ l.x.edgePx(40), l.y.edgePx(3) }, cellPx(&m, root_grid_id, 3, 40).?);
     // A grid the map does not hold (a float): the caller's layer origin.
     try std.testing.expect(cellPx(&m, 1001, 0, 0) == null);
+}
+
+fn cardRectPx(l: *const Layout, grid_id: i64) RectPx {
+    const c = l.cardFor(grid_id).?;
+    return .{ .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
+}
+
+/// The window-local cell a frontend reads at windowPointerPx's pixel: plain
+/// cells from the grid's origin, running on outside the grid.
+fn pointerCell(m: *const Map, l: *const Layout, grid_id: i64, rule: PointerRule, x_px: i32, y_px: i32) [2]i32 {
+    const px = windowPointerPx(m, grid_id, cardRectPx(l, grid_id), rule, x_px, y_px).?;
+    const c = l.cardFor(grid_id).?;
+    return .{ @divFloor(px[1] - c.grid_y_px, m.y.cell_px), @divFloor(px[0] - c.grid_x_px, m.x.cell_px) };
+}
+
+/// windowPointerPx's contract on every pixel of a `w_px` x `h_px` surface,
+/// against the cards as drawn and against hitCellAtPx:
+///   - owned: always a cell of the window; where hitCellAtPx gives the pixel
+///     to one of the window's cells, that cell;
+///   - drag: in the card on an axis (down to an in-card statusline row), the
+///     owned cell on that axis; elsewhere the plain cell from the grid's
+///     origin, so the lattice runs on.
+fn expectWindowPointer(l: *const Layout, m: *const Map, splits: []const SplitRect, w_px: i32, h_px: i32) !void {
+    for (splits, l.cards()) |s, c| {
+        const rows: i32 = @intCast(s.rows);
+        const cols: i32 = @intCast(s.cols);
+        const status_in_card = s.has_status and !s.status_in_gap;
+        const below_end: i32 = if (status_in_card) c.status_y_px.? else c.y_px + c.h_px;
+        var y: i32 = -3;
+        while (y < h_px + 3) : (y += 1) {
+            var x: i32 = -3;
+            while (x < w_px + 3) : (x += 1) {
+                const owned = pointerCell(m, l, s.grid_id, .owned, x, y);
+                try std.testing.expect(owned[0] >= 0 and owned[0] < rows and owned[1] >= 0 and owned[1] < cols);
+                const hit = hitCellAtPx(m, x, y);
+                if (hit.row >= s.row and hit.row < s.row + s.rows and hit.col >= s.col and hit.col < s.col + s.cols) {
+                    try std.testing.expectEqual([2]i32{ @intCast(hit.row - s.row), @intCast(hit.col - s.col) }, owned);
+                }
+                const drag = pointerCell(m, l, s.grid_id, .drag, x, y);
+                const plain = [2]i32{ @divFloor(y - c.grid_y_px, m.y.cell_px), @divFloor(x - c.grid_x_px, m.x.cell_px) };
+                const in_card_x = x >= c.x_px and x < c.x_px + c.w_px;
+                const in_card_y = y >= c.y_px and y < below_end;
+                try std.testing.expectEqual(if (in_card_y) owned[0] else plain[0], drag[0]);
+                try std.testing.expectEqual(if (in_card_x) owned[1] else plain[1], drag[1]);
+            }
+        }
+    }
+}
+
+test "windowPointerPx: every pixel class of a card at the Windows metrics" {
+    // The layout of "hitCellAtPx: every pixel class of three cards side by
+    // side": cards at x 6..479, 488..961, 970..1433 and y 6..774; the middle
+    // grid at x 494..955, y 12..737, its statusline row at y 738..759.
+    const splits = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    var l = try layout(&splits, 35, 127, win_m, .{});
+    stretchRightEdge(&l, &splits, 127, 1440, win_m, .{});
+    stretchBottomEdge(&l, &splits, 35, 811, win_m, .{});
+    const m = toMap(&l, &splits, 35, 127);
+    const y: i32 = 12 + 5 * 22 + 3; // row 5
+    const col = struct {
+        fn f(map: *const Map, lay: *const Layout, grid_id: i64, rule: PointerRule, x: i32, py: i32) i32 {
+            return pointerCell(map, lay, grid_id, rule, x, py)[1];
+        }
+    }.f;
+    const row = struct {
+        fn f(map: *const Map, lay: *const Layout, grid_id: i64, rule: PointerRule, x: i32, py: i32) i32 {
+            return pointerCell(map, lay, grid_id, rule, x, py)[0];
+        }
+    }.f;
+    // The middle window (grid 3). Its grid: both rules, the plain cell.
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        try std.testing.expectEqual(@as(i32, 0), col(&m, &l, 3, rule, 494, y));
+        try std.testing.expectEqual(@as(i32, 41), col(&m, &l, 3, rule, 955, y));
+        try std.testing.expectEqual(@as(i32, 5), row(&m, &l, 3, rule, 494, y));
+        // Its left padding (488..493) and right padding (956..961): the
+        // edge column, never -1 or 42.
+        for ([_]i32{ 488, 493 }) |x| try std.testing.expectEqual(@as(i32, 0), col(&m, &l, 3, rule, x, y));
+        for ([_]i32{ 956, 961 }) |x| try std.testing.expectEqual(@as(i32, 41), col(&m, &l, 3, rule, x, y));
+        // Its top padding (6..11): row 0.
+        for ([_]i32{ 6, 11 }) |py| try std.testing.expectEqual(@as(i32, 0), row(&m, &l, 3, rule, 600, py));
+        try std.testing.expectEqual(@as(i32, 32), row(&m, &l, 3, rule, 600, 737));
+    }
+    // Past the card a drag runs on: the gap left of it (480..487) and the
+    // left card beyond, the gap right of it (962..969), the margin above.
+    try std.testing.expectEqual(@as(i32, -1), col(&m, &l, 3, .drag, 487, y));
+    try std.testing.expectEqual(@as(i32, -2), col(&m, &l, 3, .drag, 480, y));
+    try std.testing.expectEqual(@as(i32, -10), col(&m, &l, 3, .drag, 494 - 10 * 11, y));
+    try std.testing.expectEqual(@as(i32, 42), col(&m, &l, 3, .drag, 962, y));
+    try std.testing.expectEqual(@as(i32, -1), row(&m, &l, 3, .drag, 600, 5));
+    try std.testing.expectEqual(@as(i32, -2), row(&m, &l, 3, .drag, 600, -11));
+    // The statusline row in the card and everything under it: rows past the
+    // window for a drag, as on the lattice.
+    try std.testing.expectEqual(@as(i32, 33), row(&m, &l, 3, .drag, 600, 738));
+    try std.testing.expectEqual(@as(i32, 34), row(&m, &l, 3, .drag, 600, 760));
+    // Each axis on its own: above the card in the left padding.
+    try std.testing.expectEqual([2]i32{ -1, 0 }, pointerCell(&m, &l, 3, .drag, 490, 5));
+
+    // The right window (grid 4): its grid ends at x 1426, its card at 1433
+    // with the padding (1427..1432) and a pixel of stretched slack (1433).
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        for ([_]i32{ 1426, 1427, 1432, 1433 }) |x| try std.testing.expectEqual(@as(i32, 40), col(&m, &l, 4, rule, x, y));
+    }
+    // The margin beyond the card is the window's for a press (the core gave
+    // it the pixel) and runs on for a drag.
+    try std.testing.expectEqual(@as(i32, 40), col(&m, &l, 4, .owned, 1439, y));
+    try std.testing.expectEqual(@as(i32, 41), col(&m, &l, 4, .drag, 1434, y));
+    try std.testing.expectEqual(@as(i32, 0), col(&m, &l, 2, .owned, 0, y));
+    try std.testing.expectEqual(@as(i32, -1), col(&m, &l, 2, .drag, 5, y));
+    try std.testing.expectEqual(@as(i32, 0), col(&m, &l, 2, .drag, 6, y));
+
+    try expectWindowPointer(&l, &m, &splits, 1440, 811);
+}
+
+test "windowPointerPx: the bottom padding and the stretched slack of a card with no statusline" {
+    // 'laststatus' 3, two stacked windows: the upper grid at y 12..231, its
+    // card's bottom padding 232..237, the gap 238..245. The lower window's
+    // card is stretched down over the slack before the global statusline.
+    const splits = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = false },
+    };
+    var l = try layout(&splits, 30, 80, win_m, .{});
+    const need = gridSizeForPx(&l);
+    stretchRightEdge(&l, &splits, 80, need[0] + 7, win_m, .{});
+    stretchBottomEdge(&l, &splits, 30, need[1] + 9, win_m, .{});
+    const m = toMap(&l, &splits, 30, 80);
+    const x: i32 = 100;
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        for ([_]i32{ 231, 232, 237 }) |y| try std.testing.expectEqual(@as(i32, 9), pointerCell(&m, &l, 2, rule, x, y)[0]);
+    }
+    try std.testing.expectEqual(@as(i32, 10), pointerCell(&m, &l, 2, .drag, x, 238)[0]);
+    // The lower card: 9 px of slack under its padding are still the card.
+    const low = l.cardFor(3).?;
+    const grid_bottom = low.grid_y_px + 17 * 22;
+    try std.testing.expectEqual(grid_bottom + 6 + 9, low.y_px + low.h_px);
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        for ([_]i32{ grid_bottom, grid_bottom + 6, grid_bottom + 14 }) |y| try std.testing.expectEqual(@as(i32, 16), pointerCell(&m, &l, 3, rule, x, y)[0]);
+    }
+    try std.testing.expectEqual(@as(i32, 17), pointerCell(&m, &l, 3, .drag, x, grid_bottom + 15)[0]);
+    // The right edge: 7 px of slack past the padding.
+    const grid_right = low.grid_x_px + 80 * 11;
+    try std.testing.expectEqual(@as(i32, 79), pointerCell(&m, &l, 3, .drag, grid_right + 6 + 6, 300)[1]);
+    try std.testing.expectEqual(@as(i32, 81), pointerCell(&m, &l, 3, .drag, grid_right + 6 + 7, 300)[1]);
+    try expectWindowPointer(&l, &m, &splits, need[0] + 7, need[1] + 9);
+}
+
+/// The drawable `l` needs, at win_m.
+fn gridSizeForPx(l: *const Layout) [2]i32 {
+    return .{ l.x.extentPx(80, l.end_w_px), l.y.extentPx(30, l.end_h_px) };
+}
+
+test "windowPointerPx: a band between a grid and its statusline, a statusline in the gap, and grids with no card" {
+    // Two stacked windows beside a tall one: the tall window's 27 rows run
+    // on in plain cells, and its statusline sits a boundary's step lower.
+    const splits = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 40, .has_status = true },
+        .{ .grid_id = 4, .row = 11, .col = 0, .rows = 16, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 27, .cols = 40, .has_status = true },
+    };
+    const l = try layout(&splits, 29, 81, win_m, .{});
+    const m = toMap(&l, &splits, 29, 81);
+    const tall = l.cardFor(3).?;
+    const grid_bottom = tall.grid_y_px + 27 * 22;
+    try std.testing.expectEqual(grid_bottom + 20, tall.status_y_px.?);
+    const x = tall.grid_x_px + 30;
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        for ([_]i32{ grid_bottom, grid_bottom + 19 }) |y| try std.testing.expectEqual(@as(i32, 26), pointerCell(&m, &l, 3, rule, x, y)[0]);
+    }
+    try std.testing.expect(pointerCell(&m, &l, 3, .drag, x, grid_bottom + 20)[0] >= 27);
+    try expectWindowPointer(&l, &m, &splits, l.x.extentPx(81, l.end_w_px), l.y.extentPx(29, l.end_h_px));
+
+    // 'laststatus' 0: the statusline stands in the gap, so the card's bottom
+    // padding is the window's own down to the card's edge.
+    const gap = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+    };
+    const lg = try layout(&gap, 30, 80, win_m, .{});
+    const mg = toMap(&lg, &gap, 30, 80);
+    for ([_]i32{ 232, 237 }) |y| try std.testing.expectEqual(@as(i32, 9), pointerCell(&mg, &lg, 2, .drag, 100, y)[0]);
+    try std.testing.expectEqual(@as(i32, 10), pointerCell(&mg, &lg, 2, .drag, 100, 238)[0]);
+    try expectWindowPointer(&lg, &mg, &gap, lg.x.extentPx(80, lg.end_w_px), lg.y.extentPx(30, lg.end_h_px));
+
+    // No card given: a press is still clamped into the grid, a drag is not.
+    try std.testing.expectEqual([2]i32{ lg.cardFor(2).?.grid_x_px, 12 }, windowPointerPx(&mg, 2, null, .owned, 0, 0).?);
+    try std.testing.expectEqual([2]i32{ 8, 8 }, windowPointerPx(&mg, 2, null, .drag, 8, 8).?);
+    // A float, grid 1 and a map with no cell size: no window, no rule.
+    try std.testing.expect(windowPointerPx(&mg, 1001, null, .owned, 8, 8) == null);
+    try std.testing.expect(windowPointerPx(&mg, root_grid_id, null, .drag, 8, 8) == null);
+    try std.testing.expect(windowPointerPx(&std.mem.zeroes(Map), 2, null, .owned, 8, 8) == null);
 }
