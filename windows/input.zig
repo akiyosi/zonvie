@@ -940,7 +940,15 @@ pub fn mouseButtonResult(msg: c.UINT) c.LRESULT {
 pub fn pressEditorButton(app: *App, hwnd: c.HWND, msg: c.UINT, wParam: c.WPARAM, target: MouseTarget) void {
     if (uiOwnsCapture(app.press_claim.owner, msg, c.GetCapture() == hwnd)) return;
     const b = mouseButton(msg, wParam);
-    if (app.press_claim.press(b.code)) app.mouse_press_grid_id = target.grid_id;
+    if (app.press_claim.press(b.code)) {
+        app.mouse_press_grid_id = target.grid_id;
+        app.mouse_press_split_drag = .{};
+        if (target.grid_id == 1) {
+            app.mu.lockUncancelable(core.clock.io());
+            defer app.mu.unlock(core.clock.io());
+            if (splitMapFor(app, 1)) |m| core.zonvie_split_map_drag_begin(m, target.x, target.y, &app.mouse_press_split_drag);
+        }
+    }
     if (c.GetCapture() != hwnd) _ = c.SetCapture(hwnd);
     sendMouseButton(app, target.grid_id, b.name, .press, target.x, target.y, wParam);
 }
@@ -1072,15 +1080,16 @@ pub fn rebaseInCard(
 
 /// Which of the core's two pixel -> grid 1 cell rules under split islands a
 /// pointer event reads (include/zonvie_core.h). On the lattice they are one.
-pub const CellRule = enum {
+pub const CellRule = union(enum) {
     /// A press, a wheel event, a hover: the cell that owns the pixel
     /// (zonvie_split_map_hit_cell_at). A card's pixels are its window's.
     hit,
-    /// A drag in progress and its release: the pixel's position
-    /// (zonvie_split_map_cell_at), where a separator's span is the gap and
-    /// the paddings on both sides, wider than a cell, so the separator
-    /// follows the pointer and stays under it.
-    position,
+    /// A drag in progress and its release, with the drag its press began
+    /// (App.mouse_press_split_drag): zonvie_split_map_drag_cell_at. A
+    /// pressed separator or statusline moves a cell per cell the pointer has
+    /// travelled; any other cell, and every cell of an all-zero drag, is the
+    /// pixel's position (zonvie_split_map_cell_at).
+    position: core.split_islands.Drag,
 };
 
 /// The root grid cell at surface px (x, y): on its lattice, or under split
@@ -1093,7 +1102,7 @@ pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32,
         var col: i32 = 0;
         switch (rule) {
             .hit => core.zonvie_split_map_hit_cell_at(m, x, y, &row, &col),
-            .position => core.zonvie_split_map_cell_at(m, x, y, &row, &col),
+            .position => |drag| core.zonvie_split_map_drag_cell_at(m, &drag, x, y, &row, &col),
         }
         return .{ .row = row, .col = col };
     }
@@ -1194,7 +1203,7 @@ pub fn sendMouseButton(
     const drag = action == .drag;
     // A press names the cell that owns the pixel, as the hit test that chose
     // `grid_id` did; the drag and release after it report positions.
-    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h, if (action == .press) .hit else .position);
+    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h, if (action == .press) .hit else .{ .position = app.mouse_press_split_drag });
     const mod_buf = buildMouseModifiers(wParam);
 
     core.zonvie_core_send_mouse_input(

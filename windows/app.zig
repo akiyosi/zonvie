@@ -7591,6 +7591,11 @@ pub const App = struct {
     /// moment the pointer leaves the float it started in. Zero means the
     /// press did not resolve to a layer and the surface's own grid stands.
     mouse_press_grid_id: i64 = 0,
+    /// Split islands: the drag the claiming press began on grid 1
+    /// (zonvie_split_map_drag_begin), all zero for any other press. Read by
+    /// the drag and the release that follow; the next claiming press
+    /// replaces it.
+    mouse_press_split_drag: core.split_islands.Drag = .{},
 
     // Track last cursor grid to detect transitions from external windows
     last_cursor_grid: i64 = 1,
