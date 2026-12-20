@@ -2971,6 +2971,13 @@ pub const SurfacePaintState = struct {
     /// (planLayerFrame), reused so a paint does not allocate.
     damage_spans: std.ArrayListUnmanaged(core.damage_bands.Band) = .empty,
     bands: std.ArrayListUnmanaged(core.damage_bands.Band) = .empty,
+    /// Split islands only: each damage span with its owner's columns
+    /// (content px), so the present leaves out what the full-width bands
+    /// only redrew unchanged. Empty without split islands.
+    split_damage: std.ArrayListUnmanaged(c.RECT) = .empty,
+    /// A span could not be recorded there: the present falls back to the
+    /// bands, which cover it.
+    split_damage_lost: bool = false,
     /// The layers where the paint being drawn places them (planLayerFrame),
     /// reused so a paint does not allocate.
     drawn_layers: std.ArrayListUnmanaged(SurfaceLayer) = .empty,
@@ -3032,6 +3039,7 @@ pub const SurfacePaintState = struct {
         }
         self.layers.deinit(alloc);
         self.damage_spans.deinit(alloc);
+        self.split_damage.deinit(alloc);
         self.bands.deinit(alloc);
         self.drawn_layers.deinit(alloc);
         self.root_ease.release(row_vb_budget, &self.row_vb_retained_bytes);
@@ -4590,6 +4598,9 @@ pub const LayerFramePlanParams = struct {
     /// Its damage then lies at those places, and a band redraws the rows
     /// shown in it, not those its lattice would put there. Empty otherwise.
     root_segments: []const split_plan.Segment = &.{},
+    /// The pieces drawn from those segments (SplitDraw.prepared), whose
+    /// columns bound grid 1's present damage. Empty otherwise.
+    root_pieces: []const split_plan.Piece = &.{},
     log_enabled: bool,
 };
 
@@ -4695,6 +4706,8 @@ pub fn planLayerFrame(
 ) error{OutOfMemory}!void {
     const paint = src.paint;
     paint.bands.clearRetainingCapacity();
+    paint.split_damage.clearRetainingCapacity();
+    paint.split_damage_lost = false;
     // Filled before any early return: the draw places the layers from it.
     paint.drawn_layers.clearRetainingCapacity();
     try paint.drawn_layers.appendSlice(src.alloc, layers);
@@ -4907,10 +4920,34 @@ pub fn planLayerFrame(
         spans.appendAssumeCapacity(.{ .top_px = top, .bottom_px = top + root_h });
     }
     if (p.root_scroll_rect) |sr| spans.appendAssumeCapacity(.{ .top_px = sr.top - p.y_offset, .bottom_px = sr.bottom - p.y_offset });
+    const split = p.root_segments.len != 0;
+    if (split) {
+        // Grid 1's spans across the columns its pieces paint; a root scroll
+        // moved the full width.
+        var at: [split_plan.max_segments]split_plan.Rect = undefined;
+        for (p.rows_to_draw.items) |row| {
+            const k = split_plan.rootRowRects(p.root_pieces, row, row + 1, root_h, &at);
+            for (at[0..k]) |r| try paint.split_damage.append(src.alloc, .{
+                .left = root.x_px + r.x,
+                .top = root.y_px + r.y,
+                .right = root.x_px + r.right(),
+                .bottom = root.y_px + r.bottom(),
+            });
+        }
+        if (p.root_scroll_rect) |sr| try paint.split_damage.append(src.alloc, .{
+            .left = -p.x_offset,
+            .top = sr.top - p.y_offset,
+            .right = p.content_right - p.x_offset,
+            .bottom = sr.bottom - p.y_offset,
+        });
+    }
     for (drawn[1..n]) |layer| {
         const state = paint.layerState(layer.grid_id) orelse continue;
         const row_limit = src.rows(layer).len;
         if (row_limit == 0) continue;
+        // Under split islands each span this layer owes stays in its columns.
+        const first_span = spans.items.len;
+        defer if (split) oweSplitColumns(paint, src.alloc, spans.items[first_span..], layer, p.cell_w_px);
         // A layer that moved (step 1b) leaves pixels where the previous
         // frame drew it, which may lie outside its anchor.
         if (state.follow_dy_px != state.prev_follow_dy_px) {
@@ -4985,6 +5022,60 @@ pub fn appendBandPresentRects(
         .right = client_right,
         .bottom = @min(client_bottom, y_offset + band.bottom_px),
     });
+}
+
+/// Split islands: record `spans` (content px rows) owed by `layer` across its
+/// columns. A failed append marks the record lost, and the present then uses
+/// the bands, so no span is dropped.
+fn oweSplitColumns(
+    paint: *SurfacePaintState,
+    alloc: std.mem.Allocator,
+    spans: []const core.damage_bands.Band,
+    layer: SurfaceLayer,
+    surface_cell_w_px: i32,
+) void {
+    const cell_w: i32 = if (layer.font_cell_w_px > 0) @intCast(layer.font_cell_w_px) else surface_cell_w_px;
+    const right = layer.x_px + @as(i32, @intCast(layer.cols)) * cell_w;
+    for (spans) |s| paint.split_damage.append(alloc, .{
+        .left = layer.x_px,
+        .top = s.top_px,
+        .right = right,
+        .bottom = s.bottom_px,
+    }) catch {
+        paint.split_damage_lost = true;
+        return;
+    };
+}
+
+/// Split islands: queue each recorded span, in its owner's columns, as
+/// present damage instead of the full-width bands
+/// (render_pipeline_helpers.splitSpanPresentRect). False when the record is
+/// incomplete and the caller has to queue the bands.
+pub fn appendSplitPresentRects(
+    paint: *const SurfacePaintState,
+    x_offset: i32,
+    y_offset: i32,
+    cell_w_px: i32,
+    row_h_px: i32,
+    client_right: i32,
+    client_bottom: i32,
+    present: *PresentRectBuilder,
+) bool {
+    if (paint.split_damage_lost) return false;
+    for (paint.split_damage.items) |r| present.addOpt(render_pipeline_helpers.splitSpanPresentRect(
+        c.RECT,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        x_offset,
+        y_offset,
+        cell_w_px,
+        row_h_px,
+        client_right,
+        client_bottom,
+    ));
+    return true;
 }
 
 /// Queue the rectangle each accepted layer copy rewrote as present damage.
@@ -6868,6 +6959,7 @@ pub fn drawSurfaceRowPass(
             .root_scroll_rect = scroll_damage,
             .ease = in.ease,
             .root_segments = if (p.split) |s| s.segments else &.{},
+            .root_pieces = if (p.split) |s| s.prepared.pieceSlice() else &.{},
             .log_enabled = in.frame.log_enabled,
         });
         // Everything below draws each layer where the plan placed it, and
@@ -6876,7 +6968,17 @@ pub fn drawSurfaceRowPass(
         if (paint.layerState(in.snapshot.cursor_layer_grid_id)) |st|
             in.frame.cursor_layer_origin[1] += @floatFromInt(st.follow_dy_px);
         if (in.layer_present) |lp| {
-            appendBandPresentRects(
+            const split_done = p.split != null and appendSplitPresentRects(
+                paint,
+                p.x_offset,
+                p.y_offset,
+                in.cell_w_px,
+                p.layerRowHeightPx(),
+                lp.right,
+                lp.bottom,
+                lp.present,
+            );
+            if (!split_done) appendBandPresentRects(
                 paint.bands.items,
                 p.x_offset,
                 p.y_offset,

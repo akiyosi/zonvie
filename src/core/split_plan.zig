@@ -276,6 +276,30 @@ pub fn rootRowBands(segs: []const Segment, row_start: u32, row_end: u32, row_h: 
     return n;
 }
 
+/// The view px rects grid 1 rows [row_start, row_end) can change under split
+/// islands: one per piece holding any of them, its rows at its place, as wide
+/// as its fill (a piece outside the cards paints its run-on strips there) or
+/// else its cells. rootRowBands with the horizontal extent, for present
+/// damage that leaves the other cards and the gaps out. Returns the number
+/// written to `out`.
+pub fn rootRowRects(pieces: []const Piece, row_start: u32, row_end: u32, row_h: i32, out: []Rect) usize {
+    var n: usize = 0;
+    for (pieces) |p| {
+        const lo = @max(row_start, p.row);
+        const hi = @min(row_end, p.row + p.rows);
+        if (lo >= hi or n == out.len) continue;
+        const across = p.fill orelse p.cells;
+        out[n] = .{
+            .x = across.x,
+            .y = p.cells.y + @as(i32, @intCast(lo - p.row)) * row_h,
+            .w = across.w,
+            .h = @as(i32, @intCast(hi - lo)) * row_h,
+        };
+        n += 1;
+    }
+    return n;
+}
+
 /// The rows of segment `s` one damage band repaints: damage_bands' rule for
 /// a layer's rows (layerRowsForBand, one extra row each way), with the
 /// segment's rows at its place. Inclusive grid 1 rows inside the segment;
@@ -546,6 +570,25 @@ test "rootRowBands: grid 1 rows go to their segments' places; rows in none damag
     try std.testing.expectEqual(@as(usize, 0), rootRowBands(&segs, 0, 10, 20, &out));
     // Across both segments: one band each.
     try std.testing.expectEqual(@as(usize, 2), rootRowBands(&segs, 0, 30, 20, &out));
+}
+
+test "rootRowRects: a statusline stays in its card, a row outside the cards spans its fill" {
+    const st = testState(&two_cards, &.{
+        .{ .row = 28, .rows = 1, .col = 41, .cols = 38, .x_px = 440, .y_px = 580 }, // right statusline
+        .{ .row = 29, .rows = 1, .col = 0, .cols = 80, .x_px = 24, .y_px = 640 }, // cmdline
+    });
+    var pieces: [2]Piece = undefined;
+    for (st.segments(), &pieces) |s, *p| p.* = piece(&st, s, 10, 20);
+    var out: [4]Rect = undefined;
+    // The statusline: its own cells only, not the left card.
+    try std.testing.expectEqual(@as(usize, 1), rootRowRects(&pieces, 28, 29, 20, &out));
+    try std.testing.expectEqual(Rect{ .x = 440, .y = 580, .w = 380, .h = 20 }, out[0]);
+    // The cmdline: across the cards' outer edges, where its strips run on.
+    try std.testing.expectEqual(@as(usize, 1), rootRowRects(&pieces, 29, 30, 20, &out));
+    try std.testing.expectEqual(Rect{ .x = 12, .y = 640, .w = 828 - 12, .h = 20 }, out[0]);
+    // Rows under the windows: nothing; both rows: one rect each.
+    try std.testing.expectEqual(@as(usize, 0), rootRowRects(&pieces, 0, 28, 20, &out));
+    try std.testing.expectEqual(@as(usize, 2), rootRowRects(&pieces, 0, 30, 20, &out));
 }
 
 test "segmentRowsForBand: a band at a segment's place names its rows, one extra each way, inside it" {

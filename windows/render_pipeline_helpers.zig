@@ -1739,6 +1739,51 @@ pub fn blitPresentRect(comptime Rect: type, blit: BlitRectPx, client_right: i32,
     return rc;
 }
 
+/// Split islands: the present damage one damage span owes, with its owner's
+/// horizontal extent (`left`..`right`, content px, like `top`..`bottom`)
+/// instead of the full-width band around it. Widened by one row each way and
+/// one cell each side, because glyph ink is not clamped to its cell
+/// (damage_bands); the band's repaint of everything else in it reproduces the
+/// pixels already there, so only this rect can change. Offset into the
+/// client, clipped to it; null when nothing is left.
+pub fn splitSpanPresentRect(
+    comptime Rect: type,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x_offset: i32,
+    y_offset: i32,
+    cell_w_px: i32,
+    row_h_px: i32,
+    client_right: i32,
+    client_bottom: i32,
+) ?Rect {
+    const rc: Rect = .{
+        .left = @max(0, x_offset + left - cell_w_px),
+        .top = @max(0, y_offset + top - row_h_px),
+        .right = @min(client_right, x_offset + right + cell_w_px),
+        .bottom = @min(client_bottom, y_offset + bottom + row_h_px),
+    };
+    if (rc.right <= rc.left or rc.bottom <= rc.top) return null;
+    return rc;
+}
+
+test "splitSpanPresentRect: the owner's columns, one cell and one row wider, in the client" {
+    const R = struct { left: i32, top: i32, right: i32, bottom: i32 };
+    // A layer row at content (12..412, 100..122), content at (0, 30).
+    try std.testing.expectEqual(
+        R{ .left = 1, .top = 108, .right = 423, .bottom = 174 },
+        splitSpanPresentRect(R, 12, 100, 412, 122, 0, 30, 11, 22, 1430, 824).?,
+    );
+    // Clipped to the client.
+    try std.testing.expectEqual(
+        R{ .left = 0, .top = 0, .right = 1430, .bottom = 824 },
+        splitSpanPresentRect(R, 0, 0, 1430, 824, 0, 0, 11, 22, 1430, 824).?,
+    );
+    try std.testing.expect(splitSpanPresentRect(R, 0, 900, 10, 920, 0, 0, 11, 22, 1430, 824) == null);
+}
+
 /// The ROOT rows a layer's pixels can occupy after the root's own scroll copy
 /// moved them, as a half-open [from, to) clamped to `surface_rows`.
 ///

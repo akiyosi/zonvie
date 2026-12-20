@@ -21,6 +21,7 @@ const input = @import("input.zig");
 const dialogs = @import("ui/dialogs.zig");
 const drop_target = @import("ui/drop_target.zig");
 const render_helpers = @import("render_pipeline_helpers.zig");
+const split_plan = app_mod.split_plan;
 
 /// The window draws its own caption (WM_NCCALCSIZE drops the native one):
 /// the titlebar tabline, or a captionless window (sidebar_caption.zig).
@@ -3163,7 +3164,29 @@ fn drawMainRowFrame(
     // Build full-width present_rects initially.
     // Add content_y_offset for ext_tabline (present_rects are in screen coords)
     const present_y_offset: i32 = geom.content_y_offset_i32;
-    if (rows_to_draw.items.len != 0) {
+    if (geom.split_draw) |sd| {
+        // Split islands: each row only where its pieces paint it, not the
+        // full width across the cards and gaps.
+        const cell_w_px: i32 = @intCast(@max(1, app.cell_w_px));
+        var at: [split_plan.max_segments]split_plan.Rect = undefined;
+        for (rows_to_draw.items) |row| {
+            const k = split_plan.rootRowRects(sd.prepared.pieceSlice(), row, row + 1, row_h_px, &at);
+            for (at[0..k]) |r| present.addOpt(render_helpers.splitSpanPresentRect(
+                c.RECT,
+                r.x,
+                r.y,
+                r.right(),
+                r.bottom(),
+                geom.content_x_offset_i32,
+                present_y_offset,
+                cell_w_px,
+                row_h_px,
+                client.right,
+                client.bottom,
+            ));
+        }
+        if (rows_to_draw.items.len == 0) present.addOpt(in.dirty);
+    } else if (rows_to_draw.items.len != 0) {
         present.addRowSpans(rows_to_draw.items, present_y_offset, client.right, row_h_px);
     } else {
         present.addOpt(in.dirty);
@@ -3172,7 +3195,7 @@ fn drawMainRowFrame(
     // Always include explicit paint rects (cursor damage) in present set.
     for (paint_rects_snapshot.items) |r| present.add(r);
     // Shared with the external driver.
-    const cursor_damage = render_helpers.cursorDamageRects(
+    var cursor_damage = render_helpers.cursorDamageRects(
         c.RECT,
         cursor.erase_rows,
         cursor.bounds,
@@ -3184,6 +3207,23 @@ fn drawMainRowFrame(
         client.right,
         client.bottom,
     );
+    // Split islands: a window's cursor rows are that window's columns (its
+    // scissor is layer-bounded); the content-wide bands would reach across
+    // the other cards.
+    if (geom.split_draw != null and cursor.grid != 1) {
+        for (tbs_snapshot.layers.slice()) |l| {
+            if (l.grid_id != cursor.grid) continue;
+            const cell_w_px = app_mod.layerCellPx(tbs_snapshot.layers.slice(), cursor.grid, @intCast(@max(1, app.cell_w_px)), row_h_px)[0];
+            const left = geom.content_x_offset_i32 + l.x_px - cell_w_px;
+            const right = geom.content_x_offset_i32 + l.x_px + @as(i32, @intCast(l.cols)) * cell_w_px + cell_w_px;
+            for (cursor_damage[0..2]) |*slot| {
+                const rc = slot.* orelse continue;
+                const clipped: c.RECT = .{ .left = @max(rc.left, left), .top = rc.top, .right = @min(rc.right, right), .bottom = rc.bottom };
+                slot.* = if (clipped.right > clipped.left) clipped else null;
+            }
+            break;
+        }
+    }
     for (cursor_damage) |rc| present.addOpt(rc);
 
     // row-setup drawEx is the ONLY drawEx in row-mode WM_PAINT.
