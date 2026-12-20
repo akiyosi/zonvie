@@ -3400,6 +3400,41 @@ enum DisplacedFollowerHit {
     case uncovered((gridId: Int64, row: Int32, col: Int32)?)
 }
 
+/// Which of the core's two pointer rules under split islands an event reads
+/// (include/zonvie_core.h), for a grid 1 cell and for the pixel a split
+/// window's cell is read at. On the lattice they are one.
+enum SplitCellRule: Equatable {
+    /// What OWNS the pixel. Grid 1: zonvie_split_map_hit_cell_at, the rule
+    /// zonvie_core_resolve_pointer_px picks the grid with; every pixel of a
+    /// card is its own window's, never the neighbour's across the gap. A
+    /// split window: ZONVIE_SPLIT_POINTER_OWNED, the pixel clamped into the
+    /// window's grid.
+    case hit
+    /// The pixel's POSITION. Grid 1: zonvie_split_map_cell_at; a separator
+    /// spans the gap and the paddings on both sides, wider than a cell, so
+    /// the separator Neovim moves to the dragged cell stays under the
+    /// pointer. A split window: ZONVIE_SPLIT_POINTER_DRAG; its own card's
+    /// padding and slack are its edge cells, past the card the cells run on
+    /// and Neovim scrolls the drag.
+    case position
+}
+
+/// A pointer event, as far as the cell it reports goes.
+enum PointerCellEvent: CaseIterable {
+    case press, wheel, hover, drag, release
+
+    /// A press, the wheel and a hover ask which grid and cell the pointer is
+    /// ON, and must agree with the grid the hit test names. A drag and its
+    /// release stay on the grid the press chose and report WHERE the pointer
+    /// has gone, the same rule for both so a release adds no motion.
+    var splitCellRule: SplitCellRule {
+        switch self {
+        case .press, .wheel, .hover: return .hit
+        case .drag, .release: return .position
+        }
+    }
+}
+
 /// A float's two running counters as they stood when its debt was last zero,
 /// and the grid whose landed rows the first one counts.
 struct FloatDebtBaseline: Equatable {

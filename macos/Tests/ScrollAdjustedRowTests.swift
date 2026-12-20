@@ -185,9 +185,25 @@ private func verifyHorizontalScrollEvents() {
            "a zero step sends nothing")
 }
 
+/// Split islands: a press, the wheel and a hover read the ownership rule the
+/// core picks the grid with; a drag and its release read the position rule,
+/// both the same one.
+private func verifySplitPointerCell() {
+    for event in PointerCellEvent.allCases {
+        let want: SplitCellRule
+        switch event {
+        case .press, .wheel, .hover: want = .hit
+        case .drag, .release: want = .position
+        }
+        expect(event.splitCellRule == want ? 1 : 0, 1, "\(event) reads the \(want) rule")
+    }
+}
+
 @main
 struct ScrollAdjustedRowTests {
     static func main() {
+        verifySplitPointerCell()
+
         verifyHorizontalScrollEvents()
 
         verifyDisplacedFollowerHit()

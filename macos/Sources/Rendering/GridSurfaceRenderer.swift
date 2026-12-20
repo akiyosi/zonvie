@@ -2575,11 +2575,43 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // drawable <-> grid size conversion of the main surface goes through
         // these, never through cell-size arithmetic.
 
-        /// The grid 1 cell under grid-area pixel (`xPx`, `yPx`).
-        func cellAt(xPx: Int32, yPx: Int32) -> (row: Int32, col: Int32) {
+        /// The grid 1 cell of grid-area pixel (`xPx`, `yPx`) by `rule`: the
+        /// one place a pointer pixel picks between the core's two rules.
+        /// They agree inside a window's grid, a statusline's or a full-width
+        /// row's cells, and in the gap between two cards (the separator).
+        func cellAt(xPx: Int32, yPx: Int32, rule: SplitCellRule) -> (row: Int32, col: Int32) {
             var row: Int32 = 0, col: Int32 = 0
-            withUnsafePointer(to: map) { zonvie_split_map_cell_at($0, xPx, yPx, &row, &col) }
+            withUnsafePointer(to: map) {
+                switch rule {
+                case .hit: zonvie_split_map_hit_cell_at($0, xPx, yPx, &row, &col)
+                case .position: zonvie_split_map_cell_at($0, xPx, yPx, &row, &col)
+                }
+            }
             return (row, col)
+        }
+
+        /// The grid-area pixel to read split window `gridId`'s cell at for a
+        /// pointer at (`xPx`, `yPx`), by the core's one rule
+        /// (zonvie_split_map_window_pointer_px). `.hit` (a press, the wheel,
+        /// a hover the hit test gave to the window): the pixel clamped into
+        /// the window's grid. `.position` (a drag in the pressed window and
+        /// its release): on the card's padding or stretched slack the grid's
+        /// edge pixel, anywhere else the pixel itself, so past the card the
+        /// rows and columns run on. Nil for a grid that is no window of the
+        /// map (a float, grid 1): its cell is read at the pixel itself.
+        func windowPointerPx(gridId: Int64, xPx: Int32, yPx: Int32, rule: SplitCellRule) -> (x: Int32, y: Int32)? {
+            var x: Int32 = 0, y: Int32 = 0
+            let coreRule: Int32
+            switch rule {
+            case .hit: coreRule = ZONVIE_SPLIT_POINTER_OWNED
+            case .position: coreRule = ZONVIE_SPLIT_POINTER_DRAG
+            }
+            let ok = withUnsafePointer(to: map) { map in
+                cards.withUnsafeBufferPointer {
+                    zonvie_split_map_window_pointer_px(map, $0.baseAddress, $0.count, gridId, coreRule, xPx, yPx, &x, &y)
+                }
+            }
+            return ok != 0 ? (x, y) : nil
         }
 
         /// Where cell (`row`, `col`) of `gridId` is drawn, grid-area pixels:
