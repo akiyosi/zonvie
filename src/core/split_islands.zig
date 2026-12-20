@@ -585,8 +585,93 @@ fn segmentCol(m: *const Map, s: Segment, x_px: i32) u32 {
 
 pub const Cell = struct { row: u32, col: u32 };
 
+/// The pixels a window's card owns for the pointer, half-open, from the map
+/// alone: the rect layout() and the stretches give the card, run on outwards
+/// without end on each side where the card lies at grid 1's edge (the margin
+/// there, and the slack the card is stretched over, have no other owner).
+const CardSpan = struct {
+    left_px: i64,
+    right_px: i64,
+    top_px: i64,
+    bottom_px: i64,
+    /// The window's statusline row is drawn in the card, under its grid.
+    status_in_card: bool,
+
+    fn holds(self: CardSpan, x_px: i32, y_px: i32) bool {
+        return x_px >= self.left_px and x_px < self.right_px and y_px >= self.top_px and y_px < self.bottom_px;
+    }
+};
+
+/// Pre: `w` is a window of `m` with rows and cols >= 1, `m` has a cell size.
+/// The padding is the axes' own: boundary_step_px - edge_step_px.
+fn cardSpan(m: *const Map, w: MapWindow) CardSpan {
+    const far = std.math.maxInt(i64);
+    const pad_x: i64 = @max(0, m.x.boundary_step_px - m.x.edge_step_px);
+    const pad_y: i64 = @max(0, m.y.boundary_step_px - m.y.edge_step_px);
+    const ch: i64 = m.y.cell_px;
+    // layout()'s card bottom: from the last row's start, so a boundary after
+    // that row lies past the card.
+    const rows_bottom: i64 = @as(i64, m.y.edgePx(w.row + w.rows - 1)) + ch;
+    const status_in_card = w.status != 0 and w.status_y_px == rows_bottom;
+    const last_row = w.row + w.rows - 1 + @intFromBool(status_in_card);
+    // stretchBottomEdge grows the card by the slack it put on the boundary
+    // after the card's last row.
+    var stretch_px: i64 = 0;
+    for (m.y.boundaries()) |b| {
+        if (b.cell == last_row) stretch_px = @max(0, b.extra_px);
+    }
+    return .{
+        .left_px = if (w.col == 0) -far else @as(i64, w.grid_x_px) - pad_x,
+        .right_px = if (m.grid_cols != 0 and w.col + w.cols >= m.grid_cols) far else @as(i64, m.x.edgePx(w.col + w.cols)) + pad_x,
+        .top_px = if (w.row == 0) -far else @as(i64, w.grid_y_px) - pad_y,
+        .bottom_px = if (m.grid_rows != 0 and last_row + 1 >= m.grid_rows) far else rows_bottom + (if (status_in_card) ch else 0) + pad_y + stretch_px,
+        .status_in_card = status_in_card,
+    };
+}
+
+/// The cell of `cells` plain cells of `cell_px` from `origin_px` that is
+/// nearest pixel `px`. Pre: cells >= 1, cell_px > 0.
+fn nearestCell(px: i32, origin_px: i32, cell_px: i32, cells: u32) u32 {
+    return @intCast(std.math.clamp(@divFloor(@as(i64, px) - origin_px, cell_px), 0, @as(i64, cells - 1)));
+}
+
+/// The Neovim cell (grid 1 coordinates) that owns surface pixel (`x_px`,
+/// `y_px`) for a press or a wheel event: which window, statusline or
+/// separator the pointer is on. Pure, lock-free on a copy of `m`.
+///   - Inside a window's card (cardSpan: its grid, its statusline row when
+///     that is in the card, its four paddings, the slack a stretched card
+///     covers, and the margin beyond a card at grid 1's edge): a cell of
+///     that window, the nearest to the pixel; from its statusline row down,
+///     the statusline cell. So every pixel of a card's drawn rect belongs to
+///     the card's own window, and none to its neighbour.
+///   - Anywhere else (a gap between two cards, a statusline standing in the
+///     gap, a full-width row, the gap next to one): cellAtPx. The gap
+///     between two cards is the separator or statusline cell that parts
+///     them, so a press there starts Neovim's window resize.
+/// Post: as cellAtPx (the cell lies inside grid 1), and
+/// hitCellAtPx(cellPx(m, root_grid_id, r, c)) == (r, c) for every cell of a
+/// window, a statusline or a full-width row.
+/// Not for the position of a drag in progress, which is cellAtPx's: a drag
+/// needs a map monotone in each axis whose separator span is wider than a
+/// cell. Pre for a resize by dragging: gap_px > 0 (with no gap between two
+/// cards, no pixel is the separator's).
+pub fn hitCellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return .{ .row = 0, .col = 0 };
+    for (mapWindows(m)) |w| {
+        if (w.rows == 0 or w.cols == 0) continue;
+        const card = cardSpan(m, w);
+        if (!card.holds(x_px, y_px)) continue;
+        const col = w.col + nearestCell(x_px, w.grid_x_px, m.x.cell_px, w.cols);
+        if (card.status_in_card and y_px >= w.status_y_px) return .{ .row = w.row + w.rows, .col = col };
+        return .{ .row = w.row + nearestCell(y_px, w.grid_y_px, m.y.cell_px, w.rows), .col = col };
+    }
+    return cellAtPx(m, x_px, y_px);
+}
+
 /// The Neovim cell (grid 1 coordinates) under surface pixel (`x_px`,
-/// `y_px`). Pure, and lock-free for a frontend holding a copy of `m`.
+/// `y_px`), as a position: what a drag in progress reports, and the cell of
+/// a pixel hitCellAtPx gives to no card. Pure, and lock-free for a frontend
+/// holding a copy of `m`.
 /// The exact inverse of how grid 1 and the windows are drawn (cellPx):
 ///   - In a window's grid: that window's cell, on the plain lattice from the
 ///     grid's origin.
@@ -594,6 +679,10 @@ pub const Cell = struct { row: u32, col: u32 };
 ///     the plain lattice from the segment's origin. In the rows of a segment
 ///     as wide as grid 1, left or right of its cells (the margin, where the
 ///     edge cells' backgrounds run on): its first or last cell.
+///   - Between a card and its window's statusline standing in the gap below
+///     it ('laststatus' 0), and beside that row within the card's width: the
+///     statusline cell, as the gap below the row is. The whole space between
+///     the two cards is then the row that parts them.
 ///   - Anywhere else (a gap, a padding, the margin): the cell the axes' inverse
 ///     map gives, a separator or a statusline next to it, so Neovim takes a
 ///     drag there for a window resize. Between the rows above the windows and
@@ -622,6 +711,13 @@ pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
         const inside = x_px >= s.x_px and x_px < s.x_px + @as(i32, @intCast(s.cols)) * m.x.cell_px;
         if (!inside and !fullWidth(m, s)) continue;
         return .{ .row = s.row + @as(u32, @intCast(@divFloor(y_px - s.y_px, m.y.cell_px))), .col = segmentCol(m, s, x_px) };
+    }
+    for (mapWindows(m)) |w| {
+        if (w.status == 0 or w.rows == 0 or w.cols == 0) continue;
+        const card = cardSpan(m, w);
+        if (card.status_in_card or x_px < card.left_px or x_px >= card.right_px) continue;
+        if (y_px < card.bottom_px or y_px >= @as(i64, w.status_y_px) + m.y.cell_px) continue;
+        return .{ .row = w.row + w.rows, .col = w.col + nearestCell(x_px, w.grid_x_px, m.x.cell_px, w.cols) };
     }
     var row = m.y.cellAt(y_px);
     // The step over the last row above the windows holds the gap and the top
@@ -1026,6 +1122,225 @@ fn expectRoundTrip(splits: []const SplitRect, grid_rows: u32, grid_cols: u32) !v
             try std.testing.expect(cell.row < grid_rows and cell.col < grid_cols);
         }
     }
+    try expectCardsOwnTheirPixels(&l, &m, splits, need.w_px + 7, need.h_px + 9);
+}
+
+/// hitCellAtPx's contract against the cards as drawn (`l`, stretched to
+/// `w_px` x `h_px`): every pixel of a card's rect names a cell of that card's
+/// window (its statusline row included when the card holds it), every pixel
+/// in no card names cellAtPx's cell, and a cell that is drawn is hit on
+/// itself.
+fn expectCardsOwnTheirPixels(l: *const Layout, m: *const Map, splits: []const SplitRect, w_px: i32, h_px: i32) !void {
+    var y: i32 = 0;
+    while (y < h_px) : (y += 1) {
+        var x: i32 = 0;
+        while (x < w_px) : (x += 1) {
+            const hit = hitCellAtPx(m, x, y);
+            try std.testing.expect(hit.row < m.grid_rows and hit.col < m.grid_cols);
+            const owner: ?usize = for (l.cards(), 0..) |c, i| {
+                if (x >= c.x_px and x < c.x_px + c.w_px and y >= c.y_px and y < c.y_px + c.h_px) break i;
+            } else null;
+            if (owner) |i| {
+                const s = splits[i];
+                const status_rows: u32 = @intFromBool(s.has_status and !s.status_in_gap);
+                try std.testing.expect(hit.col >= s.col and hit.col < s.col + s.cols);
+                try std.testing.expect(hit.row >= s.row and hit.row < s.row + s.rows + status_rows);
+            } else {
+                // The margin beyond a card at the grid's edge is that card's
+                // too; every other pixel in no card is cellAtPx's.
+                const at_edge = x < l.x.origin_px or y < l.y.origin_px or x >= w_px - l.end_w_px or y >= h_px - l.end_h_px;
+                if (!at_edge) try std.testing.expectEqual(cellAtPx(m, x, y), hit);
+            }
+        }
+    }
+    for (0..m.grid_rows) |r| for (0..m.grid_cols) |c| {
+        const cell: Cell = .{ .row = @intCast(r), .col = @intCast(c) };
+        const drawn = for (splits) |s| {
+            const in_cols = cell.col >= s.col and cell.col < s.col + s.cols;
+            if (in_cols and cell.row >= s.row and cell.row < s.row + s.rows + @intFromBool(s.has_status)) break true;
+        } else for (m.segments[0..m.segments_len]) |s| {
+            if (cell.row >= s.row and cell.row < s.row + s.rows and cell.col >= s.col and cell.col < s.col + s.cols) break true;
+        } else false;
+        if (!drawn) continue;
+        const px = cellPx(m, root_grid_id, @intCast(r), @intCast(c)).?;
+        try std.testing.expectEqual(cell, hitCellAtPx(m, px[0], px[1]));
+        try std.testing.expectEqual(cell, hitCellAtPx(m, px[0] + test_m.cell_w_px - 1, px[1] + test_m.cell_h_px - 1));
+    };
+}
+
+/// Windows at 100 %: cell 11 x 22, margin 6, padding 6, gap 8.
+const win_m: Metrics = .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+
+fn expectCells(m: *const Map, x_px: i32, y_px: i32, hit: Cell, position: Cell) !void {
+    try std.testing.expectEqual(hit, hitCellAtPx(m, x_px, y_px));
+    try std.testing.expectEqual(position, cellAtPx(m, x_px, y_px));
+}
+
+test "hitCellAtPx: every pixel class of three cards side by side" {
+    // `:vsplit | vsplit` on 35 x 127 in a 1440 x 811 drawable: 42 columns,
+    // the separator 42, 42 columns, the separator 85, 41 columns; 33 rows,
+    // the statuslines on row 33, the cmdline on row 34.
+    const splits = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    var l = try layout(&splits, 35, 127, win_m, .{});
+    stretchRightEdge(&l, &splits, 127, 1440, win_m, .{});
+    stretchBottomEdge(&l, &splits, 35, 811, win_m, .{});
+    const m = toMap(&l, &splits, 35, 127);
+    // The cards: x 6..479, 488..961, 970..1433; y 6..774 (9 px of slack).
+    const want_x = [3][2]i32{ .{ 6, 480 }, .{ 488, 962 }, .{ 970, 1434 } };
+    for (l.cards(), want_x) |c, w| {
+        try std.testing.expectEqual(w, [2]i32{ c.x_px, c.x_px + c.w_px });
+        try std.testing.expectEqual([2]i32{ 6, 775 }, [2]i32{ c.y_px, c.y_px + c.h_px });
+    }
+    const y: i32 = 12 + 5 * 22 + 3; // row 5
+    const at = struct {
+        fn f(row: u32, col: u32) Cell {
+            return .{ .row = row, .col = col };
+        }
+    }.f;
+    // The left margin and the left card's left padding: its first column.
+    for ([_]i32{ 0, 5, 6, 11 }) |x| try expectCells(&m, x, y, at(5, 0), at(5, 0));
+    // Its grid, first and last pixel.
+    try expectCells(&m, 12, y, at(5, 0), at(5, 0));
+    try expectCells(&m, 473, y, at(5, 41), at(5, 41));
+    // Its right padding: its last column for a press or the wheel, the
+    // separator as a position.
+    for ([_]i32{ 474, 479 }) |x| try expectCells(&m, x, y, at(5, 41), at(5, 42));
+    // The gap: the separator, by both.
+    for ([_]i32{ 480, 487 }) |x| try expectCells(&m, x, y, at(5, 42), at(5, 42));
+    // The middle card's left padding: its own first column, not the
+    // separator, which Neovim counts to the window on the left.
+    for ([_]i32{ 488, 493 }) |x| try expectCells(&m, x, y, at(5, 43), at(5, 42));
+    try expectCells(&m, 494, y, at(5, 43), at(5, 43));
+    try expectCells(&m, 955, y, at(5, 84), at(5, 84));
+    for ([_]i32{ 956, 961 }) |x| try expectCells(&m, x, y, at(5, 84), at(5, 85));
+    for ([_]i32{ 962, 969 }) |x| try expectCells(&m, x, y, at(5, 85), at(5, 85));
+    for ([_]i32{ 970, 975 }) |x| try expectCells(&m, x, y, at(5, 86), at(5, 85));
+    try expectCells(&m, 976, y, at(5, 86), at(5, 86));
+    try expectCells(&m, 1426, y, at(5, 126), at(5, 126));
+    // The right card's padding, the slack it is stretched over, the margin.
+    for ([_]i32{ 1427, 1433, 1434, 1439 }) |x| try expectCells(&m, x, y, at(5, 126), at(5, 126));
+
+    // Down the middle card's left padding (x 490) and its grid (x 500).
+    // The top margin and the top padding: the first row.
+    for ([_]i32{ 0, 5, 6, 11 }) |py| {
+        try expectCells(&m, 490, py, at(0, 43), at(0, 42));
+        try expectCells(&m, 500, py, at(0, 43), at(0, 43));
+    }
+    // The statusline row (738..759), the bottom padding and the slack
+    // (760..774): the statusline, in the card's own columns.
+    for ([_]i32{ 738, 759, 760, 774 }) |py| {
+        try expectCells(&m, 490, py, at(33, 43), at(33, 42));
+        try expectCells(&m, 500, py, at(33, 43), at(33, 43));
+    }
+    // The gap above the cmdline (775..782): the statusline, by the axes.
+    for ([_]i32{ 775, 782 }) |py| try expectCells(&m, 500, py, at(33, 43), at(33, 43));
+    // The cmdline (783..804), in plain cells, and the margin under it.
+    for ([_]i32{ 783, 804, 805, 810 }) |py| try expectCells(&m, 12 + 50 * 11, py, at(34, 50), at(34, 50));
+}
+
+test "hitCellAtPx: stacked cards, with the statusline in the card, a separator row, and the statusline in the gap" {
+    const at = struct {
+        fn f(row: u32) Cell {
+            return .{ .row = row, .col = 7 };
+        }
+    }.f;
+    const x: i32 = 12 + 7 * 11 + 2;
+    // 'laststatus' 2: rows 0-9, statusline 10, rows 11-27, statusline 28,
+    // the cmdline 29. The upper card: y 6..259, the lower from 268.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = true },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        try std.testing.expectEqual(@as(i32, 260), l.cards()[0].y_px + l.cards()[0].h_px);
+        try std.testing.expectEqual(@as(i32, 268), l.cards()[1].y_px);
+        try expectCells(&m, x, 231, at(9), at(9));
+        // The statusline and the upper card's bottom padding.
+        for ([_]i32{ 232, 253, 254, 259 }) |y| try expectCells(&m, x, y, at(10), at(10));
+        // The gap: the statusline, so a drag there resizes.
+        for ([_]i32{ 260, 267 }) |y| try expectCells(&m, x, y, at(10), at(10));
+        // The lower card's top padding: its own first row.
+        for ([_]i32{ 268, 273 }) |y| try expectCells(&m, x, y, at(11), at(10));
+        try expectCells(&m, x, 274, at(11), at(11));
+    }
+    // 'laststatus' 3: rows 0-9, the separator row 10, rows 11-27, the
+    // global statusline 28, the cmdline 29.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = false },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        try std.testing.expectEqual(@as(i32, 238), l.cards()[0].y_px + l.cards()[0].h_px);
+        try std.testing.expectEqual(@as(i32, 246), l.cards()[1].y_px);
+        // The upper card's bottom padding: its last row; as a position, the
+        // separator row.
+        for ([_]i32{ 232, 237 }) |y| try expectCells(&m, x, y, at(9), at(10));
+        for ([_]i32{ 238, 245 }) |y| try expectCells(&m, x, y, at(10), at(10));
+        for ([_]i32{ 246, 251 }) |y| try expectCells(&m, x, y, at(11), at(10));
+        try expectCells(&m, x, 252, at(11), at(11));
+        // The lower card's bottom padding, then the gap above the global
+        // statusline: the last window row.
+        const low = l.cards()[1];
+        try expectCells(&m, x, low.y_px + low.h_px - 1, at(27), at(27));
+        try expectCells(&m, x, low.y_px + low.h_px, at(27), at(27));
+        try expectCells(&m, x, low.y_px + low.h_px + 8, at(28), at(28));
+    }
+    // 'laststatus' 0: rows 0-9, the statusline 10 in the gap, rows 11-28,
+    // the cmdline 29.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        const sy = l.cards()[0].status_y_px.?;
+        try std.testing.expectEqual(@as(i32, 238), l.cards()[0].y_px + l.cards()[0].h_px);
+        try std.testing.expectEqual(@as(i32, 252), sy);
+        try std.testing.expectEqual(@as(i32, 288), l.cards()[1].y_px);
+        // The upper card's bottom padding: its last row.
+        for ([_]i32{ 232, 237 }) |y| try expectCells(&m, x, y, at(9), at(9));
+        // Between the cards, above the row, on it and below it: the row.
+        for ([_]i32{ 238, 251, 252, 273, 274, 287 }) |y| try expectCells(&m, x, y, at(10), at(10));
+        // Beside the row, under the card's left padding: its first cell.
+        try expectCells(&m, 8, sy + 3, .{ .row = 10, .col = 0 }, .{ .row = 10, .col = 0 });
+        // The lower card's top padding: its own first row.
+        for ([_]i32{ 288, 293 }) |y| try expectCells(&m, x, y, at(11), at(10));
+        try expectCells(&m, x, 294, at(11), at(11));
+    }
+}
+
+test "cellAtPx: a drag keeps the separator under the pointer" {
+    // Neovim moves the separator to the column a drag reports and the cards
+    // move with it. The pointer must then still report the separator, or the
+    // next motion event moves it back: the position rule's span for it (the
+    // gap and both paddings) is at least a cell wide.
+    const cols: u32 = 127;
+    var sep: u32 = 42;
+    const x: i32 = 474 - 1; // one pixel left of the separator's span
+    var moves: u32 = 0;
+    for (0..4) |_| {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = sep, .has_status = true },
+            .{ .grid_id = 3, .row = 0, .col = sep + 1, .rows = 33, .cols = cols - sep - 1, .has_status = true },
+        };
+        const l = try layout(&splits, 35, cols, win_m, .{});
+        const m = toMap(&l, &splits, 35, cols);
+        const col = cellAtPx(&m, x, 100).col;
+        if (col == sep) break;
+        sep = col;
+        moves += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 1), moves);
+    try std.testing.expectEqual(@as(u32, 41), sep);
 }
 
 const tabline_side = [_]SplitRect{

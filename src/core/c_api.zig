@@ -124,6 +124,15 @@ pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_map_hit_cell_at: the grid 1 cell that owns a pixel for a
+/// press or a wheel event (split_islands.hitCellAtPx).
+pub export fn zonvie_split_map_hit_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.hitCellAtPx(m, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
 /// zonvie_split_map_cell_px: the pure cell -> pixel rule (split_islands.cellPx).
 pub export fn zonvie_split_map_cell_px(map: ?*const SplitMap, grid_id: i64, row: i32, col: i32, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
     const px = split_islands.cellPx(map orelse return 0, grid_id, row, col) orelse return 0;
@@ -2142,7 +2151,8 @@ pub export fn zonvie_core_resolve_pointer_grid(
 }
 
 /// zonvie_core_resolve_pointer_px: the grid under a surface pixel. With a
-/// split map, the map's cell for the pixel and each float by its drawn rect
+/// split map, the cell that owns the pixel (split_islands.hitCellAtPx: a
+/// card's pixels are its window's) and each float by its drawn rect
 /// (pointer_target.resolvePx); without one, the lattice cell and
 /// zonvie_core_resolve_pointer_grid's rule unchanged. Pure.
 pub export fn zonvie_core_resolve_pointer_px(
@@ -2161,7 +2171,7 @@ pub export fn zonvie_core_resolve_pointer_px(
     const gs = grids.?[0..count];
     const split = if (map) |m| (if (m.x.cell_px > 0 and m.y.cell_px > 0) m else null) else null;
     const hit = if (split) |m| blk: {
-        const cell = split_islands.cellAtPx(m, x_px, y_px);
+        const cell = split_islands.hitCellAtPx(m, x_px, y_px);
         break :blk pointer_target.resolvePx(
             GridInfo,
             gs,

@@ -288,21 +288,36 @@ ZONVIE_API int zonvie_core_resolve_pointer_grid(
      - map NULL: the pixel's cell is (floor(y_px / cell_h_px),
        floor(x_px / cell_w_px)) and the answer is exactly
        zonvie_core_resolve_pointer_grid's for that cell.
-     - map given: the pixel's cell is zonvie_split_map_cell_at's, and each
-       grid is hit where it is drawn. A float (zonvie_grid_info.zindex > 0)
-       is hit inside its layer's rect, cols x rows cells from
-       (zonvie_grid_info.x_px, y_px): it is drawn in plain cells from where
-       its anchor puts it, so over a gap its cell box (start_row / start_col)
-       and its drawn box are a gap apart. A split window and the root are
-       hit by the cell, which the map already takes from where they are
-       drawn. Skipped grids, the wheel's rule and the front-most choice are
+     - map given: each grid is hit where it is drawn. A float
+       (zonvie_grid_info.zindex > 0) is hit inside its layer's rect, exactly
+       cols x rows cells from (zonvie_grid_info.x_px, y_px), half-open: it is
+       drawn in plain cells from where its anchor puts it, so over a gap its
+       cell box (start_row / start_col) and its drawn box are a gap apart.
+       A split window and the root are hit by the cell that owns the pixel:
+         * inside a window's card (its grid, its statusline row when that
+           is in the card, its four paddings, the slack a stretched card
+           covers, and the margin beyond a card at the surface's edge): a
+           cell of that window, the nearest to the pixel; from its
+           statusline row down, the statusline cell. Every pixel of a card's
+           drawn rect belongs to the card's own window, never to the
+           neighbour across the gap.
+         * anywhere else: zonvie_split_map_cell_at's cell. The gap between
+           two cards is the separator or statusline cell that parts them
+           (grid 1), so a press there starts Neovim's window resize; the
+           drag that follows reports zonvie_split_map_cell_at's cell.
+           Needs a gap > 0 px: with none, no pixel is the separator's.
+       Skipped grids, the wheel's rule and the front-most choice are
        zonvie_core_resolve_pointer_grid's.
 
    `out` names the grid and the pointer's cell in it: for a float under a
    map, its plain cell under the pixel; otherwise the cell less the grid's
-   start_row / start_col. A caller that eases scrolls or draws the grid in
-   its own font still takes the cell from the grid's layer
-   (zonvie_core_pointer_cell_in_grid).
+   start_row / start_col. Under a map the pixel may lie outside the named
+   window's layer (in its card's padding): `out` is then the window's edge
+   cell, always inside the grid. A caller that eases scrolls or draws the
+   grid in its own font still takes the cell from the grid's layer
+   (zonvie_core_pointer_cell_in_grid), and must then keep a press, a release
+   or a wheel event at row / col >= 0: Neovim reads a negative row as a drag
+   past the window's edge and scrolls.
 
    Pure, no lock. Returns 1 and fills `out` on a hit; 0, `out` untouched,
    when nothing matches or a cell size is 0. */

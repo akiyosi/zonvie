@@ -581,24 +581,51 @@ typedef struct zonvie_split_map {
 } zonvie_split_map;
 
 /* The Neovim cell (grid 1 row/col) under surface pixel (x_px, y_px) of the
-   main surface laid out by `map`: the exact inverse of how the surface is
-   drawn (zonvie_split_map_cell_px).
+   main surface laid out by `map`, as a POSITION: the exact inverse of how
+   the surface is drawn (zonvie_split_map_cell_px), monotone in each axis.
+   Use it for the position of a drag in progress on grid 1 (and of its
+   release), and for a press or a wheel event that
+   zonvie_core_resolve_pointer_px gave to grid 1.
      - Over a window's grid: that window's cell.
      - Over a segment (a statusline, a full-width row): that segment's cell,
        in plain cells from the segment's origin. In the rows of a segment as
        wide as grid 1, left or right of its cells: its first or last cell.
+     - Between a card and its window's statusline standing in the gap below
+       it ('laststatus' 0), and beside that row within the card's width: the
+       statusline cell.
      - Elsewhere (a gap, a padding, the margin): the separator or statusline
-       cell next to the pixel, so a drag in a gap is a window resize for
-       Neovim; between the rows above the windows and the top cards, the
-       first window row.
-   The cell is always inside grid 1. It names the split window or grid 1
-   cell drawn at the pixel, not a float there: a float is drawn in plain
-   cells from its layer's origin, off this map. For the grid under a pixel
-   call zonvie_core_resolve_pointer_px, which uses this cell for the windows
-   and each float's drawn rect. The outputs are left as they were for a NULL
-   map. Pure; any thread. */
+       cell next to the pixel: the gap between two cards AND the paddings on
+       both sides of it. A separator's span is so wider than a cell, which a
+       drag needs: Neovim moves the separator to the dragged cell, the cards
+       move with it, and the pointer must still be on the separator. Between
+       the rows above the windows and the top cards, the first window row.
+   The cell is always inside grid 1. It is NOT the rule for which window a
+   press or a wheel event belongs to: by this function a card's padding next
+   to a gap is the separator, which Neovim counts to the window on its left
+   (or above). That rule is zonvie_core_resolve_pointer_px's, by which every
+   pixel of a card belongs to the card's own window; it also hits a float,
+   which is drawn in plain cells from its layer's origin, off this map. The
+   outputs are left as they were for a NULL map. Pure; any thread. */
 ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
                                          int32_t *out_row, int32_t *out_col);
+
+/* The Neovim cell (grid 1 row/col) that OWNS surface pixel (x_px, y_px) for
+   a press or a wheel event: the cell zonvie_core_resolve_pointer_px resolves
+   split windows and the root with, for a caller that needs the cell itself
+   (the grid 1 cell of a press that resolved to grid 1).
+     - Inside a window's card (its grid, its statusline row when that is in
+       the card, its four paddings, the slack a stretched card covers, and
+       the margin beyond a card at the surface's edge): a cell of that
+       window, the nearest to the pixel; from its statusline row down, the
+       statusline cell under the nearest column.
+     - Anywhere else: zonvie_split_map_cell_at's cell.
+   The cell is always inside grid 1, and for every pixel inside a window's
+   grid, a statusline's or a full-width row's cells it is
+   zonvie_split_map_cell_at's. Not for a drag in progress: see
+   zonvie_split_map_cell_at. The outputs are left as they were for a NULL
+   map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_hit_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
+                                             int32_t *out_row, int32_t *out_col);
 
 /* Where cell (row, col) of grid `grid_id` is drawn on the main surface: its
    top-left in surface pixels. The one cell -> pixel rule under split

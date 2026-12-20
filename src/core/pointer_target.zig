@@ -122,8 +122,9 @@ pub fn resolve(
 /// whose cells (split_islands.cellAtPx) are not the cells Neovim placed it
 /// on, so its cell box and its drawn box are a gap apart.
 ///
-/// (`row`, `col`) is the surface cell under `at`, by the surface's own
-/// pixel -> cell rule. Each grid is hit where it is drawn:
+/// (`row`, `col`) is the surface cell that owns `at`, by the surface's own
+/// pixel -> cell rule (split_islands.hitCellAtPx). Each grid is hit where it
+/// is drawn:
 ///   - a float (zindex > 0): inside its layer's pixel rect, `rows` x `cols`
 ///     cells of `at`'s size from (x_px, y_px); the hit is its plain cell
 ///     under the pixel;
@@ -421,7 +422,7 @@ test "under split islands a float reaching over a gap is hit where it is drawn" 
     const grids = [_]Candidate{ win(1, 0, 0, 30, 81), w2, w3, f };
     const hitAt = struct {
         fn hit(map: *const split_islands.Map, gs: []const Candidate, x: i32, py: i32, by_px: bool) Hit {
-            const cell = split_islands.cellAtPx(map, x, py);
+            const cell = split_islands.hitCellAtPx(map, x, py);
             const row: i32 = @intCast(cell.row);
             const col: i32 = @intCast(cell.col);
             const p: PixelPoint = .{ .x_px = x, .y_px = py, .cell_w_px = 10, .cell_h_px = 20 };
@@ -444,14 +445,16 @@ test "under split islands a float reaching over a gap is hit where it is drawn" 
     try testing.expectEqual(@as(i64, 5), hitAt(&m, &grids, past + 20, y, false).grid_id);
 
     // A float placed past the gap (cells (5, 42)) on the same anchor starts
-    // inside the gap: by cells its first 16 px name the separator and miss it.
+    // inside the gap: by cells its first 16 px name the separator or the
+    // right window's first column, and miss it.
     var g2 = f;
     g2.start_col = 42;
     g2.x_px = left.grid_x_px + 42 * 10;
     const grids2 = [_]Candidate{ win(1, 0, 0, 30, 81), w2, w3, g2 };
     try testing.expect(g2.x_px + 5 < right.grid_x_px);
     try testing.expectEqual(Hit{ .grid_id = 5, .row = 1, .col = 0 }, hitAt(&m, &grids2, g2.x_px + 5, y, true));
-    try testing.expectEqual(@as(i64, 1), hitAt(&m, &grids2, g2.x_px + 5, y, false).grid_id);
+    try testing.expectEqual(@as(i64, 1), hitAt(&m, &grids2, g2.x_px + 2, y, false).grid_id);
+    try testing.expectEqual(@as(i64, 3), hitAt(&m, &grids2, g2.x_px + 5, y, false).grid_id);
 
     // A window is hit by its cells either way, and a wheel passes a float
     // that shows all its lines.
@@ -464,6 +467,50 @@ test "under split islands a float reaching over a gap is hit where it is drawn" 
     try testing.expectEqual(@as(i64, 2), resolvePx(Candidate, &grids3, 1, @intCast(c.row), @intCast(c.col), at, true).?.grid_id);
     // No cell size: nothing to measure a float with.
     try testing.expect(resolvePx(Candidate, &grids, 1, 0, 0, .{ .x_px = 0, .y_px = 0, .cell_w_px = 0, .cell_h_px = 20 }, false) == null);
+}
+
+test "under split islands a float is hit on its drawn pixels and on none beside them" {
+    const split_islands = @import("split_islands.zig");
+    // Three windows side by side at cell 11 x 22, margin 6, padding 6, gap 8
+    // (cards at x 6..479, 488..961, 970..1433), and a float of 4 x 50 cells
+    // drawn at x 452..1001, y 100..187: from the left card over the gap and
+    // the middle card into the second gap and the right card.
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 35, 127, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const m = split_islands.toMap(&l, &splits, 35, 127);
+    var f = float(9, 4, 40, 4, 50, 400);
+    f.x_px = 452;
+    f.y_px = 100;
+    const grids = [_]Candidate{ win(1, 0, 0, 35, 127), win(2, 0, 0, 33, 42), win(3, 0, 43, 33, 42), win(4, 0, 86, 33, 41), f };
+    const gridAt = struct {
+        fn at(map: *const split_islands.Map, gs: []const Candidate, x: i32, y: i32, wheel: bool) Hit {
+            const cell = split_islands.hitCellAtPx(map, x, y);
+            return resolvePx(Candidate, gs, 1, @intCast(cell.row), @intCast(cell.col), .{ .x_px = x, .y_px = y, .cell_w_px = 11, .cell_h_px = 22 }, wheel).?;
+        }
+    }.at;
+    for ([_]bool{ false, true }) |wheel| {
+        // Its four corner pixels, in its own cells.
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 0, .col = 0 }, gridAt(&m, &grids, 452, 100, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 0, .col = 49 }, gridAt(&m, &grids, 1001, 100, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 3, .col = 0 }, gridAt(&m, &grids, 452, 187, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 3, .col = 49 }, gridAt(&m, &grids, 1001, 187, wheel));
+        // One pixel outside each edge: what is drawn there. Left and above,
+        // the left window; right, the right window (x 1002 is in its grid,
+        // which starts at 976); below, the middle window.
+        try testing.expectEqual(@as(i64, 2), gridAt(&m, &grids, 451, 140, wheel).grid_id);
+        try testing.expectEqual(@as(i64, 2), gridAt(&m, &grids, 460, 99, wheel).grid_id);
+        try testing.expectEqual(Hit{ .grid_id = 4, .row = 5, .col = 2 }, gridAt(&m, &grids, 1002, 140, wheel));
+        try testing.expectEqual(@as(i64, 4), gridAt(&m, &grids, 1005, 140, wheel).grid_id);
+        try testing.expectEqual(@as(i64, 3), gridAt(&m, &grids, 700, 188, wheel).grid_id);
+        // Over a gap it is the float inside its rect, and the separator
+        // (grid 1) one pixel under its last row.
+        try testing.expectEqual(@as(i64, 9), gridAt(&m, &grids, 484, 187, wheel).grid_id);
+        try testing.expectEqual(Hit{ .grid_id = 1, .row = 8, .col = 42 }, gridAt(&m, &grids, 484, 188, wheel));
+    }
 }
 
 test "on the lattice resolvePx and resolve name the same grid and cell" {
