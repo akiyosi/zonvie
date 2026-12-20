@@ -411,9 +411,10 @@ pub const App = struct {
     }
 
     /// Every split window in a card of its own ([window] island_mode =
-    /// "split"), which only an island layout draws. Fixed at startup.
+    /// "split" under a unified titlebar; chrome.splitIslands). Every site
+    /// that asks whether split islands are on asks this. Fixed at startup.
     pub fn splitIslands(self: *const App) bool {
-        return self.island() and self.window_cfg.island_mode == .split;
+        return @import("ui.zig").chrome.splitIslands(self.window_cfg, self.titlebarLayout());
     }
 
     /// The committed split cards are drawn (splitIslands and a layout the

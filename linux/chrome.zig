@@ -108,6 +108,27 @@ pub fn effectiveStyle(style: Config.TitlebarStyle, tabline: Config.TablinePlacem
     return style;
 }
 
+/// Every split window of the main window in a card of its own: the core's
+/// rule (Config.WindowConfig.splitIslands: island_mode "split" under a
+/// unified titlebar) on a layout that draws an island, as the macOS and
+/// Windows frontends decide it. Post: false for any `titlebar_style` but
+/// unified, whatever the desktop or the tabline.
+pub fn splitIslands(window: Config.WindowConfig, layout: Config.TitlebarLayout) bool {
+    return layout.island() and window.splitIslands();
+}
+
+test "splitIslands: only a unified titlebar, on any desktop and tabline" {
+    for ([_]Config.TitlebarStyle{ .native, .hidden, .unified }) |style| {
+        for ([_]Config.TablinePlacement{ .titlebar, .sidebar, .other }) |tabline| {
+            for ([_]bool{ false, true }) |desktop_titlebar| {
+                const layout: Config.TitlebarLayout = .{ .style = effectiveStyle(style, tabline, desktop_titlebar), .tabline = tabline };
+                try std.testing.expectEqual(style == .unified, splitIslands(.{ .titlebar_style = style, .island_mode = .split }, layout));
+                try std.testing.expect(!splitIslands(.{ .titlebar_style = style, .island_mode = .editor }, layout));
+            }
+        }
+    }
+}
+
 test "native falls back to hidden where the desktop draws no titlebar" {
     try std.testing.expect(!desktopDrawsTitlebar("Hyprland"));
     try std.testing.expect(!desktopDrawsTitlebar("ubuntu:niri"));

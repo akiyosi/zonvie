@@ -508,13 +508,14 @@ fn drawSplitCards(app: *App, t: *Target) void {
     // A partial frame's band that meets no card leaves them as they are.
     if (t.band) |b| if (!split_plan.bandMeetsCards(&app.split, b.top_px, b.bottom_px)) return;
     layerUniforms(app, t, shifted(t, surface_layer), 0);
-    // Opaque cards (the fill and border at alpha 1) replace what is under
-    // them: drawn without blending, which gives the same pixels for less
-    // fill work. A translucent window's cards blend as before.
-    const solid = a >= 1;
-    if (solid) gl.glDisable(gl.GL_BLEND);
+    // The cards replace the ground under them, at any opacity: blended, a
+    // translucent card would compound with the ground's alpha (a over a is
+    // a(2 - a)) where the windows' cells, drawn over a transparent clear,
+    // carry a alone. Their outlines are polygons with no coverage ramp, so
+    // every fragment is a whole pixel and replacing loses no edge.
+    gl.glDisable(gl.GL_BLEND);
     gl.glDrawArrays(gl.GL_TRIANGLES, 0, @intCast(t.cards_count));
-    if (solid) gl.glEnable(gl.GL_BLEND);
+    gl.glEnable(gl.GL_BLEND);
 }
 
 /// The cards' vertices into the target's scratch buffer.
@@ -522,8 +523,9 @@ fn buildSplitCards(app: *App, t: *Target, scale: i32, a: f32) void {
     const radius: f32 = @floatFromInt(rules.island_radius_pt * scale);
     const bg3 = rgb3(app.default_bg);
     const edge3 = rules.islandBorder(bg3);
-    const fill: [4]f32 = .{ bg3[0] * a, bg3[1] * a, bg3[2] * a, a };
-    const edge: [4]f32 = .{ edge3[0] * a, edge3[1] * a, edge3[2] * a, a };
+    // Straight alpha, as every vertex colour: the shader premultiplies.
+    const fill: [4]f32 = .{ bg3[0], bg3[1], bg3[2], a };
+    const edge: [4]f32 = .{ edge3[0], edge3[1], edge3[2], a };
     t.scratch.clearRetainingCapacity();
     for (app.split.slice()) |c| {
         const r = split_plan.cardRect(c);
