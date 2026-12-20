@@ -56,7 +56,7 @@ pub fn msgTargetRect(app: *App, mode: app_mod.config_mod.MsgPosition) c.RECT {
     const origin = input.surfaceOriginPx(app, true);
     // Inside an editor card the grid also ends short of the client's right
     // and bottom edges.
-    const card = sidebar_caption.island(app) != null;
+    const card = sidebar_caption.editorCard(app) != null;
     const insets = sidebar_caption.gridInsetsPx(app);
     const right_chrome_px: c_int = if (card)
         insets.right

@@ -2330,3 +2330,14 @@ test "a layer row is reset before it is drawn, unless it composites over what is
         try std.testing.expect(!clears(.{ .opacity = opacity, .blur_enabled = blur, .row_is_empty = empty, .easing = false, .layer_is_translucent = true }));
     };
 }
+
+test "splitContentWidthPx: split cards stop the bar's margin short of its track, whatever the layout" {
+    // Bar strip 32 px; the core's 12 px margin after the cards is given back,
+    // so the cards end at 1000 - 32 and the track starts past the bar's own
+    // margin.
+    try std.testing.expectEqual(@as(u32, 1000 - 32 + 12), helpers.splitContentWidthPx(1000, true, 32, 12));
+    // No bar: the whole width.
+    try std.testing.expectEqual(@as(u32, 1000), helpers.splitContentWidthPx(1000, false, 32, 12));
+    // A client no wider than the strip: at least one pixel, never wraps.
+    try std.testing.expectEqual(@as(u32, 1), helpers.splitContentWidthPx(20, true, 32, 12));
+}

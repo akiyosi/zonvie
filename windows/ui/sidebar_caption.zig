@@ -204,6 +204,24 @@ pub fn island(app: *const App) ?Insets {
     return .{ .left = side.left + m, .right = side.right + m, .top = top, .bottom = m };
 }
 
+/// Every split window in a card of its own ([window] island_mode = "split",
+/// core Config.WindowConfig.splitIslands), which only an island layout
+/// draws. The island's ground and chrome stay (island); the one editor card
+/// is replaced by the core's cards, laid out in the whole content area with
+/// their own margin and padding (editorCard is null).
+pub fn splitIslands(app: *const App) bool {
+    return layout(app).island() and app.config.window.splitIslands();
+}
+
+/// The one editor card the main window's grid sits in: island's, except
+/// under split islands, whose cards the core places (splitIslands). Every
+/// geometry rule of the single card (grid insets, scrollbar track, message
+/// target) reads this; the ground and the chrome on it read island.
+pub fn editorCard(app: *const App) ?Insets {
+    if (splitIslands(app)) return null;
+    return island(app);
+}
+
 /// Width of the strip a "column" scrollbar reserves, 0 for an overlay one.
 pub fn columnPx(app: *const App) c_int {
     return if (app.config.scrollbar.isColumn()) @intFromFloat(app_mod.scrollbarReservedWidth(app.dpi_scale)) else 0;
@@ -222,7 +240,7 @@ pub fn chromeOnGround(app: *const App) bool {
 /// already leaves it out (app.getEffectiveContentWidth). In a card that
 /// strip takes the right padding's place, so the grid ends at it.
 pub fn gridInsetsPx(app: *const App) Insets {
-    if (island(app)) |card| {
+    if (editorCard(app)) |card| {
         const p = app.scalePx(ISLAND_PADDING_PT);
         const right_pad = if (columnPx(app) > 0) 0 else p;
         return .{ .left = card.left + p, .right = card.right + right_pad, .top = card.top + p, .bottom = card.bottom + p };

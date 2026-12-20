@@ -1119,6 +1119,19 @@ pub fn externalCardLayoutPx(has_card: bool, column_strip: bool, dpi_scale: f32) 
     return l;
 }
 
+/// The right edge (from x = 0) the main window lays split islands' cards out
+/// up to, for a client `client_w` px wide: the scrollbar always beside the
+/// cards, never over them, so its strip (`strip_px`, the bar and its two
+/// margins) comes off whatever the layout; and the core's own margin after
+/// the last card (`core_margin_px`) is handed back, so the cards stop just
+/// the bar's margin short of its track. The whole width with the bar off.
+/// Linux's scrollbar.splitGridWidthPx is the same rule.
+pub fn splitContentWidthPx(client_w: u32, scrollbar_enabled: bool, strip_px: u32, core_margin_px: u32) u32 {
+    if (!scrollbar_enabled) return client_w;
+    if (client_w <= strip_px) return @min(client_w, 1);
+    return client_w - strip_px + @min(core_margin_px, strip_px);
+}
+
 /// Width of the content viewport drawEx binds at x_offset. `base_w` is a right
 /// edge measured from x=0 (the client width, less a "column" scrollbar).
 pub fn contentViewportWidthPx(base_w: u32, x_offset: u32, sidebar_right_w: u32) u32 {

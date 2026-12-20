@@ -100,7 +100,7 @@ pub fn mainSurface(hwnd: c.HWND, app: *App) Surface {
     // In an editor card the track runs inside the card, along its right
     // edge and level with the grid's top and bottom, clear of the rounded
     // corners. A "column" one's strip is where the right padding would be.
-    if (sidebar_caption.island(app)) |card| {
+    if (sidebar_caption.editorCard(app)) |card| {
         const grid = sidebar_caption.gridInsetsPx(app);
         return .{
             .hwnd = hwnd,

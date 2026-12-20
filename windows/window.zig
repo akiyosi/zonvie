@@ -1702,6 +1702,7 @@ fn makeCoreCbs() core.Callbacks {
         .on_cell_text_row = callbacks.onCellTextRow,
         .on_grid_row_scroll = callbacks.onGridRowScroll,
         .on_surface_layout = callbacks.onSurfaceLayout,
+        .on_surface_cards = callbacks.onSurfaceCards,
         .on_grid_destroy = callbacks.onGridDestroy,
         .on_callback_error = callbacks.onCallbackError,
         .on_font_slot_load = callbacks.onFontSlotLoad,
@@ -2037,6 +2038,13 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
     app.mu.lockUncancelable(core.clock.io());
     const tbs_snapshot = app.surf.tbs.acquireForPaint(app.alloc);
     if (app.renderer) |*r| r.snapshotCellInputs();
+    // The split cards committed with the layers just pinned; an outermost
+    // paint only, as a re-entrant one must not change what the outer one is
+    // drawing. paint_nesting is written by this thread alone.
+    if (app.split_paint_gen != app.split_committed_gen and app.surf.tbs.paint_nesting == 1) {
+        app.split_paint = app.split_committed;
+        app.split_paint_gen = app.split_committed_gen;
+    }
     app.mu.unlock(core.clock.io());
     defer if (app_mod.releasePaintSnapshot(
         &app.surf.tbs,
@@ -2109,8 +2117,13 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
             .timing = timing,
             .log_enabled = log_enabled,
         })) {
-            .abort => return,
-            .failed => {},
+            // A frame that never reached the screen owes the next one the
+            // whole split layout (planMainSplit).
+            .abort => {
+                app.split_painted_key = 0;
+                return;
+            },
+            .failed => app.split_painted_key = 0,
             .rendered => render_ok = true,
         }
     }
@@ -2434,10 +2447,18 @@ const MainContentGeom = struct {
     content_x_offset_i32: i32,
     content_y_offset_i32: i32,
     content_right_i32: i32,
-    /// Snapped to cell boundaries.
+    /// Snapped to cell boundaries; under split islands the whole drawable
+    /// height, which the core lays the cards out in.
     content_height: u32,
-    /// The editor card the grid is drawn in (sidebar_caption.island).
+    /// The editor card the grid is drawn in (sidebar_caption.editorCard).
     island: ?d3d11.Renderer.Island,
+    /// Split islands' cards on the island ground (sidebar_caption.splitIslands
+    /// with cards committed), instead of the one editor card.
+    split: ?d3d11.Renderer.SplitCards,
+    /// What the row frame draws for `split` (drawMainFrame), and whether its
+    /// layout differs from the last frame's (app.split_painted_key).
+    split_draw: ?app_mod.SplitDraw = null,
+    split_relayout: bool = false,
 };
 
 fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
@@ -2445,7 +2466,8 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
     var client_for_content: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client_for_content);
     const client_width_u32: u32 = @intCast(@max(1, client_for_content.right - client_for_content.left));
-    const content_width: ?u32 = if (app.config.scrollbar.isColumn())
+    const split_islands = sidebar_caption.splitIslands(app);
+    const content_width: ?u32 = if (app.config.scrollbar.isColumn() or split_islands)
         getEffectiveContentWidth(app, client_width_u32)
     else
         null;
@@ -2508,12 +2530,21 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
         // The core computes NDC using grid_rows * cell_h (snapped to cell boundaries),
         // so the D3D11 viewport must use the same snapped height to prevent sub-pixel
         // misalignment between vertex positions and scissor rects (which causes stripes).
-        .content_height = app_mod.snappedContentHeight(
-            @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom)),
-            row_h_px,
-            content_y_offset orelse 0,
-        ),
-        .island = if (sidebar_caption.island(app)) |card| .{
+        .content_height = if (split_islands)
+            @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom - @as(i32, @intCast(content_y_offset orelse 0))))
+        else
+            app_mod.snappedContentHeight(
+                @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom)),
+                row_h_px,
+                content_y_offset orelse 0,
+            ),
+        .split = if (split_islands and app.split_paint.active) .{
+            .cards = app.split_paint.slice(),
+            .origin_px = .{ @intCast(content_x_offset orelse 0), @intCast(content_y_offset orelse 0) },
+            .radius_px = @intCast(app.scalePx(sidebar_caption.ISLAND_RADIUS_PT)),
+            .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
+        } else null,
+        .island = if (sidebar_caption.editorCard(app)) |card| .{
             .left_px = card.left,
             .top_px = card.top,
             .right_px = client_for_content.right - card.right,
@@ -2522,6 +2553,25 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
             .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
         } else null,
     };
+}
+
+/// Split islands' draw for this paint: grid 1's pieces and run-on strips
+/// from the pinned rows (split_plan.prepareFrom, a few rows read), and
+/// whether the layout moved since the last frame, which then redraws whole.
+/// UI thread; reads only what this paint pinned. No allocation.
+fn planMainSplit(app: *App, in: MainFrameInputs, geom: *MainContentGeom, cards: d3d11.Renderer.SplitCards) void {
+    const committed = &app.surf.tbs.sets[in.tbs_snapshot.committed_index];
+    const row_h: i32 = @intCast(@max(1, in.snap.row_h_px));
+    const cell_w: i32 = @intCast(@max(1, app.cell_w_px));
+    app_mod.split_plan.prepareFrom(&app.split_prepared, &app.split_paint, app_mod.RootRowVerts{
+        .row_map = committed.row_map.items,
+        .pool = &app.surf.tbs.pool,
+    }, cell_w, row_h);
+    const segs = app.split_paint.segments();
+    geom.split_draw = .{ .cards = cards, .prepared = &app.split_prepared, .segments = segs };
+    const key = app_mod.splitLayoutKey(cards.cards, segs, in.tbs_snapshot.layers.slice(), cards.origin_px, @intCast(@max(0, geom.content_right_i32)), geom.content_height);
+    geom.split_relayout = key != app.split_painted_key;
+    app.split_painted_key = key;
 }
 
 /// Update tabline/sidebar texture (rendered via GDI offscreen -> D3D11 texture)
@@ -2564,8 +2614,9 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
         return .abort;
     };
 
-    const geom = mainContentGeom(hwnd, app, in.snap.row_h_px);
+    var geom = mainContentGeom(hwnd, app, in.snap.row_h_px);
     renderMainChromeTextures(app, geom.client);
+    if (geom.split) |cards| planMainSplit(app, in, &geom, cards);
 
     // Edit-effect shader inputs, on the UI thread that draws with them.
     // The chain renders over the full backbuffer, so iGridOrigin is where
@@ -2616,7 +2667,7 @@ fn drawMainFlatFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameI
     // Do NOT hold app.mu here: Present can pump
     // Win32 messages, and a re-entrant handler taking
     // app.mu would self-deadlock.
-    g.drawEx(&.{}, &.{}, dirty, .{ .content_width = geom.content_width, .content_y_offset = geom.content_y_offset, .content_x_offset = geom.content_x_offset, .sidebar_right_width = geom.sidebar_right_width, .sidebar_x_px = geom.sidebar_x_px, .content_height = geom.content_height, .tabbar_bg_color = geom.tabbar_bg_color, .island = geom.island, .glow_enabled = in.glow.enabled, .glow_intensity = in.glow.intensity }) catch |e| {
+    g.drawEx(&.{}, &.{}, dirty, .{ .content_width = geom.content_width, .content_y_offset = geom.content_y_offset, .content_x_offset = geom.content_x_offset, .sidebar_right_width = geom.sidebar_right_width, .sidebar_x_px = geom.sidebar_x_px, .content_height = geom.content_height, .tabbar_bg_color = geom.tabbar_bg_color, .island = geom.island, .split = geom.split, .glow_enabled = in.glow.enabled, .glow_intensity = in.glow.intensity }) catch |e| {
         if (log_enabled) applog.appLog("gpu.draw failed: {any}\n", .{e});
         return .failed;
     };
@@ -2659,9 +2710,17 @@ const MainRowPlan = struct {
     max_valid_row: u32,
 };
 
+/// Under split islands, a frame that redraws everything: the layout moved
+/// (planMainSplit), or grid 1 scrolled, whose GPU copy (applyScrollShift)
+/// would move the full-width lattice band across the cards and gaps.
+fn mainSplitForcesFull(geom: MainContentGeom, in: MainFrameInputs) bool {
+    if (geom.split_draw == null) return false;
+    return geom.split_relayout or in.tbs_snapshot.scroll_rect != null;
+}
+
 /// Which rows this paint redraws. Fills app.surf.paint.rows_to_draw.
 /// Null when the paint was abandoned.
-fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs, resized_before_draw: bool) ?MainRowPlan {
+fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs, resized_before_draw: bool, split_force_full: bool) ?MainRowPlan {
     const snap = in.snap;
     const log_enabled = in.log_enabled;
     const rows_to_draw = &app.surf.paint.rows_to_draw;
@@ -2720,7 +2779,8 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
             snap.paint_full or
             snap.surface_paint_full or
             snap.seed_clear_pending or
-            (snap.seed_pending and !snap.back_tex_valid),
+            (snap.seed_pending and !snap.back_tex_valid) or
+            split_force_full,
         .cursor_grid_changed = cursor_grid_changed,
         .glow_enabled = in.glow.enabled,
         .opacity = g.opacity,
@@ -2831,12 +2891,19 @@ fn planMainCursor(app: *App, in: MainFrameInputs, geom: MainContentGeom) MainCur
     // anything in screen space.
     // Keyed on the grid the snapshot says holds the cursor,
     // the same transaction as the vertices.
-    const cursor_layer_origin_px = render_helpers.layerOriginPx(
+    var cursor_layer_origin_px = render_helpers.layerOriginPx(
         app_mod.SurfaceLayer,
         tbs_snapshot.layers.slice(),
         tbs_snapshot.cursor_layer_grid_id,
         1,
     );
+    // Under split islands a cursor on grid 1 (the cmdline, a statusline)
+    // moves with the piece that shows its cell.
+    if (geom.split_draw != null and tbs_snapshot.cursor_layer_grid_id == 1) {
+        const d = app_mod.split_plan.cursorShift(&app.split_paint, cursor_verts_snapshot, @intCast(@max(1, app.cell_w_px)), @intCast(@max(1, in.snap.row_h_px)));
+        cursor_layer_origin_px[0] += d[0];
+        cursor_layer_origin_px[1] += d[1];
+    }
     const cursor_layer_x_px: f32 = @floatFromInt(cursor_layer_origin_px[0]);
     const cursor_layer_y_px: f32 = @floatFromInt(cursor_layer_origin_px[1]);
 
@@ -3047,7 +3114,7 @@ fn drawMainRowFrame(
     }
 
     // --- Plan ---
-    const plan = planMainRows(hwnd, app, g, in, resized_before_draw) orelse return .abort;
+    const plan = planMainRows(hwnd, app, g, in, resized_before_draw, mainSplitForcesFull(geom, in)) orelse return .abort;
     const force_full_rows = plan.policy.force_full_rows;
     const max_valid_row = plan.max_valid_row;
 
@@ -3175,6 +3242,7 @@ fn drawMainRowFrame(
         .sidebar_x_px = geom.sidebar_x_px,
         .tabbar_bg_color = geom.tabbar_bg_color,
         .island = geom.island,
+        .split = geom.split_draw,
         // The root layer drives the pixel space core
         // vertices arrive in. It sits at the surface origin
         // today; an anchored float will carry its own

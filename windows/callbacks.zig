@@ -1577,6 +1577,12 @@ pub fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
         }
         app.surf.tbs.commitFlush(app.alloc);
         app.cell_text.commit(1);
+        // The cards placed with these layers (onSurfaceCards).
+        if (app.split_staged_new) {
+            app.split_committed = app.split_staged;
+            app.split_committed_gen +%= 1;
+            app.split_staged_new = false;
+        }
         if (app.pending_colorscheme_bg != 0xFFFFFFFF or app.pending_colorscheme_fg != 0xFFFFFFFF) {
             if (app.pending_colorscheme_bg != 0xFFFFFFFF and app.pending_colorscheme_bg != app.colorscheme_bg) {
                 app.colorscheme_bg = app.pending_colorscheme_bg;
@@ -2779,6 +2785,21 @@ fn queueExternalFontReframes(app: *App) void {
         ext_win.needs_renderer_resize = true;
         if (app.hwnd) |mh| _ = c.PostMessageW(mh, app_mod.WM_APP_RESIZE_POPUPMENU, @bitCast(grid_id), 0);
     }
+}
+
+/// Split islands' cards and map (zonvie_core.h on_surface_cards), staged
+/// under app.mu and committed with the flush's layers (onFlushEnd). Sent
+/// only on a change, so the staged copy stays the latest whatever happens
+/// to one flush. Only the main surface has split cards.
+pub fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const core.SplitMap) callconv(.c) void {
+    _ = extent_w_px;
+    _ = extent_h_px;
+    if (surface_id != 1) return;
+    const app: *App = @ptrCast(@alignCast(ctx orelse return));
+    app.mu.lockUncancelable(core.clock.io());
+    defer app.mu.unlock(core.clock.io());
+    app.split_staged.set(cards[0..count], map);
+    app.split_staged_new = true;
 }
 
 /// A surface's layer list was replaced. Runs on the core thread inside the
