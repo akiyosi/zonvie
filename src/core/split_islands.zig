@@ -112,17 +112,6 @@ pub const AxisMap = extern struct {
         return px;
     }
 
-    /// edgePx without the boundaries' `extra_px`: the cells and gaps alone,
-    /// which is what a grid size is fitted by.
-    fn edgeBasePx(self: *const AxisMap, c: u32) i32 {
-        var px = self.origin_px + @as(i32, @intCast(c)) * self.cell_px;
-        for (self.boundaries()) |b| {
-            if (b.cell >= c) break;
-            px += self.kindExtraPx(b.kind);
-        }
-        return px;
-    }
-
     /// The cell whose span holds pixel `x`: inverse of edgePx. A boundary
     /// cell's span is the whole step over it, gap and paddings included.
     /// Pixels before the origin give cell 0.
@@ -478,10 +467,15 @@ pub fn stretchBottomEdge(l: *Layout, splits: []const SplitRect, grid_rows: u32, 
 }
 
 fn fitCells(axis: *const AxisMap, drawable_px: i32, end_px: i32) u32 {
-    // Boundaries past the fitted count do not apply: count only those below.
-    var cells: u32 = 1;
-    while (axis.edgeBasePx(cells + 1) + end_px <= drawable_px) : (cells += 1) {}
-    return cells;
+    // Every boundary counts, wherever the fitted count ends: each lies inside
+    // the grid it was made from, and Neovim keeps them all through the resize.
+    // Leaving out those past the fitted count asked for a size whose own
+    // layout no longer fit (a shrink past the bottom statusline's boundary),
+    // and a second round trip.
+    var gaps_px: i32 = 0;
+    for (axis.boundaries()) |b| gaps_px += axis.kindExtraPx(b.kind);
+    const room_px = drawable_px - axis.origin_px - gaps_px - end_px;
+    return @max(1, std.math.lossyCast(u32, @divFloor(room_px, axis.cell_px)));
 }
 
 /// The Neovim cell (grid 1 coordinates) under surface pixel (`x_px`,
@@ -619,6 +613,20 @@ test "gridSizeFor fits the mapped extent inside the drawable and round-trips" {
     try std.testing.expectEqual(@as(u32, 30), size.rows);
     // One pixel less loses a column.
     try std.testing.expectEqual(@as(u32, 80), gridSizeFor(&l, w - 1, h, test_m, .{ .top = 40 }).cols);
+}
+
+test "gridSizeFor settles a shrink in one answer when the boundary lies past the fitted rows" {
+    // One window, its statusline and the cmdline on 30 rows; the 600 px
+    // drawable holds fewer. The boundary after the statusline (cell 28) is
+    // past the answer, yet Neovim keeps it inside the resized grid.
+    const one = [_]SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 100, .has_status = true }};
+    const l = try layout(&one, 30, 100, test_m, .{});
+    const size = gridSizeFor(&l, 1000, 600, test_m, .{});
+    const resized = [_]SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = size.rows - 2, .cols = size.cols, .has_status = true }};
+    const l2 = try layout(&resized, size.rows, size.cols, test_m, .{});
+    try std.testing.expectEqual(size.rows, gridSizeFor(&l2, 1000, 600, test_m, .{}).rows);
+    try std.testing.expectEqual(size.cols, gridSizeFor(&l2, 1000, 600, test_m, .{}).cols);
+    try std.testing.expect(l2.y.extentPx(size.rows, l2.endHPx(test_m, .{})) <= 600);
 }
 
 test "stretchRightEdge takes the slack after the last column into the right cards" {
