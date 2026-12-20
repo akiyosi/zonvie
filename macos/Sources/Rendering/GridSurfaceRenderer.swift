@@ -3991,7 +3991,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 isSmoothScrolling: f.smoothScrolling && !rootOnly,
                 blurEnabled: blurEnabled,
                 useTwoPass: f.use2Pass,
-                glowEnabled: f.glowEnabled,
+                // The term means the halos land in the back buffer, which then
+                // cannot be reused. Under split islands they go over the
+                // composited frame instead (glowOnPad), so grid 1's back
+                // buffer keeps its partial redraw.
+                glowEnabled: f.glowEnabled && !rootOnly,
                 configuredBlurAlpha: ZonvieConfig.shared.backgroundAlpha,
                 // A layout change (a 'laststatus' switch, a split) remaps grid
                 // 1's rows under the cards to new rows outside them without
