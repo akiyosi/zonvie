@@ -2569,6 +2569,66 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             self.extentHPx = extentHPx
             self.map = map
         }
+
+        // The layout's conversions, each the core's own rule over `map`
+        // (zonvie_split_map_*). Pure; any thread. Every pixel <-> cell and
+        // drawable <-> grid size conversion of the main surface goes through
+        // these, never through cell-size arithmetic.
+
+        /// The grid 1 cell under grid-area pixel (`xPx`, `yPx`).
+        func cellAt(xPx: Int32, yPx: Int32) -> (row: Int32, col: Int32) {
+            var row: Int32 = 0, col: Int32 = 0
+            withUnsafePointer(to: map) { zonvie_split_map_cell_at($0, xPx, yPx, &row, &col) }
+            return (row, col)
+        }
+
+        /// Where cell (`row`, `col`) of `gridId` is drawn, grid-area pixels:
+        /// a split window's own cell, or a grid 1 cell. Nil for any other
+        /// grid (a float, the message grid), whose cells run on in plain
+        /// cells from its layer's origin.
+        func cellPx(gridId: Int64, row: Int32, col: Int32) -> (x: Int32, y: Int32)? {
+            var x: Int32 = 0, y: Int32 = 0
+            let ok = withUnsafePointer(to: map) { zonvie_split_map_cell_px($0, gridId, row, col, &x, &y) }
+            return ok != 0 ? (x, y) : nil
+        }
+
+        /// The smallest grid area (the size passed to
+        /// zonvie_core_update_layout_px) that gives a grid 1 of `rows` x
+        /// `cols`; nil for a map with no cell size.
+        func sizePx(rows: UInt32, cols: UInt32) -> (w: Int32, h: Int32)? {
+            var w: Int32 = 0, h: Int32 = 0
+            let ok = withUnsafePointer(to: map) { zonvie_split_map_size_px($0, rows, cols, &w, &h) }
+            return ok != 0 ? (w, h) : nil
+        }
+
+        /// The grid 1 size the core asks for in a grid area of `wPx` x
+        /// `hPx`; nil for a map with no cell size.
+        func gridSize(wPx: Int32, hPx: Int32) -> (rows: UInt32, cols: UInt32)? {
+            var rows: UInt32 = 0, cols: UInt32 = 0
+            let ok = withUnsafePointer(to: map) { zonvie_split_map_grid_size($0, wPx, hPx, &rows, &cols) }
+            return ok != 0 ? (rows, cols) : nil
+        }
+
+        /// The grid 1 size the core fits to a grid area of `wPx` x `hPx`
+        /// before its first layout, when there is no map to ask: the editor
+        /// card's, the margin and the padding on every side and no boundary
+        /// (zonvie_core.h on_surface_cards, "no window yet"). The attach
+        /// names this size, so Neovim's first grid is the one the core
+        /// already fitted. Nil for a cell size that is not positive. Pure.
+        static func editorCardGridSize(
+            metrics: zonvie_split_islands_metrics, cellWPx: Int32, cellHPx: Int32, wPx: Int32, hPx: Int32
+        ) -> (rows: UInt32, cols: UInt32)? {
+            var map = zonvie_split_map()
+            let side = metrics.margin_px + metrics.padding_px
+            map.x.origin_px = side
+            map.x.cell_px = cellWPx
+            map.y.origin_px = side
+            map.y.cell_px = cellHPx
+            map.end_w_px = side
+            map.end_h_px = side
+            var rows: UInt32 = 0, cols: UInt32 = 0
+            return zonvie_split_map_grid_size(&map, wPx, hPx, &rows, &cols) != 0 ? (rows, cols) : nil
+        }
     }
     /// Staged by on_surface_cards; `.some(nil)` stages "no split layout".
     /// Kept through an aborted bracket: the core sends cards only when they
@@ -5105,7 +5165,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // so every placement below is restated for that extent.
         let split = f.splitCards
         let splitExtentPx = simd_float2(Float(backBufferSize.width), Float(backBufferSize.height))
-        let splitRootBottomPx = split.map { self.splitRootBottomPx($0, cellH: Int(f.cellHi)) } ?? 0
+        let splitRootBottomPx = split.map { Int($0.map.root_bottom_px) } ?? 0
 
         if let split, f.rowMode {
             // Grid 1's glyphs light where the composite shows them: each
@@ -6226,10 +6286,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         SplitFloatPlacement.assign(floats: splitFloatRectsScratch, cards: splitCardRectsScratch, into: &splitFloatHomes)
     }
 
-    /// Whether card `cardIndex`'s pane draws layer `i` of layerSnapshot: the
-    /// card's window, or a float whose home is this pane.
+    /// Whether card `cardIndex`'s pane draws layer `i` of layerSnapshot
+    /// (`i` > 0: grid 1 itself is drawn by segment): the card's window, or a
+    /// float whose home is this pane. The editor card (grid id 1, the only
+    /// card of its layout) holds every split window, so it draws every layer
+    /// but the overlay's floats.
     private func splitPane(_ cardIndex: Int, of c: zonvie_card, drawsLayerAt i: Int) -> Bool {
-        layerSnapshot[i].layer.gridId == c.grid_id || splitFloatHomes[i] == .pane(cardIndex)
+        if c.grid_id == Self.rootGridId { return splitFloatHomes[i] != .overlay }
+        return layerSnapshot[i].layer.gridId == c.grid_id || splitFloatHomes[i] == .pane(cardIndex)
     }
 
     /// Split islands: every split window's pane texture, drawn whole in the
@@ -6310,24 +6374,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             if partial {
                 encodeSplitPaneRows(f, enc: enc, c, origin: origin, extent: extent, cellW: cw)
             }
-            // The window, then the floats whose home is this pane, back to
-            // front, each whole and clipped to its own rect.
-            for i in layerSnapshot.indices.dropFirst() where !partial && splitPane(ci, of: c, drawsLayerAt: i) {
-                let entry = layerSnapshot[i]
-                let layer = entry.layer
-                let rows = f.layerResolvableRowCount(entry)
-                guard rows > 0 else { continue }
-                guard let clip = clampScissor(
-                    x: Int(layer.originPx.x.rounded(.down)) - Int(c.x_px),
-                    y: Int(layer.originPx.y.rounded(.down)) - Int(c.y_px),
-                    width: layer.drawWidthPx(surfaceCellWidthPx: cw),
-                    height: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: ch),
-                    targetWidth: w, targetHeight: h) else { continue }
-                encodeLayerPass(&f, enc: enc, backTex: tex, loadActionIsClear: true,
-                                select: .redraw(gridId: layer.gridId, clip: clip),
-                                redrawTarget: (originPx: origin, extentPx: extent))
-            }
-            // The window's statusline: grid 1 rows moved so cell (row, col)
+            // The card's grid 1 cells first, as the surface is drawn (grid 1,
+            // then the layers over it): a window's statusline, or all of
+            // grid 1 in the editor card, its rows moved so cell (row, col)
             // lands at the segment's place in the card.
             let frame = f
             forEachRootSegment(split) { s, card in
@@ -6351,6 +6400,24 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                     glyphPipeline: shared.glyphPipeline, useTwoPass: frame.use2Pass,
                     unifiedBlurPipeline: shared.unifiedBlurPipeline)
             }
+            // Then the card's layers back to front, each whole and clipped
+            // to its own rect: the window (every split window in the editor
+            // card), and the floats whose home is this pane.
+            for i in layerSnapshot.indices.dropFirst() where !partial && splitPane(ci, of: c, drawsLayerAt: i) {
+                let entry = layerSnapshot[i]
+                let layer = entry.layer
+                let rows = f.layerResolvableRowCount(entry)
+                guard rows > 0 else { continue }
+                guard let clip = clampScissor(
+                    x: Int(layer.originPx.x.rounded(.down)) - Int(c.x_px),
+                    y: Int(layer.originPx.y.rounded(.down)) - Int(c.y_px),
+                    width: layer.drawWidthPx(surfaceCellWidthPx: cw),
+                    height: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: ch),
+                    targetWidth: w, targetHeight: h) else { continue }
+                encodeLayerPass(&f, enc: enc, backTex: tex, loadActionIsClear: true,
+                                select: .redraw(gridId: layer.gridId, clip: clip),
+                                redrawTarget: (originPx: origin, extentPx: extent))
+            }
             enc.endEncoding()
         }
         return true
@@ -6370,18 +6437,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     private var splitOverlayRect = SIMD4<Float>(0, 0, 0, 0)
     /// splitPanes' whole-surface term of this frame, for the overlay after it.
     private var splitFrameForceAll = false
-
-    /// Where grid 1 ends under split islands (surface px): the bottom of its
-    /// last mapped row, card or row segment. A layer taller than the rows
-    /// left under it (the message grid, sized to all of grid 1 and placed at
-    /// the cmdline row) is cut there, as the grid's own edge cuts it without
-    /// cards; past it lie the padding and the margin.
-    private func splitRootBottomPx(_ split: SplitCards, cellH: Int) -> Int {
-        var bottom = 0
-        for c in split.cards { bottom = max(bottom, Int(c.y_px + c.h_px)) }
-        forEachRootSegment(split) { s, _ in bottom = max(bottom, Int(s.y_px) + Int(s.rows) * cellH) }
-        return bottom
-    }
 
     /// Split islands: bring the retained overlay up to date. It holds the
     /// floats whose home is the overlay (splitFloatHomes, as the frame's
@@ -6423,8 +6478,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 owes = true
             }
         }
-        // Nothing of a float shows past grid 1's mapped bottom.
-        let rootBottom = splitRootBottomPx(split, cellH: ch)
+        // Nothing of a float shows past grid 1's mapped bottom (the map's
+        // root_bottom_px): a layer taller than the rows left under it (the
+        // message grid, sized to all of grid 1 and placed at the cmdline
+        // row) is cut there, as the grid's own edge cuts it without cards.
+        let rootBottom = Int(split.map.root_bottom_px)
         bounds.w = min(bounds.w, Float(rootBottom) + Float(inset.top))
         h.combine(rootBottom)
         // The overlay texture covers the floats' union on the drawable only:
@@ -6563,11 +6621,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             copyVertexBuffer: vb, bilinearSampler: samp)
     }
 
-    /// Where a cursor on grid 1 is placed under split islands: moved with the
-    /// segment that holds its cell, as the panes move those rows. The cell
-    /// is the cursor's top-left vertex (grid-local px; the slot is shared
-    /// storage the core thread no longer writes). A cell in no segment is a
-    /// gap: the cursor stays at the root's origin.
+    /// Where a cursor on grid 1 is placed under split islands: moved so its
+    /// cell lands where the map draws that cell (SplitCards.cellPx), as the
+    /// panes move grid 1's rows. The cell is the cursor's top-left vertex
+    /// (grid-local px on the plain lattice; the slot is shared storage the
+    /// core thread no longer writes).
     static func splitRootCursorOriginPx(
         _ split: SplitCards, vertices: MTLBuffer, count: Int, rootOriginPx: simd_float2,
         cellWPx: Int, cellHPx: Int
@@ -6575,18 +6633,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         let v = vertices.contents().bindMemory(to: Vertex.self, capacity: count)
         var minPx = v[0].position
         for i in 1..<count { minPx = simd_min(minPx, v[i].position) }
-        let row = Int((minPx.y / Float(cellHPx)).rounded(.down))
-        let col = Int((minPx.x / Float(cellWPx)).rounded(.down))
-        return withUnsafeBytes(of: split.map.segments) { raw in
-            let segs = raw.bindMemory(to: zonvie_root_segment.self)
-            for i in 0..<min(Int(split.map.segment_count), segs.count) {
-                let s = segs[i]
-                guard row >= Int(s.row), row < Int(s.row + s.rows), col >= Int(s.col), col < Int(s.col + s.cols) else { continue }
-                return rootOriginPx + simd_float2(Float(Int(s.x_px) - Int(s.col) * cellWPx),
-                                                  Float(Int(s.y_px) - Int(s.row) * cellHPx))
-            }
-            return rootOriginPx
-        }
+        let row = max(0, Int((minPx.y / Float(cellHPx)).rounded(.down)))
+        let col = max(0, Int((minPx.x / Float(cellWPx)).rounded(.down)))
+        guard let px = split.cellPx(gridId: rootGridId, row: Int32(clamping: row), col: Int32(clamping: col))
+        else { return rootOriginPx }
+        return rootOriginPx + simd_float2(Float(Int(px.x) - col * cellWPx), Float(Int(px.y) - row * cellHPx))
     }
 
     /// Copy-pass dirty-region opportunity: characterizes how much of the

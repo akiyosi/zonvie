@@ -3350,6 +3350,11 @@ struct HorizontalScrollAccumulator {
 /// what is drawn there now. Grid 1 cannot stand in for that: Neovim resolves
 /// it to splits only, skipping any float underneath.
 ///
+/// `resolveAtY` is the resolver of a surface whose grids are not on a plain
+/// cell lattice (split islands): the grid under the point moved to another
+/// y, the named grids left out. Given, it stands in for `resolveExcluding`
+/// of row `y / cellHeightPx`, column `globalCol`.
+///
 /// Returns nil when the static hit stands.
 func resolveDisplacedFollowerHit(
     pointPxY: CGFloat,
@@ -3358,15 +3363,19 @@ func resolveDisplacedFollowerHit(
     staticGridId: Int64,
     followers: [Int64: CGFloat],
     paintRankOf: (Int64) -> Int?,
+    resolveAtY: ((CGFloat, (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)?)? = nil,
     resolveExcluding: (Int32, Int32, (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)?
 ) -> DisplacedFollowerHit? {
     guard cellHeightPx > 0, !followers.isEmpty else { return nil }
+    func resolve(_ y: CGFloat, _ excluded: @escaping (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)? {
+        if let resolveAtY { return resolveAtY(y, excluded) }
+        return resolveExcluding(Int32((y / cellHeightPx).rounded(.down)), globalCol, excluded)
+    }
     let minDisplacementPx: CGFloat = 0.5
     var best: (gridId: Int64, row: Int32, col: Int32, rank: Int)?
     for (followerId, offsetPx) in followers where abs(offsetPx) >= minDisplacementPx {
         guard let rank = paintRankOf(followerId) else { continue }
-        let sourceRow = Int32(((pointPxY - offsetPx) / cellHeightPx).rounded(.down))
-        guard let hit = resolveExcluding(sourceRow, globalCol, { $0 != followerId }),
+        guard let hit = resolve(pointPxY - offsetPx, { $0 != followerId }),
               hit.gridId == followerId else { continue }
         if let b = best, (rank, followerId) <= (b.rank, b.gridId) { continue }
         best = (followerId, hit.row, hit.col, rank)
@@ -3376,7 +3385,7 @@ func resolveDisplacedFollowerHit(
         return .follower(gridId: best.gridId, row: best.row, col: best.col)
     }
     if staticMoved {
-        return .uncovered(resolveExcluding(Int32((pointPxY / cellHeightPx).rounded(.down)), globalCol) {
+        return .uncovered(resolve(pointPxY) {
             abs(followers[$0] ?? 0) >= minDisplacementPx
         })
     }

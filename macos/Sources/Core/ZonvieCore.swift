@@ -3265,7 +3265,12 @@ final class ZonvieCore {
     }
 
     /// Neovim changed the main grid size itself (`:set columns=` / `:set lines=`).
-    /// Resize the main window so the terminal area becomes cols x rows cells.
+    /// Resize the main window so the grid area (the view less its grid
+    /// insets, what zonvie_core_update_layout_px is given) becomes the one
+    /// that holds rows x cols: whole cells, or under split islands the
+    /// layout's own size for that grid, its margins, paddings and gaps
+    /// included (SplitCards.sizePx). The layout update the resize sends then
+    /// fits the same rows x cols, so repeating the command changes nothing.
     /// Runs on the core thread with grid_mu held, so the window work is
     /// dispatched to the main thread.
     private func onMainGridSize(rows: UInt32, cols: UInt32) {
@@ -3277,10 +3282,15 @@ final class ZonvieCore {
             let scale = window.backingScaleFactor
             guard scale > 0 else { return }
 
-            let target_w_pt = CGFloat(cols) * CGFloat(renderer.cellWidthPx) / scale
-            let target_h_pt = CGFloat(rows) * CGFloat(renderer.cellHeightPx) / scale
-            let dw = target_w_pt - view.bounds.width
-            let dh = target_h_pt - view.bounds.height
+            let cell = renderer.coreCellPx
+            let split = view.splitIslandsEnabled ? renderer.committedSplitCardsSnapshot() : nil
+            let wantPx = split?.sizePx(rows: rows, cols: cols).map { CGSize(width: CGFloat($0.w), height: CGFloat($0.h)) }
+                ?? CGSize(width: CGFloat(cols) * CGFloat(cell.w), height: CGFloat(rows) * CGFloat(cell.h))
+            // Whole points, rounded up: a size a pixel short of the wanted
+            // one would fit a column or a row less.
+            let areaPx = view.currentDrawableSize
+            let dw = (wantPx.width / scale).rounded(.up) - (areaPx.width / scale).rounded(.up)
+            let dh = (wantPx.height / scale).rounded(.up) - (areaPx.height / scale).rounded(.up)
             if abs(dw) < 0.5 && abs(dh) < 0.5 { return }
 
             // Apply the terminal-area delta to the window frame so tab bar /
@@ -3466,6 +3476,39 @@ final class ZonvieCore {
         }
         return Self.resolvePointerGrid(in: pointerResolveScratch, surfaceId: surfaceId, row: row, col: col,
                                        requireScrollable: requireScrollable)
+    }
+
+    /// resolvePointerGrid for the main surface under split islands, from the
+    /// pixel (zonvie_core_resolve_pointer_px): a split window and the root
+    /// by `split`'s cell for the pixel, a float by the rect it is drawn in,
+    /// which lies on no cell of the map. `pointPx` is in grid-area pixels,
+    /// the cell size the one the surface's layers are drawn in. `excluding`
+    /// leaves grids out as the cell variant does. Reads the same snapshot.
+    func resolvePointerPx(
+        surfaceId: Int64,
+        split: GridSurfaceRenderer.SplitCards,
+        pointPx: CGPoint,
+        cellW: CGFloat,
+        cellH: CGFloat,
+        requireScrollable: Bool,
+        excluding: (Int64) -> Bool = { _ in false }
+    ) -> (gridId: Int64, row: Int32, col: Int32)? {
+        pointerResolveScratch.removeAll(keepingCapacity: true)
+        for info in cachedVisibleGridsRaw where !excluding(info.grid_id) {
+            pointerResolveScratch.append(info)
+        }
+        var hit = zonvie_pointer_hit()
+        let found = pointerResolveScratch.withUnsafeBufferPointer { buf in
+            withUnsafePointer(to: split.map) { map in
+                zonvie_core_resolve_pointer_px(
+                    buf.baseAddress, buf.count, surfaceId, map,
+                    Int32(pointPx.x.rounded(.down)), Int32(pointPx.y.rounded(.down)),
+                    UInt32(max(0, cellW.rounded())), UInt32(max(0, cellH.rounded())),
+                    requireScrollable ? 1 : 0, &hit)
+            }
+        }
+        guard found != 0 else { return nil }
+        return (hit.grid_id, hit.row, hit.col)
     }
 
     private var pointerResolveScratch: [zonvie_grid_info] = []
@@ -4276,6 +4319,12 @@ final class ZonvieCore {
     private func snapMainWindowContentToCell() {
         guard let view = terminalView else { return }
         guard let window = view.window else { return }
+        // Split islands: the grid area is no multiple of the cell (margins,
+        // paddings and gaps lie in it), and the core runs the edge cards on
+        // over what the grid leaves, so no strip is left uncovered and
+        // there is nothing to snap to. Snapping to whole cells could also
+        // take the pixels a column or a row needs.
+        guard !view.splitIslandsEnabled else { return }
         // Don't fight a maximized/full-screen window's OS-managed size.
         guard !window.isZoomed, !window.styleMask.contains(.fullScreen) else { return }
         guard let renderer = view.renderer else { return }
@@ -6823,19 +6872,31 @@ final class ZonvieCore {
         guard let anchorWindow = (win > 0 ? self.externalWindows[win] : nil) ?? mainView.window else {
             return nil
         }
-        // An anchor on the main window under split islands sits where the
-        // split map draws its cell, not on the plain lattice.
-        let split = win > 0 && self.externalWindows[win] != nil ? nil : mainView.renderer?.committedSplitCardsSnapshot()
+        // The anchor cell's top-left, in screen points: an external window's
+        // cells are on its lattice, the main surface's where it draws them.
+        let scale = anchorWindow.backingScaleFactor
+        let referenceFrame = gridContentScreenFrame(of: anchorWindow)
+        let onExternal = win > 0 && self.externalWindows[win] != nil
+        var anchor = onExternal
+            ? Self.cellScreenRect(content: referenceFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                  cellWPt: cellW / scale, cellHPt: cellH / scale)
+            : mainSurfaceCellScreenRect(content: referenceFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                        cellWPt: cellW / scale, cellHPt: cellH / scale, scale: scale)
+        // Under split islands the core names the anchor's pixel itself: an
+        // anchor in a float is on no cell of the split map
+        // (zonvie_core_popupmenu_anchor_px; 0 when it does not apply).
+        var anchorXPx: Int32 = 0, anchorYPx: Int32 = 0
+        if !onExternal, scale > 0, let core, zonvie_core_popupmenu_anchor_px(core, &anchorXPx, &anchorYPx) != 0 {
+            anchor = NSRect(x: referenceFrame.minX + CGFloat(anchorXPx) / scale,
+                            y: referenceFrame.maxY - CGFloat(anchorYPx) / scale, width: 0, height: 0)
+        }
         return popupmenuWindowRect(
-            split: split,
-            anchorRow: startRow,
-            anchorCol: startCol,
+            anchor: anchor,
             windowWidth: windowWidth,
             windowHeight: windowHeight,
-            cellW: cellW,
             cellH: cellH,
-            scale: anchorWindow.backingScaleFactor,
-            referenceFrame: gridContentScreenFrame(of: anchorWindow),
+            scale: scale,
+            referenceFrame: referenceFrame,
             screenTop: (anchorWindow.screen ?? NSScreen.main)?.visibleFrame.maxY ?? .greatestFiniteMagnitude
         )
     }
@@ -6967,8 +7028,8 @@ final class ZonvieCore {
         }
 
         if startRow >= 0 && startCol >= 0, let tvFrame = self.terminalViewScreenFrame() {
-            let cell = Self.cellScreenRect(content: tvFrame, row: startRow, col: startCol, rows: 0, cols: 0,
-                                           cellWPt: cellW / scale, cellHPt: cellH / scale)
+            let cell = mainSurfaceCellScreenRect(content: tvFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                                 cellWPt: cellW / scale, cellHPt: cellH / scale, scale: scale)
             let origin = NSPoint(x: cell.minX, y: cell.maxY - geometry.windowHeight)
             ZonvieCore.appLog("[external_window] positioned at (\(origin.x),\(origin.y)) from win_pos (\(startRow),\(startCol))")
             return NSRect(x: origin.x, y: origin.y, width: geometry.windowWidth, height: geometry.windowHeight)
@@ -6978,33 +7039,21 @@ final class ZonvieCore {
     }
 
     /// Position popupmenu relative to the anchor cell from Neovim's
-    /// popupmenu_show event. Per the Neovim UI protocol, (anchorRow, anchorCol)
-    /// is "where the first character of the completed word will be".
+    /// popupmenu_show event. Per the Neovim UI protocol the anchor cell is
+    /// "where the first character of the completed word will be"; `anchor`
+    /// is its top-left in screen points, as its window draws it.
     /// Default: place the popup directly below that row.
     /// Flip above if it would exceed the reference frame bottom.
     private func popupmenuWindowRect(
-        split: GridSurfaceRenderer.SplitCards? = nil,
-        anchorRow: Int32,
-        anchorCol: Int32,
+        anchor: NSRect,
         windowWidth: CGFloat,
         windowHeight: CGFloat,
-        cellW: CGFloat,
         cellH: CGFloat,
         scale: CGFloat,
         referenceFrame: NSRect,
         screenTop: CGFloat
     ) -> NSRect {
         let cellHeight = cellH / scale
-        // The anchor cell's top-left, in screen points.
-        var anchor = Self.cellScreenRect(content: referenceFrame, row: anchorRow, col: anchorCol, rows: 0, cols: 0,
-                                         cellWPt: cellW / scale, cellHPt: cellHeight)
-        if let split {
-            var map = split.map
-            let xPx = zonvie_split_map_edge_px(&map, 0, UInt32(max(0, anchorCol)))
-            let yPx = zonvie_split_map_edge_px(&map, 1, UInt32(max(0, anchorRow)))
-            anchor = NSRect(x: referenceFrame.minX + CGFloat(xPx) / scale,
-                            y: referenceFrame.maxY - CGFloat(yPx) / scale, width: 0, height: 0)
-        }
 
         // The popup's text inset is taken off here too: it was only on the
         // cmdline path, so an anchored popup's text sat one inset right of the
@@ -8725,6 +8774,24 @@ final class ZonvieCore {
                       width: CGFloat(cols) * cellWPt, height: height)
     }
 
+    /// cellScreenRect for grid 1 cells of the main surface, whose grid
+    /// content occupies `content`: under split islands cell (`row`, `col`)
+    /// is where the committed map draws it (GridInputView.splitCellPx), off
+    /// the lattice by the cards' margins, paddings and gaps, and the cells
+    /// run on from it in plain cells. `scale` is the main window's.
+    private func mainSurfaceCellScreenRect(
+        content: NSRect, row: Int32, col: Int32, rows: Int32, cols: Int32,
+        cellWPt: CGFloat, cellHPt: CGFloat, scale: CGFloat
+    ) -> NSRect {
+        guard scale > 0, let px = terminalView?.splitCellPx(gridId: 1, row: row, col: col) else {
+            return Self.cellScreenRect(content: content, row: row, col: col, rows: rows, cols: cols,
+                                       cellWPt: cellWPt, cellHPt: cellHPt)
+        }
+        let height = CGFloat(rows) * cellHPt
+        return NSRect(x: content.minX + px.x / scale, y: content.maxY - px.y / scale - height,
+                      width: CGFloat(cols) * cellWPt, height: height)
+    }
+
     /// Get target frame for ext-float positioning based on config
     private func getExtFloatTargetFrame() -> NSRect {
         return msgTargetFrame(ZonvieConfig.shared.messages.extFloatPos)
@@ -8753,9 +8820,17 @@ final class ZonvieCore {
         // The anchor window's own scale: an external window lays out its
         // cells with it, as resizeExternalWindows does.
         let scale = window.backingScaleFactor
-        return Self.cellScreenRect(
+        let cellWPt = CGFloat(renderer.cellWidthPx) / scale, cellHPt = CGFloat(renderer.cellHeightPx) / scale
+        // The anchor's cells are its surface's: an external window's are on
+        // its lattice, the main surface's where it draws them.
+        guard window === mainWindow else {
+            return Self.cellScreenRect(
+                content: content, row: anchor.start_row, col: anchor.start_col, rows: anchor.rows, cols: anchor.cols,
+                cellWPt: cellWPt, cellHPt: cellHPt)
+        }
+        return mainSurfaceCellScreenRect(
             content: content, row: anchor.start_row, col: anchor.start_col, rows: anchor.rows, cols: anchor.cols,
-            cellWPt: CGFloat(renderer.cellWidthPx) / scale, cellHPt: CGFloat(renderer.cellHeightPx) / scale)
+            cellWPt: cellWPt, cellHPt: cellHPt, scale: scale)
     }
 
     private func showMessageWindow(kind: String, content: String, hlId: Int32) {

@@ -301,6 +301,19 @@ final class MetalTerminalView: GridInputView {
         core.setSplitIslands(wanted)
     }
 
+    /// The grid 1 size the core fits to a grid area of `wPx` x `hPx` under
+    /// split islands: by the committed layout's map, and before the first
+    /// layout by the editor card's. Nil while split islands are off.
+    private func splitGridSize(wPx: Int, hPx: Int, cellW: Int, cellH: Int) -> (rows: UInt32, cols: UInt32)? {
+        guard let metrics = appliedSplitIslandsPx else { return nil }
+        if let split = renderer.committedSplitCardsSnapshot() {
+            return split.gridSize(wPx: Int32(clamping: wPx), hPx: Int32(clamping: hPx))
+        }
+        return GridSurfaceRenderer.SplitCards.editorCardGridSize(
+            metrics: metrics, cellWPx: Int32(clamping: cellW), cellHPx: Int32(clamping: cellH),
+            wPx: Int32(clamping: wPx), hPx: Int32(clamping: hPx))
+    }
+
     /// Insets of the rounded editor card from the drawable edges; nil draws
     /// no card. The grid sits inside it (gridInsetsPt), and the drawable
     /// outside it shows the ground colour the sidebar shares.
@@ -592,16 +605,7 @@ final class MetalTerminalView: GridInputView {
         renderer?.committedLayerCells(gridId)
     }
 
-    override func splitRootCellAt(_ pointPx: CGPoint) -> (row: Int32, col: Int32)? {
-        guard let split = renderer?.committedSplitCardsSnapshot() else { return nil }
-        var row: Int32 = 0, col: Int32 = 0
-        withUnsafePointer(to: split.map) {
-            zonvie_split_map_cell_at($0, Int32(pointPx.x.rounded(.down)), Int32(pointPx.y.rounded(.down)), &row, &col)
-        }
-        return (row, col)
-    }
-
-    override var hasSplitLayout: Bool { renderer?.committedSplitCardsSnapshot() != nil }
+    override var committedSplitCards: GridSurfaceRenderer.SplitCards? { renderer?.committedSplitCardsSnapshot() }
 
     override func layout() {
         super.layout()
@@ -734,8 +738,14 @@ final class MetalTerminalView: GridInputView {
         // cols=1. Require BOTH axes to exceed the placeholder size and to
         // be at least one full cell wide before signalling.
         if pxWi >= cellWi && pxHi >= cellHi {
-            let cols = UInt32(max(1, pxWi / cellWi))
-            let rows = UInt32(max(1, pxHi / cellHi))
+            // The grid the core just fitted to this grid area: whole cells,
+            // or under split islands what the cards' margins, paddings and
+            // gaps leave. Naming any other size here makes Neovim's first
+            // grid differ from the one the core asks for next, which reads
+            // as a resize of Neovim's own and moves the window.
+            let fitted = splitGridSize(wPx: pxWi, hPx: pxHi, cellW: cellWi, cellH: cellHi)
+            let cols = fitted?.cols ?? UInt32(max(1, pxWi / cellWi))
+            let rows = fitted?.rows ?? UInt32(max(1, pxHi / cellHi))
             core.notifyInitialLayout(rows: rows, cols: cols)
 
             // Track the user's desired terminal size as the reference the main
@@ -1237,12 +1247,28 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     func committedLayerOriginPx(_ gridId: Int64) -> CGPoint? { nil }
 
+    /// Split islands: the committed layout's cards and map, which every
+    /// hook below reads; nil without a split layout.
+    var committedSplitCards: GridSurfaceRenderer.SplitCards? { nil }
+
     /// Split islands: the grid 1 cell under `pointPx` (grid-area pixels) by
     /// the committed pointer map; nil without a split layout.
-    func splitRootCellAt(_ pointPx: CGPoint) -> (row: Int32, col: Int32)? { nil }
+    func splitRootCellAt(_ pointPx: CGPoint) -> (row: Int32, col: Int32)? {
+        committedSplitCards?.cellAt(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
+    }
+
+    /// Split islands: where the committed map draws cell (`row`, `col`) of
+    /// `gridId` (a split window, or grid 1), in grid-area pixels: the
+    /// inverse of splitRootCellAt. Nil without a split layout, and for a
+    /// grid the map does not place (a float, the message grid), whose cells
+    /// run on in plain cells from its layer's origin.
+    func splitCellPx(gridId: Int64, row: Int32, col: Int32) -> CGPoint? {
+        committedSplitCards?.cellPx(gridId: gridId, row: row, col: col)
+            .map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+    }
 
     /// Whether a split layout is committed (splitRootCellAt answers).
-    var hasSplitLayout: Bool { false }
+    var hasSplitLayout: Bool { committedSplitCards != nil }
 
     /// The layer's rows and columns in its own cells, as the hit test clamps by.
     func committedLayerCells(_ gridId: Int64) -> (rows: Int32, cols: Int32)? { nil }
@@ -1267,20 +1293,35 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
         // Under split islands grid 1's cells are not a plain lattice: the map
         // names the cell, and a gap names the separator or statusline beside
-        // it, so a drag there resizes windows.
-        let splitCell = splitRootCellAt(pointPx)
+        // it, so a drag there resizes windows. One snapshot of the map
+        // serves the whole resolution.
+        let split = committedSplitCards
+        let splitCell = split?.cellAt(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
         let latticeRow = splitCell?.row ?? Int32((pointPx.y / cellH).rounded(.down))
         let latticeCol = splitCell?.col ?? Int32((pointPx.x / cellW).rounded(.down))
         // Refreshes the snapshot resolvePointerGrid reads.
         let grids = core.getVisibleGridsCached()
-        var hit = core.resolvePointerGrid(surfaceId: surfaceId, row: latticeRow, col: latticeCol,
-                                          requireScrollable: requireScrollable)
+        // Under split islands the core resolves from the pixel: a float is
+        // drawn in plain cells from where its anchor puts it, on no cell of
+        // the map, and is hit by its drawn rect.
+        var hit = split.map {
+            core.resolvePointerPx(surfaceId: surfaceId, split: $0, pointPx: pointPx, cellW: cellW, cellH: cellH,
+                                  requireScrollable: requireScrollable)
+        } ?? core.resolvePointerGrid(surfaceId: surfaceId, row: latticeRow, col: latticeCol,
+                                     requireScrollable: requireScrollable)
         let followers = drawnFollowerOffsetsPx(cellH: cellH)
         let ranks = followers.isEmpty ? [:] : committedPaintRanks()
         switch resolveDisplacedFollowerHit(
             pointPxY: pointPx.y, cellHeightPx: cellH, globalCol: latticeCol,
             staticGridId: hit?.gridId ?? surfaceId, followers: followers,
             paintRankOf: { ranks[$0] },
+            resolveAtY: split.map { split in
+                { y, excluded in
+                    core.resolvePointerPx(surfaceId: self.surfaceId, split: split,
+                                          pointPx: CGPoint(x: pointPx.x, y: y), cellW: cellW, cellH: cellH,
+                                          requireScrollable: requireScrollable, excluding: excluded)
+                }
+            },
             resolveExcluding: { row, col, excluded in
                 core.resolvePointerGrid(surfaceId: self.surfaceId, row: row, col: col,
                                         requireScrollable: requireScrollable, excluding: excluded)
@@ -1403,16 +1444,24 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let gf = core.gridCellPx(grid)
         let cellW = gf.map { CGFloat($0.cellWidthPx) } ?? g.cellW
         let cellH = gf.map { CGFloat($0.cellHeightPx) } ?? g.cellH
-        var origin = committedLayerOriginPx(grid)
-        if origin == nil, let info = core.getVisibleGridsCached().first(where: { $0.gridId == grid }) {
-            origin = CGPoint(x: CGFloat(info.startCol) * g.cellW, y: CGFloat(info.startRow) * g.cellH)
+        // Under split islands the map places a cell of a split window or of
+        // grid 1 (the cmdline, off the lattice by the cards above it). A
+        // grid in its own font is laid out in that font's cells.
+        var topLeft = gf == nil ? splitCellPx(gridId: grid, row: cursor.row, col: cursor.col) : nil
+        if topLeft == nil {
+            var origin = committedLayerOriginPx(grid)
+            if origin == nil, let info = core.getVisibleGridsCached().first(where: { $0.gridId == grid }) {
+                origin = CGPoint(x: CGFloat(info.startCol) * g.cellW, y: CGFloat(info.startRow) * g.cellH)
+            }
+            topLeft = origin.map {
+                CGPoint(x: $0.x + CGFloat(cursor.col) * cellW, y: $0.y + CGFloat(cursor.row) * cellH)
+            }
         }
-        guard let origin else { return nil }
+        guard let topLeft else { return nil }
         // A follower is drawn displaced bodily and has no ease of its own.
         let drawnDy = drawnFollowerOffsetsPx(cellH: g.cellH)[grid] ?? drawnScrollOffsetPx(grid, cellH: g.cellH)
         return viewRect(
-            contentTopLeftPx: CGPoint(x: origin.x + CGFloat(cursor.col) * cellW,
-                                      y: origin.y + CGFloat(cursor.row) * cellH + drawnDy),
+            contentTopLeftPx: CGPoint(x: topLeft.x, y: topLeft.y + drawnDy),
             cellW: cellW, cellH: cellH)
     }
 
