@@ -117,6 +117,32 @@ pub fn splitIslands(window: Config.WindowConfig, layout: Config.TitlebarLayout) 
     return layout.island() and window.splitIslands();
 }
 
+/// Whether the rows come by the core's blur rule (zonvie_core_set_blur_enabled:
+/// a default-background cell at a fixed half alpha, none on a root under its
+/// layers) instead of at [window] opacity. That rule suits a view cleared to
+/// its background, which those cells then lie over. Split islands' cards are
+/// the windows' background themselves, cut out under the cells (gl_renderer
+/// buildSplitCards), so there the cells carry the opacity whatever
+/// [window] blur says, and a card is one alpha from its ring to its cells.
+/// The compositor's blur itself is asked for by [window] blur alone.
+/// Post: false without [window] blur, and under splitIslands.
+pub fn cellBlur(window: Config.WindowConfig, layout: Config.TitlebarLayout) bool {
+    return window.blur and !splitIslands(window, layout);
+}
+
+test "cellBlur: [window] blur, but never under split islands" {
+    for ([_]Config.TitlebarStyle{ .native, .hidden, .unified }) |style| {
+        for ([_]Config.IslandMode{ .editor, .split }) |mode| {
+            for ([_]bool{ false, true }) |blur| {
+                const window: Config.WindowConfig = .{ .titlebar_style = style, .island_mode = mode, .blur = blur };
+                const layout: Config.TitlebarLayout = .{ .style = effectiveStyle(style, .other, true), .tabline = .other };
+                // Without split islands it is [window] blur, unchanged.
+                try std.testing.expectEqual(blur and !(style == .unified and mode == .split), cellBlur(window, layout));
+            }
+        }
+    }
+}
+
 test "splitIslands: only a unified titlebar, on any desktop and tabline" {
     for ([_]Config.TitlebarStyle{ .native, .hidden, .unified }) |style| {
         for ([_]Config.TablinePlacement{ .titlebar, .sidebar, .other }) |tabline| {

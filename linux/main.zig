@@ -1379,7 +1379,7 @@ fn startCore(app: *App) bool {
     if (app.log_perf_only) core.zonvie_core_set_log_perf_only(cp, 1);
     if (app.log_scroll_only) core.zonvie_core_set_log_scroll_only(cp, 1);
     core.zonvie_core_set_background_opacity(cp, app.window_cfg.opacity);
-    core.zonvie_core_set_blur_enabled(cp, @intFromBool(app.window_cfg.blur));
+    core.zonvie_core_set_blur_enabled(cp, @intFromBool(app.cellBlur()));
     // Started from a shell that waits (--nofork), Neovim keeps the directory
     // its arguments are relative to.
     if (start.nofork) core.zonvie_core_set_inherit_cwd(cp, 1);

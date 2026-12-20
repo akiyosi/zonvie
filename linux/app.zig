@@ -417,6 +417,13 @@ pub const App = struct {
         return @import("ui.zig").chrome.splitIslands(self.window_cfg, self.titlebarLayout());
     }
 
+    /// The rows come by the core's blur rule, not at [window] opacity
+    /// (chrome.cellBlur): what the core is told, and what every draw that
+    /// depends on the default-background cells' alpha asks. Fixed at startup.
+    pub fn cellBlur(self: *const App) bool {
+        return @import("ui.zig").chrome.cellBlur(self.window_cfg, self.titlebarLayout());
+    }
+
     /// The committed split cards are drawn: splitIslands and a committed
     /// on_surface_cards with cards and a map, which the core sends whenever
     /// grid 1 has cells (the windows' cards or the one editor card). Caller
