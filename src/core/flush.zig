@@ -6710,7 +6710,22 @@ pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.G
 pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_px: u32, anchor_grid: i64, anchor_row: i32, anchor_col: i32) PopupmenuAnchorPlacement {
     const gw: i64 = @max(1, cell_w_px);
     const gh: i64 = @max(1, cell_h_px);
+    const e = popupmenuAnchorEdges(g, gw, gh, anchor_grid, anchor_row, anchor_col, null);
+    return .{
+        .win = e.win,
+        .row = std.math.lossyCast(i32, std.math.divCeil(i64, e.bottom_px, gh) catch unreachable) -| 1,
+        .col = std.math.lossyCast(i32, std.math.divFloor(i64, e.left_px, gw) catch unreachable),
+    };
+}
+
+/// The anchor cell's left and bottom edges where the surface showing it
+/// draws it (its layer's origin by placedGridOriginPx, its own font's
+/// cells), `win` as popupmenuAnchorPlacement publishes it, and whether that
+/// surface is the main one.
+const PopupmenuAnchorEdges = struct { win: i64, left_px: i64, bottom_px: i64, on_main: bool };
+fn popupmenuAnchorEdges(g: *const grid_mod.Grid, gw: i64, gh: i64, anchor_grid: i64, anchor_row: i32, anchor_col: i32, split: ?*const split_islands.Layout) PopupmenuAnchorEdges {
     var win = anchor_grid;
+    var on_main = anchor_grid == 1;
     var origin_x_px: i64 = 0;
     var origin_y_px: i64 = 0;
     const gf = g.grid_fonts.get(anchor_grid);
@@ -6718,8 +6733,9 @@ pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_
         if (g.win_pos.get(anchor_grid)) |pos| {
             if (g.surfacePlacement(pos)) |placed| {
                 if (placed.surface != 1) win = placed.surface;
+                on_main = placed.surface == 1;
                 const cols: u32 = if (g.sub_grids.get(anchor_grid)) |sg| sg.cols else 0;
-                const origin = placedGridOriginPx(g, anchor_grid, pos, placed, cols, gw, gh, null);
+                const origin = placedGridOriginPx(g, anchor_grid, pos, placed, cols, gw, gh, split);
                 origin_x_px = origin[0];
                 origin_y_px = origin[1];
             } else {
@@ -6730,13 +6746,38 @@ pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_
     }
     const fw: i64 = if (gf) |f| @max(1, f.cell_w_px) else gw;
     const fh: i64 = if (gf) |f| @max(1, f.cell_h_px) else gh;
-    const bottom_px = origin_y_px +| (@as(i64, anchor_row) +| 1) *| fh;
-    const left_px = origin_x_px +| @as(i64, anchor_col) *| fw;
     return .{
         .win = win,
-        .row = std.math.lossyCast(i32, std.math.divCeil(i64, bottom_px, gh) catch unreachable) -| 1,
-        .col = std.math.lossyCast(i32, std.math.divFloor(i64, left_px, gw) catch unreachable),
+        .on_main = on_main,
+        .left_px = origin_x_px +| @as(i64, anchor_col) *| fw,
+        .bottom_px = origin_y_px +| (@as(i64, anchor_row) +| 1) *| fh,
     };
+}
+
+/// Where the main surface draws a buffer-completion popup's anchor under
+/// split islands, in surface pixels: what a frontend places the popup from
+/// in place of the published cell (popupmenuAnchorPlacement's row and col
+/// times the cell size), which is off the drawn surface there. `l` and
+/// `rects` are the surface's split layout and its windows.
+///
+/// The pixel is the top-left of a global cell whose left and bottom edges
+/// are the anchor cell's: the anchor cell's own top-left unless its grid has
+/// a font of its own. It follows the anchor's layer (placedGridOriginPx), so
+/// it is right for an anchor in a split window, at its card's grid, and in a
+/// float, which sits in plain cells from its own anchor and on no cell of
+/// the layout's map. An anchor on grid 1 itself is where the map draws that
+/// cell (split_islands.cellPx). Null for an anchor another surface shows (an
+/// external window): its cells are that window's lattice. Pure.
+pub fn popupmenuAnchorPx(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_px: u32, l: *const split_islands.Layout, rects: []const split_islands.SplitRect, anchor_grid: i64, anchor_row: i32, anchor_col: i32) ?[2]i32 {
+    if (anchor_grid == split_islands.root_grid_id) {
+        const map = split_islands.toMap(l, rects, g.rows, g.cols);
+        return split_islands.cellPx(&map, anchor_grid, anchor_row, anchor_col);
+    }
+    const gw: i64 = @max(1, cell_w_px);
+    const gh: i64 = @max(1, cell_h_px);
+    const e = popupmenuAnchorEdges(g, gw, gh, anchor_grid, anchor_row, anchor_col, l);
+    if (!e.on_main) return null;
+    return .{ std.math.lossyCast(i32, e.left_px), std.math.lossyCast(i32, e.bottom_px -| gh) };
 }
 
 pub fn sendPopupmenuShow(self: *Core) bool {
@@ -6887,6 +6928,14 @@ pub fn sendPopupmenuShow(self: *Core) bool {
     else
         popupmenuAnchorPlacement(&self.grid, self.cell_w_px, self.cell_h_px, anchor_grid, anchor_row, anchor_col);
 
+    // Before the placement goes out: a frontend reads the pixel when
+    // on_external_window tells it of the cell. The layout is this flush's
+    // (publishSurfaceLayouts ran before the popupmenu's turn).
+    self.setPopupmenuAnchorPx(if (is_cmdline_completion) null else if (self.split_layout) |*l|
+        popupmenuAnchorPx(&self.grid, self.cell_w_px, self.cell_h_px, l, self.split_rects[0..l.cards_len], anchor_grid, anchor_row, anchor_col)
+    else
+        null);
+
     self.grid.putSyntheticExternal(pum_grid_id, .{
         .win = placement.win,
         .start_row = placement.row,
@@ -7026,6 +7075,7 @@ pub fn sendPopupmenuHide(self: *Core) void {
     // notifyExternalWindowChanges() which detects the grid was removed from
     // external_grids but still exists in known_external_grids.
     _ = self.grid.removeSyntheticExternal(pum_grid_id);
+    self.setPopupmenuAnchorPx(null);
 
     self.log.write("[popupmenu] hide\n", .{});
 }
@@ -20269,6 +20319,84 @@ test "under split islands a float keeps its place relative to the window it is a
     const f8: grid_mod.GridPos = .{ .row = 2, .col = 45, .anchor_grid = 1 };
     const o8 = placedGridOriginPx(g, 8, f8, .{ .surface = 1, .row = 2, .col = 45 }, 10, 10, 20, &l);
     try std.testing.expectEqual([2]i64{ l.x.edgePx(45), l.y.edgePx(2) }, o8);
+}
+
+test "under split islands a popupmenu's anchor pixel follows the anchor's layer, window or float" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    const g = &core.grid;
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    // Two windows side by side on 81 x 30 (separator column 40), statuslines
+    // on row 28, cmdline on row 29; margin = padding = gap = 12.
+    try g.resize(30, 81);
+    try g.resizeGrid(2, 28, 40);
+    try g.resizeGrid(3, 28, 40);
+    try g.win_pos.put(g.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try g.win_pos.put(g.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    // A float on the left window at global (5, 38), reaching over the gap.
+    try g.resizeGrid(4, 3, 20);
+    try g.setWinFloatPos(4, 1004, 5, 38, 50, 0, 2, true);
+    g.win_pos.getPtr(4).?.anchor_grid = 2;
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const layers = collectSurfaceLayers(&core, 1);
+    const l = &core.split_layout.?;
+    const rects = core.split_rects[0..l.cards_len];
+    const map = split_islands.toMap(l, rects, 30, 81);
+    const float_layer = for (layers) |ly| {
+        if (ly.grid_id == 4) break ly;
+    } else unreachable;
+    const left = l.cardFor(2).?;
+    try std.testing.expectEqual(left.grid_x_px + 38 * 10, float_layer.x_px);
+
+    // In a split window: the window's own cell, which the published global
+    // cell also names through the map.
+    const in_win = popupmenuAnchorPx(g, 10, 20, l, rects, 3, 7, 9).?;
+    try std.testing.expectEqual(split_islands.cellPx(&map, 3, 7, 9).?, in_win);
+    const cell3 = popupmenuAnchorPlacement(g, 10, 20, 3, 7, 9);
+    try std.testing.expectEqual(in_win, split_islands.cellPx(&map, 1, cell3.row, cell3.col).?);
+
+    // In the float, at its cell (1, 6): global (6, 44), a cell of the right
+    // window. The pixel is the float layer's; the map puts that global cell
+    // a gap's 26 px further right.
+    const in_float = popupmenuAnchorPx(g, 10, 20, l, rects, 4, 1, 6).?;
+    try std.testing.expectEqual([2]i32{ float_layer.x_px + 6 * 10, float_layer.y_px + 1 * 20 }, in_float);
+    const cell4 = popupmenuAnchorPlacement(g, 10, 20, 4, 1, 6);
+    try std.testing.expectEqual(@as(i32, 44), cell4.col);
+    try std.testing.expectEqual(in_float[0] + 26, split_islands.cellPx(&map, 1, cell4.row, cell4.col).?[0]);
+
+    // On grid 1 itself (the cmdline row): where its segment draws the cell.
+    try std.testing.expectEqual(split_islands.cellPx(&map, 1, 29, 50).?, popupmenuAnchorPx(g, 10, 20, l, rects, 1, 29, 50).?);
+    // In an external window: no main-surface pixel.
+    try g.external_grids.put(g.alloc, 9, .{ .win = 1009, .start_row = -1, .start_col = -1 });
+    try std.testing.expect(popupmenuAnchorPx(g, 10, 20, l, rects, 9, 3, 4) == null);
+
+    // The core keeps the pixel for the frontend while the popup shows.
+    try std.testing.expect(core.popupmenuAnchorPx() == null);
+    core.setPopupmenuAnchorPx(.{ -3, 70000 });
+    try std.testing.expectEqual([2]i32{ -3, 70000 }, core.popupmenuAnchorPx().?);
+    core.setPopupmenuAnchorPx(null);
+    try std.testing.expect(core.popupmenuAnchorPx() == null);
+
+    // The visible-grid snapshot carries each layer's drawn origin, which the
+    // pointer hit test uses for a float (pointer_target.resolvePx); its cell
+    // box stays Neovim's.
+    var infos: [8]c_api.GridInfo = undefined;
+    const n = core.getVisibleGrids(&infos);
+    for (infos[0..n]) |info| {
+        const ly = for (layers) |x| {
+            if (x.grid_id == info.grid_id) break x;
+        } else unreachable;
+        try std.testing.expectEqual([2]i32{ ly.x_px, ly.y_px }, [2]i32{ info.x_px, info.y_px });
+    }
+    try std.testing.expectEqual(@as(usize, 4), n);
+    // Off: the lattice.
+    core.split_islands_cfg = null;
+    _ = collectSurfaceLayers(&core, 1);
+    const off = core.getVisibleGrids(&infos);
+    for (infos[0..off]) |info| {
+        try std.testing.expectEqual([2]i32{ info.start_col * 10, info.start_row * 20 }, [2]i32{ info.x_px, info.y_px });
+    }
 }
 
 test "a popupmenu anchored in a grid with its own font is published in global cells" {

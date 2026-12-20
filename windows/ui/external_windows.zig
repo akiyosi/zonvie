@@ -1621,11 +1621,16 @@ fn anchoredOrigin(app: *App, req: app_mod.PendingExternalWindow, window_w: c_int
     const cell_h: c_int = @intCast(app.rowHeightPx());
     // The anchor is a global (grid 1) cell of the main surface, drawn where
     // the surface draws that cell: off the lattice under split islands. An
-    // external window's cells are on its lattice.
-    const cell_px: [2]i32 = if (anchor_hwnd == null)
+    // external window's cells are on its lattice. A completion popup's anchor
+    // may be in a float, which is on no cell of the split map: the core
+    // gives its pixel (zonvie_core_popupmenu_anchor_px) under split islands.
+    var cell_px: [2]i32 = if (anchor_hwnd == null)
         input.mainSurfaceCellPxLocked(app, 1, req.start_row, req.start_col, app.cell_w_px, app.rowHeightPx())
     else
         .{ req.start_col * cell_w, req.start_row * cell_h };
+    if (is_popupmenu and anchor_hwnd == null) {
+        _ = core.zonvie_core_popupmenu_anchor_px(app.corep, &cell_px[0], &cell_px[1]);
+    }
     const main_hwnd = app.hwnd;
     app.mu.unlock(core.clock.io());
 

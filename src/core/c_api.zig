@@ -356,6 +356,10 @@ pub const GridInfo = extern struct {
     // `rows` unless the grid has its own font, when `rows` is its footprint
     // in surface cells.
     grid_rows: i32 = 0,
+    // Where the grid's layer is drawn on its surface: its zonvie_layer
+    // x_px / y_px. 0 for a surface root.
+    x_px: i32 = 0,
+    y_px: i32 = 0,
 };
 
 /// Viewport info for scrollbar rendering
@@ -2137,6 +2141,48 @@ pub export fn zonvie_core_resolve_pointer_grid(
     return 1;
 }
 
+/// zonvie_core_resolve_pointer_px: the grid under a surface pixel. With a
+/// split map, the map's cell for the pixel and each float by its drawn rect
+/// (pointer_target.resolvePx); without one, the lattice cell and
+/// zonvie_core_resolve_pointer_grid's rule unchanged. Pure.
+pub export fn zonvie_core_resolve_pointer_px(
+    grids: ?[*]const GridInfo,
+    count: usize,
+    surface_id: i64,
+    map: ?*const SplitMap,
+    x_px: i32,
+    y_px: i32,
+    cell_w_px: u32,
+    cell_h_px: u32,
+    require_scrollable: c_int,
+    out: ?*pointer_target.Hit,
+) callconv(.c) c_int {
+    if (grids == null or out == null or cell_w_px == 0 or cell_h_px == 0) return 0;
+    const gs = grids.?[0..count];
+    const split = if (map) |m| (if (m.x.cell_px > 0 and m.y.cell_px > 0) m else null) else null;
+    const hit = if (split) |m| blk: {
+        const cell = split_islands.cellAtPx(m, x_px, y_px);
+        break :blk pointer_target.resolvePx(
+            GridInfo,
+            gs,
+            surface_id,
+            std.math.lossyCast(i32, cell.row),
+            std.math.lossyCast(i32, cell.col),
+            .{ .x_px = x_px, .y_px = y_px, .cell_w_px = cell_w_px, .cell_h_px = cell_h_px },
+            require_scrollable != 0,
+        );
+    } else pointer_target.resolve(
+        GridInfo,
+        gs,
+        surface_id,
+        @divFloor(y_px, std.math.lossyCast(i32, cell_h_px)),
+        @divFloor(x_px, std.math.lossyCast(i32, cell_w_px)),
+        require_scrollable != 0,
+    );
+    out.?.* = hit orelse return 0;
+    return 1;
+}
+
 pub const GridGeometry = pointer_target.GridGeometry;
 
 pub export fn zonvie_core_pointer_cell_in_grid(
@@ -2798,6 +2844,15 @@ pub export fn zonvie_core_try_get_visible_grids_complete(
     const snapshot = box.core.tryGetVisibleGridsComplete(out) orelse return -1;
     out_total_count.?.* = snapshot.total;
     return @intCast(snapshot.written);
+}
+
+/// zonvie_core_popupmenu_anchor_px: where the main surface draws the showing
+/// completion popup's anchor under split islands. Lock-free.
+pub export fn zonvie_core_popupmenu_anchor_px(p: ?*zonvie_core, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
+    const px = asBox(p orelse return 0).core.popupmenuAnchorPx() orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
 }
 
 /// The message anchor the last flush published. Never takes grid_mu.

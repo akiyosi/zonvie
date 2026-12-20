@@ -1341,6 +1341,12 @@ pub const Core = struct {
     // goes into its card (split_islands.hasStatus). From the RPC notification
     // "zonvie_laststatus" (setupLastStatusReporter); Neovim's default until then.
     laststatus: std.atomic.Value(u8) = std.atomic.Value(u8).init(2),
+    // Where the main surface draws the showing buffer-completion popup's
+    // anchor under split islands (flush.popupmenuAnchorPx), x in the high
+    // half and y in the low, or popupmenu_anchor_none. Written by the flush
+    // that shows or hides the popup; atomic so a frontend reads it from any
+    // thread without a lock (zonvie_core_popupmenu_anchor_px).
+    popupmenu_anchor_px: std.atomic.Value(u64) = std.atomic.Value(u64).init(popupmenu_anchor_none),
     // Split islands (zonvie_core_set_split_islands); null while off. grid_mu.
     split_islands_cfg: ?SplitIslandsConfig = null,
     // The main surface's split layout the last layer list was placed with,
@@ -2058,6 +2064,40 @@ pub const Core = struct {
         self.ui_attach_ready = true;
         self.ui_attach_cond.signal(clock.io());
         self.log.write("notifyLayoutReady: rows={d} cols={d}\n", .{ rows, cols });
+    }
+
+    /// No pixel anchor: x is a value no surface pixel has.
+    const popupmenu_anchor_none: u64 = @as(u64, @as(u32, @bitCast(@as(i32, std.math.minInt(i32))))) << 32;
+
+    pub fn setPopupmenuAnchorPx(self: *Core, px: ?[2]i32) void {
+        const p = px orelse return self.popupmenu_anchor_px.store(popupmenu_anchor_none, .release);
+        if (p[0] == std.math.minInt(i32)) return self.popupmenu_anchor_px.store(popupmenu_anchor_none, .release);
+        self.popupmenu_anchor_px.store(@as(u64, @as(u32, @bitCast(p[0]))) << 32 | @as(u32, @bitCast(p[1])), .release);
+    }
+
+    /// The pixel setPopupmenuAnchorPx stored, null for none. Any thread.
+    pub fn popupmenuAnchorPx(self: *const Core) ?[2]i32 {
+        const v = self.popupmenu_anchor_px.load(.acquire);
+        const x: i32 = @bitCast(@as(u32, @truncate(v >> 32)));
+        if (x == std.math.minInt(i32)) return null;
+        return .{ x, @bitCast(@as(u32, @truncate(v))) };
+    }
+
+    /// The main grid size an nvim_ui_attach goes out with is a size this UI
+    /// asked for, as one sent by nvim_ui_try_resize is: Neovim's first
+    /// grid_resize answers it. The attach takes the latest size the frontend
+    /// laid out (a resize that came before the attach), which need not be the
+    /// one notifyLayoutReady recorded; unrecorded, its answer read as Neovim
+    /// resizing the grid itself (on_main_grid_size) once any other size had
+    /// been requested in between, as split islands' first layout does.
+    /// A size that already is the last requested one is on record, or needs
+    /// none (a reconnect at the same size): nothing changes for it.
+    /// Caller holds grid_mu.
+    pub fn noteAttachSizeLocked(self: *Core, rows: u32, cols: u32) void {
+        if (rows == self.last_layout_rows and cols == self.last_layout_cols) return;
+        self.last_layout_rows = rows;
+        self.last_layout_cols = cols;
+        self.requested_main_sizes.record(rows, cols);
     }
 
     /// True when synchronous teardown would either join the caller itself or
@@ -4171,8 +4211,15 @@ pub const Core = struct {
         // east-anchored float in a view mode ends on its placed right edge.
         info.start_col = if (placed) |sp| blk: {
             const gw: i64 = @max(1, self.cell_w_px);
+            const gh: i64 = @max(1, self.cell_h_px);
             // In cells: the hit box is Neovim's, not the split layout's pixels.
-            const origin = flush.placedGridOriginPx(&self.grid, gid, p, sp, cols, gw, @max(1, self.cell_h_px), null);
+            const origin = flush.placedGridOriginPx(&self.grid, gid, p, sp, cols, gw, gh, null);
+            // In pixels: where the layout draws the layer (collectSurfaceLayers'
+            // rule), which under split islands is off that lattice.
+            const split: ?*const split_islands.Layout = if (sp.surface == 1) (if (self.split_layout) |*l| l else null) else null;
+            const drawn = if (split) |l| flush.placedGridOriginPx(&self.grid, gid, p, sp, cols, gw, gh, l) else origin;
+            info.x_px = std.math.lossyCast(i32, drawn[0]);
+            info.y_px = std.math.lossyCast(i32, drawn[1]);
             break :blk std.math.lossyCast(i32, @divFloor(origin[0], gw));
         } else grid_mod.saturatingI32FromU32(p.col);
         info.anchor_grid = p.anchor_grid;
@@ -8054,6 +8101,33 @@ test "the main grid request log keeps only the newest requests" {
     while (i <= LayoutRequestLog.capacity + 1) : (i += 1) log.record(i, i);
     try std.testing.expect(!log.consumeAnswer(1, 1));
     try std.testing.expect(log.consumeAnswer(LayoutRequestLog.capacity + 1, LayoutRequestLog.capacity + 1));
+}
+
+test "the size an attach went out with is a requested main grid size" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    // notifyLayoutReady recorded 30 x 100; a resize before the attach left
+    // 29 x 100 pending, and the attach took that.
+    core.last_layout_rows = 30;
+    core.last_layout_cols = 100;
+    core.requested_main_sizes.record(30, 100);
+    core.noteAttachSizeLocked(29, 100);
+    try std.testing.expectEqual(@as(u32, 29), core.last_layout_rows);
+    // The first layout asks for another size before Neovim's first
+    // grid_resize is looked at (split islands' refit, in the first flush).
+    core.last_layout_rows = 28;
+    core.requested_main_sizes.record(28, 100);
+    // That grid_resize carries the attach size: an answer, not Neovim's own.
+    try std.testing.expect(core.requested_main_sizes.consumeAnswer(29, 100));
+    try std.testing.expect(core.requested_main_sizes.consumeAnswer(28, 100));
+
+    // An attach at the size already on record adds no second entry, which a
+    // later `:set lines` back to that size would be taken for.
+    core.last_layout_rows = 30;
+    core.requested_main_sizes.clear();
+    core.requested_main_sizes.record(30, 100);
+    core.noteAttachSizeLocked(30, 100);
+    try std.testing.expectEqual(@as(usize, 1), core.requested_main_sizes.len);
 }
 
 test "a full atlas grows below the maximum, resets once at it, then negative-caches" {

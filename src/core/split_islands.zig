@@ -601,8 +601,9 @@ pub const Cell = struct { row: u32, col: u32 };
 ///     cards is without such rows, never a row of the tabline.
 /// Post: with `m` from toMap, row < grid_rows and col < grid_cols; and
 /// cellAtPx(cellPx(m, root_grid_id, r, c)) == (r, c) for every grid 1 cell.
-/// The caller resolves the cell to a grid as for any cell
-/// (zonvie_core_resolve_pointer_grid), floats included.
+/// The cell names the window or grid 1 cell drawn at the pixel. A float is
+/// drawn off this map, in plain cells from its layer's origin, and is hit by
+/// that rect (pointer_target.resolvePx), not by this cell.
 pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
     if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return .{ .row = 0, .col = 0 };
     for (mapWindows(m)) |w| {

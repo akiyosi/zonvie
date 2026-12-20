@@ -591,15 +591,22 @@ typedef struct zonvie_split_map {
        cell next to the pixel, so a drag in a gap is a window resize for
        Neovim; between the rows above the windows and the top cards, the
        first window row.
-   The cell is always inside grid 1. Resolve it to a grid as for any cell
-   (zonvie_core_resolve_pointer_grid). The outputs are left as they were for
-   a NULL map. Pure; any thread. */
+   The cell is always inside grid 1. It names the split window or grid 1
+   cell drawn at the pixel, not a float there: a float is drawn in plain
+   cells from its layer's origin, off this map. For the grid under a pixel
+   call zonvie_core_resolve_pointer_px, which uses this cell for the windows
+   and each float's drawn rect. The outputs are left as they were for a NULL
+   map. Pure; any thread. */
 ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
                                          int32_t *out_row, int32_t *out_col);
 
 /* Where cell (row, col) of grid `grid_id` is drawn on the main surface: its
    top-left in surface pixels. The one cell -> pixel rule under split
-   islands, for a hit test's origin, a popup's anchor, a cursor.
+   islands for a cell of grid 1 or of a split window (a cursor, an IME
+   caret, a rect of grid 1 cells). Two questions it does not answer have a
+   call of their own, because a float is on no cell of the map: a completion
+   popup's anchor (zonvie_core_popupmenu_anchor_px) and the grid under a
+   pixel (zonvie_core_resolve_pointer_px).
      - `grid_id` a window of `map` (a split): the window's own cell, in plain
        cells from its grid origin. row / col may lie outside the window (the
        row under its last line, a negative column): the lattice runs on.
@@ -1856,6 +1863,15 @@ typedef struct zonvie_grid_info {
      * footprint in surface cells, the unit start_row/start_col and hit tests
      * use. */
     int32_t grid_rows;
+    /* Where the grid's layer is drawn on the surface that places it, in
+     * surface pixels: the x_px / y_px of its zonvie_layer, from the state of
+     * this snapshot. 0 for a surface root. On the plain cell lattice this is
+     * start_col / start_row in cells; under split islands a float sits where
+     * its anchor puts it, which no cell of grid 1 names, so a hit test of a
+     * float there uses this rect (x_px, y_px, cols x rows cells):
+     * zonvie_core_resolve_pointer_px. */
+    int32_t x_px;
+    int32_t y_px;
 } zonvie_grid_info;
 
 /* Where message boxes (ext-float messages, the toast, the minis) are placed.
@@ -1878,6 +1894,31 @@ typedef struct zonvie_msg_anchor {
    own, never the grid lock: safe from the UI thread while a flush runs.
    False before the first flush of a session. */
 ZONVIE_API bool zonvie_core_msg_anchor(zonvie_core *core, zonvie_msg_anchor *out);
+
+/* Where the main surface draws the anchor of the buffer-completion popup
+   that is showing (ZONVIE_GRID_ID_POPUPMENU), in surface pixels, while split
+   islands lay that surface out. The popup's on_external_window gives the
+   anchor as a global cell (start_row, start_col), which a frontend turns
+   into start_col * cell_w, start_row * cell_h; under split islands the
+   surface is off that lattice, and an anchor in a float is on no cell of the
+   split map either (a float is drawn in plain cells from where its own
+   anchor puts it). This is the pixel to use in place of that product: the
+   top-left of a global cell whose left and bottom edges are the anchor
+   cell's (the anchor cell's own top-left, unless its grid has a font of its
+   own), where the anchor's layer draws it. Everything else about the
+   placement (below the cell or flipped above it, the horizontal shift) is
+   unchanged.
+
+   Returns 1 and fills the outputs only while such a popup is showing, its
+   anchor is on the main surface, and split islands are on. Returns 0,
+   outputs untouched, otherwise (split islands off, cmdline completion, an
+   anchor in an external window, no popup): place from the cell as before.
+
+   The value is set in the flush that shows the popup, before its
+   on_external_window, from that flush's layout, and cleared when the popup
+   hides. Lock-free; any thread. Read it when on_external_window for the
+   popup arrives to pair it with that placement. */
+ZONVIE_API int zonvie_core_popupmenu_anchor_px(zonvie_core *core, int32_t *out_x_px, int32_t *out_y_px);
 
 /* Move the tab at from_idx (0-based) to the drop insertion index drop_idx of
    the tab list before the move, as one command that also makes it current.

@@ -580,7 +580,9 @@ fn handleRpcStreamFailure(self: *Core, reason: anyerror) void {
 
 fn requestRedrawRecoveryAttach(self: *Core) !void {
     // Serialize the attach size with the latest-wins resize state, matching the
-    // initial session attach path.
+    // initial session attach path (grid_mu first, for noteAttachSizeLocked).
+    self.grid_mu.lockUncancelable(clock.io());
+    defer self.grid_mu.unlock(clock.io());
     self.pending_resize_mu.lockUncancelable(clock.io());
     defer self.pending_resize_mu.unlock(clock.io());
 
@@ -598,6 +600,7 @@ fn requestRedrawRecoveryAttach(self: *Core) !void {
         @max(1, self.ui_attach_cols);
 
     const id = try self.requestUiAttachTracked(rows, cols);
+    self.noteAttachSizeLocked(rows, cols);
     self.redraw_recovery_attach_rows = rows;
     self.redraw_recovery_attach_cols = cols;
     self.redraw_recovery_msgid = id;
@@ -3066,6 +3069,10 @@ pub fn runLoop(self: *Core) void {
         // below; one that arrives after waits until attach+drain complete.
         var attach_failed = false;
         {
+            // grid_mu first (the order updateLayoutPx takes them in): the
+            // attach size joins the requested-size record under it.
+            self.grid_mu.lockUncancelable(clock.io());
+            defer self.grid_mu.unlock(clock.io());
             self.pending_resize_mu.lockUncancelable(clock.io());
             defer self.pending_resize_mu.unlock(clock.io());
             // A resize successfully queued to the previous session can be
@@ -3094,6 +3101,7 @@ pub fn runLoop(self: *Core) void {
                 self.ui_attached.store(true, .seq_cst);
                 self.ui_attach_rows = attach_rows;
                 self.ui_attach_cols = attach_cols;
+                self.noteAttachSizeLocked(attach_rows, attach_cols);
                 self.pending_resize_valid = false;
                 self.pending_resize_sequence = 0;
                 self.flushPendingUiStateLocked();

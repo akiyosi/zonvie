@@ -276,6 +276,48 @@ ZONVIE_API int zonvie_core_resolve_pointer_grid(
     int require_scrollable,
     zonvie_pointer_hit *out);
 
+/* Which grid is under surface pixel (x_px, y_px) of `surface_id`: one call
+   for the pixel -> grid step of a click or a wheel event, on the cell
+   lattice and under split islands.
+
+   `map` is the main surface's split map (on_surface_cards) while split
+   islands lay that surface out and `surface_id` is 1; NULL otherwise (an
+   external window, split islands off). `cell_w_px` x `cell_h_px` is the cell
+   the surface's layers are drawn in.
+
+     - map NULL: the pixel's cell is (floor(y_px / cell_h_px),
+       floor(x_px / cell_w_px)) and the answer is exactly
+       zonvie_core_resolve_pointer_grid's for that cell.
+     - map given: the pixel's cell is zonvie_split_map_cell_at's, and each
+       grid is hit where it is drawn. A float (zonvie_grid_info.zindex > 0)
+       is hit inside its layer's rect, cols x rows cells from
+       (zonvie_grid_info.x_px, y_px): it is drawn in plain cells from where
+       its anchor puts it, so over a gap its cell box (start_row / start_col)
+       and its drawn box are a gap apart. A split window and the root are
+       hit by the cell, which the map already takes from where they are
+       drawn. Skipped grids, the wheel's rule and the front-most choice are
+       zonvie_core_resolve_pointer_grid's.
+
+   `out` names the grid and the pointer's cell in it: for a float under a
+   map, its plain cell under the pixel; otherwise the cell less the grid's
+   start_row / start_col. A caller that eases scrolls or draws the grid in
+   its own font still takes the cell from the grid's layer
+   (zonvie_core_pointer_cell_in_grid).
+
+   Pure, no lock. Returns 1 and fills `out` on a hit; 0, `out` untouched,
+   when nothing matches or a cell size is 0. */
+ZONVIE_API int zonvie_core_resolve_pointer_px(
+    const zonvie_grid_info *grids,
+    size_t count,
+    int64_t surface_id,
+    const zonvie_split_map *map,
+    int32_t x_px,
+    int32_t y_px,
+    uint32_t cell_w_px,
+    uint32_t cell_h_px,
+    int require_scrollable,
+    zonvie_pointer_hit *out);
+
 /* The cell a pixel names inside a grid drawn in its own font. local_* is
    relative to the layer's origin. The layer is extent_* large; the grid on it
    is rows x cols of cell_* cells (pass 0 for a size the caller does not have:

@@ -1022,14 +1022,18 @@ pub fn resolveMouseTarget(
 ) MouseTarget {
     const target = MouseTarget{ .grid_id = root_grid_id, .x = x, .y = y };
     if (cell_w == 0 or row_h == 0 or layers.len <= 1 or grids.len == 0) return target;
-    const cell = rootCellAt(split_map, x, y, cell_w, row_h);
+    // The pixel's cell (rootCellAt's) and, under split islands, each float
+    // by the rect it is drawn in: a float over a gap is off the map's cells.
     var hit: app_mod.zonvie_pointer_hit = undefined;
-    if (app_mod.zonvie_core_resolve_pointer_grid(
+    if (core.zonvie_core_resolve_pointer_px(
         grids.ptr,
         grids.len,
         root_grid_id,
-        cell.row,
-        cell.col,
+        split_map,
+        x,
+        y,
+        cell_w,
+        row_h,
         0, // a click
         &hit,
     ) == 0) return target;
@@ -1200,11 +1204,19 @@ pub fn handleMouseWheel(
     // (resolveMouseTarget): under split islands the map's, so the wheel
     // scrolls the window whose card the pointer is over and not the one the
     // plain lattice would put there.
+    // The map is copied out of the lock for the resolve below, which tests
+    // each float by its drawn rect (zonvie_core_resolve_pointer_px).
+    var split_map: core.SplitMap = undefined;
+    var have_split_map = false;
     const cell = blk: {
         if (is_main_window and sidebar_caption.splitIslands(app)) {
             app.mu.lockUncancelable(core.clock.io());
             defer app.mu.unlock(core.clock.io());
-            if (splitMapFor(app, grid_id)) |m| break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h);
+            if (splitMapFor(app, grid_id)) |m| {
+                split_map = m.*;
+                have_split_map = true;
+                break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h);
+            }
         }
         break :blk cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
     };
@@ -1227,18 +1239,15 @@ pub fn handleMouseWheel(
         // window, and that one hit-tested floats an external surface hosts.
         const grids: []const app_mod.GridInfo = if (corep) |cp| app.getVisibleGridsCached(cp) else &.{};
         var hit: app_mod.zonvie_pointer_hit = undefined;
-        if (grids.len > 0 and app_mod.zonvie_core_resolve_pointer_grid(
-            grids.ptr,
-            grids.len,
-            grid_id,
-            row,
-            col,
-            // Vertical wheel only: a float showing all its lines lets it
-            // through. "Can scroll" is a line-count test, so a sideways wheel
-            // over a nowrap float must still reach the float (as on macOS).
-            if (horizontal) 0 else 1,
-            &hit,
-        ) != 0) {
+        // Vertical wheel only: a float showing all its lines lets it
+        // through. "Can scroll" is a line-count test, so a sideways wheel
+        // over a nowrap float must still reach the float (as on macOS).
+        const require_scrollable: c_int = if (horizontal) 0 else 1;
+        const found = grids.len > 0 and (if (have_split_map)
+            core.zonvie_core_resolve_pointer_px(grids.ptr, grids.len, grid_id, &split_map, px - origin.x, py - origin.y, cell_w, row_h, require_scrollable, &hit)
+        else
+            app_mod.zonvie_core_resolve_pointer_grid(grids.ptr, grids.len, grid_id, row, col, require_scrollable, &hit)) != 0;
+        if (found) {
             target_grid_id = hit.grid_id;
             target_row = hit.row;
             target_col = hit.col;

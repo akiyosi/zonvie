@@ -171,7 +171,20 @@ pub fn resolve(p: *Pointer, cp: *core.zonvie_core, x: f64, y: f64, require_scrol
     const c = surfaceCell(app, p.surface_id, x, y) orelse return null;
     refreshGrids(app, cp);
     var hit: core.zonvie_pointer_hit = undefined;
-    if (core.zonvie_core_resolve_pointer_grid(&app.pointer_grids, app.pointer_grids_len, p.surface_id, c.row, c.col, require_scrollable, &hit) != 0) {
+    // Under split islands a float is hit by the rect it is drawn in, which
+    // over a gap is off the map's cells (zonvie_core_resolve_pointer_px).
+    const found = blk: {
+        if (p.surface_id == 1) {
+            app.mu.lockUncancelable(clock.io());
+            defer app.mu.unlock(clock.io());
+            if (app.splitActive()) {
+                const s: f64 = app.scale;
+                break :blk core.zonvie_core_resolve_pointer_px(&app.pointer_grids, app.pointer_grids_len, p.surface_id, &app.split.map, @intFromFloat(@floor(x * s)), @intFromFloat(@floor(y * s)), app.cell_w_px, app.cell_h_px, require_scrollable, &hit);
+            }
+        }
+        break :blk core.zonvie_core_resolve_pointer_grid(&app.pointer_grids, app.pointer_grids_len, p.surface_id, c.row, c.col, require_scrollable, &hit);
+    };
+    if (found != 0) {
         if (hit.grid_id == p.surface_id) return rootCell(p, x, y, false);
         return gridCell(p, hit.grid_id, x, y) orelse .{ .grid_id = hit.grid_id, .row = hit.row, .col = hit.col };
     }

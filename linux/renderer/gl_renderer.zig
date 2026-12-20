@@ -1493,12 +1493,17 @@ pub fn msgAnchorPx(app: *const App, surface_id: i64, mode: core.config.MsgPositi
 
 /// Where surface `surface_id` draws a buffer completion's anchor cell when
 /// that is not the plain cell lattice (overlay_layout.Inputs.pum_anchor_px):
-/// on the main view under split islands, where the committed map puts that
-/// grid 1 cell. Null elsewhere. Caller holds App.mu.
+/// on the main view under split islands, the pixel the core gives for the
+/// showing popup's anchor (zonvie_core_popupmenu_anchor_px: the anchor's
+/// layer, a split window's or a float's, which is on no cell of the map),
+/// else where the committed map puts that grid 1 cell. Null elsewhere.
+/// Caller holds App.mu.
 fn pumAnchorPx(app: *const App, surface_id: i64) ?[2]i32 {
     if (surface_id != 1 or !app.splitActive()) return null;
     const pum = app.overlays[@intFromEnum(overlay_layout.Kind.popupmenu)];
     if (!pum.open or pum.start_row < 0 or pum.start_col < 0) return null;
+    var px: [2]i32 = undefined;
+    if (core.zonvie_core_popupmenu_anchor_px(app.corep, &px[0], &px[1]) != 0) return px;
     return main_view.cellPx(&app.split.map, 1, pum.start_row, pum.start_col);
 }
 
