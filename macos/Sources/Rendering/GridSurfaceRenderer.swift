@@ -645,6 +645,8 @@ func encodeSurfaceBloom(
     glowTextures: SurfaceGlowTextures,
     intensity: Float,
     radiusScale: Float,
+    /// See encodeSurfaceBloomPasses.
+    compositeIntoBackTex: Bool = true,
     /// The extract pass's own pipeline is handed back, because the vertices a
     /// surface extracts are drawn with it and both callers need it inside.
     encodeExtractVertices: (MTLRenderCommandEncoder, MTLRenderPipelineState) -> Void
@@ -690,6 +692,7 @@ func encodeSurfaceBloom(
         intensity: intensity,
         chain: chain,
         radiusScale: radiusScale,
+        compositeIntoBackTex: compositeIntoBackTex,
         encodeExtractVertices: { enc in encodeExtractVertices(enc, extractPipe) }
     )
 }
@@ -4049,8 +4052,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // Shared with ExternalGridView; only where the intensity and the
             // radius are read from differs.
             // Split islands: each window's pane that owes pixels, redrawn
-            // whole (glow is off while the surface has several panes).
-            // A frame drawn as one pane leaves the split panes' pixels behind.
+            // whole. A frame drawn as one pane leaves the split panes'
+            // pixels behind.
             if f.splitCards == nil { splitPanesStale = true }
             if let split = f.splitCards,
                !encodeSplitPanes(&f, split, cmd: cmd, pixelFormat: view.colorPixelFormat) {
@@ -4058,18 +4061,24 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 gpuSubmitted = true
                 return
             }
+            // Split islands: the panes hold the windows' pixels, so the
+            // halos go over the composited frame (encodeBackBufferToDrawable),
+            // not into the back buffer; the extract covers the whole grid
+            // area, which the cards run past whole cells into.
+            f.glowOnPad = f.glowEnabled && f.splitCards != nil
             let glowPassSucceeded = encodeSurfaceBloom(
-                enabled: f.glowEnabled && f.splitCards == nil,
+                enabled: f.glowEnabled,
                 shared: shared,
                 cmd: cmd,
                 backTex: backTex,
                 pixelFormat: view.colorPixelFormat,
-                viewportMetrics: f.viewportMetrics,
+                viewportMetrics: f.splitCards == nil ? f.viewportMetrics : splitGridAreaMetrics(f),
                 drawableSize: gridDrawableSize(view),
                 glowTextures: glowTextures,
                 intensity: host?.core?.getGlowIntensity() ?? 0.8,
                 // One read, for both the chain's depth and the taps' reach.
-                radiusScale: host?.core?.getGlowRadiusScale() ?? 1.0
+                radiusScale: host?.core?.getGlowRadiusScale() ?? 1.0,
+                compositeIntoBackTex: !f.glowOnPad
             ) { enc, extractPipe in
                 self.encodeGlowExtract(&f, enc: enc, extractPipe: extractPipe, committedCursor: committedCursor)
             }
@@ -5085,8 +5094,28 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             backgroundAlpha: f.backgroundAlpha,
             bindScrollOffsets: { bindSurfaceScrollOffsets(encoder: $0, offsets: f.scrollOffsets) }
         )
+        // The extract target's own size, which every scissor must stay inside.
+        let glowTargetW = glowTextures.extractTex?.width ?? 1
+        let glowTargetH = glowTextures.extractTex?.height ?? 1
+        // Split islands: the pass maps the whole grid area (splitGridAreaMetrics),
+        // so every placement below is restated for that extent.
+        let split = f.splitCards
+        let splitExtentPx = simd_float2(Float(backBufferSize.width), Float(backBufferSize.height))
+        let splitRootBottomPx = split.map { self.splitRootBottomPx($0, cellH: Int(f.cellHi)) } ?? 0
 
-        if f.rowMode {
+        if let split, f.rowMode {
+            // Grid 1's glyphs light where the composite shows them: each
+            // segment moved to its place (a card's statusline, a full-width
+            // row), never the lattice rows under the cards.
+            let frame = f
+            forEachPlacedRootSegment(
+                split, enc: enc, surfaceOriginPx: f.rootLayerOrigin, extentPx: splitExtentPx, scale: 0.5,
+                targetWidth: glowTargetW, targetHeight: glowTargetH
+            ) { rows in
+                encodeSurfaceResolvedRows(encoder: enc, rows: rows, resolve: { frame.resolveRow($0) })
+            }
+            enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: glowTargetW, height: glowTargetH))
+        } else if f.rowMode {
             func resolvedSmoothRowState(_ logicalRow: Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)? {
                 resolveSurfaceSmoothRow(
                     logicalRow: logicalRow,
@@ -5104,10 +5133,6 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // editor row is one of these, so extracting only the root
         // grid leaves the whole screen unlit.
         if layerSnapshot.count > 1 {
-            // The extract target's own size, which the scissor
-            // must stay inside.
-            let glowTargetW = glowTextures.extractTex?.width ?? 1
-            let glowTargetH = glowTextures.extractTex?.height ?? 1
             for entry in layerSnapshot.dropFirst() {
                 let layer = entry.layer
                 guard let set = entry.set else { continue }
@@ -5117,10 +5142,31 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 // (and as the external surface's glow does): a
                 // shifted edge row or a retained row must neither
                 // light nor occlude outside the layer's rect.
-                guard f.placeLayer(
+                guard let placed = f.placeLayer(
                     enc, layer, rows: rowCount,
                     scale: 0.5, targetWidth: glowTargetW, targetHeight: glowTargetH
-                ) != nil else { continue }
+                ) else { continue }
+                // Split islands: the core already put each window at its
+                // card, so only the pass's extent differs; a per-row offset
+                // is carried onto it. A float or the message grid stops at
+                // grid 1's mapped bottom, as the overlay cuts it.
+                if split != nil {
+                    bindLayerTransform(encoder: enc, LayerTransform(originPx: placed.drawOriginPx, extentPx: splitExtentPx))
+                    bindSingleSurfaceScrollOffset(
+                        encoder: enc,
+                        offset: placed.bodilyMoved ? nil : surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets).map {
+                            f.carriedScrollOffset($0, shiftYPx: 0, targetHeightPx: splitExtentPx.y)
+                        })
+                    if layer.isFloat || layer.isMsg {
+                        guard let cut = makeSurfaceLayerScissor(
+                            originPx: placed.drawOriginPx,
+                            widthPx: layer.drawWidthPx(surfaceCellWidthPx: Int(f.cellWi)),
+                            heightPx: min(layer.drawHeightPx(rows: rowCount, surfaceCellHeightPx: Int(f.cellHi)),
+                                          splitRootBottomPx - Int(placed.drawOriginPx.y.rounded(.down))),
+                            scale: 0.5, targetWidth: glowTargetW, targetHeight: glowTargetH) else { continue }
+                        enc.setScissorRect(cut)
+                    }
+                }
                 // Pass 0 attenuates what the layers below already
                 // extracted by this layer's background coverage,
                 // pass 1 adds this layer's own light. Back to front
@@ -5167,7 +5213,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 vertexBuffer: cvb,
                 vertexCount: f.cursorCount,
                 layerOriginPx: f.cursorLayerOrigin,
-                viewportMetrics: f.viewportMetrics,
+                viewportMetrics: split == nil ? f.viewportMetrics : splitGridAreaMetrics(f),
                 bindScrollOffsets: { _ in }
             )
         }
@@ -5262,6 +5308,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 return .notEncoded
             }
             source = padded
+            // Before the window chains, as the halos are in the back buffer
+            // without split islands: a chained window's paste covers them.
+            if f.glowOnPad {
+                guard encodePadGlowComposite(f, cmd: cmd, target: padded, backTex: backTex, inset: inset) else {
+                    return .notEncoded
+                }
+            }
             if let below = belowFloats {
                 belowFloats = padBelowFloats(f, cmd: cmd, below: below, view: view, inset: inset)
             }
@@ -5837,7 +5890,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// Split panes' textures by window grid id, card-sized. Draw thread only.
     private var splitPaneTextures: [Int64: MTLTexture] = [:]
     private var splitPaneGoneScratch: [Int64] = []
-    /// Whether the skips of glow and window chains under several panes were logged.
+    /// Whether the skip of window chains under several panes was logged.
     private var loggedSplitPaneSkips = false
     /// Textures of closed or outgrown panes, kept for the next pane they fit.
     private var splitTexturePool: [MTLTexture] = []
@@ -6164,7 +6217,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     ) -> Bool {
         if !loggedSplitPaneSkips {
             loggedSplitPaneSkips = true
-            ZonvieCore.appLog("[split_islands] glow and window shader chains are off while the surface has several panes")
+            ZonvieCore.appLog("[split_islands] window shader chains are off while the surface has several panes")
         }
         splitPaneGoneScratch.removeAll(keepingCapacity: true)
         for id in splitPaneTextures.keys where !split.cards.contains(where: { $0.grid_id == id }) {
@@ -6422,6 +6475,74 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    /// The pixel space of a pass over the whole grid area under split islands:
+    /// the back buffer's logical extent rather than the whole-cell viewport,
+    /// because the cards run past whole cells by the gaps. The composite puts
+    /// this space at the grid inset, as it puts the back buffer.
+    private func splitGridAreaMetrics(_ f: MainSurfaceFrame) -> SurfaceViewportMetrics {
+        assert(f.splitCards != nil, "the grid-area metrics belong to split islands")
+        return SurfaceViewportMetrics(
+            viewportWidth: Double(backBufferSize.width), viewportHeight: Double(backBufferSize.height),
+            drawableSize: backBufferSize, layerOriginPx: f.viewportMetrics.layerOriginPx)
+    }
+
+    /// How far root segment `s` moves grid 1's cells: cell (s.row, s.col),
+    /// at its lattice place (col * cellW, row * cellH), lands at the
+    /// segment's (x_px, y_px). Pure. Pre: cell sizes positive.
+    static func splitSegmentShiftPx(_ s: zonvie_root_segment, cellWPx: Int, cellHPx: Int) -> simd_float2 {
+        precondition(cellWPx > 0 && cellHPx > 0, "cell size must be positive")
+        return simd_float2(Float(Int(s.x_px) - Int(s.col) * cellWPx), Float(Int(s.y_px) - Int(s.row) * cellHPx))
+    }
+
+    /// Split islands: each grid 1 segment with its scissor set to the
+    /// segment's rect and the layer transform binding that moves its cells
+    /// there, then `draw` given its rows. The surface's (0, 0) lies at
+    /// `surfaceOriginPx` in a pass of `extentPx`; the target is `scale` times
+    /// that pass in size. The scissor is left at the last segment's.
+    private func forEachPlacedRootSegment(
+        _ split: SplitCards, enc: MTLRenderCommandEncoder, surfaceOriginPx: simd_float2, extentPx: simd_float2,
+        scale: Float, targetWidth: Int, targetHeight: Int, draw: (Range<Int>) -> Void
+    ) {
+        let cw = Int(max(1, cellWidthPx.rounded(.up))), ch = Int(max(1, cellHeightPx.rounded(.up)))
+        forEachRootSegment(split) { s, _ in
+            guard let sr = makeSurfaceLayerScissor(
+                originPx: surfaceOriginPx + simd_float2(Float(s.x_px), Float(s.y_px)),
+                widthPx: Int(s.cols) * cw, heightPx: Int(s.rows) * ch, scale: scale,
+                targetWidth: targetWidth, targetHeight: targetHeight) else { return }
+            enc.setScissorRect(sr)
+            bindLayerTransform(encoder: enc, LayerTransform(
+                originPx: surfaceOriginPx + Self.splitSegmentShiftPx(s, cellWPx: cw, cellHPx: ch),
+                extentPx: extentPx))
+            draw(Int(s.row)..<Int(s.row + s.rows))
+        }
+    }
+
+    /// Split islands: this frame's halos (glow textures, extracted over
+    /// splitGridAreaMetrics) added over `target`, the composited frame, with
+    /// the extract's origin at the grid inset. `backTex` is the texture the
+    /// glow chain was planned over: the extract spans its allocated extent.
+    /// Pre: f.glowOnPad, and the bloom was encoded earlier in `cmd`.
+    private func encodePadGlowComposite(
+        _ f: MainSurfaceFrame, cmd: MTLCommandBuffer, target: MTLTexture, backTex: MTLTexture,
+        inset: (left: CGFloat, right: CGFloat, top: CGFloat)
+    ) -> Bool {
+        assert(f.glowOnPad, "the halos are in the back buffer unless glowOnPad")
+        guard let pipe = shared.glowCompositePipeline, let vb = shared.copyVertexBuffer,
+              let samp = shared.bilinearSampler else { return false }
+        // The viewport stays inside the target; uvScale keeps the extract's
+        // texel-to-pixel mapping where the edge cuts it.
+        let w = min(Double(backTex.width), Double(target.width) - Double(inset.left))
+        let h = min(Double(backTex.height), Double(target.height) - Double(inset.top))
+        guard w > 0, h > 0 else { return true }
+        return encodeSurfaceGlowComposite(
+            cmd: cmd, target: target,
+            viewport: MTLViewport(originX: Double(inset.left), originY: Double(inset.top),
+                                  width: w, height: h, znear: 0, zfar: 1),
+            uvScale: SIMD2(Float(w / Double(backTex.width)), Float(h / Double(backTex.height))),
+            glowTextures: glowTextures, compositePipeline: pipe,
+            copyVertexBuffer: vb, bilinearSampler: samp)
+    }
+
     /// Where a cursor on grid 1 is placed under split islands: moved with the
     /// segment that holds its cell, as the panes move those rows. The cell
     /// is the cursor's top-left vertex (grid-local px; the slot is shared
@@ -6520,9 +6641,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // The composite put the grid at the inset; the cursor goes there too.
         // Split panes run past whole cells by the gaps: the cursor maps over
         // the whole grid area there, or one past the last whole cell is cut.
-        let vm = f.splitCards == nil ? f.viewportMetrics : SurfaceViewportMetrics(
-            viewportWidth: Double(backBufferSize.width), viewportHeight: Double(backBufferSize.height),
-            drawableSize: backBufferSize, layerOriginPx: f.viewportMetrics.layerOriginPx)
+        let vm = f.splitCards == nil ? f.viewportMetrics : splitGridAreaMetrics(f)
         let viewportMetrics = insetPx == 0 && insetTopPx == 0 ? vm : SurfaceViewportMetrics(
             viewportWidth: vm.viewportWidth, viewportHeight: vm.viewportHeight,
             drawableSize: CGSize(width: Double(vm.fragmentWidth), height: Double(vm.fragmentHeight)),
@@ -7067,6 +7186,10 @@ struct MainSurfaceFrame {
     var commitRevision: UInt64 = 0
     /// The committed split islands' cards; nil draws the surface as one pane.
     var splitCards: GridSurfaceRenderer.SplitCards?
+    /// This frame's bloom left its halos in the glow textures for the
+    /// composited frame (split islands) instead of adding them to the back
+    /// buffer. Implies `splitCards != nil` and `glowEnabled`.
+    var glowOnPad = false
     var atlasTex: MTLTexture?
     var dirtyRectPx: CGRect?
     /// Swapped with `dirtyRowsScratch`, so a frame allocates no row list.

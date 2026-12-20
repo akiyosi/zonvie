@@ -4055,6 +4055,9 @@ func encodeSurfaceBloomPasses(
     /// default radius. It sets how far each Kawase tap reaches; how deep the
     /// chain goes is already decided, in `chain`.
     radiusScale: Float,
+    /// False when the caller composites the halos itself
+    /// (encodeSurfaceGlowComposite) onto another target.
+    compositeIntoBackTex: Bool = true,
     encodeExtractVertices: (MTLRenderCommandEncoder) -> Void
 ) -> Bool {
     guard let extractTex = glowTextures.extractTex,
@@ -4120,24 +4123,44 @@ func encodeSurfaceBloomPasses(
         }
     }
 
-    // Composite → backBuffer (additive blend)
+    // A surface that composites the halos elsewhere (split islands: onto the
+    // composited frame) leaves the back buffer as drawn.
+    guard compositeIntoBackTex else { return true }
+    // No viewport: the full back buffer, so blur bleed extends naturally
+    // into margin areas beyond the grid viewport.
+    return encodeSurfaceGlowComposite(
+        cmd: cmd, target: backTex, viewport: nil, uvScale: fullUVScale,
+        glowTextures: glowTextures, compositePipeline: compositePipeline,
+        copyVertexBuffer: copyVertexBuffer, bilinearSampler: bilinearSampler)
+}
+
+/// The bloom's last pass: the blurred extract added over `target` (additive
+/// blend), the extract's full extent mapped onto `viewport` (nil: the whole
+/// target) with `uvScale` selecting the part of it that lands there.
+/// Pre: encodeSurfaceBloomPasses encoded this frame's extract and blur into
+/// `glowTextures` earlier in the same command buffer.
+func encodeSurfaceGlowComposite(
+    cmd: MTLCommandBuffer, target: MTLTexture, viewport: MTLViewport?, uvScale: SIMD2<Float>,
+    glowTextures: SurfaceGlowTextures, compositePipeline: MTLRenderPipelineState,
+    copyVertexBuffer: MTLBuffer, bilinearSampler: MTLSamplerState
+) -> Bool {
+    guard let extractTex = glowTextures.extractTex, let intensityBuf = glowTextures.intensityBuffer else { return false }
     let compositeRPD = MTLRenderPassDescriptor()
-    compositeRPD.colorAttachments[0].texture = backTex
+    compositeRPD.colorAttachments[0].texture = target
     compositeRPD.colorAttachments[0].loadAction = .load
     compositeRPD.colorAttachments[0].storeAction = .store
 
     guard let compositeEnc = cmd.makeRenderCommandEncoder(descriptor: compositeRPD) else { return false }
     compositeEnc.setRenderPipelineState(compositePipeline)
-    // No explicit viewport: default = full backBuffer so blur bleed
-    // extends naturally into margin areas beyond the grid viewport.
+    if let viewport { compositeEnc.setViewport(viewport) }
+    var scale = uvScale
     compositeEnc.setVertexBuffer(copyVertexBuffer, offset: 0, index: 0)
-    compositeEnc.setVertexBytes(&fullUVScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
+    compositeEnc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
     compositeEnc.setFragmentTexture(extractTex, index: 0)
     compositeEnc.setFragmentSamplerState(bilinearSampler, index: 0)
     compositeEnc.setFragmentBuffer(intensityBuf, offset: 0, index: 0)
     compositeEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     compositeEnc.endEncoding()
-
     return true
 }
 
