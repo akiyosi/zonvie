@@ -1349,6 +1349,9 @@ pub const Core = struct {
     // Written only by flush.collectSurfaceLayers; grid_mu.
     split_layout: ?split_islands.Layout = null,
     split_rects: [split_islands.max_splits]split_islands.SplitRect = undefined,
+    /// Why the split windows have the one editor card instead of their own
+    /// (flush.updateSplitLayout logs a change of it); null while they have.
+    split_refused: ?split_islands.LayoutError = null,
     // The cards, extent, window cell rects and grid 1 size last published by
     // flush.emitSurfaceCards, so it fires only on a change. grid_mu.
     last_cards: [split_islands.max_splits]c_api.Card = undefined,
@@ -4395,9 +4398,12 @@ pub const Core = struct {
 
     /// The main grid that fits a drawable: whole cells, or with split islands
     /// on and a split layout in hand, the cells its gaps and paddings leave
-    /// (split_islands.gridSizeFor). At least 1 x 1. Pure.
+    /// (split_islands.gridSizeFor). With split islands on and no layout yet
+    /// (before the first flush), the cells the editor card's margin and
+    /// padding leave, so the first size already clears them. At least 1 x 1.
+    /// Pure.
     pub fn mainGridSize(cfg: ?SplitIslandsConfig, layout: ?*const split_islands.Layout, dw: u32, dh: u32, cw: u32, ch: u32) struct { rows: u32, cols: u32 } {
-        if (cfg) |c| if (layout) |l| {
+        if (cfg) |c| fit: {
             const m: split_islands.Metrics = .{
                 .cell_w_px = @intCast(cw),
                 .cell_h_px = @intCast(ch),
@@ -4405,9 +4411,10 @@ pub const Core = struct {
                 .padding_px = c.padding_px,
                 .gap_px = c.gap_px,
             };
-            const s = split_islands.gridSizeFor(l, @intCast(dw), @intCast(dh), m, .{});
+            const editor = if (layout == null) split_islands.layout(&.{split_islands.editorCardSplit(1, 1)}, 1, 1, m, .{}) catch break :fit else undefined;
+            const s = split_islands.gridSizeFor(layout orelse &editor, @intCast(dw), @intCast(dh), m, .{});
             return .{ .rows = s.rows, .cols = s.cols };
-        };
+        }
         return .{ .rows = @max(@as(u32, 1), dh / ch), .cols = @max(@as(u32, 1), dw / cw) };
     }
 

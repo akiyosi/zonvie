@@ -124,6 +124,30 @@ pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_map_cell_px: the pure cell -> pixel rule (split_islands.cellPx).
+pub export fn zonvie_split_map_cell_px(map: ?*const SplitMap, grid_id: i64, row: i32, col: i32, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
+    const px = split_islands.cellPx(map orelse return 0, grid_id, row, col) orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
+}
+
+/// zonvie_split_map_grid_size: split_islands.mapGridSize.
+pub export fn zonvie_split_map_grid_size(map: ?*const SplitMap, w_px: i32, h_px: i32, out_rows: ?*u32, out_cols: ?*u32) callconv(.c) c_int {
+    const size = split_islands.mapGridSize(map orelse return 0, w_px, h_px) orelse return 0;
+    if (out_rows) |r| r.* = size.rows;
+    if (out_cols) |c| c.* = size.cols;
+    return 1;
+}
+
+/// zonvie_split_map_size_px: split_islands.mapSizePx.
+pub export fn zonvie_split_map_size_px(map: ?*const SplitMap, rows: u32, cols: u32, out_w_px: ?*i32, out_h_px: ?*i32) callconv(.c) c_int {
+    const size = split_islands.mapSizePx(map orelse return 0, rows, cols) orelse return 0;
+    if (out_w_px) |w| w.* = size.w_px;
+    if (out_h_px) |h| h.* = size.h_px;
+    return 1;
+}
+
 /// zonvie_split_map_edge_px: split_islands.AxisMap.edgePx of axis 0 (x) or 1 (y).
 pub export fn zonvie_split_map_edge_px(map: ?*const SplitMap, axis: i32, cell: u32) callconv(.c) i32 {
     const m = map orelse return 0;

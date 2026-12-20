@@ -24,9 +24,12 @@
 const std = @import("std");
 const rules = @import("frontend_rules.zig");
 
-/// The most split windows one layout holds; past it the surface falls back
-/// to one editor card. Also the frontends' card array length.
+/// The most split windows one layout holds; past it the surface gets one
+/// editor card (editorCardSplit). Also the frontends' card array length.
 pub const max_splits: usize = 32;
+/// The main surface's root grid. Never a split window's id, so a card or a
+/// map window with this id is the editor card: all of grid 1 in one card.
+pub const root_grid_id: i64 = 1;
 /// Boundaries per axis: one per split edge at most.
 pub const max_boundaries: usize = max_splits;
 
@@ -46,9 +49,11 @@ pub const SplitRect = struct {
     status_in_gap: bool = false,
 };
 
-/// `.edge`: as `.after`, for the boundary between the bottom cards and the
-/// full-width rows under them (a global statusline, the cmdline); its step is
-/// the axis' `edge_step_px`, a tighter one than between two cards.
+/// `.edge`: as `.after`, for the boundary between the cards and the
+/// full-width rows outside them: after the bottom windows' last row (a global
+/// statusline, the cmdline under them), and after the last row above the top
+/// windows (a tabline). Its step is the axis' `edge_step_px`, a tighter one
+/// than between two cards: those rows are in no card and have no padding.
 pub const BoundaryKind = enum(u32) { replace = 0, after = 1, edge = 2 };
 
 /// Extern: zonvie_split_boundary in include/zonvie_core.h.
@@ -166,6 +171,11 @@ pub const Layout = struct {
     /// statusline, the cmdline). They sit in no card, so no padding follows
     /// them: only the margin parts them from the drawable's bottom.
     rows_below: bool = false,
+    /// The pixels after grid 1's last column and last row (the padding of a
+    /// card there, the margin, the area's far edge): what a drawable needs
+    /// past the mapped cells. `end_h_px` is endHPx.
+    end_w_px: i32 = 0,
+    end_h_px: i32 = 0,
 
     pub fn cards(self: *const Layout) []const Card {
         return self.cards_buf[0..self.cards_len];
@@ -209,6 +219,16 @@ pub const Map = extern struct {
     segments_len: u32 = 0,
     _pad2: u32 = 0,
     segments: [max_segments]Segment = undefined,
+    /// Grid 1's size in cells; 0 x 0 in a map that was not made by toMap.
+    grid_rows: u32 = 0,
+    grid_cols: u32 = 0,
+    /// Layout.end_w_px / end_h_px.
+    end_w_px: i32 = 0,
+    end_h_px: i32 = 0,
+    /// Where grid 1 ends (surface px): the bottom of its lowest card or
+    /// segment. Nothing of the main surface's layers is drawn below it.
+    root_bottom_px: i32 = 0,
+    _pad3: u32 = 0,
 };
 
 /// Each statusline, plus the rows above and below all windows.
@@ -230,10 +250,15 @@ pub const Segment = extern struct {
 /// The grid 1 segments of `l`: each window's statusline in its card, and the
 /// full-width rows above the top windows (a tabline) and below the bottom
 /// ones (a global statusline, the cmdline), which cross no column boundary
-/// and so run on from the map's x origin.
-/// Post: segments do not overlap, and none covers a window's grid cell.
+/// and so run on from the map's x origin. For the editor card
+/// (editorCardSplit) one segment: all of grid 1 at the card's grid origin.
+/// Post: segments do not overlap, and none covers a split window's grid cell.
 pub fn rootSegments(l: *const Layout, splits: []const SplitRect, grid_rows: u32, grid_cols: u32, out: *[max_segments]Segment) u32 {
     std.debug.assert(splits.len == l.cards_len);
+    if (splits.len == 1 and splits[0].grid_id == root_grid_id) {
+        out[0] = .{ .row = 0, .rows = grid_rows, .col = 0, .cols = grid_cols, .x_px = l.cards_buf[0].grid_x_px, .y_px = l.cards_buf[0].grid_y_px };
+        return 1;
+    }
     var n: u32 = 0;
     var top: u32 = grid_rows;
     var bottom: u32 = 0;
@@ -260,8 +285,10 @@ pub fn rootSegments(l: *const Layout, splits: []const SplitRect, grid_rows: u32,
 /// `l`'s pointer map; `splits` are the windows `l` was made from, in order.
 pub fn toMap(l: *const Layout, splits: []const SplitRect, grid_rows: u32, grid_cols: u32) Map {
     std.debug.assert(splits.len == l.cards_len);
-    var m: Map = .{ .x = l.x, .y = l.y, .len = @intCast(l.cards_len) };
+    var m: Map = .{ .x = l.x, .y = l.y, .len = @intCast(l.cards_len), .grid_rows = grid_rows, .grid_cols = grid_cols, .end_w_px = l.end_w_px, .end_h_px = l.end_h_px };
     m.segments_len = rootSegments(l, splits, grid_rows, grid_cols, &m.segments);
+    for (l.cards()) |c| m.root_bottom_px = @max(m.root_bottom_px, c.y_px + c.h_px);
+    for (m.segments[0..m.segments_len]) |s| m.root_bottom_px = @max(m.root_bottom_px, s.y_px + @as(i32, @intCast(s.rows)) * l.y.cell_px);
     for (l.cards(), splits, 0..) |c, s, i| m.windows[i] = .{
         .grid_id = s.grid_id,
         .row = s.row,
@@ -346,6 +373,17 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
         .y = .{ .origin_px = area.top + m.margin_px + m.padding_px, .cell_px = m.cell_h_px, .boundary_step_px = step, .edge_step_px = edge_step },
     };
 
+    // Rows above the top windows (a tabline) are in no card: they start at
+    // the margin with no padding, and the top cards start a gap below them,
+    // as the rows under the bottom windows end at the margin a gap below the
+    // bottom cards.
+    var top_rows: u32 = if (splits.len == 0) 0 else grid_rows;
+    for (splits) |s| top_rows = @min(top_rows, s.row);
+    if (top_rows > 0) {
+        out.y.origin_px = area.top + m.margin_px;
+        try insertBoundary(&out.y, .{ .cell = top_rows - 1, .kind = .edge });
+    }
+
     for (splits, 0..) |s, i| {
         const status_rows: u32 = @intFromBool(s.has_status);
         if (s.rows == 0 or s.cols == 0) return error.InvalidLayout;
@@ -377,6 +415,8 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
     var bottom_rows: u32 = 0;
     for (splits) |s| bottom_rows = @max(bottom_rows, s.row + s.rows + @intFromBool(s.has_status));
     out.rows_below = bottom_rows > 0 and bottom_rows < grid_rows;
+    out.end_w_px = m.padding_px + m.margin_px + area.right;
+    out.end_h_px = out.endHPx(m, area);
 
     for (splits) |s| {
         const status_rows: u32 = @intFromBool(s.has_status and !s.status_in_gap);
@@ -401,6 +441,16 @@ pub fn layout(splits: []const SplitRect, grid_rows: u32, grid_cols: u32, m: Metr
         out.cards_len += 1;
     }
     return out;
+}
+
+/// The editor card: grid 1 itself as the one "window" of a layout, for a
+/// surface whose split windows cannot be laid out (more than max_splits, a
+/// layout that breaks layout()'s preconditions, or none yet). layout() of it
+/// gives one card round all of grid 1, margin and padding on every side, no
+/// boundary, and the split layers on the plain cell lattice from the card's
+/// grid origin: the look of the editor island, through the same contract.
+pub fn editorCardSplit(grid_rows: u32, grid_cols: u32) SplitRect {
+    return .{ .grid_id = root_grid_id, .row = 0, .col = 0, .rows = grid_rows, .cols = grid_cols, .has_status = false };
 }
 
 /// The grid 1 size that fits `drawable` with this layout's boundaries: the
@@ -478,19 +528,84 @@ fn fitCells(axis: *const AxisMap, drawable_px: i32, end_px: i32) u32 {
     return @max(1, std.math.lossyCast(u32, @divFloor(room_px, axis.cell_px)));
 }
 
+/// The pixels `cells` cells need on `axis`: fitCells' inverse. The slack a
+/// stretch put on a boundary (`extra_px`) is not needed and left out.
+fn fitExtentPx(axis: *const AxisMap, cells: u32, end_px: i32) i32 {
+    var px: i64 = @as(i64, axis.origin_px) + @as(i64, cells) * axis.cell_px + end_px;
+    for (axis.boundaries()) |b| px += axis.kindExtraPx(b.kind);
+    return std.math.lossyCast(i32, px);
+}
+
+pub const GridSize = struct { rows: u32, cols: u32 };
+pub const SizePx = struct { w_px: i32, h_px: i32 };
+
+/// The grid 1 size the core asks Neovim for when the main surface's drawable
+/// (what the frontend passes to zonvie_core_update_layout_px) is `w_px` x
+/// `h_px` and the layout is `m`'s: gridSizeFor, from the map alone, so a
+/// frontend answers "which grid does this size give" without the core's lock.
+/// Null for a map with no cell size (not made by toMap).
+/// Post: at least 1 x 1; mapGridSize(m, mapSizePx(m, r, c)) == (r, c).
+pub fn mapGridSize(m: *const Map, w_px: i32, h_px: i32) ?GridSize {
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return null;
+    return .{ .rows = fitCells(&m.y, h_px, m.end_h_px), .cols = fitCells(&m.x, w_px, m.end_w_px) };
+}
+
+/// The smallest drawable that gives a grid 1 of `rows` x `cols` with `m`'s
+/// layout: the cells, every boundary's gap and paddings, the margins. The
+/// inverse of mapGridSize. Both hold while the layout keeps its boundaries,
+/// as it does when Neovim resizes the windows of an unchanged window tree.
+/// Null as for mapGridSize.
+/// Post: mapSizePx(m, mapGridSize(m, w, h)) <= (w, h) unless a side was
+/// raised to its one-cell minimum.
+pub fn mapSizePx(m: *const Map, rows: u32, cols: u32) ?SizePx {
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return null;
+    return .{ .w_px = fitExtentPx(&m.x, cols, m.end_w_px), .h_px = fitExtentPx(&m.y, rows, m.end_h_px) };
+}
+
+fn mapWindows(m: *const Map) []const MapWindow {
+    return m.windows[0..@min(m.len, max_splits)];
+}
+
+fn mapSegments(m: *const Map) []const Segment {
+    return m.segments[0..@min(m.segments_len, max_segments)];
+}
+
+/// A segment that spans grid 1's width: a row above or below all windows,
+/// or the statusline of a window as wide as the grid. No separator lies in
+/// its rows, so a pixel left or right of its cells belongs to its edge cell.
+fn fullWidth(m: *const Map, s: Segment) bool {
+    return s.col == 0 and m.grid_cols != 0 and s.cols == m.grid_cols;
+}
+
+/// The column of segment `s` drawn at `x_px`, clamped into the segment.
+fn segmentCol(m: *const Map, s: Segment, x_px: i32) u32 {
+    const c = std.math.clamp(@divFloor(@as(i64, x_px) - s.x_px, m.x.cell_px), 0, @as(i64, s.cols -| 1));
+    return s.col + @as(u32, @intCast(c));
+}
+
+pub const Cell = struct { row: u32, col: u32 };
+
 /// The Neovim cell (grid 1 coordinates) under surface pixel (`x_px`,
 /// `y_px`). Pure, and lock-free for a frontend holding a copy of `m`.
-///   - In a window's grid, or its statusline row: the cell of that window
-///     the pixel is drawn from (a grid and its statusline run on from their
-///     own origin, not through the map).
-///   - Anywhere else (a gap, a padding, the margin): the cell the inverse map
-///     gives, a separator or a statusline next to it, so Neovim takes a drag
-///     there for a window resize.
+/// The exact inverse of how grid 1 and the windows are drawn (cellPx):
+///   - In a window's grid: that window's cell, on the plain lattice from the
+///     grid's origin.
+///   - In a segment (a statusline, a full-width row): the segment's cell, on
+///     the plain lattice from the segment's origin. In the rows of a segment
+///     as wide as grid 1, left or right of its cells (the margin, where the
+///     edge cells' backgrounds run on): its first or last cell.
+///   - Anywhere else (a gap, a padding, the margin): the cell the axes' inverse
+///     map gives, a separator or a statusline next to it, so Neovim takes a
+///     drag there for a window resize. Between the rows above the windows and
+///     the top cards it is the first window row, as the margin above the top
+///     cards is without such rows, never a row of the tabline.
+/// Post: with `m` from toMap, row < grid_rows and col < grid_cols; and
+/// cellAtPx(cellPx(m, root_grid_id, r, c)) == (r, c) for every grid 1 cell.
 /// The caller resolves the cell to a grid as for any cell
 /// (zonvie_core_resolve_pointer_grid), floats included.
-pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) struct { row: u32, col: u32 } {
+pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) Cell {
     if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return .{ .row = 0, .col = 0 };
-    for (m.windows[0..@min(m.len, max_splits)]) |w| {
+    for (mapWindows(m)) |w| {
         const gw = @as(i32, @intCast(w.cols)) * m.x.cell_px;
         if (x_px < w.grid_x_px or x_px >= w.grid_x_px + gw) continue;
         const col = w.col + @as(u32, @intCast(@divFloor(x_px - w.grid_x_px, m.x.cell_px)));
@@ -500,7 +615,63 @@ pub fn cellAtPx(m: *const Map, x_px: i32, y_px: i32) struct { row: u32, col: u32
         if (w.status != 0 and y_px >= w.status_y_px and y_px < w.status_y_px + m.y.cell_px)
             return .{ .row = w.row + w.rows, .col = col };
     }
-    return .{ .row = m.y.cellAt(y_px), .col = m.x.cellAt(x_px) };
+    const segs = mapSegments(m);
+    for (segs) |s| {
+        if (y_px < s.y_px or y_px >= s.y_px + @as(i32, @intCast(s.rows)) * m.y.cell_px) continue;
+        const inside = x_px >= s.x_px and x_px < s.x_px + @as(i32, @intCast(s.cols)) * m.x.cell_px;
+        if (!inside and !fullWidth(m, s)) continue;
+        return .{ .row = s.row + @as(u32, @intCast(@divFloor(y_px - s.y_px, m.y.cell_px))), .col = segmentCol(m, s, x_px) };
+    }
+    var row = m.y.cellAt(y_px);
+    // The step over the last row above the windows holds the gap and the top
+    // cards' padding; those pixels are the windows', not the tabline's.
+    for (segs) |s| {
+        if (s.row == 0 and fullWidth(m, s) and row < s.rows and y_px >= s.y_px) row = s.rows;
+    }
+    if (m.grid_rows != 0) row = @min(row, m.grid_rows - 1);
+    var col = m.x.cellAt(x_px);
+    for (segs) |s| {
+        if (fullWidth(m, s) and row >= s.row and row < s.row + s.rows) col = segmentCol(m, s, x_px);
+    }
+    if (m.grid_cols != 0) col = @min(col, m.grid_cols - 1);
+    return .{ .row = row, .col = col };
+}
+
+/// Where cell (`row`, `col`) of grid `grid_id` is drawn: its top-left, in
+/// surface pixels. Pure; the one cell -> pixel rule of a split layout.
+///   - `grid_id` a window of `m` (a split, or root_grid_id's editor card
+///     window): the window's own cell, on the plain lattice from its grid
+///     origin. `row` and `col` may lie outside the window (the row below its
+///     last line, a negative column): the lattice runs on.
+///   - `grid_id` == root_grid_id: a grid 1 cell. In a window's cells, where
+///     that window draws it; in a segment, where the segment draws it; else
+///     (a separator, the gap) where the axes map its edges. Negative `row`
+///     and `col` count as 0.
+///   - Any other grid (a float, the message grid, an external window): null.
+///     Its cells are on the plain lattice from its layer's x_px / y_px.
+/// Null also for a map with no cell size.
+pub fn cellPx(m: *const Map, grid_id: i64, row: i32, col: i32) ?[2]i32 {
+    const cw: i64 = m.x.cell_px;
+    const ch: i64 = m.y.cell_px;
+    if (cw <= 0 or ch <= 0) return null;
+    if (grid_id != root_grid_id) {
+        for (mapWindows(m)) |w| {
+            if (w.grid_id != grid_id) continue;
+            return .{ std.math.lossyCast(i32, w.grid_x_px + col * cw), std.math.lossyCast(i32, w.grid_y_px + row * ch) };
+        }
+        return null;
+    }
+    const r: u32 = @intCast(@max(0, row));
+    const c: u32 = @intCast(@max(0, col));
+    for (mapWindows(m)) |w| {
+        if (r < w.row or r - w.row >= w.rows or c < w.col or c - w.col >= w.cols) continue;
+        return .{ std.math.lossyCast(i32, w.grid_x_px + (c - w.col) * cw), std.math.lossyCast(i32, w.grid_y_px + (r - w.row) * ch) };
+    }
+    for (mapSegments(m)) |s| {
+        if (r < s.row or r - s.row >= s.rows or c < s.col or c - s.col >= s.cols) continue;
+        return .{ std.math.lossyCast(i32, s.x_px + (c - s.col) * cw), std.math.lossyCast(i32, s.y_px + (r - s.row) * ch) };
+    }
+    return .{ m.x.edgePx(c), m.y.edgePx(r) };
 }
 
 // ---------------------------------------------------------------------------
@@ -828,4 +999,191 @@ test "laststatus=3: the cards end a gap above the global statusline" {
         try std.testing.expectEqual(c.grid_y_px + 28 * test_m.cell_h_px + test_m.padding_px, c.y_px + c.h_px);
         try std.testing.expectEqual(c.y_px + c.h_px + test_m.gap_px, segs[0].y_px);
     }
+}
+
+/// Every grid 1 cell goes to its pixel and back, and every pixel of the
+/// drawable names a cell inside the grid.
+fn expectRoundTrip(splits: []const SplitRect, grid_rows: u32, grid_cols: u32) !void {
+    var l = try layout(splits, grid_rows, grid_cols, test_m, .{});
+    const need = mapSizePx(&toMap(&l, splits, grid_rows, grid_cols), grid_rows, grid_cols).?;
+    stretchRightEdge(&l, splits, grid_cols, need.w_px + 7, test_m, .{});
+    stretchBottomEdge(&l, splits, grid_rows, need.h_px + 9, test_m, .{});
+    const m = toMap(&l, splits, grid_rows, grid_cols);
+    for (0..grid_rows) |r| for (0..grid_cols) |c| {
+        const px = cellPx(&m, root_grid_id, @intCast(r), @intCast(c)).?;
+        const back = cellAtPx(&m, px[0], px[1]);
+        try std.testing.expectEqual(Cell{ .row = @intCast(r), .col = @intCast(c) }, back);
+        // The cell's last pixel too, where it is drawn as a whole cell.
+        const last = cellAtPx(&m, px[0] + test_m.cell_w_px - 1, px[1] + test_m.cell_h_px - 1);
+        try std.testing.expectEqual(Cell{ .row = @intCast(r), .col = @intCast(c) }, last);
+    };
+    var y: i32 = -3;
+    while (y < need.h_px + 12) : (y += 3) {
+        var x: i32 = -3;
+        while (x < need.w_px + 12) : (x += 3) {
+            const cell = cellAtPx(&m, x, y);
+            try std.testing.expect(cell.row < grid_rows and cell.col < grid_cols);
+        }
+    }
+}
+
+const tabline_side = [_]SplitRect{
+    .{ .grid_id = 2, .row = 1, .col = 0, .rows = 27, .cols = 40, .has_status = true },
+    .{ .grid_id = 3, .row = 1, .col = 41, .rows = 27, .cols = 40, .has_status = true },
+};
+
+test "cellPx and cellAtPx are inverse on every cell of every kind of layout" {
+    try expectRoundTrip(&side_by_side, 30, 81);
+    try expectRoundTrip(&tabline_side, 30, 81);
+    // Two windows over one as wide as the grid: an x boundary inside it.
+    try expectRoundTrip(&.{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 13, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 13, .cols = 40, .has_status = true },
+        .{ .grid_id = 4, .row = 14, .col = 0, .rows = 14, .cols = 81, .has_status = true },
+    }, 30, 81);
+    // laststatus=3 with a tabline; laststatus=0 with the statusline in the gap.
+    try expectRoundTrip(&.{
+        .{ .grid_id = 2, .row = 1, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+        .{ .grid_id = 3, .row = 12, .col = 0, .rows = 16, .cols = 80, .has_status = false },
+    }, 30, 80);
+    try expectRoundTrip(&.{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+        .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+    }, 30, 80);
+    try expectRoundTrip(&.{editorCardSplit(30, 81)}, 30, 81);
+}
+
+test "a full-width row is hit where it is drawn: in plain cells past the gaps" {
+    const l = try layout(&side_by_side, 30, 81, test_m, .{});
+    const m = toMap(&l, &side_by_side, 30, 81);
+    const cmdline = m.segments[2];
+    try std.testing.expectEqual(@as(u32, 29), cmdline.row);
+    // Column 60 of the cmdline lies right of the separator, drawn in plain
+    // cells from the segment's origin; the axis map would name a column a
+    // gap's worth further left.
+    const x = cmdline.x_px + 60 * test_m.cell_w_px + 3;
+    try std.testing.expectEqual(Cell{ .row = 29, .col = 60 }, cellAtPx(&m, x, cmdline.y_px + 5));
+    try std.testing.expect(l.x.cellAt(x) < 60);
+    // The margins beside the row are its edge cells', where their
+    // backgrounds run on.
+    try std.testing.expectEqual(Cell{ .row = 29, .col = 0 }, cellAtPx(&m, 2, cmdline.y_px + 5));
+    try std.testing.expectEqual(Cell{ .row = 29, .col = 80 }, cellAtPx(&m, cmdline.x_px + 81 * test_m.cell_w_px + 30, cmdline.y_px + 5));
+    // Below the row, the margin: still the row, in plain cells.
+    try std.testing.expectEqual(Cell{ .row = 29, .col = 60 }, cellAtPx(&m, x, cmdline.y_px + test_m.cell_h_px + 4));
+    // The gap between the windows, at their rows, stays the separator.
+    try std.testing.expectEqual(@as(u32, 40), cellAtPx(&m, l.cardFor(3).?.x_px - 1, l.cardFor(2).?.grid_y_px + 5).col);
+}
+
+test "rows above the windows: a tabline at the margin, the top cards a gap below it" {
+    const l = try layout(&tabline_side, 30, 81, test_m, .{ .top = 40 });
+    const m = toMap(&l, &tabline_side, 30, 81);
+    var tab: ?Segment = null;
+    for (m.segments[0..m.segments_len]) |s| if (s.row == 0) {
+        tab = s;
+    };
+    // The tabline starts at the margin, with no padding above it.
+    try std.testing.expectEqual(@as(i32, 40 + test_m.margin_px), tab.?.y_px);
+    const tab_bottom = tab.?.y_px + test_m.cell_h_px;
+    for (l.cards()) |c| {
+        // The card clears the row by the gap; its grid follows the padding.
+        try std.testing.expectEqual(tab_bottom + test_m.gap_px, c.y_px);
+        try std.testing.expectEqual(c.y_px + test_m.padding_px, c.grid_y_px);
+    }
+    // The pointer: the row itself, then the first window row from the gap on.
+    try std.testing.expectEqual(Cell{ .row = 0, .col = 50 }, cellAtPx(&m, tab.?.x_px + 50 * test_m.cell_w_px, tab.?.y_px + 1));
+    try std.testing.expectEqual(@as(u32, 1), cellAtPx(&m, tab.?.x_px + 50, tab_bottom).row);
+    try std.testing.expectEqual(@as(u32, 1), cellAtPx(&m, tab.?.x_px + 50, tab_bottom + test_m.gap_px + 3).row);
+    // Above the row, the margin: the row.
+    try std.testing.expectEqual(@as(u32, 0), cellAtPx(&m, tab.?.x_px + 50, tab.?.y_px - 2).row);
+    // The grid fit counts the step: the size the layout needs gives the grid back.
+    const need = mapSizePx(&m, 30, 81).?;
+    const fit = gridSizeFor(&l, need.w_px, need.h_px, test_m, .{ .top = 40 });
+    try std.testing.expectEqual(@as(u32, 30), fit.rows);
+    try std.testing.expectEqual(@as(u32, 29), gridSizeFor(&l, need.w_px, need.h_px - 1, test_m, .{ .top = 40 }).rows);
+    // Top and bottom are alike: the margin, the full-width row, the gap.
+    try std.testing.expectEqual(need.h_px - test_m.margin_px, l.y.edgePx(30));
+}
+
+test "editorCardSplit: one card round all of grid 1, the same margin on every side" {
+    const splits = [_]SplitRect{editorCardSplit(30, 81)};
+    var l = try layout(&splits, 30, 81, test_m, .{});
+    const m0 = toMap(&l, &splits, 30, 81);
+    const need = mapSizePx(&m0, 30, 81).?;
+    stretchRightEdge(&l, &splits, 81, need.w_px + 4, test_m, .{});
+    stretchBottomEdge(&l, &splits, 30, need.h_px + 6, test_m, .{});
+    try std.testing.expectEqual(@as(usize, 1), l.cards().len);
+    const c = l.cards()[0];
+    try std.testing.expectEqual(root_grid_id, c.grid_id);
+    try std.testing.expectEqual(test_m.margin_px, c.x_px);
+    try std.testing.expectEqual(test_m.margin_px, c.y_px);
+    try std.testing.expectEqual(need.w_px + 4 - test_m.margin_px, c.x_px + c.w_px);
+    try std.testing.expectEqual(need.h_px + 6 - test_m.margin_px, c.y_px + c.h_px);
+    try std.testing.expectEqual(@as(u32, 0), l.x.len + l.y.len);
+    // Grid 1 whole, as one segment at the card's grid origin.
+    const m = toMap(&l, &splits, 30, 81);
+    try std.testing.expectEqual(@as(u32, 1), m.segments_len);
+    try std.testing.expectEqual(Segment{ .row = 0, .rows = 30, .col = 0, .cols = 81, .x_px = c.grid_x_px, .y_px = c.grid_y_px }, m.segments[0]);
+    try std.testing.expectEqual(c.y_px + c.h_px, m.root_bottom_px);
+    // A split layer's cell is on the plain lattice from that origin.
+    try std.testing.expectEqual([2]i32{ c.grid_x_px + 41 * test_m.cell_w_px, c.grid_y_px + 3 * test_m.cell_h_px }, cellPx(&m, root_grid_id, 3, 41).?);
+    // The grid it fits leaves the margin and padding out.
+    try std.testing.expectEqual(GridSize{ .rows = 30, .cols = 81 }, mapGridSize(&m, need.w_px + 4, need.h_px + 6).?);
+}
+
+test "mapGridSize and mapSizePx are inverse, are gridSizeFor, and leave a stretch's slack out" {
+    var l = try layout(&side_by_side, 30, 81, test_m, .{});
+    const m0 = toMap(&l, &side_by_side, 30, 81);
+    const need = mapSizePx(&m0, 30, 81).?;
+    try std.testing.expectEqual(l.x.extentPx(81, l.end_w_px), need.w_px);
+    try std.testing.expectEqual(l.y.extentPx(30, l.end_h_px), need.h_px);
+    var rows: u32 = 3;
+    while (rows < 60) : (rows += 7) {
+        const cols = rows * 3;
+        const px = mapSizePx(&m0, rows, cols).?;
+        try std.testing.expectEqual(GridSize{ .rows = rows, .cols = cols }, mapGridSize(&m0, px.w_px, px.h_px).?);
+        try std.testing.expectEqual(cols - 1, mapGridSize(&m0, px.w_px - 1, px.h_px).?.cols);
+        try std.testing.expectEqual(rows - 1, mapGridSize(&m0, px.w_px, px.h_px - 1).?.rows);
+    }
+    var h: i32 = 300;
+    while (h < 900) : (h += 37) {
+        const g = gridSizeFor(&l, 2 * h, h, test_m, .{});
+        try std.testing.expectEqual(GridSize{ .rows = g.rows, .cols = g.cols }, mapGridSize(&m0, 2 * h, h).?);
+        const back = mapSizePx(&m0, g.rows, g.cols).?;
+        try std.testing.expect(back.w_px <= 2 * h and back.h_px <= h);
+    }
+    // A drawable 9 px taller: the slack goes before the cmdline, and the
+    // size the grid needs stays what it was.
+    stretchBottomEdge(&l, &side_by_side, 30, need.h_px + 9, test_m, .{});
+    const m1 = toMap(&l, &side_by_side, 30, 81);
+    try std.testing.expectEqual(need, mapSizePx(&m1, 30, 81).?);
+    try std.testing.expectEqual(need.h_px + 9 - test_m.margin_px, m1.root_bottom_px);
+    try std.testing.expect(mapGridSize(&std.mem.zeroes(Map), 100, 100) == null);
+    try std.testing.expect(mapSizePx(&std.mem.zeroes(Map), 10, 10) == null);
+}
+
+test "cellPx: a window's own cells run on from its grid origin, not through the axes" {
+    // Two windows over one as wide as the grid: the lower window's columns
+    // cross the upper separator's boundary, which its grid does not have.
+    const tree = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 13, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 13, .cols = 40, .has_status = true },
+        .{ .grid_id = 4, .row = 14, .col = 0, .rows = 14, .cols = 81, .has_status = true },
+    };
+    const l = try layout(&tree, 30, 81, test_m, .{});
+    const m = toMap(&l, &tree, 30, 81);
+    const low = l.cardFor(4).?;
+    const want = [2]i32{ low.grid_x_px + 60 * test_m.cell_w_px, low.grid_y_px + 2 * test_m.cell_h_px };
+    // Window-local and global name the same pixel; the x axis alone is off.
+    try std.testing.expectEqual(want, cellPx(&m, 4, 2, 60).?);
+    try std.testing.expectEqual(want, cellPx(&m, root_grid_id, 16, 60).?);
+    try std.testing.expect(l.x.edgePx(60) != want[0]);
+    // The row below a window's last line and a column left of it: the lattice
+    // runs on (a popup anchored under the last line).
+    const up = l.cardFor(3).?;
+    try std.testing.expectEqual([2]i32{ up.grid_x_px - test_m.cell_w_px, up.grid_y_px + 13 * test_m.cell_h_px }, cellPx(&m, 3, 13, -1).?);
+    // A statusline cell, in its segment; a separator cell, on the axes.
+    try std.testing.expectEqual([2]i32{ up.status_x_px.? + 5 * test_m.cell_w_px, up.status_y_px.? }, cellPx(&m, root_grid_id, 13, 46).?);
+    try std.testing.expectEqual([2]i32{ l.x.edgePx(40), l.y.edgePx(3) }, cellPx(&m, root_grid_id, 3, 40).?);
+    // A grid the map does not hold (a float): the caller's layer origin.
+    try std.testing.expect(cellPx(&m, 1001, 0, 0) == null);
 }

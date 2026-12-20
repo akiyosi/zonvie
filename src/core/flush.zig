@@ -4817,24 +4817,55 @@ fn gridEntryLessThan(_: void, a: GridEntry, b: GridEntry) bool {
 
 /// The main surface's split layout, from its split windows (the placed
 /// layers with zindex 0), into `core.split_layout` and `core.split_rects`.
-/// The one writer of both. Null, so one editor card, when split islands are
-/// off or the layout breaks a precondition of split_islands.layout (logged:
-/// the layout comes from Neovim and must not stop the GUI).
+/// The one writer of both. With split islands on there is always a layout
+/// while grid 1 has cells: the windows' cards, or, when they cannot be laid
+/// out (more than max_splits, a precondition of split_islands.layout broken,
+/// no window yet), the one editor card (split_islands.editorCardSplit). The
+/// layout comes from Neovim and must not stop the GUI; the reason is logged
+/// when it changes, not on every flush. Null only with split islands off or
+/// metrics no layout takes.
 fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, grid_cols: u32) void {
     self.split_layout = null;
     const cfg = self.split_islands_cfg orelse return;
+    const m: split_islands.Metrics = .{
+        .cell_w_px = @intCast(@max(1, self.cell_w_px)),
+        .cell_h_px = @intCast(@max(1, self.cell_h_px)),
+        .margin_px = cfg.margin_px,
+        .padding_px = cfg.padding_px,
+        .gap_px = cfg.gap_px,
+    };
+    const refused = layoutSplitWindows(self, entries, grid_rows, grid_cols, m);
+    if (!std.meta.eql(refused, self.split_refused)) {
+        self.split_refused = refused;
+        if (refused) |e| self.log.write("[split_islands] windows not laid out ({s}): one editor card\n", .{@errorName(e)});
+    }
+    if (self.split_layout == null) {
+        self.split_rects[0] = split_islands.editorCardSplit(grid_rows, grid_cols);
+        self.split_layout = split_islands.layout(self.split_rects[0..1], grid_rows, grid_cols, m, .{}) catch return;
+    }
+    const rects = self.split_rects[0..self.split_layout.?.cards_len];
+    if (self.drawable_w_px > 0) {
+        split_islands.stretchRightEdge(&self.split_layout.?, rects, grid_cols, @intCast(self.drawable_w_px), m, .{});
+    }
+    if (self.drawable_h_px > 0) {
+        split_islands.stretchBottomEdge(&self.split_layout.?, rects, grid_rows, @intCast(self.drawable_h_px), m, .{});
+    }
+}
+
+/// updateSplitLayout's first step: the split windows' own layout into
+/// `core.split_layout`, or the reason there is none (null with no window
+/// yet, which is no fault).
+fn layoutSplitWindows(self: *Core, entries: []const GridEntry, grid_rows: u32, grid_cols: u32, m: split_islands.Metrics) ?split_islands.LayoutError {
     var n: usize = 0;
     for (entries) |ent| {
         if (ent.zindex != 0) continue;
         const pos = self.grid.win_pos.get(ent.grid_id) orelse continue;
         const sg = self.grid.sub_grids.get(ent.grid_id) orelse continue;
-        if (n == split_islands.max_splits) {
-            self.log.write("[split_islands] more than {d} splits: one editor card\n", .{split_islands.max_splits});
-            return;
-        }
+        if (n == split_islands.max_splits) return error.TooManySplits;
         self.split_rects[n] = .{ .grid_id = ent.grid_id, .row = pos.row, .col = pos.col, .rows = sg.rows, .cols = sg.cols, .has_status = false };
         n += 1;
     }
+    if (n == 0) return null;
     const rects = self.split_rects[0..n];
     // `entries` break zindex ties by the order of each grid's last grid_line,
     // which flips whenever another window draws. Split windows never overlap,
@@ -4847,23 +4878,8 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
         // Under 0 each statusline only parts two windows: it goes in the gap.
         r.status_in_gap = r.has_status and laststatus == 0;
     }
-    const m: split_islands.Metrics = .{
-        .cell_w_px = @intCast(@max(1, self.cell_w_px)),
-        .cell_h_px = @intCast(@max(1, self.cell_h_px)),
-        .margin_px = cfg.margin_px,
-        .padding_px = cfg.padding_px,
-        .gap_px = cfg.gap_px,
-    };
-    self.split_layout = split_islands.layout(rects, grid_rows, grid_cols, m, .{}) catch |e| {
-        self.log.write("[split_islands] layout refused ({s}): one editor card\n", .{@errorName(e)});
-        return;
-    };
-    if (self.drawable_w_px > 0) {
-        split_islands.stretchRightEdge(&self.split_layout.?, rects, grid_cols, @intCast(self.drawable_w_px), m, .{});
-    }
-    if (self.drawable_h_px > 0) {
-        split_islands.stretchBottomEdge(&self.split_layout.?, rects, grid_rows, @intCast(self.drawable_h_px), m, .{});
-    }
+    self.split_layout = split_islands.layout(rects, grid_rows, grid_cols, m, .{}) catch |e| return e;
+    return null;
 }
 
 fn splitRectScreenLess(_: void, a: split_islands.SplitRect, b: split_islands.SplitRect) bool {
@@ -5181,11 +5197,9 @@ fn emitSurfaceCards(self: *Core) bool {
     var map: split_islands.Map = undefined;
     var grid: [2]u32 = .{ 0, 0 };
     if (self.split_layout) |*l| {
-        const cfg = self.split_islands_cfg.?;
-        const end_px = cfg.padding_px + cfg.margin_px;
         const root = self.grid.bufFor(1) orelse return true;
         grid = .{ root.rows, root.cols };
-        extent = .{ l.x.extentPx(root.cols, end_px), l.y.extentPx(root.rows, end_px) };
+        extent = .{ l.x.extentPx(root.cols, l.end_w_px), l.y.extentPx(root.rows, l.end_h_px) };
         for (l.cards()) |c| {
             cards[n] = .{ .grid_id = c.grid_id, .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
             n += 1;
@@ -21545,13 +21559,55 @@ test "split islands place split layers in their cards and publish the cards once
     try std.testing.expect(emitSurfaceCards(&core));
     try std.testing.expectEqual(@as(usize, 3), Sink.calls);
 
-    // A refused layout falls back to no cards, published as count 0.
+    // Windows that cannot be laid out get the one editor card: grid 1 whole,
+    // the split layers on the plain lattice from its grid origin.
     try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 30, .anchor_grid = 1 });
-    _ = collectSurfaceLayers(&core, 1);
-    try std.testing.expect(core.split_layout == null);
+    layers = collectSurfaceLayers(&core, 1);
+    try std.testing.expectEqual(@as(?split_islands.LayoutError, error.InvalidLayout), core.split_refused);
+    const editor = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 1), editor.cards().len);
+    try std.testing.expectEqual(split_islands.root_grid_id, editor.cards()[0].grid_id);
+    try std.testing.expectEqual(@as(i32, 12), editor.cards()[0].x_px);
+    try std.testing.expectEqual(@as(i32, 24 + 300), layers[2].x_px);
+    try std.testing.expectEqual(@as(i32, 24), layers[2].y_px);
     try std.testing.expect(emitSurfaceCards(&core));
     try std.testing.expectEqual(@as(usize, 4), Sink.calls);
-    try std.testing.expectEqual(@as(usize, 0), Sink.count);
+    try std.testing.expectEqual(@as(usize, 1), Sink.count);
+    // The same state again: nothing republished.
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 4), Sink.calls);
+}
+
+test "split islands: more windows than a layout holds get the one editor card, with its margin" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(30, 200);
+    var id: i64 = 2;
+    while (id < 2 + split_islands.max_splits + 1) : (id += 1) {
+        try core.grid.resizeGrid(id, 28, 3);
+        try core.grid.win_pos.put(core.alloc, id, .{ .row = 0, .col = @intCast((id - 2) * 4), .anchor_grid = 1 });
+    }
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    core.drawable_w_px = 2100;
+    core.drawable_h_px = 700;
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expectEqual(@as(?split_islands.LayoutError, error.TooManySplits), core.split_refused);
+    const l = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 1), l.cards().len);
+    const c = l.cards()[0];
+    // The card ends a margin from every edge of the drawable.
+    try std.testing.expectEqual([4]i32{ 12, 12, 2100 - 12, 700 - 12 }, [4]i32{ c.x_px, c.y_px, c.x_px + c.w_px, c.y_px + c.h_px });
+    // The grid is fitted inside the card's padding, not edge to edge.
+    const cfg = core.split_islands_cfg.?;
+    const size = Core.mainGridSize(cfg, &l, 2100, 700, 10, 20);
+    try std.testing.expectEqual(@as(u32, (2100 - 48) / 10), size.cols);
+    try std.testing.expectEqual(@as(u32, (700 - 48) / 20), size.rows);
+    // Before any layout the first size clears the same margin and padding.
+    try std.testing.expectEqual(size.cols, Core.mainGridSize(cfg, null, 2100, 700, 10, 20).cols);
+    try std.testing.expectEqual(size.rows, Core.mainGridSize(cfg, null, 2100, 700, 10, 20).rows);
 }
 
 test "split islands do not republish the cards when another window draws last" {
