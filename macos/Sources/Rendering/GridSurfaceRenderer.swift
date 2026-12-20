@@ -5950,10 +5950,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var h = Hasher()
         h.combine(c.x_px); h.combine(c.y_px); h.combine(c.w_px); h.combine(c.h_px)
         h.combine(f.bgRGB); h.combine(f.use2Pass); h.combine(cellW); h.combine(cellH)
-        for (i, entry) in layerSnapshot.enumerated().dropFirst() {
+        for i in layerSnapshot.indices.dropFirst() where splitPane(cardIndex, of: c, drawsLayerAt: i) {
+            let entry = layerSnapshot[i]
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
-            guard rows > 0, splitPane(cardIndex, of: c, drawsLayerAt: i) else { continue }
+            guard rows > 0 else { continue }
             h.combine(layer.gridId); h.combine(rows); h.combine(layer.cols)
             h.combine(layer.originPx.x); h.combine(layer.originPx.y)
             combineScrollTerms(&h, f, gridId: layer.gridId)
@@ -6000,10 +6001,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// it holds has dirty rows, a scroll or a full redraw, or a grid 1 row
     /// of its statusline changed.
     private func splitPaneOwesWork(_ f: MainSurfaceFrame, _ split: SplitCards, _ c: zonvie_card, cardIndex: Int, cellW: Int, cellH: Int) -> SplitPaneOwe {
-        for (i, entry) in layerSnapshot.enumerated().dropFirst() {
+        for i in layerSnapshot.indices.dropFirst() where splitPane(cardIndex, of: c, drawsLayerAt: i) {
+            let entry = layerSnapshot[i]
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
-            guard rows > 0, splitPane(cardIndex, of: c, drawsLayerAt: i) else { continue }
+            guard rows > 0 else { continue }
             guard let state = entry.state else { return .noState(layer.gridId) }
             // Its own work only: drawRows by now also holds rows the surface
             // damage bands add for other layers, which share no pane pixels.
@@ -6051,13 +6053,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         splitPartialRows.removeAll(keepingCapacity: true)
         splitPartialClearBand = nil
         var window: SurfaceLayerFrame? = nil
-        for (i, entry) in layerSnapshot.enumerated().dropFirst() {
+        for i in layerSnapshot.indices.dropFirst() where splitPane(cardIndex, of: c, drawsLayerAt: i) {
+            let entry = layerSnapshot[i]
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
             guard rows > 0 else { continue }
             if layer.gridId == c.grid_id {
                 window = entry
-            } else if splitFloatHomes[i] == .pane(cardIndex) {
+            } else {
                 // A float's pixels lie over the window's; redraw both whole.
                 return false
             }
@@ -6212,9 +6215,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             splitCardRectsScratch.append(.init(x: Int(c.x_px), y: Int(c.y_px), w: Int(c.w_px), h: Int(c.h_px)))
         }
         splitFloatRectsScratch.removeAll(keepingCapacity: true)
-        for (i, entry) in layerSnapshot.enumerated() {
-            let layer = entry.layer
-            let rows = i == 0 || !(layer.isFloat || layer.isMsg) ? 0 : f.layerResolvableRowCount(entry)
+        for i in layerSnapshot.indices {
+            let layer = layerSnapshot[i].layer
+            let rows = i == 0 || !(layer.isFloat || layer.isMsg) ? 0 : f.layerResolvableRowCount(layerSnapshot[i])
             splitFloatRectsScratch.append(rows <= 0 ? nil : .init(
                 x: Int(layer.originPx.x.rounded(.down)), y: Int(layer.originPx.y.rounded(.down)),
                 w: layer.drawWidthPx(surfaceCellWidthPx: cellW),
@@ -6309,10 +6312,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             }
             // The window, then the floats whose home is this pane, back to
             // front, each whole and clipped to its own rect.
-            for (i, entry) in layerSnapshot.enumerated().dropFirst() where !partial {
+            for i in layerSnapshot.indices.dropFirst() where !partial && splitPane(ci, of: c, drawsLayerAt: i) {
+                let entry = layerSnapshot[i]
                 let layer = entry.layer
                 let rows = f.layerResolvableRowCount(entry)
-                guard rows > 0, splitPane(ci, of: c, drawsLayerAt: i) else { continue }
+                guard rows > 0 else { continue }
                 guard let clip = clampScissor(
                     x: Int(layer.originPx.x.rounded(.down)) - Int(c.x_px),
                     y: Int(layer.originPx.y.rounded(.down)) - Int(c.y_px),
@@ -6396,7 +6400,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var any = false, owes = false, anyTranslucent = false
         assert(splitFloatHomes.count == layerSnapshot.count, "encodeSplitPanes plans this frame's float homes first")
         var bounds = SIMD4<Float>(.greatestFiniteMagnitude, .greatestFiniteMagnitude, -.greatestFiniteMagnitude, -.greatestFiniteMagnitude)
-        for (i, entry) in layerSnapshot.enumerated() where splitFloatHomes[i] == .overlay {
+        for i in layerSnapshot.indices where splitFloatHomes[i] == .overlay {
+            let entry = layerSnapshot[i]
             let layer = entry.layer
             any = true
             if layer.isTranslucent { anyTranslucent = true }
@@ -6449,7 +6454,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if ZonvieCore.appLogEnabled {
             let why = recreated ? "new" : splitFrameForceAll ? "force" : owes ? "rows" : "hash"
             var grids = ""
-            for (i, e) in layerSnapshot.enumerated() where splitFloatHomes[i] == .overlay {
+            for i in layerSnapshot.indices where splitFloatHomes[i] == .overlay {
+                let e = layerSnapshot[i]
                 grids += " g\(e.layer.gridId):\(f.layerResolvableRowCount(e))x\(e.layer.cols)@\(Int(e.layer.originPx.x)),\(Int(e.layer.originPx.y))"
             }
             ZonvieCore.appLog("[split_islands] overlay redrawn reason=\(why) floats=\(grids)")
@@ -6471,7 +6477,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else { return false }
         enc.label = "SplitOverlay"
         beginWindowChainLayerPass(f, enc: enc, extentPx: extent, separatorFadePx: 0)
-        for (i, entry) in layerSnapshot.enumerated() where splitFloatHomes[i] == .overlay {
+        for i in layerSnapshot.indices where splitFloatHomes[i] == .overlay {
+            let entry = layerSnapshot[i]
             let layer = entry.layer
             let rows = f.layerResolvableRowCount(entry)
             guard let clip = clampScissor(
