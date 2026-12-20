@@ -22,7 +22,7 @@ const layer_geom = @import("../layer_geom.zig");
 const chrome = @import("../ui.zig").chrome;
 const frame_damage = @import("../frame_damage.zig");
 const Band = frame_damage.Band;
-const split_plan = @import("../split_plan.zig");
+const split_plan = core.split_plan;
 
 const shader_src = @embedFile("../shaders/main.glsl");
 const initial_vbo_bytes: usize = 64 * 1024;

@@ -38,7 +38,7 @@ const tray = @import("tray.zig");
 const ext_window = @import("ext_window.zig");
 const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
-const split_plan = @import("split_plan.zig");
+const split_plan = core.split_plan;
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);

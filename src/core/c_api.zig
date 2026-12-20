@@ -52,6 +52,7 @@ test {
     _ = cell_text_store;
     _ = @import("shader_registry.zig");
     _ = @import("split_islands.zig");
+    _ = split_plan;
 }
 
 // Decoration flags (must match ZONVIE_DECO_* in zonvie_core.h)
@@ -111,6 +112,9 @@ pub const Card = extern struct {
 /// zonvie_split_map and its parts are split_islands' own extern types.
 pub const split_islands = @import("split_islands.zig");
 pub const SplitMap = split_islands.Map;
+/// What a frontend draws for split islands from on_surface_cards, as pure
+/// geometry shared by every OS (split_plan.zig).
+pub const split_plan = @import("split_plan.zig");
 
 /// zonvie_split_map_cell_at: the pure pointer map (split_islands.cellAtPx).
 pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {

@@ -29,7 +29,7 @@ const font_spec = @import("font_spec.zig");
 const layer_geom = @import("layer_geom.zig");
 const session = @import("ui.zig").session;
 const shader_inputs = @import("shader_inputs.zig");
-const split_plan = @import("split_plan.zig");
+const split_plan = core.split_plan;
 
 pub fn makeCallbacks() core.Callbacks {
     return .{

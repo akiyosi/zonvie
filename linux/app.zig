@@ -20,7 +20,7 @@ const scrollbar = @import("scrollbar.zig");
 const window_size = @import("ui.zig").window_size;
 const lifecycle = @import("lifecycle.zig");
 const tray = @import("ui.zig").tray;
-const split_plan = @import("split_plan.zig");
+const split_plan = core.split_plan;
 
 pub const AtlasUpload = struct { x: u32, y: u32, w: u32, h: u32, offset: usize };
 

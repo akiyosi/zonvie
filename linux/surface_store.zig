@@ -11,7 +11,7 @@ pub const ScrollInput = grid_ease.ScrollInput;
 const layer_geom = @import("layer_geom.zig");
 pub const GridFont = layer_geom.GridFont;
 const frame_damage = @import("frame_damage.zig");
-const split_plan = @import("split_plan.zig");
+const split_plan = core.split_plan;
 
 pub const Row = struct {
     verts: std.ArrayListUnmanaged(Vertex) = .empty,

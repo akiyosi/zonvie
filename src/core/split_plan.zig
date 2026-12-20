@@ -1,7 +1,9 @@
 //! Split islands (`[window] island_mode = "split"`) on the main view: what
 //! the renderer draws from the core's on_surface_cards, as plain geometry.
-//! Pure: no GL, no App; gl_renderer.zig draws it and pointer.zig maps
-//! through the same map.
+//! Pure: no GPU API, no frontend state. Every frontend that draws split
+//! islands from this geometry (Linux gl_renderer, Windows d3d11 row pass)
+//! uses the same functions, and maps the pointer through the same map
+//! (zonvie_split_map_cell_at).
 //!
 //! The core places every window grid at its card already (its layer's
 //! x_px/y_px). What is left to the frontend: the cards themselves, grid 1 in
@@ -11,7 +13,7 @@
 //! and nothing drawn past grid 1's mapped bottom.
 
 const std = @import("std");
-const core = @import("zonvie_core");
+const core = @import("c_api.zig");
 
 pub const max_cards = 32;
 
@@ -19,7 +21,7 @@ pub const max_cards = 32;
 pub const Segment = std.meta.Elem(@FieldType(core.SplitMap, "segments"));
 
 /// The last on_surface_cards of the main surface. Inactive with no cards.
-/// Guarded by App.mu.
+/// Guarded by the frontend's own lock.
 pub const State = struct {
     active: bool = false,
     len: usize = 0,
@@ -54,7 +56,7 @@ pub const Strip = struct { rect: Rect, color: [4]f32 };
 /// What a frame draws for split islands, worked out once per commit
 /// (prepare) instead of per frame: the pieces of grid 1, the run-on strips
 /// with their edge colours resolved from the committed rows, and grid 1's
-/// bottom. Guarded by App.mu.
+/// bottom. Guarded by the frontend's own lock.
 pub const Prepared = struct {
     pieces: [max_segments]Piece = undefined,
     pieces_len: usize = 0,
