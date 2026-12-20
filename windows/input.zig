@@ -399,6 +399,8 @@ pub const CellPos = struct { row: i32, col: i32 };
 /// drew it with. `gf` null = the global font, `cell_w` x `row_h`. Call
 /// outside app.mu (UI thread: the ease is UI-thread state).
 pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
+    // Grid 1 under split islands is off its lattice: the map names its cell.
+    if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h);
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     var margin_top: i32 = 0;
     var margin_bottom: i32 = 0;
@@ -474,7 +476,7 @@ pub fn surfaceOriginPx(app: *App, is_main_window: bool) render_helpers.SurfaceOr
     }
     // Inside an editor card the grid starts past its margin and padding,
     // whichever side the sidebar is on.
-    if (is_main_window and sidebar_caption.island(app) != null) {
+    if (is_main_window and sidebar_caption.editorCard(app) != null) {
         const insets = sidebar_caption.gridInsetsPx(app);
         return .{ .x = insets.left, .y = insets.top };
     }
@@ -497,7 +499,7 @@ pub fn pointInMainChrome(app: *App, hwnd: c.HWND, px: i32, py: i32) bool {
     if (!app.ext_tabline_enabled) return false;
     const origin = surfaceOriginPx(app, true);
     if (px < origin.x or py < origin.y) return true;
-    const card = sidebar_caption.island(app) != null;
+    const card = sidebar_caption.editorCard(app) != null;
     if (card or (app.tabline_style == .sidebar and app.sidebar_position_right)) {
         var client: c.RECT = undefined;
         if (c.GetClientRect(hwnd, &client) == 0) return false;
@@ -530,6 +532,7 @@ pub fn resolveSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root
         y - origin.y,
         app.cell_w_px,
         app.rowHeightPx(),
+        if (is_main_window) splitMapFor(app, root_grid_id) else null,
     );
 }
 
@@ -1009,20 +1012,46 @@ pub fn resolveMouseTarget(
     y: i32,
     cell_w: u32,
     row_h: u32,
+    /// Split islands' map of the main surface (splitMapFor), whose cells
+    /// are off grid 1's lattice; null on the lattice.
+    split_map: ?*const core.SplitMap,
 ) MouseTarget {
     const target = MouseTarget{ .grid_id = root_grid_id, .x = x, .y = y };
     if (cell_w == 0 or row_h == 0 or layers.len <= 1 or grids.len == 0) return target;
+    const cell = rootCellAt(split_map, x, y, cell_w, row_h);
     var hit: app_mod.zonvie_pointer_hit = undefined;
     if (app_mod.zonvie_core_resolve_pointer_grid(
         grids.ptr,
         grids.len,
         root_grid_id,
-        @divFloor(y, @as(i32, @intCast(row_h))),
-        @divFloor(x, @as(i32, @intCast(cell_w))),
+        cell.row,
+        cell.col,
         0, // a click
         &hit,
     ) == 0) return target;
     return rebaseToGrid(layers, root_grid_id, hit.grid_id, x, y);
+}
+
+/// The root grid cell at surface px (x, y): on its lattice, or under split
+/// islands the cell the core's map puts there (zonvie_split_map_cell_at),
+/// where a gap is the separator or statusline cell beside it, so a press
+/// and drag there resize the windows as on the lattice. Pure.
+pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
+    if (split_map) |m| {
+        var row: i32 = 0;
+        var col: i32 = 0;
+        core.zonvie_split_map_cell_at(m, x, y, &row, &col);
+        return .{ .row = row, .col = col };
+    }
+    std.debug.assert(cell_w > 0 and row_h > 0);
+    return .{ .row = @divFloor(y, @as(i32, @intCast(row_h))), .col = @divFloor(x, @as(i32, @intCast(cell_w))) };
+}
+
+/// The main surface's split map while split islands are drawn, else null.
+/// UI thread (app.split_paint is its own copy).
+pub fn splitMapFor(app: *const App, root_grid_id: i64) ?*const core.SplitMap {
+    if (root_grid_id != 1 or !app.split_paint.active or !sidebar_caption.splitIslands(app)) return null;
+    return &app.split_paint.map;
 }
 
 /// Rebase a surface-local point into the layer a press already chose, for the
