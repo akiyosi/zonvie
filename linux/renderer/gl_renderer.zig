@@ -23,6 +23,7 @@ const chrome = @import("../ui.zig").chrome;
 const frame_damage = @import("../frame_damage.zig");
 const Band = frame_damage.Band;
 const split_plan = core.split_plan;
+const main_view = @import("../main_view.zig");
 
 const shader_src = @embedFile("../shaders/main.glsl");
 const initial_vbo_bytes: usize = 64 * 1024;
@@ -1479,6 +1480,28 @@ pub fn msgSurface(app: *const App, mode: core.config.MsgPosition) i64 {
     return overlay_layout.msgSurface(mode, app.msg_anchor, app, surfaceOpen);
 }
 
+/// Where surface `surface_id` draws the message anchor's cells when that is
+/// not the plain cell lattice (overlay_layout.msgTargetOn's `drawn`): on the
+/// main view under split islands, where the committed map puts them. Null
+/// elsewhere, and for a `mode` that places by no anchor. Caller holds App.mu.
+pub fn msgAnchorPx(app: *const App, surface_id: i64, mode: core.config.MsgPosition) ?rules.Rect {
+    if (mode != .grid or surface_id != 1 or !app.splitActive()) return null;
+    const a = app.msg_anchor orelse return null;
+    if (a.anchor_surface != 1) return null;
+    return main_view.cellsRectPx(&app.split.map, a.start_row, a.start_col, a.rows, a.cols);
+}
+
+/// Where surface `surface_id` draws a buffer completion's anchor cell when
+/// that is not the plain cell lattice (overlay_layout.Inputs.pum_anchor_px):
+/// on the main view under split islands, where the committed map puts that
+/// grid 1 cell. Null elsewhere. Caller holds App.mu.
+fn pumAnchorPx(app: *const App, surface_id: i64) ?[2]i32 {
+    if (surface_id != 1 or !app.splitActive()) return null;
+    const pum = app.overlays[@intFromEnum(overlay_layout.Kind.popupmenu)];
+    if (!pum.open or pum.start_row < 0 or pum.start_col < 0) return null;
+    return main_view.cellPx(&app.split.map, 1, pum.start_row, pum.start_col);
+}
+
 /// What places the ext UI panels on surface `surface_id` (1, the main view,
 /// or an external window), `w_px` x `h_px`: the one answer for the panels
 /// drawn here, the copy buttons over them (shell.zig buildCopyButtons) and
@@ -1499,9 +1522,10 @@ pub fn overlayInputs(app: *const App, surface_id: i64, w_px: u32, h_px: u32) ove
         .cell_w_px = cw,
         .cell_h_px = ch,
         .scale = @intFromFloat(app.scale),
-        .msg_target = overlay_layout.msgTargetOn(surface_id, app.msg_pos.ext_float, app.msg_anchor, w, h, cw, ch),
+        .msg_target = overlay_layout.msgTargetOn(surface_id, app.msg_pos.ext_float, app.msg_anchor, w, h, cw, ch, msgAnchorPx(app, surface_id, app.msg_pos.ext_float)),
         .cmdline_surface = cmdline_surface,
         .pum_surface = overlay_layout.popupSurface(app.overlays[@intFromEnum(overlay_layout.Kind.popupmenu)], app, surfaceOpen),
+        .pum_anchor_px = pumAnchorPx(app, surface_id),
         .msg_surface = msg_surface,
         // A copy button sits over the surface its panel is on: the
         // cmdline's the main view.

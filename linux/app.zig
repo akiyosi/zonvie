@@ -417,10 +417,23 @@ pub const App = struct {
         return @import("ui.zig").chrome.splitIslands(self.window_cfg, self.titlebarLayout());
     }
 
-    /// The committed split cards are drawn (splitIslands and a layout the
-    /// core accepted). Caller holds `mu`.
+    /// The committed split cards are drawn: splitIslands and a committed
+    /// on_surface_cards with cards and a map, which the core sends whenever
+    /// grid 1 has cells (the windows' cards or the one editor card). Caller
+    /// holds `mu`.
     pub fn splitActive(self: *const App) bool {
         return self.splitIslands() and self.split.active;
+    }
+
+    /// How far the main view draws a cursor of grid `grid_id` from where
+    /// that grid's layer puts its vertices (`verts`, grid-local px): on
+    /// grid 1 under split islands it moves with the piece holding its cell
+    /// (split_plan.cursorShift); anywhere else not at all, a window's layer
+    /// being at its card already. Every site that places the cursor on the
+    /// main view outside the frame's own draw adds this. Caller holds `mu`.
+    pub fn mainCursorShiftPx(self: *const App, grid_id: i64, verts: []const core.Vertex) [2]i32 {
+        if (grid_id != 1 or !self.splitActive() or self.cell_w_px == 0 or self.cell_h_px == 0) return .{ 0, 0 };
+        return split_plan.cursorShift(&self.split, verts, @intCast(self.cell_w_px), @intCast(self.cell_h_px));
     }
 
     /// No caption band: the editor reaches the window top under the band

@@ -139,6 +139,9 @@ const Inputs = struct {
     cell_w: i32,
     cell_h: i32,
     anchor: ?core.MsgAnchor,
+    /// Where the view draws the anchor's cells under split islands
+    /// (gl_renderer.msgAnchorPx); null on the plain lattice.
+    anchor_px: ?core.frontend_rules.Rect,
     pos: core.config.Config.MsgPosConfig,
     ext_cmdline: bool,
 };
@@ -231,7 +234,7 @@ fn buildMessages(b: *Builder, in: *const Inputs) ?overlay_layout.Rect {
 
     // Minis: one label each, stacked upwards from the corner.
     {
-        const r = overlay_layout.msgTargetOn(1, in.pos.mini, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h);
+        const r = overlay_layout.msgTargetOn(1, in.pos.mini, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h, in.anchor_px);
         // The corner's margins from the view's right and bottom, logical
         // px: what the GUI harness reads the minis' place from, on a change.
         const place: [2]i32 = .{ @divTrunc(in.view.w - r.right, in.scale) + margin_pt, @divTrunc(in.view.h - r.bottom, in.scale) + margin_pt };
@@ -259,7 +262,7 @@ fn buildMessages(b: *Builder, in: *const Inputs) ?overlay_layout.Rect {
         var buf: [5 * 1025 + 3 * 257]u8 = undefined;
         const text = in.ui.toastText(&buf);
         if (text.len != 0) {
-            const r = overlay_layout.msgTargetOn(1, in.pos.ext_float, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h);
+            const r = overlay_layout.msgTargetOn(1, in.pos.ext_float, in.anchor, in.view.w, in.view.h, in.cell_w, in.cell_h, in.anchor_px);
             const max_px = @min(@divTrunc((r.right - r.left) * 8, 10), 600 * in.scale) - 2 * pad_x_pt * in.scale;
             const n = wrap(text, @intCast(@max(8, @divTrunc(max_px, cw))), &lines);
             const size = labelSize(b, in, lines[0..n]);
@@ -399,7 +402,8 @@ fn cursorOrigin(app: *App) ?[2]i32 {
     const b = core.cursor_rect.bounds(core.Vertex, cur.verts, 0, 0) orelse return null;
     // The cell's top, whatever part of it the cursor's shape covers.
     const ch: f32 = @floatFromInt(@max(1, app.cell_h_px));
-    return .{ @as(i32, @intFromFloat(b.left)) + layer.x_px, @as(i32, @intFromFloat(@floor(b.top / ch) * ch)) + layer.y_px };
+    const shift = app.mainCursorShiftPx(cur.grid_id, cur.verts);
+    return .{ @as(i32, @intFromFloat(b.left)) + layer.x_px + shift[0], @as(i32, @intFromFloat(@floor(b.top / ch) * ch)) + layer.y_px + shift[1] };
 }
 
 /// What the frontend's own chrome takes of the window around the editor
@@ -439,6 +443,7 @@ pub fn rebuild(app: *App, request_frame: bool) void {
             .cell_w = @intCast(app.cell_w_px),
             .cell_h = @intCast(app.cell_h_px),
             .anchor = app.msg_anchor,
+            .anchor_px = gl_renderer.msgAnchorPx(app, 1, .grid),
             .pos = app.msg_pos,
             .ext_cmdline = app.ext_cmdline,
         };

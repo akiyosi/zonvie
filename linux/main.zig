@@ -38,7 +38,7 @@ const tray = @import("tray.zig");
 const ext_window = @import("ext_window.zig");
 const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
-const split_plan = core.split_plan;
+const main_view = @import("main_view.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -188,9 +188,11 @@ pub fn queueRender(app: *App) void {
 const first_frame_wait_ms = 250;
 
 /// The first buffer maps the window. It waits for Neovim's screen at the
-/// window's own grid, so the window appears with its content instead of
-/// empty and then again laid out for another size; a Neovim that takes
-/// longer gets an empty window after `first_frame_wait_ms`.
+/// grid the view settles on (main_view.firstFrameReady: the grid the core
+/// asks for this view, by the committed split layout when split islands
+/// are on), so the window appears with its content instead of empty and
+/// then again laid out for another size; a Neovim that takes longer gets
+/// an empty window after `first_frame_wait_ms`.
 fn firstFrameReady(app: *App) bool {
     if (clock.nowNs() - window.configured_ns >= first_frame_wait_ms * std.time.ns_per_ms) return true;
     // A start that announces itself (a container being built) has
@@ -198,12 +200,11 @@ fn firstFrameReady(app: *App) bool {
     if (app.progress.len != 0) return true;
     lock(app);
     defer unlock(app);
-    if (app.cell_w_px == 0 or app.cell_h_px == 0) return false;
-    const g = scrollbar.gridFor(app.scrollbar_cfg, app.drawable_w_px, app.drawable_h_px, app.cell_w_px, app.cell_h_px, app.scale);
-    for (app.surface.committedLayers()) |l| {
-        if (l.grid_id == 1) return l.rows == g.rows and l.cols == g.cols;
-    }
-    return false;
+    const want = callbacks.wantedMainGrid(app) orelse return false;
+    return main_view.firstFrameReady(app.surface.committedLayers(), want, if (app.splitIslands())
+        .{ .have_layout = app.split.active, .windows_on_view = !start.ext_windows }
+    else
+        null);
 }
 
 fn onFirstFrameTimeout(_: ?*anyopaque) callconv(.c) c_int {
@@ -311,8 +312,14 @@ fn pushLayout(app: *App) void {
     }
     if (!window.layout_ready_sent) {
         window.layout_ready_sent = true;
-        const g = scrollbar.gridFor(app.scrollbar_cfg, w, h, cw, ch, scale);
-        core.zonvie_core_notify_layout_ready(cp, g.rows, g.cols);
+        // The grid the core itself just fitted to this drawable, which is
+        // what the attach asks Neovim for: named here it counts as the
+        // frontend's request, so Neovim's first grid is its answer and not
+        // a resize of Neovim's own to size the window by.
+        lock(app);
+        const g = callbacks.wantedMainGrid(app);
+        unlock(app);
+        if (g) |v| core.zonvie_core_notify_layout_ready(cp, v.rows, v.cols);
     }
 }
 
@@ -320,10 +327,7 @@ fn pushLayout(app: *App) void {
 /// off (App.splitIslands); only on a change, as the core relayouts the main
 /// grid on every call. Main thread.
 fn syncSplitIslands(app: *App, cp: *core.zonvie_core, scale: f32) void {
-    const wanted: ?core.zonvie_split_islands_metrics = if (app.splitIslands())
-        split_plan.metrics(@intFromFloat(scale), core.frontend_rules.island_margin_pt, core.frontend_rules.island_padding_pt)
-    else
-        null;
+    const wanted: ?core.zonvie_split_islands_metrics = callbacks.mainSide(app, scale).split;
     if (std.meta.eql(wanted, app.split_metrics_sent)) return;
     app.split_metrics_sent = wanted;
     core.zonvie_core_set_split_islands(cp, if (wanted) |*m| m else null);
@@ -372,8 +376,9 @@ fn applyWindowSize(first: bool) void {
     const win_w: u32 = @intCast(window.w_logical * window.scale);
     const win_h: u32 = @intCast(window.h_logical * window.scale);
     const in = shell.insets(app);
-    const w_px: u32 = win_w -| @as(u32, @intCast(in.left + in.right));
-    const h_px: u32 = win_h -| @as(u32, @intCast(in.top + in.bottom));
+    const view = frameWith(app, in).viewPx(.{ @intCast(window.w_logical), @intCast(window.h_logical) });
+    const w_px = view[0];
+    const h_px = view[1];
     lock(app);
     const win_changed = app.win_w_px != win_w or app.win_h_px != win_h;
     const changed = app.drawable_w_px != w_px or app.drawable_h_px != h_px;
@@ -405,30 +410,51 @@ fn applyWindowSize(first: bool) void {
 /// fullscreen) keeps its say, so nothing happens then.
 fn setViewPx(w_px: u32, h_px: u32) void {
     if (!window.shown or zwl_placed() != 0) return;
-    const in = shell.insets(window.app);
-    const s: u32 = @intCast(window.scale);
-    // Whole logical px: rounded up, the view never loses a cell to it.
-    window.w_logical = @intCast((w_px + @as(u32, @intCast(in.left + in.right)) + s - 1) / s);
-    window.h_logical = @intCast((h_px + @as(u32, @intCast(in.top + in.bottom)) + s - 1) / s);
+    // Whole logical px: rounded up, the view never loses a cell to it
+    // (main_view.Frame.surfaceForView, applyWindowSize's inverse).
+    const surface = frameWith(window.app, shell.insets(window.app)).surfaceForView(.{ w_px, h_px });
+    window.w_logical = @intCast(surface[0]);
+    window.h_logical = @intCast(surface[1]);
     applyWindowSize(false);
 }
 
+/// The surface against the view and the drawable (main_view.Frame) with the
+/// chrome's share `in` of the window, at the window's scale.
+fn frameWith(app: *App, in: shell.Insets) main_view.Frame {
+    return .{
+        .scale = @intCast(window.scale),
+        .inset_w_px = @intCast(in.left + in.right),
+        .inset_h_px = @intCast(in.top + in.bottom),
+        .side = callbacks.mainSide(app, @floatFromInt(window.scale)),
+    };
+}
+
 /// Neovim resized its grid (`:set lines` / `:set columns`): the window
-/// follows. Main thread. ui.zig's window_size.resizeToGrid.
+/// follows, to the smallest view that gives that grid (main_view.viewFor:
+/// the cells and a "column" scrollbar's strip, and under split islands the
+/// cards' margins, paddings and gaps by the committed layout's map). The
+/// layout update that follows fits the same grid again, so asking twice
+/// asks for the same window. A view that already gives the grid is left as
+/// it is, with the size last chosen for it: the grid is then no size of
+/// Neovim's own (its first one, at the size the attach asked for). Main
+/// thread. ui.zig's window_size.resizeToGrid.
 pub fn resizeToGrid(app: *App, rows: u32, cols: u32) void {
     lock(app);
     const cw = app.cell_w_px;
     const ch = app.cell_h_px;
-    const vw = app.drawable_w_px;
-    const scale = app.scale;
+    const given = callbacks.wantedMainGrid(app);
+    const view: ?[2]u32 = if (rows == 0 or cols == 0 or cw == 0 or ch == 0 or app.drawable_w_px == 0)
+        null
+    else if (given != null and given.?.rows == rows and given.?.cols == cols)
+        null
+    else
+        main_view.viewFor(callbacks.mainSide(app, app.scale), callbacks.committedSplitMap(app), rows, cols, cw, ch);
     unlock(app);
-    if (rows == 0 or cols == 0 or cw == 0 or ch == 0 or vw == 0) return;
-    // The cells are the grid's: a "column" scrollbar's strip stays as it is.
-    const strip = vw - scrollbar.gridWidthPx(app.scrollbar_cfg, vw, scale);
-    applog.appLog("[window_size] grid {d}x{d} -> view {d}x{d} px\n", .{ rows, cols, cols * cw + strip, rows * ch });
-    window.desired_w_px = cols * cw + strip;
-    window.desired_h_px = rows * ch;
-    setViewPx(cols * cw + strip, rows * ch);
+    const v = view orelse return;
+    applog.appLog("[window_size] grid {d}x{d} -> view {d}x{d} px\n", .{ rows, cols, v[0], v[1] });
+    window.desired_w_px = v[0];
+    window.desired_h_px = v[1];
+    setViewPx(v[0], v[1]);
 }
 
 /// macOS's debounce before a resize ends in a snap.
@@ -462,7 +488,25 @@ fn onSnap(_: ?*anyopaque) callconv(.c) c_int {
     const vw = app.drawable_w_px;
     const vh = app.drawable_h_px;
     const scale = app.scale;
+    // Split islands: the view is the cards' margins, paddings and gaps
+    // round the cells, so whole cells of it are no size of the grid's. The
+    // size last chosen snaps to the smallest view that gives its grid, by
+    // the committed layout (main_view.snappedView). A map laid out for
+    // another cell waits for the commit that brings this cell's
+    // (callbacks.onFlushEnd queues the snap again).
+    const split = app.splitIslands();
+    const split_view: ?[2]u32 = if (split and cw != 0 and ch != 0 and vw != 0 and vh != 0) blk: {
+        const map = callbacks.committedSplitMap(app);
+        if (map) |m| if (!main_view.mapIsForCell(m, cw, ch)) break :blk null;
+        const base = [2]u32{ if (window.desired_w_px != 0) window.desired_w_px else vw, if (window.desired_h_px != 0) window.desired_h_px else vh };
+        break :blk main_view.snappedView(callbacks.mainSide(app, scale), map, base, cw, ch);
+    } else null;
     unlock(app);
+    if (split) {
+        const v = split_view orelse return 0;
+        if (v[0] != vw or v[1] != vh) setViewPx(v[0], v[1]);
+        return 0;
+    }
     const strip = scrollbar.columnStripPx(app.scrollbar_cfg, scale);
     if (vw <= strip) return 0;
     // The view is the grid's cells and the "column" scrollbar's strip
@@ -730,7 +774,8 @@ pub fn updateImeCursor(app: *App) void {
     const layer = for (app.surface.committedSurfaceLayers(1)) |l| {
         if (l.grid_id == cur.grid_id) break l;
     } else return;
-    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px + app.view_x_px), @floatFromInt(layer.y_px + app.view_y_px)) orelse return;
+    const shift = app.mainCursorShiftPx(cur.grid_id, cur.verts);
+    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px + shift[0] + app.view_x_px), @floatFromInt(layer.y_px + shift[1] + app.view_y_px)) orelse return;
     const s = app.scale;
     zwl_ime_cursor(
         @intFromFloat(b.left / s),
@@ -1348,13 +1393,8 @@ fn startCore(app: *App) bool {
         app.drawable_w_px = @intCast(window.free_w * window.scale);
         app.drawable_h_px = @intCast(window.free_h * window.scale);
     }
-    const w_px = app.drawable_w_px;
-    const h_px = app.drawable_h_px;
     // Before the faces gave a cell there is only Neovim's own default.
-    const g: scrollbar.Grid = if (app.cell_w_px != 0 and app.cell_h_px != 0)
-        scrollbar.gridFor(app.scrollbar_cfg, w_px, h_px, app.cell_w_px, app.cell_h_px, app.scale)
-    else
-        .{ .rows = 24, .cols = 80 };
+    const g: main_view.Grid = callbacks.wantedMainGrid(app) orelse .{ .rows = 24, .cols = 80 };
     const rows = g.rows;
     const cols = g.cols;
     unlock(app);

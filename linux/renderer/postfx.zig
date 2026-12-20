@@ -1303,7 +1303,9 @@ fn cursorState(app: *App, surface_id: i64) ?CursorState {
     const layer = for (app.surface.committedSurfaceLayers(surface_id)) |l| {
         if (l.grid_id == cur.grid_id) break l;
     } else return null;
-    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px), @floatFromInt(layer.y_px)) orelse return null;
+    // On the main view, where the frame draws it (App.mainCursorShiftPx).
+    const shift: [2]i32 = if (surface_id == 1) app.mainCursorShiftPx(cur.grid_id, cur.verts) else .{ 0, 0 };
+    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px + shift[0]), @floatFromInt(layer.y_px + shift[1])) orelse return null;
     // The cursor's cell is its grid's: a per-grid font's when it has one.
     const f = app.surface.gridFont(cur.grid_id);
     const cell: [2]f32 = .{

@@ -12,6 +12,7 @@ test {
     _ = @import("ui_state.zig");
     _ = @import("cli.zig");
     _ = @import("scrollbar.zig");
+    _ = @import("main_view.zig");
     _ = @import("chrome.zig");
     _ = @import("window_size.zig");
     _ = @import("ime_off.zig");
