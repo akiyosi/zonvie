@@ -28,6 +28,9 @@ pub const Pointer = struct {
     /// claiming press chose.
     claim: rules.PressClaim = .{},
     press_grid_id: i64 = 1,
+    /// Split islands: the drag the claiming press began on grid 1
+    /// (rootDragBegin), all zero for any other press.
+    press_drag: core.split_islands.Drag = .{},
     drag_row: i32 = -1,
     drag_col: i32 = -1,
     /// The scrollbar took the held press; Neovim never saw it.
@@ -72,16 +75,32 @@ fn refreshGrids(app: *App, cp: *core.zonvie_core) void {
 
 /// Which of the core's two pixel -> grid 1 cell rules under split islands a
 /// pointer event reads (include/zonvie_core.h). On the lattice they are one.
-pub const CellRule = enum {
+pub const CellRule = union(enum) {
     /// A press, a wheel event, a hover: the cell that owns the pixel
     /// (zonvie_split_map_hit_cell_at). A card's pixels are its window's.
     hit,
-    /// A drag in progress and its release: the pixel's position
-    /// (zonvie_split_map_cell_at), where a separator's span is the gap and
-    /// the paddings on both sides, wider than a cell, so the separator
-    /// follows the pointer and stays under it.
-    position,
+    /// A drag in progress and its release, with the drag its press began
+    /// (rootDragBegin): zonvie_split_map_drag_cell_at. A pressed separator
+    /// or statusline moves a cell per cell the pointer has travelled; any
+    /// other cell, and every cell of an all-zero drag, is the pixel's
+    /// position (zonvie_split_map_cell_at).
+    position: core.split_islands.Drag,
 };
+
+/// The drag a press at logical surface px (x, y) that chose `grid_id` begins
+/// under split islands (zonvie_split_map_drag_begin); all zero for a press on
+/// any grid but the main surface's root, and on the lattice.
+pub fn rootDragBegin(p: *Pointer, grid_id: i64, x: f64, y: f64) core.split_islands.Drag {
+    var drag: core.split_islands.Drag = .{};
+    if (grid_id != p.surface_id or p.surface_id != 1) return drag;
+    const app = p.app;
+    app.mu.lockUncancelable(clock.io());
+    defer app.mu.unlock(clock.io());
+    if (!app.splitActive()) return drag;
+    const s: f64 = app.scale;
+    core.zonvie_split_map_drag_begin(&app.split.map, @intFromFloat(@floor(x * s)), @intFromFloat(@floor(y * s)), &drag);
+    return drag;
+}
 
 /// Surface cell under logical surface px (x, y). On the main surface under
 /// split islands, the cell the split map gives by `rule` (splitCell): by
@@ -110,7 +129,7 @@ pub fn splitCell(map: *const core.SplitMap, x: f64, y: f64, rule: CellRule) @Typ
     const yi: i32 = @intFromFloat(@floor(y));
     switch (rule) {
         .hit => core.zonvie_split_map_hit_cell_at(map, xi, yi, &row, &col),
-        .position => core.zonvie_split_map_cell_at(map, xi, yi, &row, &col),
+        .position => |drag| core.zonvie_split_map_drag_cell_at(map, &drag, xi, yi, &row, &col),
     }
     return .{ .row = row, .col = col };
 }
@@ -285,7 +304,7 @@ pub fn inPressGrid(p: *Pointer, x: f64, y: f64, allow_negative: bool) ?Cell {
     if (p.press_grid_id != p.surface_id) {
         if (gridCell(p, p.press_grid_id, x, y, .drag)) |c| return c;
     }
-    return rootCell(p, x, y, allow_negative, .position);
+    return rootCell(p, x, y, allow_negative, .{ .position = p.press_drag });
 }
 
 // =========================================================================
@@ -451,12 +470,12 @@ test "splitCell: the split map's cell, a boundary's whole step naming the bounda
     // A separator column at col 40 (its cell becomes the gap: step 36).
     map.x.len = 1;
     map.x.buf[0] = .{ .cell = 40, .kind = .replace };
-    try std.testing.expectEqual(@as(i32, 0), splitCell(&map, 24, 24, .position).col);
-    try std.testing.expectEqual(@as(i32, 39), splitCell(&map, 24 + 395, 24, .position).col);
+    try std.testing.expectEqual(@as(i32, 0), splitCell(&map, 24, 24, .{ .position = .{} }).col);
+    try std.testing.expectEqual(@as(i32, 39), splitCell(&map, 24 + 395, 24, .{ .position = .{} }).col);
     // Anywhere in the gap: the separator, so a drag there resizes.
-    try std.testing.expectEqual(@as(i32, 40), splitCell(&map, 24 + 400 + 30, 24, .position).col);
-    try std.testing.expectEqual(@as(i32, 41), splitCell(&map, 24 + 400 + 36, 24, .position).col);
-    try std.testing.expectEqual(@as(i32, 2), splitCell(&map, 30, 24 + 45, .position).row);
+    try std.testing.expectEqual(@as(i32, 40), splitCell(&map, 24 + 400 + 30, 24, .{ .position = .{} }).col);
+    try std.testing.expectEqual(@as(i32, 41), splitCell(&map, 24 + 400 + 36, 24, .{ .position = .{} }).col);
+    try std.testing.expectEqual(@as(i32, 2), splitCell(&map, 30, 24 + 45, .{ .position = .{} }).row);
 }
 
 /// Two windows side by side at a 20 x 40 px cell, margin 12, padding 12,
@@ -482,7 +501,7 @@ test "CellRule: a card's padding is its window's for a press, the separator's fo
     try std.testing.expectEqual(left_end + 12 + 16 + 12, right_x);
     const cols = struct {
         fn at(m: *const core.SplitMap, x: f64, py: f64) [2]i32 {
-            return .{ splitCell(m, x, py, .hit).col, splitCell(m, x, py, .position).col };
+            return .{ splitCell(m, x, py, .hit).col, splitCell(m, x, py, .{ .position = .{} }).col };
         }
     }.at;
     // In a grid the two rules are one.
@@ -500,7 +519,7 @@ test "CellRule: a card's padding is its window's for a press, the separator's fo
     try std.testing.expectEqual([2]i32{ 41, 40 }, cols(&map, right_x - 1, y));
     // The row is the window's by both rules.
     try std.testing.expectEqual(@as(i32, 3), splitCell(&map, right_x - 1, y, .hit).row);
-    try std.testing.expectEqual(@as(i32, 3), splitCell(&map, right_x - 1, y, .position).row);
+    try std.testing.expectEqual(@as(i32, 3), splitCell(&map, right_x - 1, y, .{ .position = .{} }).row);
 }
 
 /// The committed split state of `splits` at a 20 x 40 px cell, margin 12,

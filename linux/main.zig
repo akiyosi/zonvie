@@ -1057,6 +1057,7 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
         const c = pointer_rules.resolve(p, cp, p.x, p.y, 0) orelse return;
         if (p.claim.press(b.claim)) {
             p.press_grid_id = c.grid_id;
+            p.press_drag = pointer_rules.rootDragBegin(p, c.grid_id, p.x, p.y);
             p.drag_row = c.row;
             p.drag_col = c.col;
         }
