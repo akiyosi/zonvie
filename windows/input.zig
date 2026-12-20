@@ -536,7 +536,7 @@ pub fn resolveSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root
         y - origin.y,
         app.cell_w_px,
         app.rowHeightPx(),
-        if (is_main_window) splitMapFor(app, root_grid_id) else null,
+        if (is_main_window) splitStateFor(app, root_grid_id) else null,
     );
 }
 
@@ -551,7 +551,8 @@ pub fn rebaseSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root_
     app.mu.lockUncancelable(core.clock.io());
     defer app.mu.unlock(core.clock.io());
     const origin = surfaceOriginPx(app, is_main_window);
-    return rebaseToGrid(tbs.committed_layers.slice(), root_grid_id, grid_id, x - origin.x, y - origin.y);
+    const split = if (is_main_window) splitStateFor(app, root_grid_id) else null;
+    return rebaseInCard(tbs.committed_layers.slice(), split, .drag, root_grid_id, grid_id, x - origin.x, y - origin.y);
 }
 
 /// `allow_negative` keeps a position above or left of the grid as a negative
@@ -1016,9 +1017,9 @@ pub fn resolveMouseTarget(
     y: i32,
     cell_w: u32,
     row_h: u32,
-    /// Split islands' map of the main surface (splitMapFor), whose cells
-    /// are off grid 1's lattice; null on the lattice.
-    split_map: ?*const core.SplitMap,
+    /// Split islands' cards and map of the main surface (splitStateFor),
+    /// whose cells are off grid 1's lattice; null on the lattice.
+    split: ?*const app_mod.split_plan.State,
 ) MouseTarget {
     const target = MouseTarget{ .grid_id = root_grid_id, .x = x, .y = y };
     if (cell_w == 0 or row_h == 0 or layers.len <= 1 or grids.len == 0) return target;
@@ -1029,7 +1030,7 @@ pub fn resolveMouseTarget(
         grids.ptr,
         grids.len,
         root_grid_id,
-        split_map,
+        if (split) |st| &st.map else null,
         x,
         y,
         cell_w,
@@ -1037,7 +1038,36 @@ pub fn resolveMouseTarget(
         0, // a click
         &hit,
     ) == 0) return target;
-    return rebaseToGrid(layers, root_grid_id, hit.grid_id, x, y);
+    return rebaseInCard(layers, split, .owned, root_grid_id, hit.grid_id, x, y);
+}
+
+/// rebaseToGrid for a pointer event on a surface that may be laid out as
+/// split islands (`split`, null on the lattice). A split window's card is
+/// wider than its layer: the pixel the window's cell is read at is the
+/// core's (zonvie_split_map_window_pointer_px), by `rule`:
+///   - `.owned` (a press, a wheel event, a hover the core's hit test gave to
+///     `grid_id`): a pixel of the layer, so the cell lies inside the grid;
+///   - `.drag` (a drag in the grid a press chose, and its release): on the
+///     card's padding or stretched slack the layer's edge pixel, so a drag
+///     resting where it was pressed does not scroll the window; past the
+///     card the pixel itself, so the rows and columns run on.
+/// Any other grid (a float, a grid on the lattice) and the root keep their
+/// own pixel, as rebaseToGrid. Pure.
+pub fn rebaseInCard(
+    layers: []const app_mod.SurfaceLayer,
+    split: ?*const app_mod.split_plan.State,
+    rule: core.split_islands.PointerRule,
+    root_grid_id: i64,
+    grid_id: i64,
+    x: i32,
+    y: i32,
+) MouseTarget {
+    var at_x = x;
+    var at_y = y;
+    if (split) |st| _ = core.zonvie_split_map_window_pointer_px(&st.map, &st.cards, st.len, grid_id, @intFromEnum(rule), x, y, &at_x, &at_y);
+    const t = rebaseToGrid(layers, root_grid_id, grid_id, at_x, at_y);
+    // A layer that has gone leaves the root its own pixel.
+    return if (t.grid_id == grid_id) t else .{ .grid_id = t.grid_id, .x = x, .y = y };
 }
 
 /// Which of the core's two pixel -> grid 1 cell rules under split islands a
@@ -1075,10 +1105,16 @@ pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32,
 /// the one published with the committed set, which the next paint draws.
 /// Caller holds `app.mu` for as long as it reads the map.
 pub fn splitMapFor(app: *const App, root_grid_id: i64) ?*const core.SplitMap {
+    return if (splitStateFor(app, root_grid_id)) |st| &st.map else null;
+}
+
+/// splitMapFor with the cards the map was published with. Caller holds
+/// `app.mu` for as long as it reads the state.
+pub fn splitStateFor(app: *const App, root_grid_id: i64) ?*const app_mod.split_plan.State {
     if (root_grid_id != 1) return null;
     const st = app.splitOfSet(app.surf.tbs.committed_index);
     if (!st.active or !sidebar_caption.splitIslands(app)) return null;
-    return &st.map;
+    return st;
 }
 
 /// Where cell (`row`, `col`) of `grid_id` is drawn on the main surface, in
@@ -1278,7 +1314,8 @@ pub fn handleMouseWheel(
         const layers: []const app_mod.SurfaceLayer = if (is_main_window)
             app.surf.tbs.committed_layers.slice()
         else if (app.external_windows.get(grid_id)) |w| w.surf.tbs.committed_layers.slice() else &.{};
-        const t = rebaseToGrid(layers, grid_id, target_grid_id, px - origin.x, py - origin.y);
+        const split = if (is_main_window) splitStateFor(app, grid_id) else null;
+        const t = rebaseInCard(layers, split, .owned, grid_id, target_grid_id, px - origin.x, py - origin.y);
         const gf = app.gridCellPx(t.grid_id);
         app.mu.unlock(core.clock.io());
         if (gf != null and t.grid_id == target_grid_id) {
@@ -1929,4 +1966,58 @@ pub fn updateExternalWindowsBlinkState(app: *App) void {
             _ = c.InvalidateRect(ext_hwnd, null, c.FALSE);
         }
     }
+}
+
+test "rebaseInCard: a card's padding is its window's edge cell for a press and a resting drag; past the card a drag runs on" {
+    // Two windows side by side at 100 %: cell 11 x 22, margin 6, padding 6,
+    // gap 8. Grid 2: card x 6..479, grid x 12..473. Grid 3: card x 488..,
+    // grid x 494..; both grids y 12..231, a statusline row in each card.
+    const si = core.split_islands;
+    const splits = [_]si.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 10, .cols = 42, .has_status = true },
+    };
+    const l = try si.layout(&splits, 12, 85, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const map = si.toMap(&l, &splits, 12, 85);
+    var cards: [2]core.Card = undefined;
+    var layers: [3]app_mod.SurfaceLayer = undefined;
+    layers[0] = .{ .grid_id = 1, .anchor_grid = 0, .x_px = 0, .y_px = 0, .rows = 12, .cols = 85, .z = 0, .follows_scroll = false };
+    for (l.cards(), splits, 0..) |card, s, i| {
+        cards[i] = .{ .grid_id = card.grid_id, .x_px = card.x_px, .y_px = card.y_px, .w_px = card.w_px, .h_px = card.h_px };
+        layers[i + 1] = .{ .grid_id = card.grid_id, .anchor_grid = 1, .x_px = card.grid_x_px, .y_px = card.grid_y_px, .rows = s.rows, .cols = s.cols, .z = @intCast(i + 1), .follows_scroll = false };
+    }
+    var st: app_mod.split_plan.State = .{};
+    st.set(&cards, &map);
+    try std.testing.expectEqual(@as(i32, 494), layers[2].x_px);
+    const cellOf = struct {
+        // The window-local cell sendMouseButton reads at the target.
+        fn f(t: MouseTarget) [3]i64 {
+            var row: i32 = 0;
+            var col: i32 = 0;
+            core.zonvie_core_pointer_cell_in_grid(@floatFromInt(t.x), @floatFromInt(t.y), 0, 11, 22, 42 * 11, 10 * 22, 10, 42, 0, 0, &row, &col);
+            return .{ t.grid_id, row, col };
+        }
+    }.f;
+    const y: i32 = 12 + 3 * 22 + 4; // row 3
+    for ([_]core.split_islands.PointerRule{ .owned, .drag }) |rule| {
+        // Grid 3's left padding (488..493), top padding (6..11) and right
+        // padding: its first column, first row, last column.
+        try std.testing.expectEqual([3]i64{ 3, 3, 0 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 488, y)));
+        try std.testing.expectEqual([3]i64{ 3, 3, 0 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 493, y)));
+        try std.testing.expectEqual([3]i64{ 3, 0, 5 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 494 + 5 * 11, 6)));
+        try std.testing.expectEqual([3]i64{ 3, 3, 41 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 494 + 42 * 11 + 5, y)));
+        // In the grid the pixel is the layer's own.
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = 7, .y = y - 12 }, rebaseInCard(&layers, &st, rule, 1, 3, 501, y));
+        // The root keeps its pixel, as does a grid whose layer has gone.
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 1, .x = 490, .y = 8 }, rebaseInCard(&layers, &st, rule, 1, 1, 490, 8));
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 1, .x = 490, .y = 8 }, rebaseInCard(layers[0..2], &st, rule, 1, 3, 490, 8));
+    }
+    // A drag past the card: the gap (480..487) and the margin above run on,
+    // so Neovim scrolls the window; the statusline row is the row past it.
+    try std.testing.expectEqual([3]i64{ 3, 3, -1 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 487, y)));
+    try std.testing.expectEqual([3]i64{ 3, -1, 5 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 494 + 5 * 11, 5)));
+    try std.testing.expectEqual([3]i64{ 3, 10, 5 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 494 + 5 * 11, 12 + 10 * 22)));
+    // On the lattice (no split state) nothing is moved.
+    try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = -6, .y = -6 }, rebaseInCard(&layers, null, .drag, 1, 3, 488, 6));
+    try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = -6, .y = -6 }, rebaseInCard(&layers, null, .owned, 1, 3, 488, 6));
 }
