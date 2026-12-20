@@ -1628,6 +1628,22 @@ pub fn clampPresentRects(comptime Rect: type, rects: []Rect, max_right: i32, max
     return len;
 }
 
+/// Whether partial damage covers enough of the surface that one whole copy
+/// and a whole Present1 cost less than the partial ones: measured on Windows,
+/// a whole present beat 5-7 overlapping rects covering about half the client.
+/// The area is the sum of the rects, so overlap only tips a frame toward the
+/// whole path. Pre: surface_w and surface_h are the client size.
+pub fn damageWarrantsFullPresent(comptime Rect: type, rects: []const Rect, surface_w: i32, surface_h: i32) bool {
+    if (surface_w <= 0 or surface_h <= 0) return false;
+    var sum: i64 = 0;
+    for (rects) |r| {
+        if (r.right <= r.left or r.bottom <= r.top) continue;
+        sum += @as(i64, r.right - r.left) * @as(i64, r.bottom - r.top);
+    }
+    // 2/5 of the surface.
+    return sum * 5 > @as(i64, surface_w) * @as(i64, surface_h) * 2;
+}
+
 /// Compact present damage in place and return the new length: top-sorted,
 /// each rect merged into the one before it when their union is exact
 /// (damageUnionIsExact). The result covers every input pixel and no pixel

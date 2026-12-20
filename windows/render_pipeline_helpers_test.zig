@@ -1165,6 +1165,27 @@ test "paint policy refuses to preserve a back buffer that is not valid" {
     try std.testing.expect(!p.preserve_back);
 }
 
+test "damage over two fifths of the surface warrants a whole present" {
+    // The measured j frame: titlebar, scrolled card, scrollbar and a statusline.
+    const j = [_]Rect{
+        .{ .left = 0, .top = 0, .right = 1430, .bottom = 32 },
+        .{ .left = 714, .top = 22, .right = 1429, .bottom = 770 },
+        .{ .left = 1416, .top = 34, .right = 1428, .bottom = 822 },
+        .{ .left = 714, .top = 726, .right = 1429, .bottom = 748 },
+    };
+    try std.testing.expect(helpers.damageWarrantsFullPresent(Rect, &j, 1430, 824));
+    // A typing frame: a few rows of one card.
+    const typing = [_]Rect{
+        .{ .left = 6, .top = 38, .right = 711, .bottom = 104 },
+        .{ .left = 6, .top = 380, .right = 711, .bottom = 402 },
+    };
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &typing, 1430, 824));
+    // Empty rects add nothing; a zero surface never asks.
+    const empty = [_]Rect{.{ .left = 5, .top = 5, .right = 5, .bottom = 900 }};
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &empty, 1430, 824));
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &j, 0, 824));
+}
+
 test "present rect clamping drops rects that clamp away and keeps the rest" {
     var rects = [_]Rect{
         .{ .left = -5, .top = -5, .right = 40, .bottom = 40 },

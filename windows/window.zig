@@ -3584,7 +3584,12 @@ fn presentMainRowFrame(
     // overflowed the rect list since the gate ran.
     present_in.present_rects_overflowed = present.full;
     const present_gate = render_helpers.presentGate(present_in.*);
-    const force_full_present = present_gate.full;
+    // Split islands: narrow column rects made Present1 dearer than a whole
+    // copy and present once they cover much of the client (measured), so
+    // such a frame goes whole. Non-split keeps its rects.
+    const force_full_present = present_gate.full or
+        (sidebar_caption.splitIslands(app) and
+            render_helpers.damageWarrantsFullPresent(c.RECT, present_rects.items, client.right, client.bottom));
     const present_rects_slice: []const c.RECT =
         if (force_full_present) &[_]c.RECT{} else present_rects.items;
 
