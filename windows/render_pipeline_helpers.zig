@@ -1755,6 +1755,46 @@ pub fn blitPresentRect(comptime Rect: type, blit: BlitRectPx, client_right: i32,
     return rc;
 }
 
+/// Split islands: the rectangle a partial frame restores to its base (the
+/// ground and the cards, as a cleared frame leaves them) before a translucent
+/// layer blends into one damage band, or null when it restores nothing.
+///
+/// The contract it serves: every pixel a partial frame blends onto was
+/// restored to an opaque base in that same frame, or is not touched. A band
+/// repaints every layer that meets it, back to front, so inside an opaque
+/// layer's cells the layers beneath are that base already. The ground between
+/// the cards and a card's padding belong to no layer: only a cleared frame
+/// drew them, and a blend over them would land on its own previous output and
+/// compound toward opaque, keeping every glyph it ever drew there.
+///
+/// `blend` is the translucent layer's drawn rect and `clip` the content area,
+/// both in content px like the band. `opaque_under` are the rects of the
+/// layers beneath it whose rows cover their cells opaquely (the window grids).
+/// The result is `blend` cut to the band and the clip; null when that is
+/// empty or lies wholly inside one of `opaque_under`, which the band repaints
+/// before the blend. A rect spanning two of them crosses what lies between
+/// and is restored whole. Restoring more than needed is safe, the band
+/// repaints all of it; restoring less is the defect. Pure; no allocation.
+pub fn blendBaseRestoreRect(
+    blend: BlitRectPx,
+    band_top_px: i32,
+    band_bottom_px: i32,
+    clip: BlitRectPx,
+    opaque_under: []const BlitRectPx,
+) ?BlitRectPx {
+    const r: BlitRectPx = .{
+        .left = @max(blend.left, clip.left),
+        .top = @max(blend.top, band_top_px, clip.top),
+        .right = @min(blend.right, clip.right),
+        .bottom = @min(blend.bottom, band_bottom_px, clip.bottom),
+    };
+    if (r.right <= r.left or r.bottom <= r.top) return null;
+    for (opaque_under) |o| {
+        if (o.left <= r.left and r.right <= o.right and o.top <= r.top and r.bottom <= o.bottom) return null;
+    }
+    return r;
+}
+
 /// Split islands: the present damage one damage span owes, with its owner's
 /// horizontal extent (`left`..`right`, content px, like `top`..`bottom`)
 /// instead of the full-width band around it. Widened by one row each way and

@@ -2076,7 +2076,8 @@ pub const Renderer = struct {
 
     /// Split islands' cards, each as the editor card (drawIslandCard), in one
     /// draw from a stack buffer: no allocation, no buffer but the scratch VB.
-    /// Only over a fresh clear, as the editor card.
+    /// Over a fresh clear, as the editor card, or over restoreSplitBase's
+    /// ground under its scissor.
     fn drawSplitCards(self: *Renderer, s: SplitCards, bg_rgb: u32) !void {
         if (self.width == 0 or self.height == 0) return;
         const max = core.split_plan.max_cards;
@@ -2096,6 +2097,35 @@ pub const Renderer = struct {
             }, bg_rgb, verts[i * 24 ..][0..24]);
         }
         try self.drawCardVerts(verts[0 .. n * 24]);
+    }
+
+    /// Split islands, a frame that keeps back_tex: inside each of `rects`
+    /// (client px) put back what a cleared frame leaves there before any row
+    /// is drawn, the ground (drawEx's clear colour) and then the cards
+    /// (drawSplitCards), both with blending off so the result does not
+    /// depend on what the rect held. The caller redraws every row and layer
+    /// that meets a rect afterwards. Pre: drawEx bound the pipeline this
+    /// frame. Leaves the full viewport with the last rect as its scissor;
+    /// the caller rebinds its own. No allocation.
+    pub fn restoreSplitBase(self: *Renderer, s: SplitCards, rects: []const c.RECT) !void {
+        if (rects.len == 0 or self.width == 0 or self.height == 0) return;
+        const ctx = self.ctx orelse return error.NoContext;
+        const set_sc = ctx.*.lpVtbl.*.RSSetScissorRects orelse return error.D3DScissorMissing;
+        const bg_rgb = self.default_bg_rgb.load(.acquire);
+        // A plain background quad over the whole target: the shader returns
+        // (rgb * a, a), which with blending off is the clear's colour.
+        const ground = premultipliedBg(s.ground_rgb, 1.0);
+        const color: [4]f32 = .{ ground[0], ground[1], ground[2], self.opacity };
+        const corners = [6][2]f32{ .{ -1, 1 }, .{ 1, 1 }, .{ -1, -1 }, .{ 1, 1 }, .{ 1, -1 }, .{ -1, -1 } };
+        var verts: [6]core.Vertex = undefined;
+        for (&verts, corners) |*v, p| v.* = .{ .position = p, .texCoord = .{ -1.0, -1.0 }, .color = color, .grid_id = 0, .deco_flags = 0, .deco_phase = 0 };
+        self.setFullViewport();
+        for (rects) |r| {
+            var sc: c.D3D11_RECT = .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom };
+            set_sc(ctx, 1, &sc);
+            try self.drawCardVerts(&verts);
+            try self.drawSplitCards(s, bg_rgb);
+        }
     }
 
     /// Draw card quarters with blending off (see islandCardVerts).

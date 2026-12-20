@@ -2978,6 +2978,10 @@ pub const SurfacePaintState = struct {
     /// A span could not be recorded there: the present falls back to the
     /// bands, which cover it.
     split_damage_lost: bool = false,
+    /// Split islands only: the client px rects this partial frame restores
+    /// to the ground and the cards before its rows (planSplitBaseRestores).
+    /// Empty unless a translucent layer blends outside the window grids.
+    split_restore: std.ArrayListUnmanaged(c.RECT) = .empty,
     /// The layers where the paint being drawn places them (planLayerFrame),
     /// reused so a paint does not allocate.
     drawn_layers: std.ArrayListUnmanaged(SurfaceLayer) = .empty,
@@ -3040,6 +3044,7 @@ pub const SurfacePaintState = struct {
         self.layers.deinit(alloc);
         self.damage_spans.deinit(alloc);
         self.split_damage.deinit(alloc);
+        self.split_restore.deinit(alloc);
         self.bands.deinit(alloc);
         self.drawn_layers.deinit(alloc);
         self.root_ease.release(row_vb_budget, &self.row_vb_retained_bytes);
@@ -3981,6 +3986,14 @@ pub fn drawRowModeSetupAndRowsFromSlots(
     // 3. Draw row VBs (no app_mu needed — TBS refcount protects data).
     // Split islands: grid 1 in pieces, each under its own scissor.
     if (params.split) |split| {
+        // What translucent layers blend onto outside the window grids, put
+        // back before the pieces and strips that are drawn over it. Empty on
+        // every frame without such a layer: no draw, no state change.
+        if (params.split_restore.len != 0) {
+            std.debug.assert(params.preserve_back);
+            try g.restoreSplitBase(split.cards, params.split_restore);
+            g.setContentViewport(vp_x_offset, vp_y_offset, vp_width, params.content_height);
+        }
         try drawSplitRootRows(g, budget, surface_retained_bytes, row_map, pool, row_vbs, rows_to_draw, &result, rs_set_vp_fn, base_vp, params, split, log_enabled);
         return result;
     }
@@ -4466,6 +4479,10 @@ pub const RowModeDrawParams = struct {
     /// Split islands: the cards drawEx draws on a cleared frame, and grid 1
     /// drawn in pieces (drawSplitRootRows) instead of on its lattice.
     split: ?SplitDraw = null,
+    /// Split islands, a frame that keeps back_tex: client px rects put back
+    /// to the ground and the cards before any row is drawn
+    /// (planSplitBaseRestores), else empty.
+    split_restore: []const c.RECT = &.{},
     /// The root grid's smooth scroll, when this frame draws it eased.
     root_ease: ?*const GridEase = null,
 
@@ -4708,6 +4725,7 @@ pub fn planLayerFrame(
     paint.bands.clearRetainingCapacity();
     paint.split_damage.clearRetainingCapacity();
     paint.split_damage_lost = false;
+    paint.split_restore.clearRetainingCapacity();
     // Filled before any early return: the draw places the layers from it.
     paint.drawn_layers.clearRetainingCapacity();
     try paint.drawn_layers.appendSlice(src.alloc, layers);
@@ -5001,6 +5019,67 @@ pub fn planLayerFrame(
         const root_rows = core.damage_bands.layerRowsForBand(band, root.y_px, p.root_rows, root_h) orelse continue;
         if (!render_pipeline_helpers.mergeSortedRowsWithRange(src.alloc, p.rows_to_draw, p.scroll_rows_merge_scratch, root_rows[0], root_rows[1] + 1))
             return error.OutOfMemory;
+    }
+
+    // 5. Split islands, a frame that keeps back_tex. Contract: every pixel a
+    //    partial frame blends onto was restored to its opaque base in this
+    //    same frame, or is not touched. The bands above repaint every layer
+    //    that meets them, which is that base inside the window grids; the
+    //    ground and the cards' padding are no layer's, so what a translucent
+    //    layer blends onto there is restored first (drawn before the rows,
+    //    drawRowModeSetupAndRowsFromSlots). A frame that clears draws them
+    //    whole and owes nothing here.
+    if (split and p.preserve_back) try planSplitBaseRestores(paint, src, drawn, p);
+}
+
+/// planLayerFrame's step 5: record, for each translucent layer and each band
+/// it meets, the rect to restore (render_pipeline_helpers.blendBaseRestoreRect)
+/// in `paint.split_restore`, and the same rect as present damage in
+/// `paint.split_damage`: every pixel restored and redrawn is copied and
+/// presented. Pre: `paint.bands` is this frame's, and every layer redraws its
+/// rows in them. Appends nothing, and so allocates nothing, unless a
+/// translucent layer reaches outside the window grids beneath it.
+fn planSplitBaseRestores(
+    paint: *SurfacePaintState,
+    src: LayerFrameSource,
+    drawn: []const SurfaceLayer,
+    p: LayerFramePlanParams,
+) error{OutOfMemory}!void {
+    const clip: render_pipeline_helpers.BlitRectPx = .{ .left = 0, .top = 0, .right = p.content_right - p.x_offset, .bottom = p.content_height };
+    // The window grids beneath the layer in hand: their rows cover their
+    // cells opaquely. One past the capacity is left out, which only restores
+    // more.
+    var opaque_under: [split_plan.max_cards]render_pipeline_helpers.BlitRectPx = undefined;
+    var opaque_len: usize = 0;
+    for (drawn[1..]) |layer| {
+        const rows_px = layer.rowsBandPx(0, @intCast(src.rows(layer).len), p.row_h_px);
+        const rect: render_pipeline_helpers.BlitRectPx = .{
+            .left = layer.x_px,
+            .top = layer.y_px + rows_px[0],
+            .right = layer.x_px + layer.widthPx(p.cell_w_px),
+            .bottom = layer.y_px + rows_px[1],
+        };
+        if (!layer.is_translucent) {
+            if (!layer.is_float and opaque_len < opaque_under.len) {
+                opaque_under[opaque_len] = rect;
+                opaque_len += 1;
+            }
+            continue;
+        }
+        for (paint.bands.items) |band| {
+            const r = render_pipeline_helpers.blendBaseRestoreRect(rect, band.top_px, band.bottom_px, clip, opaque_under[0..opaque_len]) orelse continue;
+            try paint.split_restore.append(src.alloc, .{
+                .left = p.x_offset + r.left,
+                .top = p.y_offset + r.top,
+                .right = p.x_offset + r.right,
+                .bottom = p.y_offset + r.bottom,
+            });
+            try paint.split_damage.append(src.alloc, .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom });
+            if (p.log_enabled) applog.appLog(
+                "[split_base_restore] gridId={d} rect=({d},{d})-({d},{d})\n",
+                .{ layer.grid_id, p.x_offset + r.left, p.y_offset + r.top, p.x_offset + r.right, p.y_offset + r.bottom },
+            );
+        }
     }
 }
 
@@ -6323,6 +6402,7 @@ pub fn drawSurfaceRowFrame(
     if (in.layer_src) |src| {
         root_params.damage_bands = src.paint.bands.items;
         root_params.root_origin_y_px = in.layers[0].y_px;
+        root_params.split_restore = src.paint.split_restore.items;
     }
     out.rows = drawRowModeSetupAndRowsFromSlots(
         g,
@@ -9348,6 +9428,99 @@ test "a band redraws the root rows and layer rows one row past its edges" {
     for (0..20) |r| {
         try std.testing.expectEqual(r >= 8 and r <= 12, layerRowDrawn(&fx.paint, 2, @intCast(r)));
     }
+}
+
+test "split islands: a partial frame restores what a translucent float blends onto outside the window grids" {
+    const alloc = std.testing.allocator;
+    // Rows 10 px, cells 8 px. A window grid at (20,10)-(180,110) and a
+    // translucent float at (100,30)-(220,50): its right 40 px lie past the
+    // grid, over the card's padding and the gap.
+    const base = [_]SurfaceLayer{
+        .{ .grid_id = 1, .anchor_grid = 0, .x_px = 0, .y_px = 0, .rows = 20, .cols = 50, .z = 0, .follows_scroll = false },
+        .{ .grid_id = 2, .anchor_grid = 1, .x_px = 20, .y_px = 10, .rows = 10, .cols = 20, .z = 1, .follows_scroll = false },
+        .{ .grid_id = 3, .anchor_grid = 2, .x_px = 100, .y_px = 30, .rows = 2, .cols = 15, .z = 2, .follows_scroll = false, .is_float = true, .is_translucent = true },
+    };
+    var fx = LayerPlanFixture{};
+    defer fx.deinit(alloc);
+    try fx.init(alloc, &.{ 2, 3 }, &.{ 10, 2 }, &base);
+    // Only the window under the float changes: its row 3, surface y 40..50,
+    // so the band is 30..60 and the float's rows are redrawn in it unasked.
+    (fx.damage.getOrAdd(alloc, 2, 10) orelse return error.OutOfMemory).rows.set(3);
+    var rows_to_draw: std.ArrayListUnmanaged(u32) = .empty;
+    defer rows_to_draw.deinit(alloc);
+    var scratch: std.ArrayListUnmanaged(u32) = .empty;
+    defer scratch.deinit(alloc);
+    // Grid 1's cmdline row as its one piece, clear of the band.
+    var seg = std.mem.zeroes(split_plan.Segment);
+    seg.row = 19;
+    seg.rows = 1;
+    seg.cols = 50;
+    seg.y_px = 190;
+    const segs = [_]split_plan.Segment{seg};
+
+    const plan = struct {
+        fn f(
+            fx_: *LayerPlanFixture,
+            a: std.mem.Allocator,
+            layers: []const SurfaceLayer,
+            preserve_back: bool,
+            root_segments: []const split_plan.Segment,
+            rows: *std.ArrayListUnmanaged(u32),
+            scratch_: *std.ArrayListUnmanaged(u32),
+        ) !void {
+            var g: d3d11.Renderer = undefined;
+            g.height = 1000;
+            rows.clearRetainingCapacity();
+            try planLayerFrame(&g, fx_.src(a), layers, .{
+                .x_offset = 5,
+                .y_offset = 7,
+                .content_right = 405,
+                .content_height = 200,
+                .row_h_px = 10,
+                .cell_w_px = 8,
+                .preserve_back = preserve_back,
+                .cursor_grid = 1,
+                .last_cursor_row = null,
+                .rows_to_draw = rows,
+                .scroll_rows_merge_scratch = scratch_,
+                .root_rows = 20,
+                .root_segments = root_segments,
+                .log_enabled = false,
+            });
+        }
+    }.f;
+
+    // The float's cut of the band, in client px, restored and presented.
+    try plan(&fx, alloc, &base, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 1), fx.paint.bands.items.len);
+    try std.testing.expectEqual(core.damage_bands.Band{ .top_px = 30, .bottom_px = 60 }, fx.paint.bands.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), fx.paint.split_restore.items.len);
+    try std.testing.expectEqual(c.RECT{ .left = 105, .top = 37, .right = 225, .bottom = 57 }, fx.paint.split_restore.items[0]);
+    var presented = false;
+    for (fx.paint.split_damage.items) |r| {
+        if (r.left <= 100 and r.top <= 30 and r.right >= 220 and r.bottom >= 50) presented = true;
+    }
+    try std.testing.expect(presented);
+
+    // Inside the window grid the band's repaint of the window is the base.
+    var inside = base;
+    inside[2].x_px = 40;
+    try plan(&fx, alloc, &inside, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // An opaque float covers what it is drawn over.
+    var solid = base;
+    solid[2].is_translucent = false;
+    try plan(&fx, alloc, &solid, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // A frame that clears draws the ground and the cards whole.
+    try plan(&fx, alloc, &base, false, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // Without split islands the root's rows are the base everywhere.
+    try plan(&fx, alloc, &base, true, &.{}, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
 }
 
 test "a layer's accepted copy is present damage, and a layer without one adds none" {
