@@ -2291,7 +2291,10 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
                 // to resize its window to match.
                 if (self.grid.pending_main_grid_size) |sz| {
                     self.grid.pending_main_grid_size = null;
-                    const answers_request = self.requested_main_sizes.consumeAnswer(sz.rows, sz.cols);
+                    // Also an answer: the size Neovim gave in place of a split
+                    // cards' fit it does not hold. The frontend keeps its
+                    // window and the surface gets the editor card.
+                    const answers_request = self.mainGridAnswerLocked(sz.rows, sz.cols);
                     if (!answers_request and
                         self.last_layout_rows != 0 and self.last_layout_cols != 0 and
                         (sz.rows != self.last_layout_rows or sz.cols != self.last_layout_cols))

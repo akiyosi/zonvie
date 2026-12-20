@@ -4820,7 +4820,8 @@ fn gridEntryLessThan(_: void, a: GridEntry, b: GridEntry) bool {
 /// The one writer of both. With split islands on there is always a layout
 /// while grid 1 has cells: the windows' cards, or, when they cannot be laid
 /// out (more than max_splits, a precondition of split_islands.layout broken,
-/// no window yet), the one editor card (split_islands.editorCardSplit). The
+/// a fit Neovim refused, no window yet), the one editor card
+/// (split_islands.editorCardSplit). The
 /// layout comes from Neovim and must not stop the GUI; the reason is logged
 /// when it changes, not on every flush. Null only with split islands off or
 /// metrics no layout takes.
@@ -4834,7 +4835,22 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
         .padding_px = cfg.padding_px,
         .gap_px = cfg.gap_px,
     };
-    const refused = layoutSplitWindows(self, entries, grid_rows, grid_cols, m);
+    var refused: ?split_islands.Fallback = layoutSplitWindows(self, entries, grid_rows, grid_cols, m);
+    // The first flush with grid 1 at the cards' fit last asked is Neovim's
+    // answer to it: windows that cannot be laid out there refuse the fit.
+    if (self.split_fit_asked) |asked| if (asked.rows == grid_rows and asked.cols == grid_cols) {
+        if (refused != null) self.split_fit_refused = asked;
+        self.split_fit_asked = null;
+    };
+    // One rule for the card and the size (Core.wantedMainGrid): a layout
+    // whose fit Neovim refused in this drawable gives way to the editor card
+    // at every grid size, so the size asked for stays the editor card's.
+    if (self.split_layout != null and self.split_fit_refused != null and self.drawable_w_px != 0 and self.cell_w_px != 0) {
+        if (self.wantedMainGridLocked().cards_fit == null) {
+            self.split_layout = null;
+            refused = error.FitRefused;
+        }
+    }
     if (!std.meta.eql(refused, self.split_refused)) {
         self.split_refused = refused;
         if (refused) |e| self.log.write("[split_islands] windows not laid out ({s}): one editor card\n", .{@errorName(e)});
@@ -5228,9 +5244,8 @@ fn emitSurfaceCards(self: *Core) bool {
 
 /// A split layout whose boundaries changed (a window split or closed, or a
 /// fall back to one editor card) fits a different grid in the same drawable:
-/// ask Neovim for it. A no-op when the size is unchanged. One round trip
-/// settles, since Neovim keeps the number of boundaries through a resize
-/// (split_islands.gridSizeFor).
+/// ask Neovim for it. A no-op when the size is the one last asked. At most
+/// three requests settle a window tree in a drawable (Core.wantedMainGrid).
 fn refitMainGridToSplitLayout(self: *Core) void {
     if (self.split_islands_cfg == null or self.drawable_w_px == 0 or self.cell_w_px == 0) return;
     _ = self.updateLayoutPxLocked(self.drawable_w_px, self.drawable_h_px, self.cell_w_px, self.cell_h_px);
@@ -21783,6 +21798,279 @@ test "mainGridSize leaves the split layout's gaps out of the grid" {
     // and one boundary of 36 - 10 = 26 px more leave 73 cols.
     try std.testing.expectEqual(@as(u32, 81), Core.mainGridSize(null, null, 810, 600, 10, 20).cols);
     try std.testing.expectEqual(@as(u32, 73), Core.mainGridSize(cfg, &l, 810, 600, 10, 20).cols);
+}
+
+/// How Neovim answers nvim_ui_try_resize for one window tree, as far as the
+/// main grid's fit depends on it. The tree: a row of `cols_n` columns, the
+/// first a stack of `stack_n` windows, the others one window each (so
+/// side by side with stack_n == 1, stacked with cols_n == 1).
+///
+/// Assumptions (Neovim's window.c and screen_resize, checked against a
+/// running Neovim with 'winminwidth', 'winwidth', 'winminheight' and
+/// 'winheight' at 1):
+///   - A window keeps at least 1 column and 1 text row; a separator column
+///     parts two columns; the upper of two stacked windows has a statusline
+///     row ('laststatus' 0 to 2) or a separator row (3) below it; the bottom
+///     windows have a statusline under 'laststatus' 2, and under 1 with two
+///     windows or more; 'laststatus' 3 has one global statusline row; one
+///     cmdline row; `tabline` rows on top.
+///   - Rows below the tree's minimum are not granted: Neovim answers with
+///     the minimum. Columns are only held at 12 or more.
+///   - Columns the tree cannot hold: every column is at its minimum and the
+///     windows run off the grid's right edge.
+///   - A shrink takes from the last window first, down to its minimum; a
+///     growth goes to the last window. (Which windows take the change does
+///     not matter to the fit; the model keeps Neovim's order.)
+const NvimModel = struct {
+    const max_n = 40;
+    cols_n: u32,
+    stack_n: u32,
+    tabline: u32,
+    laststatus: u8,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    widths: [max_n]u32 = @splat(1),
+    heights: [max_n]u32 = @splat(1),
+
+    fn windows(self: *const NvimModel) u32 {
+        return self.cols_n + self.stack_n - 1;
+    }
+
+    fn bottomStatus(self: *const NvimModel) u32 {
+        return @intFromBool(self.laststatus == 2 or (self.laststatus == 1 and self.windows() >= 2));
+    }
+
+    /// Rows that are not the windows' frame: tabline, cmdline, global statusline.
+    fn chromeRows(self: *const NvimModel) u32 {
+        return self.tabline + 1 + @intFromBool(self.laststatus == 3);
+    }
+
+    fn minRows(self: *const NvimModel) u32 {
+        return self.chromeRows() + self.stack_n + (self.stack_n - 1) + self.bottomStatus();
+    }
+
+    /// Shrink from the last, grow the last; false when `n` sizes of at least
+    /// 1 cannot add up to `target`.
+    fn distribute(sizes: []u32, target: u32) bool {
+        var sum: u32 = 0;
+        for (sizes) |s| sum += s;
+        if (target >= sum) {
+            sizes[sizes.len - 1] += target - sum;
+            return true;
+        }
+        var deficit = sum - target;
+        var i = sizes.len;
+        while (i > 0 and deficit > 0) {
+            i -= 1;
+            const take = @min(sizes[i] - 1, deficit);
+            sizes[i] -= take;
+            deficit -= take;
+        }
+        return deficit == 0;
+    }
+
+    /// Answer a request: the size Neovim gives, with its windows laid out.
+    fn resize(self: *NvimModel, rows: u32, cols: u32) grid_mod.GridSize {
+        self.rows = @max(rows, self.minRows());
+        self.cols = @max(cols, 12);
+        _ = distribute(self.widths[0..self.cols_n], self.cols -| (self.cols_n - 1));
+        const stack_rows = self.rows - self.chromeRows() - (self.stack_n - 1) - self.bottomStatus();
+        std.debug.assert(distribute(self.heights[0..self.stack_n], stack_rows));
+        return .{ .rows = self.rows, .cols = self.cols };
+    }
+
+    /// The windows on `core`'s grid, as a redraw batch leaves them.
+    fn apply(self: *const NvimModel, core: *Core) !void {
+        try core.grid.resize(self.rows, self.cols);
+        const frame_rows = self.rows - self.chromeRows() - self.bottomStatus();
+        var id: i64 = 1000;
+        var col: u32 = 0;
+        for (self.widths[0..self.cols_n], 0..) |w, j| {
+            var row: u32 = self.tabline;
+            const n: u32 = if (j == 0) self.stack_n else 1;
+            for (0..n) |k| {
+                const h = if (j == 0) self.heights[k] else frame_rows;
+                try core.grid.resizeGrid(id, h, w);
+                try core.grid.win_pos.put(core.alloc, id, .{ .row = row, .col = col, .anchor_grid = 1 });
+                id += 1;
+                row += h + 1;
+            }
+            col += w + 1;
+        }
+    }
+};
+
+/// Drives the core's own size requests against a NvimModel until nothing is
+/// asked: the loop "ask a size, Neovim grants one and lays the windows out,
+/// ask again". The test has no session, so `accept` finishes what an
+/// accepted nvim_ui_try_resize does (Core.noteMainGridAskedLocked).
+const FitLoop = struct {
+    core: *Core,
+    model: *NvimModel,
+    queue: [8]grid_mod.GridSize = undefined,
+    queued: usize = 0,
+    /// Every size asked, in order.
+    asked: [8]grid_mod.GridSize = undefined,
+    asked_len: usize = 0,
+    /// Changes of the reason logged (Core.split_refused).
+    reasons: usize = 0,
+
+    fn accept(self: *FitLoop) !void {
+        const core = self.core;
+        if (!core.pending_resize_valid) return;
+        core.pending_resize_valid = false;
+        const want = core.wantedMainGridLocked();
+        try std.testing.expectEqual([2]u32{ core.pending_resize_rows, core.pending_resize_cols }, [2]u32{ want.rows, want.cols });
+        core.noteMainGridAskedLocked(want);
+        if (self.asked_len == self.asked.len) return error.TooManyRequests;
+        self.asked[self.asked_len] = .{ .rows = want.rows, .cols = want.cols };
+        self.asked_len += 1;
+        self.queue[self.queued] = .{ .rows = want.rows, .cols = want.cols };
+        self.queued += 1;
+    }
+
+    fn flushOnce(self: *FitLoop) !void {
+        const before = self.core.split_refused;
+        _ = collectSurfaceLayers(self.core, 1);
+        if (!std.meta.eql(before, self.core.split_refused)) self.reasons += 1;
+        refitMainGridToSplitLayout(self.core);
+        try self.accept();
+    }
+
+    /// rpc_session's post-processing of a batch that carried a grid 1 size.
+    fn postprocess(self: *FitLoop, granted: grid_mod.GridSize) !void {
+        _ = self.core.mainGridAnswerLocked(granted.rows, granted.cols);
+        try self.accept();
+    }
+
+    /// `flush_first`: the flush is in the notification that carried the grid
+    /// 1 size; otherwise in a later one (a batch Neovim sent in pieces).
+    fn run(self: *FitLoop, dw: u32, dh: u32, cw: u32, ch: u32, flush_first: bool) !void {
+        _ = self.core.updateLayoutPxLocked(dw, dh, cw, ch);
+        try self.accept();
+        while (self.queued > 0) {
+            const req = self.queue[0];
+            std.mem.copyForwards(grid_mod.GridSize, self.queue[0 .. self.queued - 1], self.queue[1..self.queued]);
+            self.queued -= 1;
+            const granted = self.model.resize(req.rows, req.cols);
+            try self.model.apply(self.core);
+            if (flush_first) try self.flushOnce();
+            try self.postprocess(granted);
+            try self.flushOnce();
+        }
+    }
+};
+
+const fit_loop_cfg: nvim_core.SplitIslandsConfig = .{ .margin_px = 12, .padding_px = 12, .gap_px = 16 };
+
+test "split islands: 32 windows that hold in the editor card's columns and not in the cards' settle on the editor card" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.split_islands_cfg = fit_loop_cfg;
+    var model: NvimModel = .{ .cols_n = 32, .stack_n = 1, .tabline = 0, .laststatus = 2 };
+    var loop: FitLoop = .{ .core = &core, .model = &model };
+    // Cell 22 x 49 in 1642 px: 72 columns in the editor card. The cards'
+    // 31 boundaries take 31 * (16 + 24 - 22) px more and leave 47, where 32
+    // windows and 31 separators (63 columns) run off the grid.
+    try loop.run(1642, 920, 22, 49, true);
+    const asked = loop.asked[0..loop.asked_len];
+    try std.testing.expectEqual(@as(usize, 3), asked.len);
+    try std.testing.expectEqual([3]u32{ 72, 47, 72 }, [3]u32{ asked[0].cols, asked[1].cols, asked[2].cols });
+    try std.testing.expectEqual(@as(?split_islands.Fallback, error.FitRefused), core.split_refused);
+    try std.testing.expect(core.split_layout.?.isEditorCard());
+    try std.testing.expectEqual(@as(u32, 72), core.grid.cols);
+    // Reasons logged: InvalidLayout at 47 columns, FitRefused at 72.
+    try std.testing.expectEqual(@as(usize, 2), loop.reasons);
+    // Idle flushes ask and log nothing more.
+    for (0..4) |_| try loop.flushOnce();
+    try std.testing.expectEqual(@as(usize, 3), loop.asked_len);
+    try std.testing.expectEqual(@as(usize, 2), loop.reasons);
+
+    // A wider drawable is another fit: asked once, and the cards hold.
+    try loop.run(2400, 920, 22, 49, true);
+    try std.testing.expect(!core.split_layout.?.isEditorCard());
+    try std.testing.expectEqual(@as(?split_islands.Fallback, null), core.split_refused);
+    // (2400 - 48 - 31 * 18) / 22.
+    try std.testing.expectEqual(@as(u32, 81), core.grid.cols);
+}
+
+test "split islands: stacked windows Neovim answers with its minimum rows settle on the editor card" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.split_islands_cfg = fit_loop_cfg;
+    // 14 windows with statuslines and a cmdline: 29 rows at least.
+    var model: NvimModel = .{ .cols_n = 1, .stack_n = 14, .tabline = 0, .laststatus = 2 };
+    var loop: FitLoop = .{ .core = &core, .model = &model };
+    // 32 rows in the editor card; 13 boundaries of 40 px leave 21.
+    try loop.run(1200, 48 + 32 * 49, 22, 49, true);
+    const asked = loop.asked[0..loop.asked_len];
+    try std.testing.expectEqual(@as(usize, 3), asked.len);
+    try std.testing.expectEqual([3]u32{ 32, 21, 32 }, [3]u32{ asked[0].rows, asked[1].rows, asked[2].rows });
+    try std.testing.expectEqual(@as(?split_islands.Fallback, error.FitRefused), core.split_refused);
+    try std.testing.expectEqual(@as(u32, 32), core.grid.rows);
+    for (0..4) |_| try loop.flushOnce();
+    try std.testing.expectEqual(@as(usize, 3), loop.asked_len);
+}
+
+test "split islands: the size asked for a window tree in a drawable reaches a fixed point in three requests" {
+    const Tree = struct { cols_n: u32, stack_n: u32 };
+    var trees: [40 + 15 + 20]Tree = undefined;
+    var trees_len: usize = 0;
+    // Side by side 1..40 (past max_splits too), stacked 2..16, mixed.
+    for (1..41) |n| {
+        trees[trees_len] = .{ .cols_n = @intCast(n), .stack_n = 1 };
+        trees_len += 1;
+    }
+    for (2..17) |n| {
+        trees[trees_len] = .{ .cols_n = 1, .stack_n = @intCast(n) };
+        trees_len += 1;
+    }
+    for ([_]u32{ 2, 3, 5, 9, 20 }) |c| for ([_]u32{ 2, 3, 6, 11 }) |s| {
+        trees[trees_len] = .{ .cols_n = c, .stack_n = s };
+        trees_len += 1;
+    };
+    const drawables = [_][2]u32{ .{ 1642, 920 }, .{ 700, 500 }, .{ 2880, 1700 }, .{ 1200, 2100 }, .{ 330, 260 }, .{ 1100, 1300 } };
+    var cards: usize = 0;
+    var editor: usize = 0;
+    for (trees[0..trees_len]) |tree| for ([_]u8{ 0, 1, 2, 3 }) |laststatus| for ([_]u32{ 0, 1 }) |tabline| for (drawables) |d| for ([_]bool{ true, false }) |flush_first| {
+        var core = Core.initForTest(std.testing.allocator);
+        defer core.deinitForTest();
+        core.split_islands_cfg = fit_loop_cfg;
+        core.laststatus.store(laststatus, .release);
+        var model: NvimModel = .{ .cols_n = tree.cols_n, .stack_n = tree.stack_n, .tabline = tabline, .laststatus = laststatus };
+        var loop: FitLoop = .{ .core = &core, .model = &model };
+        errdefer std.debug.print("tree {d}x{d} laststatus={d} tabline={d} drawable {d}x{d} flush_first={any} asked={any}\n", .{ tree.cols_n, tree.stack_n, laststatus, tabline, d[0], d[1], flush_first, loop.asked[0..loop.asked_len] });
+        try loop.run(d[0], d[1], 22, 49, flush_first);
+        try std.testing.expect(loop.asked_len <= 3);
+        // The fixed point: nothing asked or logged by later flushes, and the
+        // size wanted is the one last asked.
+        const reasons = loop.reasons;
+        for (0..3) |_| try loop.flushOnce();
+        try std.testing.expect(loop.asked_len <= 3);
+        try std.testing.expectEqual(reasons, loop.reasons);
+        const want = core.wantedMainGridLocked();
+        try std.testing.expectEqual([2]u32{ core.last_layout_rows, core.last_layout_cols }, [2]u32{ want.rows, want.cols });
+        const l = core.split_layout.?;
+        if (l.isEditorCard()) {
+            editor += 1;
+            try std.testing.expect(want.cards_fit == null);
+        } else {
+            cards += 1;
+            // Cards only at their own fit, inside the drawable. The one
+            // exception is no fit at all: a drawable below Neovim's own
+            // minimum even for the editor card, whose fit Neovim does not
+            // give either (the grid is cut off with any card, as without
+            // split islands).
+            const e = Core.mainGridSize(fit_loop_cfg, null, d[0], d[1], 22, 49);
+            if (e.rows < model.minRows() or e.cols < 12) continue;
+            try std.testing.expectEqual([2]u32{ core.grid.rows, core.grid.cols }, [2]u32{ want.rows, want.cols });
+            try std.testing.expect(l.x.extentPx(core.grid.cols, l.end_w_px) <= @as(i32, @intCast(d[0])));
+            try std.testing.expect(l.y.extentPx(core.grid.rows, l.end_h_px) <= @as(i32, @intCast(d[1])));
+        }
+    };
+    // Both outcomes are exercised.
+    try std.testing.expect(cards > 500);
+    try std.testing.expect(editor > 500);
 }
 
 test "a scaled float is placed on the global lattice and an east anchor keeps its right edge" {

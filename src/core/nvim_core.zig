@@ -33,6 +33,19 @@ pub const SplitIslandsConfig = struct {
     gap_px: i32,
 };
 
+/// A main grid size fitted to the split windows' cards, with all it was
+/// fitted from: the drawable, the cell size and the card metrics. Two fits
+/// are the same question to Neovim only when every field is equal.
+pub const SplitFit = struct {
+    rows: u32,
+    cols: u32,
+    drawable_w_px: u32,
+    drawable_h_px: u32,
+    cell_w_px: u32,
+    cell_h_px: u32,
+    cfg: SplitIslandsConfig,
+};
+
 /// Re-exported here so callers in this file can spell `Stream` without
 /// reaching into `rpc_transport`.
 pub const Stream = rpc_transport.Stream;
@@ -90,6 +103,14 @@ pub const LayoutRequestLog = struct {
             std.mem.copyForwards(grid_mod.GridSize, self.sizes[0..rest], self.sizes[i + 1 .. self.len]);
             self.len = rest;
             return true;
+        }
+        return false;
+    }
+
+    /// Whether `rows x cols` is a recorded request still awaiting its answer.
+    pub fn holds(self: *const LayoutRequestLog, rows: u32, cols: u32) bool {
+        for (self.sizes[0..self.len]) |s| {
+            if (s.rows == rows and s.cols == cols) return true;
         }
         return false;
     }
@@ -1357,7 +1378,16 @@ pub const Core = struct {
     split_rects: [split_islands.max_splits]split_islands.SplitRect = undefined,
     /// Why the split windows have the one editor card instead of their own
     /// (flush.updateSplitLayout logs a change of it); null while they have.
-    split_refused: ?split_islands.LayoutError = null,
+    split_refused: ?split_islands.Fallback = null,
+    /// The cards' fit last asked of Neovim, until its answer is judged: by
+    /// the first flush with grid 1 at that size (flush.updateSplitLayout), or
+    /// by a grid 1 size that answers no request (mainGridAnswerLocked), which
+    /// also drops a fit a later answer retired. grid_mu.
+    split_fit_asked: ?SplitFit = null,
+    /// A cards' fit Neovim did not hold: asked for it, the windows ran off
+    /// the grid or Neovim gave another size. While a layout's fit is this
+    /// one the surface has the editor card (wantedMainGrid). grid_mu.
+    split_fit_refused: ?SplitFit = null,
     // The cards, extent, window cell rects and grid 1 size last published by
     // flush.emitSurfaceCards, so it fires only on a change. grid_mu.
     last_cards: [split_islands.max_splits]c_api.Card = undefined,
@@ -1927,6 +1957,9 @@ pub const Core = struct {
         self.grid.pending_win_ops.clearRetainingCapacity();
         self.grid.pending_main_grid_size = null;
         self.requested_main_sizes.clear();
+        // Another session's windows and options: nothing it refused holds.
+        self.split_fit_asked = null;
+        self.split_fit_refused = null;
 
         // The frontends key per-grid render storage by grid_id and release it
         // only on on_grid_destroy -- the ABI says a grid that merely leaves the
@@ -2098,6 +2131,7 @@ pub const Core = struct {
         self.last_layout_rows = rows;
         self.last_layout_cols = cols;
         self.requested_main_sizes.record(rows, cols);
+        self.split_fit_asked = null;
     }
 
     /// True when synchronous teardown would either join the caller itself or
@@ -4465,6 +4499,126 @@ pub const Core = struct {
         return .{ .rows = @max(@as(u32, 1), dh / ch), .cols = @max(@as(u32, 1), dw / cw) };
     }
 
+    pub const MainGridWant = struct {
+        rows: u32,
+        cols: u32,
+        /// Set when the size is the fit of the split windows' cards.
+        cards_fit: ?SplitFit,
+    };
+
+    /// The main grid size to ask Neovim for, and the one rule for "cards or
+    /// the editor card" (flush.updateSplitLayout reads it from `cards_fit`).
+    /// Pure.
+    ///
+    /// Two sizes can fit a drawable D: E, the editor card's (mainGridSize
+    /// without a layout: D less the margin and padding), and F, the cards'
+    /// (E less every boundary's gap and paddings). F is as a rule below E, by
+    /// the boundaries' pixels, so a window tree can hold at E and not at F: its
+    /// windows keep a minimum size ('winminwidth', 'winwidth', their
+    /// statuslines). Neovim then lays the windows off the grid (columns), or
+    /// gives its own minimum instead of F (rows). Asking for F is the only
+    /// way to learn it: the minimum is Neovim's and follows its options.
+    ///
+    /// Rule: with a cards layout in hand whose fit (F, D, cell, metrics) is
+    /// not `refused`, the size is F and the windows get their cards. In every
+    /// other case (no layout, the editor card's, or a refused fit) the size
+    /// is E and the surface has the editor card.
+    ///
+    /// `refused` is the last cards' fit Neovim did not hold
+    /// (Core.split_fit_refused). It is written at two places only: by the
+    /// first flush with grid 1 at an asked fit when the windows cannot be
+    /// laid out there, and by a grid 1 size that answers no request while an
+    /// asked fit awaits its answer.
+    ///
+    /// Convergence, for a fixed drawable, cell size, metrics and window tree.
+    /// Assumed of Neovim: every request is answered by one grid 1 size with
+    /// the windows laid out before its flush; and a tree's layouts, wherever
+    /// split_islands.layout takes them, have the same boundaries (their kinds
+    /// come from the tree, 'laststatus', the tabline and the cmdline, not
+    /// from the size), hence one fit F.
+    ///   - A request goes out only when the wanted size W differs from the
+    ///     last one asked (updateLayoutPxLocked), and W is E or F.
+    ///   - W turns from E to F only while F is not refused. W turns from F
+    ///     to E only when F's answer was refused: at F the layout is either
+    ///     taken, and then its own fit is F again (the fit is F's fixed
+    ///     point: nothing more is asked), or not taken, and then F is
+    ///     refused; and an answer of another size refuses F as well.
+    ///   - Once refused, F stays refused: the only writes are of asked fits,
+    ///     and F is the only fit this tree asks. From then W is E for every
+    ///     layout, valid or not.
+    /// So the requests are a prefix of E, F, E: at most three (E only when
+    /// the start is not at E), and then none. The choice of card is a
+    /// function of the layout and `refused`, which no longer change: stable.
+    /// A new drawable, cell size, metrics or boundaries give another fit,
+    /// which is asked once in turn; a refused fit is not asked again until
+    /// one of them changes. A drawable below Neovim's minimum even at E has
+    /// no fit: Neovim keeps its minimum, the last size asked stays the wanted
+    /// one, and the grid is cut off as it is without split islands.
+    pub fn wantedMainGrid(cfg: ?SplitIslandsConfig, layout: ?*const split_islands.Layout, refused: ?SplitFit, dw: u32, dh: u32, cw: u32, ch: u32) MainGridWant {
+        const size = mainGridSize(cfg, layout, dw, dh, cw, ch);
+        const l = layout orelse return .{ .rows = size.rows, .cols = size.cols, .cards_fit = null };
+        if (cfg == null or l.isEditorCard()) return .{ .rows = size.rows, .cols = size.cols, .cards_fit = null };
+        const fit: SplitFit = .{ .rows = size.rows, .cols = size.cols, .drawable_w_px = dw, .drawable_h_px = dh, .cell_w_px = cw, .cell_h_px = ch, .cfg = cfg.? };
+        if (refused) |r| if (std.meta.eql(r, fit)) {
+            const editor = mainGridSize(cfg, null, dw, dh, cw, ch);
+            return .{ .rows = editor.rows, .cols = editor.cols, .cards_fit = null };
+        };
+        return .{ .rows = size.rows, .cols = size.cols, .cards_fit = fit };
+    }
+
+    /// wantedMainGrid for the layout, drawable and cell size in hand. Call
+    /// with a drawable and a cell size set (updateLayoutPxLocked). grid_mu.
+    pub fn wantedMainGridLocked(self: *const Core) MainGridWant {
+        return wantedMainGrid(self.split_islands_cfg, if (self.split_layout) |*l| l else null, self.split_fit_refused, self.drawable_w_px, self.drawable_h_px, self.cell_w_px, self.cell_h_px);
+    }
+
+    /// A main grid size went out to Neovim (nvim_ui_try_resize accepted).
+    /// An asked cards' fit stays on record under a later size that is not
+    /// one: its answer is still to come and to be judged. grid_mu.
+    pub fn noteMainGridAskedLocked(self: *Core, want: MainGridWant) void {
+        self.last_layout_rows = want.rows;
+        self.last_layout_cols = want.cols;
+        self.requested_main_sizes.record(want.rows, want.cols);
+        if (want.cards_fit) |fit| self.split_fit_asked = fit;
+    }
+
+    /// Grid 1 came at `rows` x `cols` in a redraw batch. True when the size
+    /// answers a request of this UI, false when it is Neovim's own resize
+    /// (`:set lines` / `columns`), which the frontend follows with its
+    /// window. grid_mu.
+    pub fn mainGridAnswerLocked(self: *Core, rows: u32, cols: u32) bool {
+        if (self.requested_main_sizes.consumeAnswer(rows, cols)) {
+            // Answers come in request order: one to a later request retires
+            // a cards' fit Neovim never answered. The fit's own answer is
+            // left to its flush (flush.updateSplitLayout).
+            if (self.split_fit_asked) |a| {
+                if ((a.rows != rows or a.cols != cols) and !self.requested_main_sizes.holds(a.rows, a.cols)) self.split_fit_asked = null;
+            }
+            return true;
+        }
+        return self.refuseSplitFitLocked(rows, cols);
+    }
+
+    /// Grid 1 came at `rows` x `cols`, a size that answers no request. While
+    /// a cards' fit awaits its answer this is the answer: Neovim does not
+    /// hold the windows at the fit and gave its own minimum. The fit is
+    /// refused, and the editor card's size is asked instead (wantedMainGrid).
+    /// True when it was; the size is then no resize of Neovim's own.
+    /// A `:set lines` or `columns` racing the request reads the same and
+    /// costs the cards until the drawable or the layout changes.
+    /// grid_mu.
+    fn refuseSplitFitLocked(self: *Core, rows: u32, cols: u32) bool {
+        const asked = self.split_fit_asked orelse return false;
+        if (!self.requested_main_sizes.holds(asked.rows, asked.cols)) return false;
+        self.split_fit_refused = asked;
+        self.split_fit_asked = null;
+        self.log.write("[split_islands] fit rows={d} cols={d} answered with rows={d} cols={d}: refused\n", .{ asked.rows, asked.cols, rows, cols });
+        if (self.drawable_w_px != 0 and self.cell_w_px != 0) {
+            _ = self.updateLayoutPxLocked(self.drawable_w_px, self.drawable_h_px, self.cell_w_px, self.cell_h_px);
+        }
+        return true;
+    }
+
     // Internal implementation: assumes grid_mu is already held or we're in a safe context.
     // Exposed via zonvie_core_update_layout_px_locked C ABI for frontends that
     // hold grid_mu themselves (see zonvie_core_lock_grid).
@@ -4485,7 +4639,7 @@ pub const Core = struct {
         const drawable_dims_changed = (dw != self.drawable_w_px or dh != self.drawable_h_px);
         const cell_dims_changed = (cw != self.cell_w_px or ch != self.cell_h_px);
 
-        const size = mainGridSize(self.split_islands_cfg, if (self.split_layout) |*l| l else null, dw, dh, cw, ch);
+        const size = wantedMainGrid(self.split_islands_cfg, if (self.split_layout) |*l| l else null, self.split_fit_refused, dw, dh, cw, ch);
         const cols = size.cols;
         const rows = size.rows;
         const grid_dims_changed = (rows != self.last_layout_rows or cols != self.last_layout_cols);
@@ -4533,11 +4687,7 @@ pub const Core = struct {
 
         // Only suppress a future resize after the RPC was accepted. A failed
         // send remains pending and the same dimensions must be retried.
-        if (self.resize(rows, cols)) {
-            self.last_layout_rows = rows;
-            self.last_layout_cols = cols;
-            self.requested_main_sizes.record(rows, cols);
-        }
+        if (self.resize(rows, cols)) self.noteMainGridAskedLocked(size);
         return vertex_geometry_changed;
     }
 

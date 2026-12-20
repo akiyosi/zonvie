@@ -145,6 +145,10 @@ pub const AxisMap = extern struct {
 };
 
 pub const LayoutError = error{ TooManySplits, InvalidLayout, InvalidMetrics };
+/// Why a surface has the one editor card instead of its windows' cards: no
+/// layout of them (LayoutError), or one whose fit Neovim does not hold
+/// (`FitRefused`, Core.wantedMainGrid).
+pub const Fallback = LayoutError || error{FitRefused};
 
 /// A card on the surface, in surface pixels.
 pub const Card = struct {
@@ -185,6 +189,11 @@ pub const Layout = struct {
     /// card's padding when that row is in a card.
     pub fn endHPx(self: *const Layout, m: Metrics, area: Area) i32 {
         return (if (self.rows_below) 0 else m.padding_px) + m.margin_px + area.bottom;
+    }
+
+    /// Whether this is layout() of editorCardSplit: one card round grid 1.
+    pub fn isEditorCard(self: *const Layout) bool {
+        return self.cards_len == 1 and self.cards_buf[0].grid_id == root_grid_id;
     }
 
     pub fn cardFor(self: *const Layout, grid_id: i64) ?Card {
@@ -456,8 +465,13 @@ pub fn editorCardSplit(grid_rows: u32, grid_cols: u32) SplitRect {
 /// The grid 1 size that fits `drawable` with this layout's boundaries: the
 /// most cells whose mapped extent, plus the margin and padding after the
 /// last cell and the area's far edges, stay inside it. At least 1 x 1.
-/// The boundaries are the current layout's; Neovim re-splits a resized
-/// grid in proportion and keeps their number, so one answer settles it.
+/// The boundaries are the current layout's. Neovim keeps a window tree's
+/// boundaries through a resize only while every window keeps its minimum
+/// size: past that the windows run off the grid (columns), or Neovim gives
+/// another size than asked (rows). The fitted size is smaller than the
+/// drawable's plain cells by the boundaries' pixels, so a tree can hold at
+/// the latter and not at the former; the caller must not take the fit for
+/// granted (Core.wantedMainGrid).
 pub fn gridSizeFor(l: *const Layout, drawable_w_px: i32, drawable_h_px: i32, m: Metrics, area: Area) struct { rows: u32, cols: u32 } {
     const end_w = m.padding_px + m.margin_px + area.right;
     return .{
