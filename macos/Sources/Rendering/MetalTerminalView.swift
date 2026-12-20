@@ -1269,6 +1269,14 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             .map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
     }
 
+    /// Split islands: the drag a press at `pointPx` (grid-area pixels) that
+    /// chose grid 1 begins, by the committed map; all zero without a split
+    /// layout.
+    func splitRootDragBegin(_ pointPx: CGPoint) -> zonvie_split_drag {
+        committedSplitCards?.dragBegin(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
+            ?? zonvie_split_drag()
+    }
+
     /// Whether a split layout is committed (splitRootCellAt answers).
     var hasSplitLayout: Bool { committedSplitCards != nil }
 
@@ -1370,18 +1378,22 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// surface's root in surface cells, never the window under the pointer.
     ///
     /// Pre: `event` reports where the pointer has gone (a drag, a release).
+    /// `rootDrag` is the press's when it chose grid 1 under split islands
+    /// (splitRootDragBegin), all zero otherwise.
     func rebasePointerTarget(
-        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, pinned: Int64, event: PointerCellEvent
+        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, pinned: Int64, event: PointerCellEvent,
+        rootDrag: zonvie_split_drag
     ) -> (gridId: Int64, row: Int32, col: Int32) {
         assert(event.splitCellRule == .position)
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
-        // A drag pinned to grid 1 under split islands (a separator or
-        // statusline press) follows the map's positions, gaps and paddings
-        // included: the separator's span there is wider than a cell, so the
-        // separator Neovim moves to the reported cell is still under the
-        // pointer and the next motion does not move it back.
-        if pinned == surfaceId, let splitCell = splitRootCellAt(pointPx, event: event) {
-            return (surfaceId, splitCell.row, splitCell.col)
+        // A drag pinned to grid 1 under split islands: a pressed separator
+        // or statusline moves a cell per cell the pointer has travelled
+        // since the press, whatever the layout has become (the core's rule,
+        // zonvie_split_map_drag_cell_at); any other cell is the pixel's
+        // position on the map.
+        if pinned == surfaceId, let split = committedSplitCards {
+            let cell = split.dragCellAt(rootDrag, xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
+            return (surfaceId, cell.row, cell.col)
         }
         guard let info = core.getVisibleGridsCached().first(where: { $0.gridId == pinned }) else {
             if let splitCell = splitRootCellAt(pointPx, event: event) { return (surfaceId, splitCell.row, splitCell.col) }
@@ -1966,6 +1978,9 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// when the claim ends is the core's rule (zonvie_press_claim).
     private var pressClaim = zonvie_press_claim()
     private var pressGridId: Int64?
+    /// Split islands: the drag the claiming press began when it chose grid 1
+    /// (a separator, a statusline), all zero for any other press.
+    private var pressRootDrag = zonvie_split_drag()
 
     private static func pressButtonCode(_ button: String) -> UInt8 {
         switch button {
@@ -1999,7 +2014,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     ) -> (gridId: Int64, row: Int32, col: Int32)? {
         guard let g = pointerGeometry(at: convert(event.locationInWindow, from: nil)) else { return nil }
         return rebasePointerTarget(pointPx: g.pointPx, cellW: g.cellW, cellH: g.cellH, pinned: pinned,
-                                   event: cellEvent)
+                                   event: cellEvent, rootDrag: pressRootDrag)
     }
 
     private var scrollTargetLock = ScrollTargetLock()
@@ -2023,8 +2038,14 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let target: (gridId: Int64, row: Int32, col: Int32)
         let code = Self.pressButtonCode(button)
         if action == "press" {
-            let hit = hitTestGrid(at: convert(event.locationInWindow, from: nil), event: .press)
-            if zonvie_core_press_claim_press(&pressClaim, code) { pressGridId = hit.gridId }
+            let location = convert(event.locationInWindow, from: nil)
+            let hit = hitTestGrid(at: location, event: .press)
+            if zonvie_core_press_claim_press(&pressClaim, code) {
+                pressGridId = hit.gridId
+                pressRootDrag = hit.gridId == surfaceId
+                    ? pointerGeometry(at: location).map { splitRootDragBegin($0.pointPx) } ?? zonvie_split_drag()
+                    : zonvie_split_drag()
+            }
             target = hit
         } else {
             var pinned = pressGridId

@@ -3410,10 +3410,10 @@ enum SplitCellRule: Equatable {
     /// split window: ZONVIE_SPLIT_POINTER_OWNED, the pixel clamped into the
     /// window's grid.
     case hit
-    /// The pixel's POSITION. Grid 1: zonvie_split_map_cell_at; a separator
-    /// spans the gap and the paddings on both sides, wider than a cell, so
-    /// the separator Neovim moves to the dragged cell stays under the
-    /// pointer. A split window: ZONVIE_SPLIT_POINTER_DRAG; its own card's
+    /// Where the pointer has GONE. Grid 1: zonvie_split_map_drag_cell_at; a
+    /// pressed separator or statusline moves a cell per cell the pointer has
+    /// travelled since the press, any other cell is the pixel's position on
+    /// the map. A split window: ZONVIE_SPLIT_POINTER_DRAG; its own card's
     /// padding and slack are its edge cells, past the card the cells run on
     /// and Neovim scrolls the drag.
     case position

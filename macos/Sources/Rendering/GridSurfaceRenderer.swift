@@ -2590,6 +2590,27 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             return (row, col)
         }
 
+        /// The drag a grid 1 press at grid-area pixel (`xPx`, `yPx`) begins
+        /// (zonvie_split_map_drag_begin): kept until the release, it tells
+        /// dragCellAt whether the press is on a divider.
+        func dragBegin(xPx: Int32, yPx: Int32) -> zonvie_split_drag {
+            var drag = zonvie_split_drag()
+            withUnsafePointer(to: map) { zonvie_split_map_drag_begin($0, xPx, yPx, &drag) }
+            return drag
+        }
+
+        /// The grid 1 cell a drag in progress, or its release, reports at
+        /// grid-area pixel (`xPx`, `yPx`) (zonvie_split_map_drag_cell_at):
+        /// a pressed divider moved by the pointer's travel in whole cells,
+        /// any other cell the pixel's position.
+        func dragCellAt(_ drag: zonvie_split_drag, xPx: Int32, yPx: Int32) -> (row: Int32, col: Int32) {
+            var row: Int32 = 0, col: Int32 = 0
+            withUnsafePointer(to: map) { map in
+                withUnsafePointer(to: drag) { zonvie_split_map_drag_cell_at(map, $0, xPx, yPx, &row, &col) }
+            }
+            return (row, col)
+        }
+
         /// The grid-area pixel to read split window `gridId`'s cell at for a
         /// pointer at (`xPx`, `yPx`), by the core's one rule
         /// (zonvie_split_map_window_pointer_px). `.hit` (a press, the wheel,
