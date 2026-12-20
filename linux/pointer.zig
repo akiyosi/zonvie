@@ -115,70 +115,70 @@ pub fn splitCell(map: *const core.SplitMap, x: f64, y: f64, rule: CellRule) @Typ
     return .{ .row = row, .col = col };
 }
 
-/// How far around a grid's layer a pixel still names the layer's edge cell,
-/// device px per side. Zero on the lattice: outside the layer the rows and
-/// columns run on (a drag past a window's edge scrolls it).
-pub const EdgePad = struct {
-    left: f32 = 0,
-    top: f32 = 0,
-    right: f32 = 0,
-    bottom: f32 = 0,
+/// Which pointer event reads a split window's cell
+/// (zonvie_split_map_window_pointer_px): `.owned` a press, a wheel event or
+/// a hover the core's hit test gave to the grid, `.drag` a drag in the grid
+/// a press chose and its release.
+pub const PointerRule = core.split_islands.PointerRule;
 
-    /// Every pixel names a cell of the grid: the pixel of an event the core
-    /// already gave to this grid (zonvie_core_resolve_pointer_px), which
-    /// under split islands may lie anywhere in the window's card.
-    pub const owned: EdgePad = .{ .left = std.math.inf(f32), .top = std.math.inf(f32), .right = std.math.inf(f32), .bottom = std.math.inf(f32) };
-};
-
-/// What gridCell does with a pixel outside the grid's layer.
-const Edge = enum {
-    /// The rows and columns run on, negative or past the end.
-    run_on,
-    /// A split window's card padding names the window's edge cell (cardPad);
-    /// past the card, and for any other grid, as `run_on`. A drag in the
-    /// grid a press chose: resting in the card it must not scroll the window.
-    card,
-    /// EdgePad.owned.
-    owned,
-};
-
-/// The padding of window `grid_id`'s card in `map`: the pixels around its
-/// layer that are drawn as its card. None below a window whose statusline
-/// row is in the card (the row is right under the grid), and none for a grid
-/// that is not a window of the map (a float). Pure.
-pub fn cardPad(map: *const core.SplitMap, grid_id: i64) EdgePad {
-    const pad_x: f32 = @floatFromInt(@max(0, map.x.boundary_step_px - map.x.edge_step_px));
-    const pad_y: f32 = @floatFromInt(@max(0, map.y.boundary_step_px - map.y.edge_step_px));
-    for (map.windows[0..@min(map.len, map.windows.len)]) |w| {
-        if (w.grid_id != grid_id) continue;
-        return .{ .left = pad_x, .top = pad_y, .right = pad_x, .bottom = if (w.status != 0) 0 else pad_y };
+/// The layer-local device px to read grid `grid_id`'s cell at, for a pointer
+/// at device px (`x_px`, `y_px`) of the main view laid out by `split`, the
+/// grid's layer at `origin_px`. The core's rule
+/// (zonvie_split_map_window_pointer_px) is asked at the pixel the pointer is
+/// in. Pure.
+/// Post, each axis on its own:
+///   - where the core moves the pixel (onto the grid's edge, off the card's
+///     padding or stretched slack): the moved pixel, layer-local;
+///   - where it does not, and for a grid that is no window of the map (a
+///     float): the pointer's own fractional position, layer-local, so the
+///     rows and columns run on outside the layer and a scroll ease reads the
+///     same sub-pixel as on the lattice.
+pub fn windowLocalPx(split: *const core.split_plan.State, grid_id: i64, rule: PointerRule, x_px: f64, y_px: f64, origin_px: [2]i32) [2]f32 {
+    var local: [2]f32 = .{
+        @floatCast(x_px - @as(f64, @floatFromInt(origin_px[0]))),
+        @floatCast(y_px - @as(f64, @floatFromInt(origin_px[1]))),
+    };
+    const at: [2]i32 = .{ @intFromFloat(@floor(x_px)), @intFromFloat(@floor(y_px)) };
+    var read = at;
+    if (core.zonvie_split_map_window_pointer_px(&split.map, &split.cards, split.len, grid_id, @intFromEnum(rule), at[0], at[1], &read[0], &read[1]) == 0) return local;
+    for (&local, at, read, origin_px) |*l, a, r, o| {
+        if (r != a) l.* = @floatFromInt(r - o);
     }
-    return .{};
+    return local;
 }
 
-/// Layer-local `local_px` on one axis of a layer `extent_px` long, with a
-/// pixel less than `before_px` ahead of the layer or `after_px` past it
-/// moved to the layer's first or last pixel. Pure.
-/// Post: a pixel inside the layer, or farther out than the pad, is unchanged.
-pub fn snapIntoLayer(local_px: f32, extent_px: u32, before_px: f32, after_px: f32) f32 {
+/// Layer-local `local_px` on one axis of a layer `extent_px` long, moved to
+/// the layer's first or last pixel when it lies outside. Pure.
+/// Post: a pixel inside the layer is unchanged.
+pub fn clampIntoLayer(local_px: f32, extent_px: u32) f32 {
     const extent: f32 = @floatFromInt(extent_px);
-    if (local_px < 0) return if (-local_px <= before_px) 0 else local_px;
-    if (local_px >= extent) return if (local_px - extent < after_px) @max(0, extent - 1) else local_px;
+    if (local_px < 0) return 0;
+    if (local_px >= extent) return @max(0, extent - 1);
     return local_px;
 }
 
 /// The cell logical surface px (x, y) names in `grid_id`, by the core's rule:
 /// where the grid's committed layer sits and the sub-row ease the last frame
-/// drew it with. Outside the layer by `edge`. Null when the surface has no
-/// layer for the grid.
-fn gridCell(p: *Pointer, grid_id: i64, x: f64, y: f64, edge: Edge) ?Cell {
+/// drew it with. Null when the surface has no layer for the grid.
+///
+/// `rule` is the event's under split islands, null for one that reads the
+/// layer alone. Outside the layer the rows and columns run on, negative or
+/// past the end, except, on the main surface under split islands:
+///   - `.drag`: on the padding or stretched slack of the window's card the
+///     cell is the window's edge cell (windowLocalPx), so a drag resting in
+///     the card does not scroll the window;
+///   - `.owned`: the cell lies inside the grid. A window owns its whole card
+///     (windowLocalPx), and any grid the hit test named, a float too, is
+///     read inside the layer drawn now: the hit is from the grid snapshot,
+///     which a commit can be a frame ahead of or behind.
+fn gridCell(p: *Pointer, grid_id: i64, x: f64, y: f64, rule: ?PointerRule) ?Cell {
     const app = p.app;
     // The ext UI grids are overlays this frontend places, not layers.
     if (grid_id <= 0) return null;
     var geom: core.pointer_target.GridGeometry = undefined;
     var local: [2]f32 = undefined;
     var ease_px: f32 = 0;
-    var pad: EdgePad = .{};
+    var owned = false;
     {
         app.mu.lockUncancelable(clock.io());
         defer app.mu.unlock(clock.io());
@@ -187,14 +187,13 @@ fn gridCell(p: *Pointer, grid_id: i64, x: f64, y: f64, edge: Edge) ?Cell {
             if (l.grid_id == grid_id) break l;
         } else return null;
         const s: f64 = app.scale;
-        local = .{
+        const split_rule: ?PointerRule = if (p.surface_id == 1 and app.splitActive()) rule else null;
+        if (split_rule) |r| {
+            local = windowLocalPx(&app.split, grid_id, r, x * s, y * s, .{ layer.x_px, layer.y_px });
+            owned = r == .owned;
+        } else local = .{
             @floatCast(x * s - @as(f64, @floatFromInt(layer.x_px))),
             @floatCast(y * s - @as(f64, @floatFromInt(layer.y_px))),
-        };
-        pad = switch (edge) {
-            .run_on => .{},
-            .card => if (p.surface_id == 1 and app.splitActive()) cardPad(&app.split.map, grid_id) else .{},
-            .owned => EdgePad.owned,
         };
         // The grid's own cell and box when it is drawn in its own font, as
         // the painter places it (windows/input.zig gridCellAt).
@@ -217,9 +216,8 @@ fn gridCell(p: *Pointer, grid_id: i64, x: f64, y: f64, edge: Edge) ?Cell {
         geom.margin_bottom = g.margin_bottom;
         break;
     }
-    const lx = snapIntoLayer(local[0], geom.extent_w_px, pad.left, pad.right);
-    const ly = snapIntoLayer(local[1], geom.extent_h_px, pad.top, pad.bottom);
-    const hit = core.pointer_target.cellInGridEased(lx, ly, ease_px, geom);
+    if (owned) local = .{ clampIntoLayer(local[0], geom.extent_w_px), clampIntoLayer(local[1], geom.extent_h_px) };
+    const hit = core.pointer_target.cellInGridEased(local[0], local[1], ease_px, geom);
     return .{ .grid_id = grid_id, .row = hit.row, .col = hit.col };
 }
 
@@ -230,7 +228,7 @@ fn rootCell(p: *Pointer, x: f64, y: f64, allow_negative: bool, rule: CellRule) ?
     // Under split islands grid 1 is off its lattice: the split map names
     // its cell by `rule` (surfaceCell).
     const split = p.surface_id == 1 and splitActive(p.app);
-    const lattice = if (split) null else gridCell(p, p.surface_id, x, y, .run_on);
+    const lattice = if (split) null else gridCell(p, p.surface_id, x, y, null);
     const c = lattice orelse blk: {
         const sc = surfaceCell(p.app, p.surface_id, x, y, rule) orelse return null;
         break :blk Cell{ .grid_id = p.surface_id, .row = sc.row, .col = sc.col };
@@ -275,7 +273,7 @@ pub fn resolve(p: *Pointer, cp: *core.zonvie_core, x: f64, y: f64, require_scrol
     };
     if (found != 0) {
         if (hit.grid_id == p.surface_id) return rootCell(p, x, y, false, .hit);
-        return gridCell(p, hit.grid_id, x, y, if (split) .owned else .run_on) orelse .{ .grid_id = hit.grid_id, .row = hit.row, .col = hit.col };
+        return gridCell(p, hit.grid_id, x, y, if (split) .owned else null) orelse .{ .grid_id = hit.grid_id, .row = hit.row, .col = hit.col };
     }
     return rootCell(p, x, y, false, .hit);
 }
@@ -285,7 +283,7 @@ pub fn resolve(p: *Pointer, cp: *core.zonvie_core, x: f64, y: f64, require_scrol
 /// its release (CellRule.position on grid 1).
 pub fn inPressGrid(p: *Pointer, x: f64, y: f64, allow_negative: bool) ?Cell {
     if (p.press_grid_id != p.surface_id) {
-        if (gridCell(p, p.press_grid_id, x, y, .card)) |c| return c;
+        if (gridCell(p, p.press_grid_id, x, y, .drag)) |c| return c;
     }
     return rootCell(p, x, y, allow_negative, .position);
 }
@@ -505,36 +503,91 @@ test "CellRule: a card's padding is its window's for a press, the separator's fo
     try std.testing.expectEqual(@as(i32, 3), splitCell(&map, right_x - 1, y, .position).row);
 }
 
-test "cardPad: the card's padding around a window's layer, none under an in-card statusline, none for a float" {
-    const map = testSplitMap();
-    try std.testing.expectEqual(EdgePad{ .left = 12, .top = 12, .right = 12, .bottom = 0 }, cardPad(&map, 2));
-    try std.testing.expectEqual(EdgePad{ .left = 12, .top = 12, .right = 12, .bottom = 12 }, cardPad(&map, 3));
-    try std.testing.expectEqual(EdgePad{}, cardPad(&map, 9));
+/// The committed split state of `splits` at a 20 x 40 px cell, margin 12,
+/// padding 12, gap 16, the right cards stretched to a drawable `slack_w_px`
+/// wider than the layout needs.
+fn testSplitState(splits: []const core.split_islands.SplitRect, grid_rows: u32, grid_cols: u32, slack_w_px: i32) core.split_plan.State {
+    const si = core.split_islands;
+    const m: si.Metrics = .{ .cell_w_px = 20, .cell_h_px = 40, .margin_px = 12, .padding_px = 12, .gap_px = 16 };
+    var l = si.layout(splits, grid_rows, grid_cols, m, .{}) catch unreachable;
+    si.stretchRightEdge(&l, splits, grid_cols, l.x.extentPx(grid_cols, l.end_w_px) + slack_w_px, m, .{});
+    const map = si.toMap(&l, splits, grid_rows, grid_cols);
+    var cards: [core.split_plan.max_cards]core.Card = undefined;
+    for (l.cards(), 0..) |c, i| cards[i] = .{ .grid_id = c.grid_id, .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
+    var st: core.split_plan.State = .{};
+    st.set(cards[0..l.cards().len], &map);
+    return st;
 }
 
-test "snapIntoLayer: the pad names the layer's edge cell, past it the lattice runs on" {
-    const cellOf = struct {
-        // A layer of 40 columns of 20 px.
-        fn col(local_px: f32, before_px: f32, after_px: f32) i32 {
-            const x = snapIntoLayer(local_px, 800, before_px, after_px);
-            return core.pointer_target.cellInGrid(x, 0, 20, 40, 800, 400).col;
-        }
-    }.col;
-    // Inside the layer nothing moves.
-    try std.testing.expectEqual(@as(f32, 0), snapIntoLayer(0, 800, 12, 12));
-    try std.testing.expectEqual(@as(f32, 799), snapIntoLayer(799, 800, 12, 12));
-    // On the lattice (no pad) the columns run on either side.
-    try std.testing.expectEqual(@as(i32, -1), cellOf(-1, 0, 0));
-    try std.testing.expectEqual(@as(i32, 40), cellOf(800, 0, 0));
-    // A card's padding of 12 px: the edge cell; the gap past it runs on.
-    try std.testing.expectEqual(@as(i32, 0), cellOf(-1, 12, 12));
-    try std.testing.expectEqual(@as(i32, 0), cellOf(-12, 12, 12));
-    try std.testing.expectEqual(@as(i32, -1), cellOf(-13, 12, 12));
-    try std.testing.expectEqual(@as(i32, 39), cellOf(800, 12, 12));
-    try std.testing.expectEqual(@as(i32, 39), cellOf(811, 12, 12));
-    try std.testing.expectEqual(@as(i32, 40), cellOf(812, 12, 12));
-    // A pixel the core gave to the grid: always a cell of it.
-    const o = EdgePad.owned;
-    try std.testing.expectEqual(@as(i32, 0), cellOf(-5000, o.left, o.right));
-    try std.testing.expectEqual(@as(i32, 39), cellOf(5000, o.left, o.right));
+test "windowLocalPx: a card's padding and stretched slack read the layer's edge pixel, every other pixel its own fractional position" {
+    // testSplitMap's windows, the right card stretched over 9 px of slack.
+    // Grid 2: x 24..823, y 24..423, its statusline row y 424..463 in the
+    // card. Grid 3: x 864..1663, y 24..463; its card x 852..1684 (padding
+    // 852..863 and 1664..1675, slack 1676..1684), y 12..475.
+    const st = testSplitState(&.{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 11, .cols = 40, .has_status = false },
+    }, 12, 81, 9);
+    try std.testing.expectEqual(core.Card{ .grid_id = 3, .x_px = 852, .y_px = 12, .w_px = 833, .h_px = 464 }, st.cards[1]);
+    const o3: [2]i32 = .{ st.map.windows[1].grid_x_px, st.map.windows[1].grid_y_px };
+    try std.testing.expectEqual([2]i32{ 864, 24 }, o3);
+    const at = windowLocalPx;
+    for ([_]PointerRule{ .owned, .drag }) |rule| {
+        // In the grid: the fractional position, untouched.
+        try std.testing.expectEqual([2]f32{ 6.5, 6.25 }, at(&st, 3, rule, 870.5, 30.25, o3));
+        // The left and right padding, the slack past it, the top and bottom
+        // padding: the layer's edge pixel on that axis alone.
+        try std.testing.expectEqual([2]f32{ 0, 6.25 }, at(&st, 3, rule, 852.5, 30.25, o3));
+        try std.testing.expectEqual([2]f32{ 0, 6.25 }, at(&st, 3, rule, 863.75, 30.25, o3));
+        try std.testing.expectEqual([2]f32{ 799, 6.25 }, at(&st, 3, rule, 1664.5, 30.25, o3));
+        try std.testing.expectEqual([2]f32{ 799, 6.25 }, at(&st, 3, rule, 1684.5, 30.25, o3));
+        try std.testing.expectEqual([2]f32{ 6.5, 0 }, at(&st, 3, rule, 870.5, 12.5, o3));
+        try std.testing.expectEqual([2]f32{ 6.5, 439 }, at(&st, 3, rule, 870.5, 464.5, o3));
+        try std.testing.expectEqual([2]f32{ 6.5, 439 }, at(&st, 3, rule, 870.5, 475.5, o3));
+        // A grid that is no window of the map (a float), anywhere.
+        try std.testing.expectEqual([2]f32{ -9.5, 700.25 }, at(&st, 9, rule, 890.5, 800.25, .{ 900, 100 }));
+    }
+    // Past the card a drag runs on from the layer's origin: the gap, the
+    // margin right of the slack, above and below the card.
+    try std.testing.expectEqual([2]f32{ -12.5, 6.25 }, at(&st, 3, .drag, 851.5, 30.25, o3));
+    try std.testing.expectEqual([2]f32{ 821.5, 6.25 }, at(&st, 3, .drag, 1685.5, 30.25, o3));
+    try std.testing.expectEqual([2]f32{ 6.5, -12.5 }, at(&st, 3, .drag, 870.5, 11.5, o3));
+    try std.testing.expectEqual([2]f32{ 6.5, 452.5 }, at(&st, 3, .drag, 870.5, 476.5, o3));
+    // An owned pixel is always the grid's.
+    try std.testing.expectEqual([2]f32{ 799, 0 }, at(&st, 3, .owned, 1690.5, 5.5, o3));
+    // The statusline row in grid 2's card: the row past the window for a
+    // drag, as on the lattice; the last row for a press.
+    try std.testing.expectEqual([2]f32{ 6.5, 400.5 }, at(&st, 2, .drag, 30.5, 424.5, .{ 24, 24 }));
+    try std.testing.expectEqual([2]f32{ 6.5, 399 }, at(&st, 2, .owned, 30.5, 424.5, .{ 24, 24 }));
+    // The cells gridCell reads there: a drag resting on the slack names the
+    // last column, one pixel on the column past it.
+    const geom: core.pointer_target.GridGeometry = .{ .cell_w_px = 20, .cell_h_px = 40, .extent_w_px = 800, .extent_h_px = 440, .rows = 11, .cols = 40 };
+    const slack = at(&st, 3, .drag, 1684.5, 475.5, o3);
+    const slack_cell = core.pointer_target.cellInGridEased(slack[0], slack[1], 0, geom);
+    try std.testing.expectEqual([2]i32{ 10, 39 }, .{ slack_cell.row, slack_cell.col });
+    const past = at(&st, 3, .drag, 1685.5, 476.5, o3);
+    const past_cell = core.pointer_target.cellInGridEased(past[0], past[1], 0, geom);
+    try std.testing.expectEqual([2]i32{ 11, 41 }, .{ past_cell.row, past_cell.col });
 }
+
+test "windowLocalPx: under a window whose statusline stands in the gap the card's bottom padding is the window's" {
+    // 'laststatus' 0, two stacked windows: grid 2's rows y 24..223, its
+    // card's bottom padding 224..235, then the gap its statusline stands in.
+    const st = testSplitState(&.{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 5, .cols = 81, .has_status = true, .status_in_gap = true },
+        .{ .grid_id = 3, .row = 6, .col = 0, .rows = 5, .cols = 81, .has_status = false },
+    }, 12, 81, 0);
+    try std.testing.expectEqual(@as(i32, 236), st.cards[0].y_px + st.cards[0].h_px);
+    try std.testing.expectEqual([2]f32{ 6.5, 199 }, windowLocalPx(&st, 2, .drag, 30.5, 224.5, .{ 24, 24 }));
+    try std.testing.expectEqual([2]f32{ 6.5, 199 }, windowLocalPx(&st, 2, .drag, 30.5, 235.5, .{ 24, 24 }));
+    try std.testing.expectEqual([2]f32{ 6.5, 212.5 }, windowLocalPx(&st, 2, .drag, 30.5, 236.5, .{ 24, 24 }));
+}
+
+test "clampIntoLayer: a pixel outside the layer is its first or last pixel" {
+    try std.testing.expectEqual(@as(f32, 0), clampIntoLayer(-0.5, 800));
+    try std.testing.expectEqual(@as(f32, 0.25), clampIntoLayer(0.25, 800));
+    try std.testing.expectEqual(@as(f32, 799.75), clampIntoLayer(799.75, 800));
+    try std.testing.expectEqual(@as(f32, 799), clampIntoLayer(800, 800));
+    try std.testing.expectEqual(@as(f32, 0), clampIntoLayer(5, 0));
+}
+
