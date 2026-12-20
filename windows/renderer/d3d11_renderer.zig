@@ -2081,7 +2081,8 @@ pub const Renderer = struct {
         if (self.width == 0 or self.height == 0) return;
         const max = core.split_plan.max_cards;
         var verts: [max * 24]core.Vertex = undefined;
-        const n = @min(s.cards.len, max);
+        // usize: @min with a comptime bound narrows to u6, and n * 24 overflows it.
+        const n: usize = @min(s.cards.len, max);
         for (s.cards[0..n], 0..) |card, i| {
             const l = s.origin_px[0] + card.x_px;
             const t = s.origin_px[1] + card.y_px;
