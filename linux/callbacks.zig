@@ -1020,7 +1020,7 @@ fn sendLayout(app: *App) void {
 }
 
 /// The width the main view hands the core for its layout: under split
-/// islands the cards keep clear of the scrollbar (scrollbar.splitGridWidthPx),
+/// islands the cards keep clear of a column scrollbar (scrollbar.splitGridWidthPx),
 /// else the grid takes what the column strip leaves.
 pub fn layoutWidthPx(app: *App, w_px: u32, scale: f32) u32 {
     if (app.splitIslands()) {

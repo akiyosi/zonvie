@@ -8367,12 +8367,11 @@ pub fn effectiveContentWidthAt(app: *App, client_width: u32, dpi_scale: f32) u32
     return client_width;
 }
 
-/// The main window's: under split islands the cards keep clear of the
-/// scrollbar whatever its layout (render_pipeline_helpers.splitContentWidthPx).
+/// The main window's: under split islands, frontend_rules.splitLayoutWidthPx.
 pub fn getEffectiveContentWidth(app: *App, client_width: u32) u32 {
-    if (sidebar_caption.splitIslands(app)) return render_pipeline_helpers.splitContentWidthPx(
+    if (sidebar_caption.splitIslands(app)) return core.frontend_rules.splitLayoutWidthPx(
         client_width,
-        app.config.scrollbar.enabled,
+        app.config.scrollbar.isColumn(),
         @intFromFloat(scrollbarReservedWidth(app.dpi_scale)),
         @intCast(@max(0, splitIslandsMetrics(app).margin_px)),
     );

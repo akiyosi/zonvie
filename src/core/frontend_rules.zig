@@ -723,6 +723,27 @@ pub const island_margin_pt: i32 = 6;
 /// of the corner radius, so no cell reaches into a corner.
 pub const island_padding_pt: i32 = 6;
 pub const island_radius_pt: i32 = 10;
+
+/// The width a frontend hands the core to lay split islands' cards out in,
+/// for a main view `w_px` wide whose scrollbar takes a strip of `strip_px`
+/// (the bar and its own margins) at its right edge. An overlay bar draws over
+/// the cards, as it draws over the grid without split islands, so the cards
+/// keep the same margin on all four sides. A column bar stands beside them:
+/// its strip comes off and the core's margin after the last card
+/// (`core_margin_px`) is handed back, so the cards stop the bar's margin short
+/// of its track. At least 1 px.
+pub fn splitLayoutWidthPx(w_px: u32, column_bar: bool, strip_px: u32, core_margin_px: u32) u32 {
+    if (!column_bar) return w_px;
+    if (w_px <= strip_px) return @min(w_px, 1);
+    return w_px - strip_px + @min(core_margin_px, strip_px);
+}
+
+test "splitLayoutWidthPx: an overlay bar keeps the margins equal, a column bar stands beside" {
+    // Windows at 1x: client 1440, strip 12 + 2 * 2, margin 6.
+    try std.testing.expectEqual(@as(u32, 1440), splitLayoutWidthPx(1440, false, 16, 6));
+    try std.testing.expectEqual(@as(u32, 1440 - 16 + 6), splitLayoutWidthPx(1440, true, 16, 6));
+    try std.testing.expectEqual(@as(u32, 1), splitLayoutWidthPx(10, true, 16, 6));
+}
 /// How far the card's border moves from the bg toward white (dark bg) or
 /// black (light bg). The renderers that draw the card in a shader hold the
 /// same value and rule: ISLAND_BORDER_MIX in windows/shaders/main.hlsl and
