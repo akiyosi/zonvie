@@ -1810,7 +1810,67 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// One area over the bounds serves the URL hand and the scrollbar hover;
     /// AppKit asks for it on geometry changes, so it is not rebuilt per layout.
     private var urlTrackingArea: NSTrackingArea?
-    private var lastUrlCursorIsHand = false
+    /// The shape last set over this surface; the cursor is set only when it
+    /// changes.
+    private var pointerShape = PointerShape.arrow
+
+    private func setPointerShape(_ shape: PointerShape) {
+        guard shape != pointerShape else { return }
+        if shape.divider != pointerShape.divider {
+            ZonvieCore.appLog("[cursor] split divider: \(shape.divider)")
+        }
+        pointerShape = shape
+        shape.cursor.set()
+    }
+
+    /// The divider `drag` moves, by the core's rule (zonvie_split_drag_divider).
+    private static func splitDivider(of drag: zonvie_split_drag) -> SplitDivider {
+        withUnsafePointer(to: drag) { SplitDivider(rawValue: zonvie_split_drag_divider($0)) ?? .none }
+    }
+
+    /// The divider the press this surface holds drags, until its release;
+    /// none with no press held and for a press that moves none.
+    private var heldDivider: SplitDivider {
+        pressGridId == surfaceId ? Self.splitDivider(of: pressRootDrag) : .none
+    }
+
+    /// The shape of the pointer resting at `event`'s location, by what a
+    /// press there would do (PointerShape.resting): under split islands the
+    /// resize arrow where it would drag a divider, by the press's own steps
+    /// (the hit test, then the drag it begins on grid 1; include/zonvie_core.h,
+    /// zonvie_split_drag_divider), else the hand over a URL, else the arrow.
+    /// The hit test is the one the URL hover makes; no map, no divider.
+    private func updateRestingPointerShape(with event: NSEvent) {
+        guard let core else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        guard let cell = urlHoverCell(at: location) else { return }
+        var divider = SplitDivider.none
+        if cell.gridId == surfaceId, hasSplitLayout, let g = pointerGeometry(at: location) {
+            divider = Self.splitDivider(of: splitRootDragBegin(g.pointPx))
+            // A press here may be another view's (the scroller, the sidebar,
+            // the title bar over this one): asked only over a divider, where
+            // the answer matters.
+            if divider != .none, !pressReachesSelf(event) { divider = .none }
+        }
+        setPointerShape(.resting(divider: divider,
+                                 hasURL: core.cellHasURL(gridId: cell.gridId, row: cell.row, col: cell.col)))
+    }
+
+    /// The shape after a divider drag's release at `event`'s location: what
+    /// the pointer rests on inside the view, the arrow outside it.
+    private func restorePointerShapeAfterDrag(_ event: NSEvent) {
+        if tracksURLHover, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            updateRestingPointerShape(with: event)
+        } else {
+            setPointerShape(.arrow)
+        }
+    }
+
+    /// Whether a press at `event`'s location is this view's own mouseDown.
+    private func pressReachesSelf(_ event: NSEvent) -> Bool {
+        guard let frameView = window?.contentView?.superview else { return true }
+        return frameView.hitTest(event.locationInWindow) === self
+    }
 
     // Entered/exited too: a hand set over a URL stayed when the pointer left
     // for another window, which sets no cursor of its own there.
@@ -1844,13 +1904,8 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         if hoverScrollbarEnabled {
             updateScrollbarHover(overStrip: pointerIsOverScrollbarStrip(event))
         }
-        guard tracksURLHover, let core,
-              let cell = urlHoverCell(at: convert(event.locationInWindow, from: nil))
-        else { return }
-        let hasUrl = core.cellHasURL(gridId: cell.gridId, row: cell.row, col: cell.col)
-        guard hasUrl != lastUrlCursorIsHand else { return }
-        lastUrlCursorIsHand = hasUrl
-        (hasUrl ? NSCursor.pointingHand : NSCursor.arrow).set()
+        guard tracksURLHover else { return }
+        updateRestingPointerShape(with: event)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1858,10 +1913,9 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             if hoverScrollbarEnabled {
                 updateScrollbarHover(overStrip: false)
             }
-            if lastUrlCursorIsHand {
-                lastUrlCursorIsHand = false
-                NSCursor.arrow.set()
-            }
+            // A divider being dragged keeps its resize arrow past the view's
+            // edge, until the release.
+            if heldDivider == .none { setPointerShape(.arrow) }
         }
         super.mouseExited(with: event)
     }
@@ -2045,13 +2099,27 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
                 pressRootDrag = hit.gridId == surfaceId
                     ? pointerGeometry(at: location).map { splitRootDragBegin($0.pointPx) } ?? zonvie_split_drag()
                     : zonvie_split_drag()
+                // The drag this press began decides the shape until its
+                // release: its divider's arrow, and none left from a layout
+                // that has changed under the resting pointer.
+                if let shape = PointerShape.dragging(heldDivider) {
+                    setPointerShape(shape)
+                } else if pointerShape.divider != .none {
+                    setPointerShape(.arrow)
+                }
             }
             target = hit
         } else {
             var pinned = pressGridId
             if action == "release" {
+                let dragged = heldDivider
                 let r = UInt32(zonvie_core_press_claim_release(&pressClaim, code))
-                if r & ZONVIE_PRESS_RELEASE_ENDS != 0 { pressGridId = nil }
+                if r & ZONVIE_PRESS_RELEASE_ENDS != 0 {
+                    pressGridId = nil
+                    // A divider drag has ended: the shape is again that of
+                    // what the pointer rests on, without waiting for a move.
+                    if dragged != .none { restorePointerShapeAfterDrag(event) }
+                }
                 // Its press never reached Neovim.
                 if r & ZONVIE_PRESS_RELEASE_SEND == 0 { pinned = nil }
             }
@@ -2280,6 +2348,18 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     @objc func scrollerDidScroll(_ sender: NSScroller) {
         scrollbarController.scrollerDidScroll(sender)
+    }
+}
+
+extension PointerShape {
+    /// The system cursor for the shape. Pure.
+    var cursor: NSCursor {
+        switch self {
+        case .arrow: return .arrow
+        case .hand: return .pointingHand
+        case .columnResize: return .resizeLeftRight
+        case .rowResize: return .resizeUpDown
+        }
     }
 }
 

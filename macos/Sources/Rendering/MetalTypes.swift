@@ -3435,6 +3435,51 @@ enum PointerCellEvent: CaseIterable {
     }
 }
 
+/// What a drag on grid 1 moves under split islands: the core's answer
+/// (zonvie_split_drag_divider, ZONVIE_SPLIT_DIVIDER_*).
+enum SplitDivider: Int32 {
+    case none = 0
+    /// A separator column: the windows beside it change width.
+    case cols = 1
+    /// A statusline or a separator row: the windows change height.
+    case rows = 2
+}
+
+/// The shape the pointer shows over a grid surface.
+enum PointerShape: Equatable {
+    case arrow, hand, columnResize, rowResize
+
+    /// The shape of a pointer resting where a press would begin a drag of
+    /// `divider`, over a cell that holds a URL or not. Pure. In order:
+    ///   1. a divider's resize arrow: the press there resizes windows,
+    ///      whatever the cell holds (`hasURL` is not asked);
+    ///   2. the hand over a URL;
+    ///   3. the arrow.
+    static func resting(divider: SplitDivider, hasURL: @autoclosure () -> Bool) -> PointerShape {
+        if let shape = dragging(divider) { return shape }
+        return hasURL() ? .hand : .arrow
+    }
+
+    /// The shape while a drag of `divider` is in progress; nil for a drag
+    /// that moves none, which leaves the shape as it is. Pure.
+    static func dragging(_ divider: SplitDivider) -> PointerShape? {
+        switch divider {
+        case .none: return nil
+        case .cols: return .columnResize
+        case .rows: return .rowResize
+        }
+    }
+
+    /// The divider this shape stands for; none for the arrow and the hand.
+    var divider: SplitDivider {
+        switch self {
+        case .arrow, .hand: return .none
+        case .columnResize: return .cols
+        case .rowResize: return .rows
+        }
+    }
+}
+
 /// A float's two running counters as they stood when its debt was last zero,
 /// and the grid whose landed rows the first one counts.
 struct FloatDebtBaseline: Equatable {
