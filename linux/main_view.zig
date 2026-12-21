@@ -156,6 +156,27 @@ pub fn viewFor(side: Side, map: ?*const core.SplitMap, rows: u32, cols: u32, cel
     return .{ side.viewWidthPx(cols * cell_w_px), rows * cell_h_px };
 }
 
+/// The main view to resize to when Neovim itself chose a main grid of `rows`
+/// x `cols` (`:set columns` / `:set lines`) and the view is `view` now.
+///   - Without split islands: viewFor, the whole cells, whatever `view`.
+///   - With them: zonvie_split_map_resize_px for the drawable `view` hands
+///     the core, with `map` as gridFor takes it: an axis whose count `view`
+///     already gives keeps its pixels, any other gets viewFor's.
+/// Post: gridFor(result) == (rows, cols); resizedView(result) == result; and
+/// under split islands an axis of `view` that gives its count is unchanged.
+pub fn resizedView(side: Side, map: ?*const core.SplitMap, view: [2]u32, rows: u32, cols: u32, cell_w_px: u32, cell_h_px: u32) [2]u32 {
+    if (side.split) |m| {
+        const editor = if (map == null) editorCardMap(m, cell_w_px, cell_h_px) else null;
+        var w: i32 = 0;
+        var h: i32 = 0;
+        const from: ?*const core.SplitMap = map orelse if (editor) |*e| e else null;
+        if (core.zonvie_split_map_resize_px(from, @intCast(side.layoutWidthPx(view[0])), @intCast(view[1]), rows, cols, &w, &h) != 0) {
+            return .{ side.viewWidthPx(@intCast(@max(1, w))), @intCast(@max(1, h)) };
+        }
+    }
+    return viewFor(side, map, rows, cols, cell_w_px, cell_h_px);
+}
+
 /// The view snapped to the grid it gives: the smallest view with gridFor's
 /// grid for `view`, so no remainder is left past the last cell (and under
 /// split islands past the last card's padding and margin).
@@ -301,6 +322,37 @@ test "gridFor and viewFor are inverse through the split map, the strip and the s
             try testing.expectEqual(surface, f.surfaceForView(viewFor(side, &map, rows, cols, 20, 40)));
         }
     }
+}
+
+test "resizedView: `:set columns` leaves the height alone, `:set lines` the width, and asking twice asks the same" {
+    const map = testMap(30, 81);
+    for (bars) |bar| {
+        const side: Side = .{ .bar = bar, .scale = 2, .split = splitMetrics(2) };
+        const f: Frame = .{ .scale = 2, .inset_w_px = 400, .inset_h_px = 76, .side = side };
+        // A surface whose view gives 30 x 81 with slack on both axes.
+        const snug = viewFor(side, &map, 30, 81, 20, 40);
+        const surface = f.surfaceForView(.{ snug[0] + 14, snug[1] + 26 });
+        const view = f.viewPx(surface);
+        try testing.expectEqual(Grid{ .rows = 30, .cols = 81 }, gridFor(side, &map, view[0], view[1], 20, 40));
+
+        const narrow = resizedView(side, &map, view, 30, 60, 20, 40);
+        try testing.expectEqual([2]u32{ viewFor(side, &map, 30, 60, 20, 40)[0], view[1] }, narrow);
+        try testing.expectEqual(Grid{ .rows = 30, .cols = 60 }, gridFor(side, &map, narrow[0], narrow[1], 20, 40));
+        // The surface keeps its height, and from the view it then has the
+        // same answer again.
+        const s1 = f.surfaceForView(narrow);
+        try testing.expectEqual(surface[1], s1[1]);
+        try testing.expectEqual(s1, f.surfaceForView(resizedView(side, &map, f.viewPx(s1), 30, 60, 20, 40)));
+
+        const tall = resizedView(side, &map, view, 44, 81, 20, 40);
+        try testing.expectEqual([2]u32{ view[0], viewFor(side, &map, 44, 81, 20, 40)[1] }, tall);
+        try testing.expectEqual(surface[0], f.surfaceForView(tall)[0]);
+        // The grid the view gives already: the view itself.
+        try testing.expectEqual(view, resizedView(side, &map, view, 30, 81, 20, 40));
+    }
+    // Without split islands: whole cells, as viewFor.
+    const plain: Side = .{ .bar = bars[0], .scale = 2 };
+    try testing.expectEqual(viewFor(plain, null, 21, 76, 10, 19), resizedView(plain, null, .{ 799, 407 }, 21, 76, 10, 19));
 }
 
 test "gridFor: before the first layout the grid clears the editor card's margin and padding" {

@@ -430,9 +430,10 @@ fn frameWith(app: *App, in: shell.Insets) main_view.Frame {
 }
 
 /// Neovim resized its grid (`:set lines` / `:set columns`): the window
-/// follows, to the smallest view that gives that grid (main_view.viewFor:
-/// the cells and a "column" scrollbar's strip, and under split islands the
-/// cards' margins, paddings and gaps by the committed layout's map). The
+/// follows, to the view that gives that grid (main_view.resizedView: the
+/// cells and a "column" scrollbar's strip, and under split islands the
+/// cards' margins, paddings and gaps by the committed layout's map, with an
+/// axis whose count did not change left at its pixels). The
 /// layout update that follows fits the same grid again, so asking twice
 /// asks for the same window. A view that already gives the grid is left as
 /// it is, with the size last chosen for it: the grid is then no size of
@@ -448,7 +449,7 @@ pub fn resizeToGrid(app: *App, rows: u32, cols: u32) void {
     else if (given != null and given.?.rows == rows and given.?.cols == cols)
         null
     else
-        main_view.viewFor(callbacks.mainSide(app, app.scale), callbacks.committedSplitMap(app), rows, cols, cw, ch);
+        main_view.resizedView(callbacks.mainSide(app, app.scale), callbacks.committedSplitMap(app), .{ app.drawable_w_px, app.drawable_h_px }, rows, cols, cw, ch);
     unlock(app);
     const v = view orelse return;
     applog.appLog("[window_size] grid {d}x{d} -> view {d}x{d} px\n", .{ rows, cols, v[0], v[1] });
