@@ -185,9 +185,47 @@ private func verifyHorizontalScrollEvents() {
            "a zero step sends nothing")
 }
 
+/// Split islands: a press, the wheel and a hover read the ownership rule the
+/// core picks the grid with; a drag and its release read the position rule,
+/// both the same one.
+private func verifySplitPointerCell() {
+    for event in PointerCellEvent.allCases {
+        let want: SplitCellRule
+        switch event {
+        case .press, .wheel, .hover: want = .hit
+        case .drag, .release: want = .position
+        }
+        expect(event.splitCellRule == want ? 1 : 0, 1, "\(event) reads the \(want) rule")
+    }
+}
+
+/// Split islands: a divider's resize arrow comes before the URL hand, and
+/// the shape names its divider back.
+private func verifyPointerShape() {
+    var asked = 0
+    func url(_ has: Bool) -> Bool {
+        asked += 1
+        return has
+    }
+    expect(PointerShape.resting(divider: .cols, hasURL: url(true)) == .columnResize ? 1 : 0, 1, "a separator column resizes columns")
+    expect(PointerShape.resting(divider: .rows, hasURL: url(true)) == .rowResize ? 1 : 0, 1, "a statusline resizes rows")
+    expect(Int32(asked), 0, "a divider does not ask for the URL")
+    expect(PointerShape.resting(divider: .none, hasURL: url(true)) == .hand ? 1 : 0, 1, "a URL shows the hand")
+    expect(PointerShape.resting(divider: .none, hasURL: url(false)) == .arrow ? 1 : 0, 1, "any other cell shows the arrow")
+    expect(PointerShape.dragging(.none) == nil ? 1 : 0, 1, "a drag of no divider keeps the shape")
+    for divider in [SplitDivider.cols, .rows] {
+        expect(PointerShape.dragging(divider)?.divider == divider ? 1 : 0, 1, "\(divider) names itself back")
+    }
+    expect(PointerShape.hand.divider == .none && PointerShape.arrow.divider == .none ? 1 : 0, 1, "the hand and the arrow are no divider")
+}
+
 @main
 struct ScrollAdjustedRowTests {
     static func main() {
+        verifySplitPointerCell()
+
+        verifyPointerShape()
+
         verifyHorizontalScrollEvents()
 
         verifyDisplacedFollowerHit()

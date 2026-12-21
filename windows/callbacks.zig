@@ -1031,6 +1031,8 @@ fn storeMainRootRowLocked(app: *App, call: RowCall) void {
 
     // Rows and columns are both part of the published layout. A width-only
     // zero-cell transition has no row payload to overwrite stale contents.
+    // Also when the size equals the bootstrapped one: it is the core's now.
+    app.main_grid_core_sized = true;
     if (total_rows != app.surf.surface.rows or total_cols != app.surf.surface.cols) {
         // Before the layout is recorded, so a failure re-enters this branch on
         // the resend instead of leaving row_valid short of total_rows.
@@ -1577,6 +1579,13 @@ pub fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
         }
         app.surf.tbs.commitFlush(app.alloc);
         app.cell_text.commit(1);
+        // The cards placed with these layers (onSurfaceCards).
+        if (app.split_staged_new) {
+            app.split_committed = app.split_staged;
+            app.split_committed_gen +%= 1;
+            app.split_staged_new = false;
+        }
+        app.publishSplitWithCommittedSet();
         if (app.pending_colorscheme_bg != 0xFFFFFFFF or app.pending_colorscheme_fg != 0xFFFFFFFF) {
             if (app.pending_colorscheme_bg != 0xFFFFFFFF and app.pending_colorscheme_bg != app.colorscheme_bg) {
                 app.colorscheme_bg = app.pending_colorscheme_bg;
@@ -2778,6 +2787,39 @@ fn queueExternalFontReframes(app: *App) void {
         ext_win.needs_window_resize = true;
         ext_win.needs_renderer_resize = true;
         if (app.hwnd) |mh| _ = c.PostMessageW(mh, app_mod.WM_APP_RESIZE_POPUPMENU, @bitCast(grid_id), 0);
+    }
+}
+
+/// Split islands' cards and map (zonvie_core.h on_surface_cards), staged
+/// under app.mu and committed with the flush's layers (onFlushEnd). Sent
+/// only on a change, so the staged copy stays the latest whatever happens
+/// to one flush. Only the main surface has split cards.
+///
+/// The contract as consumed here: while split islands are on and grid 1 has
+/// cells, `count` >= 1 with a map: one card per split window, or the one
+/// editor card (`grid_id` 1) when the windows cannot have their own. Both
+/// are drawn by the same code with no branch on the kind: the cards
+/// (drawSplitCards), grid 1's segments at their places (drawSplitRootRows;
+/// the editor card's one segment is all of grid 1), the layers at their
+/// x_px / y_px, and every pixel <-> cell conversion through the map
+/// (input.splitMapFor). `count` 0 with no map means split islands are off
+/// or grid 1 is empty: nothing is laid out (split_plan.State.active false)
+/// and the frame is drawn on the lattice. There is no other fallback here.
+pub fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const core.SplitMap) callconv(.c) void {
+    _ = extent_w_px;
+    _ = extent_h_px;
+    if (surface_id != 1) return;
+    const app: *App = @ptrCast(@alignCast(ctx orelse return));
+    app.mu.lockUncancelable(core.clock.io());
+    defer app.mu.unlock(core.clock.io());
+    app.split_staged.set(cards[0..count], map);
+    app.split_staged_new = true;
+    // Only on a layout change (the core sends cards when they change).
+    if (applog.isEnabled()) {
+        for (cards[0..count]) |card| applog.appLog(
+            "[split_cards] grid={d} x={d} y={d} w={d} h={d} right={d} bottom={d}\n",
+            .{ card.grid_id, card.x_px, card.y_px, card.w_px, card.h_px, card.x_px + card.w_px, card.y_px + card.h_px },
+        );
     }
 }
 

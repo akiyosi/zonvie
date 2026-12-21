@@ -222,6 +222,13 @@ pub const Builder = struct {
         };
     }
 
+    /// A builder of shapes alone (rect, segment, corner, hit): no text, so it
+    /// takes neither the core's grid lock nor the atlas, and needs no `end`.
+    pub fn shapes(app: *App, layer: *Layer) Builder {
+        layer.clear();
+        return .{ .app = app, .layer = layer, .locked = false, .cell_w = 0, .cell_h = 0, .ascent = 0, .started_empty = false };
+    }
+
     pub fn end(self: *Builder) void {
         if (self.locked) if (self.app.corep) |cp| core.zonvie_core_unlock_grid(cp);
         self.locked = false;

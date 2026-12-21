@@ -51,6 +51,8 @@ test {
     _ = cell_age_store;
     _ = cell_text_store;
     _ = @import("shader_registry.zig");
+    _ = @import("split_islands.zig");
+    _ = split_plan;
 }
 
 // Decoration flags (must match ZONVIE_DECO_* in zonvie_core.h)
@@ -97,6 +99,123 @@ pub const Layer = extern struct {
     z: i32,
     flags: u32,
 };
+
+/// zonvie_card: a split window's card, surface-local pixels.
+pub const Card = extern struct {
+    grid_id: i64,
+    x_px: i32,
+    y_px: i32,
+    w_px: i32,
+    h_px: i32,
+};
+
+/// zonvie_split_map and its parts are split_islands' own extern types.
+pub const split_islands = @import("split_islands.zig");
+pub const SplitMap = split_islands.Map;
+/// What a frontend draws for split islands from on_surface_cards, as pure
+/// geometry shared by every OS (split_plan.zig).
+pub const split_plan = @import("split_plan.zig");
+
+/// zonvie_split_map_cell_at: the pure pointer map (split_islands.cellAtPx).
+pub export fn zonvie_split_map_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.cellAtPx(m, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
+/// zonvie_split_map_hit_cell_at: the grid 1 cell that owns a pixel for a
+/// press or a wheel event (split_islands.hitCellAtPx).
+pub export fn zonvie_split_map_hit_cell_at(map: ?*const SplitMap, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.hitCellAtPx(m, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
+/// zonvie_split_map_drag_begin: the drag a press on grid 1 begins
+/// (split_islands.dragBegin).
+pub export fn zonvie_split_map_drag_begin(map: ?*const SplitMap, x_px: i32, y_px: i32, out_drag: ?*split_islands.Drag) callconv(.c) void {
+    const out = out_drag orelse return;
+    out.* = if (map) |m| split_islands.dragBegin(m, x_px, y_px) else .{};
+}
+
+/// zonvie_split_map_drag_cell_at: the grid 1 cell a drag in progress and its
+/// release report (split_islands.dragCellAtPx).
+pub export fn zonvie_split_map_drag_cell_at(map: ?*const SplitMap, drag: ?*const split_islands.Drag, x_px: i32, y_px: i32, out_row: ?*i32, out_col: ?*i32) callconv(.c) void {
+    const m = map orelse return;
+    const c = split_islands.dragCellAtPx(m, if (drag) |d| d.* else .{}, x_px, y_px);
+    if (out_row) |r| r.* = std.math.lossyCast(i32, c.row);
+    if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
+}
+
+/// zonvie_split_drag_divider: the divider a grid 1 drag moves
+/// (split_islands.dragDivider), for the pointer's shape. Pure.
+pub export fn zonvie_split_drag_divider(drag: ?*const split_islands.Drag) callconv(.c) c_int {
+    return @intFromEnum(split_islands.dragDivider((drag orelse return 0).*));
+}
+
+/// zonvie_split_map_window_pointer_px: the surface pixel a split window's
+/// cell is read at (split_islands.windowPointerPx), with the window's card
+/// looked up in `cards`. Pure.
+pub export fn zonvie_split_map_window_pointer_px(
+    map: ?*const SplitMap,
+    cards: ?[*]const Card,
+    card_count: usize,
+    grid_id: i64,
+    rule: c_int,
+    x_px: i32,
+    y_px: i32,
+    out_x_px: ?*i32,
+    out_y_px: ?*i32,
+) callconv(.c) c_int {
+    const m = map orelse return 0;
+    const card: ?split_islands.RectPx = if (cards) |cs| for (cs[0..card_count]) |c| {
+        if (c.grid_id == grid_id) break .{ .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
+    } else null else null;
+    const px = split_islands.windowPointerPx(m, grid_id, card, if (rule == 0) .owned else .drag, x_px, y_px) orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
+}
+
+/// zonvie_split_map_cell_px: the pure cell -> pixel rule (split_islands.cellPx).
+pub export fn zonvie_split_map_cell_px(map: ?*const SplitMap, grid_id: i64, row: i32, col: i32, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
+    const px = split_islands.cellPx(map orelse return 0, grid_id, row, col) orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
+}
+
+/// zonvie_split_map_grid_size: split_islands.mapGridSize.
+pub export fn zonvie_split_map_grid_size(map: ?*const SplitMap, w_px: i32, h_px: i32, out_rows: ?*u32, out_cols: ?*u32) callconv(.c) c_int {
+    const size = split_islands.mapGridSize(map orelse return 0, w_px, h_px) orelse return 0;
+    if (out_rows) |r| r.* = size.rows;
+    if (out_cols) |c| c.* = size.cols;
+    return 1;
+}
+
+/// zonvie_split_map_size_px: split_islands.mapSizePx.
+pub export fn zonvie_split_map_size_px(map: ?*const SplitMap, rows: u32, cols: u32, out_w_px: ?*i32, out_h_px: ?*i32) callconv(.c) c_int {
+    const size = split_islands.mapSizePx(map orelse return 0, rows, cols) orelse return 0;
+    if (out_w_px) |w| w.* = size.w_px;
+    if (out_h_px) |h| h.* = size.h_px;
+    return 1;
+}
+
+/// zonvie_split_map_resize_px: split_islands.mapResizePx.
+pub export fn zonvie_split_map_resize_px(map: ?*const SplitMap, w_px: i32, h_px: i32, rows: u32, cols: u32, out_w_px: ?*i32, out_h_px: ?*i32) callconv(.c) c_int {
+    const size = split_islands.mapResizePx(map orelse return 0, w_px, h_px, rows, cols) orelse return 0;
+    if (out_w_px) |w| w.* = size.w_px;
+    if (out_h_px) |h| h.* = size.h_px;
+    return 1;
+}
+
+/// zonvie_split_map_edge_px: split_islands.AxisMap.edgePx of axis 0 (x) or 1 (y).
+pub export fn zonvie_split_map_edge_px(map: ?*const SplitMap, axis: i32, cell: u32) callconv(.c) i32 {
+    const m = map orelse return 0;
+    return if (axis == 0) m.x.edgePx(cell) else m.y.edgePx(cell);
+}
 
 pub const Vertex = extern struct {
     position: [2]f32,
@@ -300,6 +419,10 @@ pub const GridInfo = extern struct {
     // `rows` unless the grid has its own font, when `rows` is its footprint
     // in surface cells.
     grid_rows: i32 = 0,
+    // Where the grid's layer is drawn on its surface: its zonvie_layer
+    // x_px / y_px. 0 for a surface root.
+    x_px: i32 = 0,
+    y_px: i32 = 0,
 };
 
 /// Viewport info for scrollbar rendering
@@ -655,6 +778,10 @@ pub const Callbacks = extern struct {
     // for ABI compat.
     on_shader_chains_changed: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
 
+    // Split islands: the main surface's cards and the extent they and grid 1
+    // are laid out on. Appended at the end for ABI compat.
+    on_surface_cards: ?*const fn (ctx: ?*anyopaque, surface_id: i64, cards: [*]const Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const SplitMap) callconv(.c) void = null,
+
     // Field layout is checked against include/zonvie_core.h in
     // abi_header_test.zig; the version must stay readable at offset 0.
     comptime {
@@ -799,6 +926,7 @@ pub export fn zonvie_core_create(cb: ?*const Callbacks, callbacks_size: usize, c
         .on_cell_age_stamps = box.cb.on_cell_age_stamps,
         .on_cell_text_row = box.cb.on_cell_text_row,
         .on_shader_chains_changed = box.cb.on_shader_chains_changed,
+        .on_surface_cards = box.cb.on_surface_cards,
 
         // Grid scroll notification
         .on_grid_scroll = box.cb.on_grid_scroll,
@@ -1526,6 +1654,38 @@ pub export fn zonvie_core_set_screen_cols(p: ?*zonvie_core, cols: u32) callconv(
     box.core.setScreenCols(cols);
 }
 
+/// zonvie_split_islands_metrics: the frontend's card sizes in device pixels.
+pub const zonvie_split_islands_metrics = extern struct {
+    margin_px: i32,
+    padding_px: i32,
+    gap_px: i32,
+};
+
+/// Turn split islands on with `m` (device pixels), or off with null. The
+/// next flush republishes the main surface's layers and cards and refits the
+/// main grid. A metric below 0, or gap + 2 * padding not above 0, is refused
+/// as off.
+pub export fn zonvie_core_set_split_islands(p: ?*zonvie_core, m: ?*const zonvie_split_islands_metrics) callconv(.c) void {
+    if (p == null) return;
+    const cp = &asBox(p.?).core;
+    const cfg: ?core.SplitIslandsConfig = if (m) |v|
+        (if (v.margin_px >= 0 and v.padding_px >= 0 and v.gap_px >= 0 and v.gap_px + 2 * v.padding_px > 0)
+            .{ .margin_px = v.margin_px, .padding_px = v.padding_px, .gap_px = v.gap_px }
+        else
+            null)
+    else
+        null;
+    if (cp.onRedrawThread()) {
+        // The batch in progress publishes it.
+        cp.split_islands_cfg = cfg;
+        return;
+    }
+    cp.grid_mu.lockUncancelable(clock.io());
+    cp.split_islands_cfg = cfg;
+    cp.grid_mu.unlock(clock.io());
+    zonvie_core_retry_flush(p);
+}
+
 /// Set the cmdline's default width in cells: the width it shows before its
 /// content needs more, clamped up by zonvie_core_set_screen_cols. Only the
 /// frontend knows the window chrome beside the cmdline grid, so it derives
@@ -2041,6 +2201,49 @@ pub export fn zonvie_core_resolve_pointer_grid(
         require_scrollable != 0,
     ) orelse return 0;
     out.?.* = hit;
+    return 1;
+}
+
+/// zonvie_core_resolve_pointer_px: the grid under a surface pixel. With a
+/// split map, the cell that owns the pixel (split_islands.hitCellAtPx: a
+/// card's pixels are its window's) and each float by its drawn rect
+/// (pointer_target.resolvePx); without one, the lattice cell and
+/// zonvie_core_resolve_pointer_grid's rule unchanged. Pure.
+pub export fn zonvie_core_resolve_pointer_px(
+    grids: ?[*]const GridInfo,
+    count: usize,
+    surface_id: i64,
+    map: ?*const SplitMap,
+    x_px: i32,
+    y_px: i32,
+    cell_w_px: u32,
+    cell_h_px: u32,
+    require_scrollable: c_int,
+    out: ?*pointer_target.Hit,
+) callconv(.c) c_int {
+    if (grids == null or out == null or cell_w_px == 0 or cell_h_px == 0) return 0;
+    const gs = grids.?[0..count];
+    const split = if (map) |m| (if (m.x.cell_px > 0 and m.y.cell_px > 0) m else null) else null;
+    const hit = if (split) |m| blk: {
+        const cell = split_islands.hitCellAtPx(m, x_px, y_px);
+        break :blk pointer_target.resolvePx(
+            GridInfo,
+            gs,
+            surface_id,
+            std.math.lossyCast(i32, cell.row),
+            std.math.lossyCast(i32, cell.col),
+            .{ .x_px = x_px, .y_px = y_px, .cell_w_px = cell_w_px, .cell_h_px = cell_h_px },
+            require_scrollable != 0,
+        );
+    } else pointer_target.resolve(
+        GridInfo,
+        gs,
+        surface_id,
+        @divFloor(y_px, std.math.lossyCast(i32, cell_h_px)),
+        @divFloor(x_px, std.math.lossyCast(i32, cell_w_px)),
+        require_scrollable != 0,
+    );
+    out.?.* = hit orelse return 0;
     return 1;
 }
 
@@ -2705,6 +2908,15 @@ pub export fn zonvie_core_try_get_visible_grids_complete(
     const snapshot = box.core.tryGetVisibleGridsComplete(out) orelse return -1;
     out_total_count.?.* = snapshot.total;
     return @intCast(snapshot.written);
+}
+
+/// zonvie_core_popupmenu_anchor_px: where the main surface draws the showing
+/// completion popup's anchor under split islands. Lock-free.
+pub export fn zonvie_core_popupmenu_anchor_px(p: ?*zonvie_core, out_x_px: ?*i32, out_y_px: ?*i32) callconv(.c) c_int {
+    const px = asBox(p orelse return 0).core.popupmenuAnchorPx() orelse return 0;
+    if (out_x_px) |x| x.* = px[0];
+    if (out_y_px) |y| y.* = px[1];
+    return 1;
 }
 
 /// The message anchor the last flush published. Never takes grid_mu.
@@ -3499,6 +3711,9 @@ pub const zonvie_config_values = extern struct {
     window_titlebar_style: u8 = @intFromEnum(cfg_defaults.window.titlebar_style),
     // scrollbar: 0 = overlay, 1 = column
     scrollbar_layout: u8 = @intFromEnum(cfg_defaults.scrollbar.layout),
+    // Config.WindowConfig.splitIslands: island_mode "split" under a unified
+    // titlebar, the one place that rule is applied.
+    window_split_islands: bool = cfg_defaults.window.splitIslands(),
 };
 
 const ConfigHandle = struct {
@@ -3623,6 +3838,7 @@ fn buildConfigValues(alloc: std.mem.Allocator, cfg: *const config.Config) zonvie
         .scroll_large_jump = @intFromEnum(cfg.scroll.large_jump_behavior),
         .window_titlebar_style = @intFromEnum(cfg.window.titlebar_style),
         .scrollbar_layout = @intFromEnum(cfg.scrollbar.layout),
+        .window_split_islands = cfg.window.splitIslands(),
     };
 }
 

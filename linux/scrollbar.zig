@@ -39,6 +39,12 @@ pub fn gridWidthPx(cfg: core.config.Config.ScrollbarConfig, w_px: u32, scale: f3
     return if (w_px > strip) w_px - strip else @min(w_px, 1);
 }
 
+/// The width the core lays split islands' cards out in for a surface of
+/// `w_px` (App.splitIslands): frontend_rules.splitLayoutWidthPx.
+pub fn splitGridWidthPx(cfg: core.config.Config.ScrollbarConfig, w_px: u32, scale: f32, core_margin_px: u32) u32 {
+    return core.frontend_rules.splitLayoutWidthPx(w_px, cfg.isColumn(), columnStripPx(cfg, scale), core_margin_px);
+}
+
 pub const Grid = struct { rows: u32, cols: u32 };
 
 /// The grid a surface of `w_px` x `h_px` holds at a cell of `cell_w_px` x
@@ -274,6 +280,18 @@ fn onHideTimer(data: ?*anyopaque) callconv(.c) c_int {
 // Pointer
 // =========================================================================
 
+/// Whether press() would take a press at logical (x, y) on surface `id`:
+/// its own test, with no effect, for a pointer shape that must not promise
+/// the editor's press where the bar takes it.
+pub fn takesPress(app: *App, id: i64, x: f64, y: f64) bool {
+    if (!app.scrollbar_cfg.enabled) return false;
+    const sf = surface(app, id) orelse return false;
+    if (sf.st.alpha <= 0.001 and !app.scrollbar_cfg.isAlways()) return false;
+    const g = surfaceGeometry(app, sf) orelse return false;
+    const px = toPx(app, x, y);
+    return hitTest(g, px[0], px[1]) != .none;
+}
+
 /// A press at logical (x, y) on surface `id`. True when the bar took it.
 pub fn press(app: *App, id: i64, x: f64, y: f64) bool {
     if (!app.scrollbar_cfg.enabled) return false;
@@ -434,6 +452,27 @@ test "the knob spans the visible share of the track and stays in it past EOF" {
     try testing.expect(!geometry(.{ .topline = 0, .botline = 10, .line_count = 10 }, 800, 600, 1).scrollable);
 }
 
+test "the knob's pixel is a function of the buffer's line count: a longer buffer at the same top line can sit a pixel higher" {
+    // A view 1594 x 866 px at scale 2 (a 1642 x 986 px window less the
+    // editor card's frame and a 72 px header), a min-height knob, top line
+    // 59 of a 15-row window whose wrapped lines show 1 to 9 buffer lines.
+    // The knob's travel is 866 - 8 - 40 = 818 px, and its offset
+    // 818 * 58 / (lines - visible): 2.02 px for 23444 lines, 1.9999 px for
+    // 23732. A screenshot of a file that grew between two builds differs by
+    // this pixel with no change of the code.
+    var visible: i64 = 1;
+    while (visible <= 9) : (visible += 1) {
+        const shorter = geometry(.{ .topline = 58, .botline = 58 + visible, .line_count = 23444 }, 1594, 866, 2);
+        const longer = geometry(.{ .topline = 58, .botline = 58 + visible, .line_count = 23732 }, 1594, 866, 2);
+        try testing.expectEqual(@as(i32, 6), @as(i32, @intFromFloat(shorter.knob_top)));
+        try testing.expectEqual(@as(i32, 5), @as(i32, @intFromFloat(longer.knob_top)));
+        try testing.expectEqual(@as(f32, 40), shorter.knob_bottom - shorter.knob_top);
+        try testing.expectEqual(@as(f32, 40), longer.knob_bottom - longer.knob_top);
+        try testing.expectEqual(@as(f32, 4), longer.track_top);
+        try testing.expectEqual(@as(f32, 1594 - 28), longer.track_left);
+    }
+}
+
 test "a press finds the knob or the track either side of it" {
     const g = geometry(.{ .topline = 25, .botline = 50, .line_count = 100 }, 800, 604, 1);
     try testing.expectEqual(Hit.knob, hitTest(g, 790, (g.knob_top + g.knob_bottom) / 2));
@@ -461,4 +500,17 @@ test "a surface's grid is whole cells of what the strip leaves, at least one" {
     try std.testing.expectEqual(Grid{ .rows = 1, .cols = 1 }, gridFor(cfg, 20, 5, 10, 19, 2));
     cfg.layout = .overlay;
     try std.testing.expectEqual(Grid{ .rows = 21, .cols = 80 }, gridFor(cfg, 800, 400, 10, 19, 2));
+}
+
+test "splitGridWidthPx: an overlay bar keeps the margins, a column bar stands beside the cards" {
+    var cfg: core.config.Config.ScrollbarConfig = .{ .enabled = true, .layout = .overlay };
+    try std.testing.expectEqual(@as(u32, 1000), splitGridWidthPx(cfg, 1000, 2, 12));
+    // Scale 2: strip 32 px; the core's 12 px margin after the cards is given
+    // back, so the cards end at 1000 - 32 = 968 and the track starts at 972.
+    cfg.layout = .column;
+    try std.testing.expectEqual(@as(u32, 1000 - 32 + 12), splitGridWidthPx(cfg, 1000, 2, 12));
+    const g = geometry(.{ .topline = 0, .botline = 10, .line_count = 100 }, 1000, 500, 2);
+    try std.testing.expectEqual(@as(f32, 1000 - 32 + 4), g.track_left);
+    cfg.enabled = false;
+    try std.testing.expectEqual(@as(u32, 1000), splitGridWidthPx(cfg, 1000, 2, 12));
 }

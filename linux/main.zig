@@ -38,6 +38,7 @@ const tray = @import("tray.zig");
 const ext_window = @import("ext_window.zig");
 const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
+const main_view = @import("main_view.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -187,9 +188,11 @@ pub fn queueRender(app: *App) void {
 const first_frame_wait_ms = 250;
 
 /// The first buffer maps the window. It waits for Neovim's screen at the
-/// window's own grid, so the window appears with its content instead of
-/// empty and then again laid out for another size; a Neovim that takes
-/// longer gets an empty window after `first_frame_wait_ms`.
+/// grid the view settles on (main_view.firstFrameReady: the grid the core
+/// asks for this view, by the committed split layout when split islands
+/// are on), so the window appears with its content instead of empty and
+/// then again laid out for another size; a Neovim that takes longer gets
+/// an empty window after `first_frame_wait_ms`.
 fn firstFrameReady(app: *App) bool {
     if (clock.nowNs() - window.configured_ns >= first_frame_wait_ms * std.time.ns_per_ms) return true;
     // A start that announces itself (a container being built) has
@@ -197,12 +200,11 @@ fn firstFrameReady(app: *App) bool {
     if (app.progress.len != 0) return true;
     lock(app);
     defer unlock(app);
-    if (app.cell_w_px == 0 or app.cell_h_px == 0) return false;
-    const g = scrollbar.gridFor(app.scrollbar_cfg, app.drawable_w_px, app.drawable_h_px, app.cell_w_px, app.cell_h_px, app.scale);
-    for (app.surface.committedLayers()) |l| {
-        if (l.grid_id == 1) return l.rows == g.rows and l.cols == g.cols;
-    }
-    return false;
+    const want = callbacks.wantedMainGrid(app) orelse return false;
+    return main_view.firstFrameReady(app.surface.committedLayers(), want, if (app.splitIslands())
+        .{ .have_layout = app.split.active, .windows_on_view = !start.ext_windows }
+    else
+        null);
 }
 
 fn onFirstFrameTimeout(_: ?*anyopaque) callconv(.c) c_int {
@@ -297,8 +299,9 @@ fn pushLayout(app: *App) void {
     const scale = app.scale;
     unlock(app);
     if (w == 0 or h == 0 or cw == 0 or ch == 0) return;
+    syncSplitIslands(app, cp, scale);
     const cols = callbacks.cmdlineCols(app, w, cw);
-    const grid_w = scrollbar.gridWidthPx(app.scrollbar_cfg, w, scale);
+    const grid_w = callbacks.layoutWidthPx(app, w, scale);
     // The core holds its grid lock through a flush: asked again shortly.
     if (!core.zonvie_core_try_update_layout_px(cp, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols)) {
         if (!window.layout_retry_queued) {
@@ -309,9 +312,25 @@ fn pushLayout(app: *App) void {
     }
     if (!window.layout_ready_sent) {
         window.layout_ready_sent = true;
-        const g = scrollbar.gridFor(app.scrollbar_cfg, w, h, cw, ch, scale);
-        core.zonvie_core_notify_layout_ready(cp, g.rows, g.cols);
+        // The grid the core itself just fitted to this drawable, which is
+        // what the attach asks Neovim for: named here it counts as the
+        // frontend's request, so Neovim's first grid is its answer and not
+        // a resize of Neovim's own to size the window by.
+        lock(app);
+        const g = callbacks.wantedMainGrid(app);
+        unlock(app);
+        if (g) |v| core.zonvie_core_notify_layout_ready(cp, v.rows, v.cols);
     }
+}
+
+/// Hand the core the split islands' card sizes in device px, or turn them
+/// off (App.splitIslands); only on a change, as the core relayouts the main
+/// grid on every call. Main thread.
+fn syncSplitIslands(app: *App, cp: *core.zonvie_core, scale: f32) void {
+    const wanted: ?core.zonvie_split_islands_metrics = callbacks.mainSide(app, scale).split;
+    if (std.meta.eql(wanted, app.split_metrics_sent)) return;
+    app.split_metrics_sent = wanted;
+    core.zonvie_core_set_split_islands(cp, if (wanted) |*m| m else null);
 }
 
 fn onConfigure(_: ?*anyopaque, w_logical: i32, h_logical: i32) callconv(.c) void {
@@ -357,8 +376,9 @@ fn applyWindowSize(first: bool) void {
     const win_w: u32 = @intCast(window.w_logical * window.scale);
     const win_h: u32 = @intCast(window.h_logical * window.scale);
     const in = shell.insets(app);
-    const w_px: u32 = win_w -| @as(u32, @intCast(in.left + in.right));
-    const h_px: u32 = win_h -| @as(u32, @intCast(in.top + in.bottom));
+    const view = frameWith(app, in).viewPx(.{ @intCast(window.w_logical), @intCast(window.h_logical) });
+    const w_px = view[0];
+    const h_px = view[1];
     lock(app);
     const win_changed = app.win_w_px != win_w or app.win_h_px != win_h;
     const changed = app.drawable_w_px != w_px or app.drawable_h_px != h_px;
@@ -390,30 +410,52 @@ fn applyWindowSize(first: bool) void {
 /// fullscreen) keeps its say, so nothing happens then.
 fn setViewPx(w_px: u32, h_px: u32) void {
     if (!window.shown or zwl_placed() != 0) return;
-    const in = shell.insets(window.app);
-    const s: u32 = @intCast(window.scale);
-    // Whole logical px: rounded up, the view never loses a cell to it.
-    window.w_logical = @intCast((w_px + @as(u32, @intCast(in.left + in.right)) + s - 1) / s);
-    window.h_logical = @intCast((h_px + @as(u32, @intCast(in.top + in.bottom)) + s - 1) / s);
+    // Whole logical px: rounded up, the view never loses a cell to it
+    // (main_view.Frame.surfaceForView, applyWindowSize's inverse).
+    const surface = frameWith(window.app, shell.insets(window.app)).surfaceForView(.{ w_px, h_px });
+    window.w_logical = @intCast(surface[0]);
+    window.h_logical = @intCast(surface[1]);
     applyWindowSize(false);
 }
 
+/// The surface against the view and the drawable (main_view.Frame) with the
+/// chrome's share `in` of the window, at the window's scale.
+fn frameWith(app: *App, in: shell.Insets) main_view.Frame {
+    return .{
+        .scale = @intCast(window.scale),
+        .inset_w_px = @intCast(in.left + in.right),
+        .inset_h_px = @intCast(in.top + in.bottom),
+        .side = callbacks.mainSide(app, @floatFromInt(window.scale)),
+    };
+}
+
 /// Neovim resized its grid (`:set lines` / `:set columns`): the window
-/// follows. Main thread. ui.zig's window_size.resizeToGrid.
+/// follows, to the view that gives that grid (main_view.resizedView: the
+/// cells and a "column" scrollbar's strip, and under split islands the
+/// cards' margins, paddings and gaps by the committed layout's map, with an
+/// axis whose count did not change left at its pixels). The
+/// layout update that follows fits the same grid again, so asking twice
+/// asks for the same window. A view that already gives the grid is left as
+/// it is, with the size last chosen for it: the grid is then no size of
+/// Neovim's own (its first one, at the size the attach asked for). Main
+/// thread. ui.zig's window_size.resizeToGrid.
 pub fn resizeToGrid(app: *App, rows: u32, cols: u32) void {
     lock(app);
     const cw = app.cell_w_px;
     const ch = app.cell_h_px;
-    const vw = app.drawable_w_px;
-    const scale = app.scale;
+    const given = callbacks.wantedMainGrid(app);
+    const view: ?[2]u32 = if (rows == 0 or cols == 0 or cw == 0 or ch == 0 or app.drawable_w_px == 0)
+        null
+    else if (given != null and given.?.rows == rows and given.?.cols == cols)
+        null
+    else
+        main_view.resizedView(callbacks.mainSide(app, app.scale), callbacks.committedSplitMap(app), .{ app.drawable_w_px, app.drawable_h_px }, rows, cols, cw, ch);
     unlock(app);
-    if (rows == 0 or cols == 0 or cw == 0 or ch == 0 or vw == 0) return;
-    // The cells are the grid's: a "column" scrollbar's strip stays as it is.
-    const strip = vw - scrollbar.gridWidthPx(app.scrollbar_cfg, vw, scale);
-    applog.appLog("[window_size] grid {d}x{d} -> view {d}x{d} px\n", .{ rows, cols, cols * cw + strip, rows * ch });
-    window.desired_w_px = cols * cw + strip;
-    window.desired_h_px = rows * ch;
-    setViewPx(cols * cw + strip, rows * ch);
+    const v = view orelse return;
+    applog.appLog("[window_size] grid {d}x{d} -> view {d}x{d} px\n", .{ rows, cols, v[0], v[1] });
+    window.desired_w_px = v[0];
+    window.desired_h_px = v[1];
+    setViewPx(v[0], v[1]);
 }
 
 /// macOS's debounce before a resize ends in a snap.
@@ -447,7 +489,25 @@ fn onSnap(_: ?*anyopaque) callconv(.c) c_int {
     const vw = app.drawable_w_px;
     const vh = app.drawable_h_px;
     const scale = app.scale;
+    // Split islands: the view is the cards' margins, paddings and gaps
+    // round the cells, so whole cells of it are no size of the grid's. The
+    // size last chosen snaps to the smallest view that gives its grid, by
+    // the committed layout (main_view.snappedView). A map laid out for
+    // another cell waits for the commit that brings this cell's
+    // (callbacks.onFlushEnd queues the snap again).
+    const split = app.splitIslands();
+    const split_view: ?[2]u32 = if (split and cw != 0 and ch != 0 and vw != 0 and vh != 0) blk: {
+        const map = callbacks.committedSplitMap(app);
+        if (map) |m| if (!main_view.mapIsForCell(m, cw, ch)) break :blk null;
+        const base = [2]u32{ if (window.desired_w_px != 0) window.desired_w_px else vw, if (window.desired_h_px != 0) window.desired_h_px else vh };
+        break :blk main_view.snappedView(callbacks.mainSide(app, scale), map, base, cw, ch);
+    } else null;
     unlock(app);
+    if (split) {
+        const v = split_view orelse return 0;
+        if (v[0] != vw or v[1] != vh) setViewPx(v[0], v[1]);
+        return 0;
+    }
     const strip = scrollbar.columnStripPx(app.scrollbar_cfg, scale);
     if (vw <= strip) return 0;
     // The view is the grid's cells and the "column" scrollbar's strip
@@ -715,7 +775,8 @@ pub fn updateImeCursor(app: *App) void {
     const layer = for (app.surface.committedSurfaceLayers(1)) |l| {
         if (l.grid_id == cur.grid_id) break l;
     } else return;
-    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px + app.view_x_px), @floatFromInt(layer.y_px + app.view_y_px)) orelse return;
+    const shift = app.mainCursorShiftPx(cur.grid_id, cur.verts);
+    const b = core.cursor_rect.bounds(core.Vertex, cur.verts, @floatFromInt(layer.x_px + shift[0] + app.view_x_px), @floatFromInt(layer.y_px + shift[1] + app.view_y_px)) orelse return;
     const s = app.scale;
     zwl_ime_cursor(
         @intFromFloat(b.left / s),
@@ -802,8 +863,8 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     const ext = ext_window.pointer_target;
     const p = if (ext) |e| &e.pointer else &app.pointer;
     pointer_win = .{ wx, wy };
-    // An external window is all view: no chrome, no inset.
-    const v = if (ext != null) [2]f64{ wx, wy } else toView(app, wx, wy);
+    // An external window has no chrome; only its editor card insets the view.
+    const v = if (ext) |e| ext_window.toView(e, wx, wy) else toView(app, wx, wy);
     const x = v[0];
     const y = v[1];
     p.x = x;
@@ -812,24 +873,40 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     // over the panel, and the pointer on it rests on the panel.
     p.hover_at = .{ x, y };
     pointer_rules.panelHover(p, .{ x, y });
+    // A split islands divider being dragged keeps its resize arrow until the
+    // release, over whatever the pointer crosses: the window's edges and the
+    // frontend's regions neither take the shape nor stop the drag.
+    const held = pointer_rules.EditorCursor.ofDivider(pointer_rules.heldDivider(p));
     if (ext == null) {
         lock(app);
         const s = app.scale;
         unlock(app);
         const hit = uiHit(app);
         if (chrome.motion(app, @intFromFloat(@floor(wx * s)), @intFromFloat(@floor(wy * s)), hit)) return;
-        if (resizeEdge(app)) |edge| return setCursor(edgeCursor(edge));
-        // Over the frontend's own regions the pointer is an arrow.
-        if (hit != null) return setCursor(1);
-        if (!p.url_hand) setCursor(9);
+        if (held) |cursor| {
+            showEditorCursor(p, cursor);
+            // Again after a region that set its own shape under the drag.
+            setCursor(cursor.shape());
+        } else {
+            if (resizeEdge(app)) |edge| return setCursor(edgeCursor(edge));
+            // Over the frontend's own regions the pointer is an arrow.
+            if (hit != null) return setCursor(1);
+            // Back over the editor: the text shape, or the resize arrow last
+            // shown there; the hover below then says what it is now.
+            if (p.cursor != .hand) setCursor(p.cursor.shape());
+        }
     }
     if (p.panel_press) |*pp| {
         if (!pp.badge) pointer_rules.dragPanel(p, pp, x, y);
         return;
     }
-    if (scrollbar.motion(app, p.surface_id, x, y)) return showUrlHand(p, false);
+    if (scrollbar.motion(app, p.surface_id, x, y)) {
+        // A divider drag crossing the bar keeps its arrow.
+        if (held == null) showEditorCursor(p, .text);
+        return;
+    }
     const cp = app.corep orelse return;
-    const name = claimName(p.claim.owner) orelse return updateUrlHand(p, cp, x, y);
+    const name = claimName(p.claim.owner) orelse return updateHoverCursor(p, cp, x, y);
     const c = pointer_rules.inPressGrid(p, x, y, true) orelse return;
     if (c.row == p.drag_row and c.col == p.drag_col) return;
     p.drag_row = c.row;
@@ -845,22 +922,38 @@ fn onPointerLeave(_: ?*anyopaque) callconv(.c) void {
     if (ext_window.pointer_target == null) chrome.leave(app);
     pointer_rules.panelLeft(p);
     scrollbar.leave(app, p.surface_id);
-    showUrlHand(p, false);
+    showEditorCursor(p, .text);
 }
 
-/// The hand over a cell whose highlight carries a URL, as a click there
-/// would name it. A busy core (-1) keeps the last answer.
-fn updateUrlHand(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) void {
-    if (pointer_rules.panelAt(p, x, y) != null) return showUrlHand(p, false);
-    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse return showUrlHand(p, false);
+/// The shape of a pointer resting over the editor at logical (x, y), by what
+/// a press there would do, in the press's order (onPointerButton): a panel
+/// and the scrollbar take theirs, then
+///   1. split islands: the resize arrow where the press would drag a divider
+///      (the press's own resolve and rootDragBegin; include/zonvie_core.h,
+///      zonvie_split_drag_divider);
+///   2. the hand over a cell whose highlight carries a URL, as a click there
+///      would name it. A busy core (-1) keeps the last hand or text;
+///   3. the text shape.
+fn updateHoverCursor(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) void {
+    if (pointer_rules.panelAt(p, x, y) != null) return showEditorCursor(p, .text);
+    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse return showEditorCursor(p, .text);
+    const divider = core.split_islands.dragDivider(pointer_rules.rootDragBegin(p, c.grid_id, x, y));
+    if (pointer_rules.EditorCursor.ofDivider(divider)) |cursor| {
+        // Asked only over a divider, where the answer matters.
+        return showEditorCursor(p, if (scrollbar.takesPress(p.app, p.surface_id, x, y)) .text else cursor);
+    }
     const has = core.zonvie_core_try_cell_has_url(cp, c.grid_id, c.row, c.col);
-    if (has >= 0) showUrlHand(p, has == 1);
+    if (has >= 0) return showEditorCursor(p, if (has == 1) .hand else .text);
+    if (p.cursor.divider() != .none) showEditorCursor(p, .text);
 }
 
-fn showUrlHand(p: *pointer_rules.Pointer, on: bool) void {
-    if (p.url_hand == on) return;
-    p.url_hand = on;
-    setCursor(if (on) 4 else 9);
+/// Sets the editor's shape when it changes, and logs a change of the split
+/// islands divider it stands for, so a run without a display can be checked.
+fn showEditorCursor(p: *pointer_rules.Pointer, cursor: pointer_rules.EditorCursor) void {
+    if (p.cursor == cursor) return;
+    if (p.cursor.divider() != cursor.divider()) applog.appLog("[cursor] split divider: {s}\n", .{@tagName(cursor.divider())});
+    p.cursor = cursor;
+    setCursor(cursor.shape());
 }
 
 /// The pointer's shape, a wp_cursor_shape_device_v1.shape.
@@ -997,16 +1090,31 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
         const c = pointer_rules.resolve(p, cp, p.x, p.y, 0) orelse return;
         if (p.claim.press(b.claim)) {
             p.press_grid_id = c.grid_id;
+            p.press_drag = pointer_rules.rootDragBegin(p, c.grid_id, p.x, p.y);
             p.drag_row = c.row;
             p.drag_col = c.col;
+            // The drag this press began decides the shape until its release:
+            // its divider's arrow, and none left from a layout that has
+            // changed under the resting pointer.
+            const divider = pointer_rules.heldDivider(p);
+            if (pointer_rules.EditorCursor.ofDivider(divider)) |cursor| {
+                showEditorCursor(p, cursor);
+            } else if (p.cursor.divider() != .none) showEditorCursor(p, .text);
         }
         core.zonvie_core_send_mouse_input(cp, b.name, "press", m.ptr, c.grid_id, c.row, c.col);
         return;
     }
     // Every sent press gets its release, to the claim's grid.
-    if (!p.claim.release(b.claim).send) return;
-    const c = pointer_rules.inPressGrid(p, p.x, p.y, false) orelse return;
-    core.zonvie_core_send_mouse_input(cp, b.name, "release", m.ptr, c.grid_id, c.row, c.col);
+    const dragged = pointer_rules.heldDivider(p);
+    const released = p.claim.release(b.claim);
+    if (released.send) {
+        if (pointer_rules.inPressGrid(p, p.x, p.y, false)) |c| {
+            core.zonvie_core_send_mouse_input(cp, b.name, "release", m.ptr, c.grid_id, c.row, c.col);
+        }
+    }
+    // A divider drag has ended: the shape is again that of what the pointer
+    // rests on, without waiting for it to move.
+    if (dragged != .none and released.ends) updateHoverCursor(p, cp, p.x, p.y);
 }
 
 /// A flick: the text keeps moving and slows down (trackpad.zig).
@@ -1319,7 +1427,7 @@ fn startCore(app: *App) bool {
     if (app.log_perf_only) core.zonvie_core_set_log_perf_only(cp, 1);
     if (app.log_scroll_only) core.zonvie_core_set_log_scroll_only(cp, 1);
     core.zonvie_core_set_background_opacity(cp, app.window_cfg.opacity);
-    core.zonvie_core_set_blur_enabled(cp, @intFromBool(app.window_cfg.blur));
+    core.zonvie_core_set_blur_enabled(cp, @intFromBool(app.cellBlur()));
     // Started from a shell that waits (--nofork), Neovim keeps the directory
     // its arguments are relative to.
     if (start.nofork) core.zonvie_core_set_inherit_cwd(cp, 1);
@@ -1333,13 +1441,8 @@ fn startCore(app: *App) bool {
         app.drawable_w_px = @intCast(window.free_w * window.scale);
         app.drawable_h_px = @intCast(window.free_h * window.scale);
     }
-    const w_px = app.drawable_w_px;
-    const h_px = app.drawable_h_px;
     // Before the faces gave a cell there is only Neovim's own default.
-    const g: scrollbar.Grid = if (app.cell_w_px != 0 and app.cell_h_px != 0)
-        scrollbar.gridFor(app.scrollbar_cfg, w_px, h_px, app.cell_w_px, app.cell_h_px, app.scale)
-    else
-        .{ .rows = 24, .cols = 80 };
+    const g: main_view.Grid = callbacks.wantedMainGrid(app) orelse .{ .rows = 24, .cols = 80 };
     const rows = g.rows;
     const cols = g.cols;
     unlock(app);

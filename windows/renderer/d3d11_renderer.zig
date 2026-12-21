@@ -1515,6 +1515,19 @@ pub const Renderer = struct {
         ground_rgb: u32,
     };
 
+    /// Split islands: one card per split window (on_surface_cards) on the
+    /// island ground, instead of the one editor card. Each card is drawn as
+    /// the editor card is (ISLAND_CARD), in its rect.
+    pub const SplitCards = struct {
+        /// Surface px (the content origin's), from the core.
+        cards: []const core.Card,
+        /// Where the surface's origin sits in the client, px.
+        origin_px: [2]i32,
+        radius_px: u32,
+        /// 0xRRGGBB.
+        ground_rgb: u32,
+    };
+
     pub const DrawOpts = struct {
         // Clear to transparent instead of the default background at the
         // window opacity: for a surface whose own fill carries all the alpha
@@ -1556,6 +1569,8 @@ pub const Renderer = struct {
 
         // The rounded card the grid sits in, on a ground colour.
         island: ?Island = null,
+        // Split islands' cards; never with `island`.
+        split: ?SplitCards = null,
 
         // Post-process bloom (neon glow)
         glow_enabled: bool = false,
@@ -1646,7 +1661,8 @@ pub const Renderer = struct {
         const bg_rgb = self.default_bg_rgb.load(.acquire);
         // Under an editor card the clear paints its ground; the card covers
         // the rest with the default bg.
-        const clear_rgb = if (opts.island) |card| card.ground_rgb else bg_rgb;
+        std.debug.assert(opts.island == null or opts.split == null);
+        const clear_rgb = if (opts.island) |card| card.ground_rgb else if (opts.split) |s| s.ground_rgb else bg_rgb;
         const clear: [4]f32 = blk: {
             if (opts.clear_transparent) break :blk .{ 0, 0, 0, 0 };
             break :blk premultipliedBg(clear_rgb, self.opacity);
@@ -1719,6 +1735,10 @@ pub const Renderer = struct {
             if (opts.island) |card| {
                 self.setFullViewport();
                 try self.drawIslandCard(card, bg_rgb);
+                bindContentViewport(ctx, viewport_x_offset, viewport_y_offset, viewport_width, viewport_height, effective_dirty);
+            } else if (opts.split) |s| {
+                self.setFullViewport();
+                try self.drawSplitCards(s, bg_rgb);
                 bindContentViewport(ctx, viewport_x_offset, viewport_y_offset, viewport_width, viewport_height, effective_dirty);
             }
         }
@@ -2049,12 +2069,78 @@ pub const Renderer = struct {
     /// the card compounded over the cleared ground.
     fn drawIslandCard(self: *Renderer, card: Island, bg_rgb: u32) !void {
         if (self.width == 0 or self.height == 0) return;
+        var verts: [24]core.Vertex = undefined;
+        self.islandCardVerts(card, bg_rgb, &verts);
+        try self.drawCardVerts(&verts);
+    }
+
+    /// Split islands' cards, each as the editor card (drawIslandCard), in one
+    /// draw from a stack buffer: no allocation, no buffer but the scratch VB.
+    /// Over a fresh clear, as the editor card, or over restoreSplitBase's
+    /// ground under its scissor.
+    fn drawSplitCards(self: *Renderer, s: SplitCards, bg_rgb: u32) !void {
+        if (self.width == 0 or self.height == 0) return;
+        const max = core.split_plan.max_cards;
+        var verts: [max * 24]core.Vertex = undefined;
+        // usize: @min with a comptime bound narrows to u6, and n * 24 overflows it.
+        const n: usize = @min(s.cards.len, max);
+        for (s.cards[0..n], 0..) |card, i| {
+            const l = s.origin_px[0] + card.x_px;
+            const t = s.origin_px[1] + card.y_px;
+            self.islandCardVerts(.{
+                .left_px = l,
+                .top_px = t,
+                .right_px = l + card.w_px,
+                .bottom_px = t + card.h_px,
+                .radius_px = s.radius_px,
+                .ground_rgb = s.ground_rgb,
+            }, bg_rgb, verts[i * 24 ..][0..24]);
+        }
+        try self.drawCardVerts(verts[0 .. n * 24]);
+    }
+
+    /// Split islands, a frame that keeps back_tex: inside each of `rects`
+    /// (client px) put back what a cleared frame leaves there before any row
+    /// is drawn, the ground (drawEx's clear colour) and then the cards
+    /// (drawSplitCards), both with blending off so the result does not
+    /// depend on what the rect held. The caller redraws every row and layer
+    /// that meets a rect afterwards. Pre: drawEx bound the pipeline this
+    /// frame. Leaves the full viewport with the last rect as its scissor;
+    /// the caller rebinds its own. No allocation.
+    pub fn restoreSplitBase(self: *Renderer, s: SplitCards, rects: []const c.RECT) !void {
+        if (rects.len == 0 or self.width == 0 or self.height == 0) return;
+        const ctx = self.ctx orelse return error.NoContext;
+        const set_sc = ctx.*.lpVtbl.*.RSSetScissorRects orelse return error.D3DScissorMissing;
+        const bg_rgb = self.default_bg_rgb.load(.acquire);
+        // A plain background quad over the whole target: the shader returns
+        // (rgb * a, a), which with blending off is the clear's colour.
+        const ground = premultipliedBg(s.ground_rgb, 1.0);
+        const color: [4]f32 = .{ ground[0], ground[1], ground[2], self.opacity };
+        const corners = [6][2]f32{ .{ -1, 1 }, .{ 1, 1 }, .{ -1, -1 }, .{ 1, 1 }, .{ 1, -1 }, .{ -1, -1 } };
+        var verts: [6]core.Vertex = undefined;
+        for (&verts, corners) |*v, p| v.* = .{ .position = p, .texCoord = .{ -1.0, -1.0 }, .color = color, .grid_id = 0, .deco_flags = 0, .deco_phase = 0 };
+        self.setFullViewport();
+        for (rects) |r| {
+            var sc: c.D3D11_RECT = .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom };
+            set_sc(ctx, 1, &sc);
+            try self.drawCardVerts(&verts);
+            try self.drawSplitCards(s, bg_rgb);
+        }
+    }
+
+    /// Draw card quarters with blending off (see islandCardVerts).
+    fn drawCardVerts(self: *Renderer, verts: []const core.Vertex) !void {
         try self.setLayerTransform(0, 0, 0, 0);
         const ctx = self.ctx orelse return error.NoContext;
         const set_blend = ctx.*.lpVtbl.*.OMSetBlendState orelse return error.D3DBlendMissing;
         var blend_factor: [4]f32 = .{ 0, 0, 0, 0 };
         set_blend(ctx, null, &blend_factor, 0xFFFFFFFF);
         defer if (self.blend) |bl| set_blend(ctx, bl, &blend_factor, 0xFFFFFFFF);
+        try self.drawVertices(verts);
+    }
+
+    /// The 24 vertices of one card (drawIslandCard), in clip space.
+    fn islandCardVerts(self: *const Renderer, card: Island, bg_rgb: u32, verts: *[24]core.Vertex) void {
         const packed_flags: u32 = @min(card.radius_px, 0xFF) | ((card.ground_rgb & 0xFFFFFF) << 8);
         const rgb = if (bg_rgb == 0xFFFFFFFF) 0 else bg_rgb;
         const color: [4]f32 = .{
@@ -2082,7 +2168,6 @@ pub const Renderer = struct {
             .{ cx, r, half_w, 0, cy, b, half_h, 0 },
         };
         const marker: f32 = -11.0;
-        var verts: [24]core.Vertex = undefined;
         for (quarters, 0..) |q, i| {
             const x0 = -1.0 + 2.0 * q[0] / w;
             const x1 = -1.0 + 2.0 * q[1] / w;
@@ -2100,7 +2185,6 @@ pub const Renderer = struct {
                 verts[i * 6 + j] = .{ .position = .{ v[0], v[1] }, .texCoord = .{ marker, v[2] }, .color = color, .grid_id = 0, .deco_flags = packed_flags, .deco_phase = v[3] };
             }
         }
-        try self.drawVertices(&verts);
     }
 
     /// Draw sidebar texture as a full-height strip whose left edge is `x_px`.
@@ -2385,6 +2469,26 @@ pub const Renderer = struct {
         set_blend(ctx, null, &blend_factor, 0xFFFFFFFF);
         defer if (self.blend) |bl| set_blend(ctx, bl, &blend_factor, 0xFFFFFFFF);
         try self.drawClearRow();
+    }
+
+    /// A split islands run-on strip (split_plan.Strip): the rect `x0..x1` x
+    /// `y0..y1`, in px of the bound viewport (`vp_w` x `vp_h`), filled with
+    /// a grid 1 cell's background `color` exactly as that cell composes: on
+    /// a translucent or blurred surface the caller's scissor is reset to the
+    /// default bg first (as a root row is), then the colour is blended as a
+    /// background quad. Under the caller's scissor; no allocation.
+    pub fn drawStripRect(self: *Renderer, x0: f32, y0: f32, x1: f32, y1: f32, vp_w: f32, vp_h: f32, color: [4]f32) !void {
+        std.debug.assert(vp_w > 0 and vp_h > 0);
+        if (self.opacity < 1.0 or self.blur_enabled) try self.drawClearRowOverwrite();
+        try self.setLayerTransform(0, 0, 0, 0);
+        const l = -1.0 + 2.0 * x0 / vp_w;
+        const r = -1.0 + 2.0 * x1 / vp_w;
+        const t = 1.0 - 2.0 * y0 / vp_h;
+        const b = 1.0 - 2.0 * y1 / vp_h;
+        const corners = [6][2]f32{ .{ l, t }, .{ r, t }, .{ l, b }, .{ r, t }, .{ r, b }, .{ l, b } };
+        var verts: [6]core.Vertex = undefined;
+        for (&verts, corners) |*v, p| v.* = .{ .position = p, .texCoord = .{ -1.0, 0.0 }, .color = color, .grid_id = 1, .deco_flags = 0, .deco_phase = 0 };
+        try self.drawVertices(&verts);
     }
 
     /// Set viewport and scissor to full window size.

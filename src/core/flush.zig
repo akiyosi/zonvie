@@ -31,6 +31,7 @@ const vertexgen = @import("vertexgen.zig");
 const block_elements = @import("block_elements.zig");
 const glyph_fit = @import("glyph_fit.zig");
 const shelf_packer = @import("shelf_packer.zig");
+const split_islands = @import("split_islands.zig");
 
 // Emoji cluster context: set before ensureGlyphPhase2 so the frontend
 // emoji_cluster_buf / emoji_cluster_len are now per-instance fields on Core
@@ -4814,6 +4815,94 @@ fn gridEntryLessThan(_: void, a: GridEntry, b: GridEntry) bool {
     return a.grid_id < b.grid_id;
 }
 
+/// The main surface's split layout, from its split windows (the placed
+/// layers with zindex 0), into `core.split_layout` and `core.split_rects`.
+/// The one writer of both. With split islands on there is always a layout
+/// while grid 1 has cells: the windows' cards, or, when they cannot be laid
+/// out (more than max_splits, a precondition of split_islands.layout broken,
+/// a fit Neovim refused, no window yet), the one editor card
+/// (split_islands.editorCardSplit). The
+/// layout comes from Neovim and must not stop the GUI; the reason is logged
+/// when it changes, not on every flush. Null only with split islands off or
+/// metrics no layout takes.
+fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, grid_cols: u32) void {
+    self.split_layout = null;
+    const cfg = self.split_islands_cfg orelse return;
+    const m: split_islands.Metrics = .{
+        .cell_w_px = @intCast(@max(1, self.cell_w_px)),
+        .cell_h_px = @intCast(@max(1, self.cell_h_px)),
+        .margin_px = cfg.margin_px,
+        .padding_px = cfg.padding_px,
+        .gap_px = cfg.gap_px,
+    };
+    var refused: ?split_islands.Fallback = layoutSplitWindows(self, entries, grid_rows, grid_cols, m);
+    // The first flush with grid 1 at the cards' fit last asked is Neovim's
+    // answer to it: windows that cannot be laid out there refuse the fit.
+    if (self.split_fit_asked) |asked| if (asked.rows == grid_rows and asked.cols == grid_cols) {
+        if (refused != null) self.split_fit_refused = asked;
+        self.split_fit_asked = null;
+    };
+    // One rule for the card and the size (Core.wantedMainGrid): a layout
+    // whose fit Neovim refused in this drawable gives way to the editor card
+    // at every grid size, so the size asked for stays the editor card's.
+    if (self.split_layout != null and self.split_fit_refused != null and self.drawable_w_px != 0 and self.cell_w_px != 0) {
+        if (self.wantedMainGridLocked().cards_fit == null) {
+            self.split_layout = null;
+            refused = error.FitRefused;
+        }
+    }
+    if (!std.meta.eql(refused, self.split_refused)) {
+        self.split_refused = refused;
+        if (refused) |e| self.log.write("[split_islands] windows not laid out ({s}): one editor card\n", .{@errorName(e)});
+    }
+    if (self.split_layout == null) {
+        self.split_rects[0] = split_islands.editorCardSplit(grid_rows, grid_cols);
+        self.split_layout = split_islands.layout(self.split_rects[0..1], grid_rows, grid_cols, m, .{}) catch return;
+    }
+    const rects = self.split_rects[0..self.split_layout.?.cards_len];
+    if (self.drawable_w_px > 0) {
+        split_islands.stretchRightEdge(&self.split_layout.?, rects, grid_cols, @intCast(self.drawable_w_px), m, .{});
+    }
+    if (self.drawable_h_px > 0) {
+        split_islands.stretchBottomEdge(&self.split_layout.?, rects, grid_rows, @intCast(self.drawable_h_px), m, .{});
+    }
+}
+
+/// updateSplitLayout's first step: the split windows' own layout into
+/// `core.split_layout`, or the reason there is none (null with no window
+/// yet, which is no fault).
+fn layoutSplitWindows(self: *Core, entries: []const GridEntry, grid_rows: u32, grid_cols: u32, m: split_islands.Metrics) ?split_islands.LayoutError {
+    var n: usize = 0;
+    for (entries) |ent| {
+        if (ent.zindex != 0) continue;
+        const pos = self.grid.win_pos.get(ent.grid_id) orelse continue;
+        const sg = self.grid.sub_grids.get(ent.grid_id) orelse continue;
+        if (n == split_islands.max_splits) return error.TooManySplits;
+        self.split_rects[n] = .{ .grid_id = ent.grid_id, .row = pos.row, .col = pos.col, .rows = sg.rows, .cols = sg.cols, .has_status = false };
+        n += 1;
+    }
+    if (n == 0) return null;
+    const rects = self.split_rects[0..n];
+    // `entries` break zindex ties by the order of each grid's last grid_line,
+    // which flips whenever another window draws. Split windows never overlap,
+    // so that order means nothing to the cards; in screen order the cards
+    // only change, and are republished, when the layout does.
+    std.sort.insertion(split_islands.SplitRect, rects, {}, splitRectScreenLess);
+    const laststatus = self.laststatus.load(.acquire);
+    for (rects, 0..) |*r, i| {
+        r.has_status = split_islands.hasStatus(rects, i, laststatus);
+        // Under 0 each statusline only parts two windows: it goes in the gap.
+        r.status_in_gap = r.has_status and laststatus == 0;
+    }
+    self.split_layout = split_islands.layout(rects, grid_rows, grid_cols, m, .{}) catch |e| return e;
+    return null;
+}
+
+fn splitRectScreenLess(_: void, a: split_islands.SplitRect, b: split_islands.SplitRect) bool {
+    if (a.row != b.row) return a.row < b.row;
+    return a.col < b.col;
+}
+
 /// Collect one surface's layers, back-to-front, into `core.layout_scratch`.
 /// `win_pos` positions are already global grid coordinates, so a main-surface
 /// layer's origin is its cell position scaled by the cell size; on an external
@@ -4847,12 +4936,14 @@ fn collectSurfaceLayers(self: *Core, surface_id: i64) []const c_api.Layer {
     if (!self.grid.isSurfaceRoot(surface_id)) return self.layout_scratch.items;
 
     const entries = collectSurfaceLayerEntries(self, surface_id);
+    if (surface_id == 1) updateSplitLayout(self, entries, root.rows, root.cols);
+    const split: ?*const split_islands.Layout = if (surface_id == 1) (if (self.split_layout) |*l| l else null) else null;
 
     for (entries) |ent| {
         const pos = self.grid.win_pos.get(ent.grid_id) orelse continue;
         const sg = self.grid.sub_grids.get(ent.grid_id) orelse continue;
         const placed = self.grid.surfacePlacement(pos) orelse continue;
-        const origin = placedGridOriginPx(&self.grid, ent.grid_id, pos, placed, sg.cols, cell_w, cell_h);
+        const origin = placedGridOriginPx(&self.grid, ent.grid_id, pos, placed, sg.cols, cell_w, cell_h, split);
         self.layout_scratch.append(self.alloc, &self.layout_budget, .{
             .grid_id = ent.grid_id,
             .anchor_grid = pos.anchor_grid,
@@ -5106,11 +5197,67 @@ fn externalSurfaceOpenable(rows: u32, cols: u32, awaiting_resize: bool) bool {
     return !awaiting_resize or (rows >= 2 and cols >= 2);
 }
 
+fn splitRectsEql(a: []const split_islands.SplitRect, b: []const split_islands.SplitRect) bool {
+    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
+    return true;
+}
+
+/// Publish the main surface's split cards when they or their extent changed
+/// (zonvie_core.h on_surface_cards). Returns false when the flush was
+/// cancelled mid-callback.
+fn emitSurfaceCards(self: *Core) bool {
+    const cb = self.cb.on_surface_cards orelse return true;
+    var cards: [split_islands.max_splits]c_api.Card = undefined;
+    var extent: [2]i32 = .{ 0, 0 };
+    var n: usize = 0;
+    var map: split_islands.Map = undefined;
+    var grid: [2]u32 = .{ 0, 0 };
+    if (self.split_layout) |*l| {
+        const root = self.grid.bufFor(1) orelse return true;
+        grid = .{ root.rows, root.cols };
+        extent = .{ l.x.extentPx(root.cols, l.end_w_px), l.y.extentPx(root.rows, l.end_h_px) };
+        for (l.cards()) |c| {
+            cards[n] = .{ .grid_id = c.grid_id, .x_px = c.x_px, .y_px = c.y_px, .w_px = c.w_px, .h_px = c.h_px };
+            n += 1;
+        }
+        map = split_islands.toMap(l, self.split_rects[0..n], root.rows, root.cols);
+    }
+    // The map follows from the cards' layout and the windows' cells: the same
+    // card pixels can hold other rows (a 'laststatus' switch moves the grid 1
+    // rows under the cards and stretches the cards back to the drawable), so
+    // the cell rects and grid 1's size count as a change too.
+    if (self.last_cards_valid and n == self.last_cards_len and
+        extent[0] == self.last_cards_extent[0] and extent[1] == self.last_cards_extent[1] and
+        grid[0] == self.last_cards_grid[0] and grid[1] == self.last_cards_grid[1] and
+        std.mem.eql(u8, std.mem.sliceAsBytes(cards[0..n]), std.mem.sliceAsBytes(self.last_cards[0..n])) and
+        splitRectsEql(self.split_rects[0..n], self.last_cards_rects[0..n])) return true;
+    cb(self.ctx, 1, &cards, n, extent[0], extent[1], if (n == 0) null else &map);
+    if (self.flush_aborted) return false;
+    @memcpy(self.last_cards[0..n], cards[0..n]);
+    @memcpy(self.last_cards_rects[0..n], self.split_rects[0..n]);
+    self.last_cards_grid = grid;
+    self.last_cards_len = n;
+    self.last_cards_extent = extent;
+    self.last_cards_valid = true;
+    return true;
+}
+
+/// A split layout whose boundaries changed (a window split or closed, or a
+/// fall back to one editor card) fits a different grid in the same drawable:
+/// ask Neovim for it. A no-op when the size is the one last asked. At most
+/// three requests settle a window tree in a drawable (Core.wantedMainGrid).
+fn refitMainGridToSplitLayout(self: *Core) void {
+    if (self.split_islands_cfg == null or self.drawable_w_px == 0 or self.cell_w_px == 0) return;
+    _ = self.updateLayoutPxLocked(self.drawable_w_px, self.drawable_h_px, self.cell_w_px, self.cell_h_px);
+}
+
 fn publishSurfaceLayouts(self: *Core) void {
     if (self.flush_aborted) return;
 
     if (self.cb.on_surface_layout != null) {
         if (!emitSurfaceLayout(self, 1)) return;
+        if (!emitSurfaceCards(self)) return;
+        refitMainGridToSplitLayout(self);
         var ext_it = self.grid.external_grids.keyIterator();
         while (ext_it.next()) |grid_id| {
             // zonvie_core.h on_surface_layout: never before on_external_window.
@@ -6510,11 +6657,47 @@ pub fn notifyTablineChanges(self: *Core) void {
 /// the frontend can style the container background without inspecting vertices.
 pub const PopupmenuAnchorPlacement = struct { win: i64, row: i32, col: i32 };
 
+/// A grid's pixel origin under split islands and its placement in grid 1
+/// cells, for a float anchored on it: a split at its card's grid origin, a
+/// float on one from its own anchor the same way, an editor float through
+/// the map. Null for an anchor with no placement, or a chain past `depth`.
+const SplitAnchor = struct { x_px: i64, y_px: i64, row: i64, col: i64 };
+fn splitAnchorOriginPx(g: *const grid_mod.Grid, l: *const split_islands.Layout, anchor: i64, cell_w_px: i64, cell_h_px: i64, depth: u32) ?SplitAnchor {
+    const p = g.win_pos.get(anchor) orelse return null;
+    if (l.cardFor(anchor)) |c| return .{ .x_px = c.grid_x_px, .y_px = c.grid_y_px, .row = p.row, .col = p.col };
+    if (p.anchor_grid == 1 or p.anchor_grid == anchor or depth == 0)
+        return .{ .x_px = l.x.edgePx(p.col), .y_px = l.y.edgePx(p.row), .row = p.row, .col = p.col };
+    const a = splitAnchorOriginPx(g, l, p.anchor_grid, cell_w_px, cell_h_px, depth - 1) orelse return null;
+    return .{
+        .x_px = a.x_px + (@as(i64, p.col) - a.col) * cell_w_px,
+        .y_px = a.y_px + (@as(i64, p.row) - a.row) * cell_h_px,
+        .row = p.row,
+        .col = p.col,
+    };
+}
+
 /// Where a placed grid's layer starts on its surface, in pixels: its
 /// placement in surface cells, except that an east-anchored float in a view
 /// mode keeps its right edge where Neovim put it. The layout and every
 /// position derived from where a grid is drawn read this one rule.
-pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.GridPos, placed: grid_mod.SurfacePlacement, cols: u32, cell_w_px: i64, cell_h_px: i64) [2]i64 {
+///
+/// With a split layout (`split`, main surface only) a placement's cell maps
+/// through the layout's pixel map instead: a split window lands at its card's
+/// grid origin, and a float anchored in a split at the same cell of that card.
+pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.GridPos, placed: grid_mod.SurfacePlacement, cols: u32, cell_w_px: i64, cell_h_px: i64, split: ?*const split_islands.Layout) [2]i64 {
+    if (split) |l| if (placed.surface == 1) {
+        // A float on a window (or on a float on one) keeps its place
+        // relative to its anchor as without split islands: mapping its own
+        // top-left cell through the map would add a boundary step whenever
+        // it sits past the anchor window's edge (a popup below the last line).
+        if (pos.anchor_grid != 1 and pos.anchor_grid != grid_id) {
+            if (splitAnchorOriginPx(g, l, pos.anchor_grid, cell_w_px, cell_h_px, 8)) |a|
+                return .{ a.x_px + (placed.col - a.col) * cell_w_px, a.y_px + (placed.row - a.row) * cell_h_px };
+        }
+        const row = std.math.lossyCast(u32, placed.row);
+        const col = std.math.lossyCast(u32, placed.col);
+        return .{ l.x.edgePx(col), l.y.edgePx(row) };
+    };
     const y = placed.row *| cell_h_px;
     if (pos.anchor_east and g.grid_fonts.count() != 0) {
         if (g.grid_fonts.get(grid_id)) |gf| if (gf.mode != .resize)
@@ -6542,7 +6725,22 @@ pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.G
 pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_px: u32, anchor_grid: i64, anchor_row: i32, anchor_col: i32) PopupmenuAnchorPlacement {
     const gw: i64 = @max(1, cell_w_px);
     const gh: i64 = @max(1, cell_h_px);
+    const e = popupmenuAnchorEdges(g, gw, gh, anchor_grid, anchor_row, anchor_col, null);
+    return .{
+        .win = e.win,
+        .row = std.math.lossyCast(i32, std.math.divCeil(i64, e.bottom_px, gh) catch unreachable) -| 1,
+        .col = std.math.lossyCast(i32, std.math.divFloor(i64, e.left_px, gw) catch unreachable),
+    };
+}
+
+/// The anchor cell's left and bottom edges where the surface showing it
+/// draws it (its layer's origin by placedGridOriginPx, its own font's
+/// cells), `win` as popupmenuAnchorPlacement publishes it, and whether that
+/// surface is the main one.
+const PopupmenuAnchorEdges = struct { win: i64, left_px: i64, bottom_px: i64, on_main: bool };
+fn popupmenuAnchorEdges(g: *const grid_mod.Grid, gw: i64, gh: i64, anchor_grid: i64, anchor_row: i32, anchor_col: i32, split: ?*const split_islands.Layout) PopupmenuAnchorEdges {
     var win = anchor_grid;
+    var on_main = anchor_grid == 1;
     var origin_x_px: i64 = 0;
     var origin_y_px: i64 = 0;
     const gf = g.grid_fonts.get(anchor_grid);
@@ -6550,8 +6748,9 @@ pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_
         if (g.win_pos.get(anchor_grid)) |pos| {
             if (g.surfacePlacement(pos)) |placed| {
                 if (placed.surface != 1) win = placed.surface;
+                on_main = placed.surface == 1;
                 const cols: u32 = if (g.sub_grids.get(anchor_grid)) |sg| sg.cols else 0;
-                const origin = placedGridOriginPx(g, anchor_grid, pos, placed, cols, gw, gh);
+                const origin = placedGridOriginPx(g, anchor_grid, pos, placed, cols, gw, gh, split);
                 origin_x_px = origin[0];
                 origin_y_px = origin[1];
             } else {
@@ -6562,13 +6761,38 @@ pub fn popupmenuAnchorPlacement(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_
     }
     const fw: i64 = if (gf) |f| @max(1, f.cell_w_px) else gw;
     const fh: i64 = if (gf) |f| @max(1, f.cell_h_px) else gh;
-    const bottom_px = origin_y_px +| (@as(i64, anchor_row) +| 1) *| fh;
-    const left_px = origin_x_px +| @as(i64, anchor_col) *| fw;
     return .{
         .win = win,
-        .row = std.math.lossyCast(i32, std.math.divCeil(i64, bottom_px, gh) catch unreachable) -| 1,
-        .col = std.math.lossyCast(i32, std.math.divFloor(i64, left_px, gw) catch unreachable),
+        .on_main = on_main,
+        .left_px = origin_x_px +| @as(i64, anchor_col) *| fw,
+        .bottom_px = origin_y_px +| (@as(i64, anchor_row) +| 1) *| fh,
     };
+}
+
+/// Where the main surface draws a buffer-completion popup's anchor under
+/// split islands, in surface pixels: what a frontend places the popup from
+/// in place of the published cell (popupmenuAnchorPlacement's row and col
+/// times the cell size), which is off the drawn surface there. `l` and
+/// `rects` are the surface's split layout and its windows.
+///
+/// The pixel is the top-left of a global cell whose left and bottom edges
+/// are the anchor cell's: the anchor cell's own top-left unless its grid has
+/// a font of its own. It follows the anchor's layer (placedGridOriginPx), so
+/// it is right for an anchor in a split window, at its card's grid, and in a
+/// float, which sits in plain cells from its own anchor and on no cell of
+/// the layout's map. An anchor on grid 1 itself is where the map draws that
+/// cell (split_islands.cellPx). Null for an anchor another surface shows (an
+/// external window): its cells are that window's lattice. Pure.
+pub fn popupmenuAnchorPx(g: *const grid_mod.Grid, cell_w_px: u32, cell_h_px: u32, l: *const split_islands.Layout, rects: []const split_islands.SplitRect, anchor_grid: i64, anchor_row: i32, anchor_col: i32) ?[2]i32 {
+    if (anchor_grid == split_islands.root_grid_id) {
+        const map = split_islands.toMap(l, rects, g.rows, g.cols);
+        return split_islands.cellPx(&map, anchor_grid, anchor_row, anchor_col);
+    }
+    const gw: i64 = @max(1, cell_w_px);
+    const gh: i64 = @max(1, cell_h_px);
+    const e = popupmenuAnchorEdges(g, gw, gh, anchor_grid, anchor_row, anchor_col, l);
+    if (!e.on_main) return null;
+    return .{ std.math.lossyCast(i32, e.left_px), std.math.lossyCast(i32, e.bottom_px -| gh) };
 }
 
 pub fn sendPopupmenuShow(self: *Core) bool {
@@ -6719,6 +6943,14 @@ pub fn sendPopupmenuShow(self: *Core) bool {
     else
         popupmenuAnchorPlacement(&self.grid, self.cell_w_px, self.cell_h_px, anchor_grid, anchor_row, anchor_col);
 
+    // Before the placement goes out: a frontend reads the pixel when
+    // on_external_window tells it of the cell. The layout is this flush's
+    // (publishSurfaceLayouts ran before the popupmenu's turn).
+    self.setPopupmenuAnchorPx(if (is_cmdline_completion) null else if (self.split_layout) |*l|
+        popupmenuAnchorPx(&self.grid, self.cell_w_px, self.cell_h_px, l, self.split_rects[0..l.cards_len], anchor_grid, anchor_row, anchor_col)
+    else
+        null);
+
     self.grid.putSyntheticExternal(pum_grid_id, .{
         .win = placement.win,
         .start_row = placement.row,
@@ -6858,6 +7090,7 @@ pub fn sendPopupmenuHide(self: *Core) void {
     // notifyExternalWindowChanges() which detects the grid was removed from
     // external_grids but still exists in known_external_grids.
     _ = self.grid.removeSyntheticExternal(pum_grid_id);
+    self.setPopupmenuAnchorPx(null);
 
     self.log.write("[popupmenu] hide\n", .{});
 }
@@ -20054,6 +20287,133 @@ test "popupmenu anchor is published in the coordinates of the window that shows 
     try std.testing.expectEqual(@as(i32, 4), p.col);
 }
 
+test "under split islands a float keeps its place relative to the window it is anchored on" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    const g = &core.grid;
+    // Two windows side by side on 81 x 30 (separator column 40), statuslines
+    // on row 28; cell 10 x 20, margin = padding = gap = 12.
+    const m: split_islands.Metrics = .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 30, 81, m, .{});
+    try g.win_pos.put(g.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try g.win_pos.put(g.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    const right = l.cardFor(3).?;
+    const left = l.cardFor(2).?;
+
+    // A float on the left window whose top-left sits past its right edge
+    // (global col 42, past the separator at 40): at the left card's
+    // grid origin plus its cells, as without split islands.
+    const f4: grid_mod.GridPos = .{ .row = 5, .col = 42, .anchor_grid = 2 };
+    const o4 = placedGridOriginPx(g, 4, f4, .{ .surface = 1, .row = 5, .col = 42 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ left.grid_x_px + 42 * 10, left.grid_y_px + 5 * 20 }, o4);
+    try std.testing.expect(o4[0] != l.x.edgePx(42));
+
+    // A float on the right window whose top-left sits past the left
+    // window's boundary: relative to the right card, not the map's step.
+    const f5: grid_mod.GridPos = .{ .row = 27, .col = 45, .anchor_grid = 3 };
+    const o5 = placedGridOriginPx(g, 5, f5, .{ .surface = 1, .row = 27, .col = 45 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ right.grid_x_px + 4 * 10, right.grid_y_px + 27 * 20 }, o5);
+    // A popup two rows below the left window's last line (row 29, past
+    // the statusline boundary) stays there instead of jumping the gap.
+    const f6: grid_mod.GridPos = .{ .row = 29, .col = 3, .anchor_grid = 2 };
+    const o6 = placedGridOriginPx(g, 6, f6, .{ .surface = 1, .row = 29, .col = 3 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ left.grid_x_px + 3 * 10, left.grid_y_px + 29 * 20 }, o6);
+    try std.testing.expect(o6[1] != l.y.edgePx(29));
+
+    // A float on that float follows it.
+    try g.win_pos.put(g.alloc, 6, f6);
+    const f7: grid_mod.GridPos = .{ .row = 30, .col = 4, .anchor_grid = 6 };
+    const o7 = placedGridOriginPx(g, 7, f7, .{ .surface = 1, .row = 30, .col = 4 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ o6[0] + 10, o6[1] + 20 }, o7);
+
+    // An editor float maps its cell through the layout, as before.
+    const f8: grid_mod.GridPos = .{ .row = 2, .col = 45, .anchor_grid = 1 };
+    const o8 = placedGridOriginPx(g, 8, f8, .{ .surface = 1, .row = 2, .col = 45 }, 10, 10, 20, &l);
+    try std.testing.expectEqual([2]i64{ l.x.edgePx(45), l.y.edgePx(2) }, o8);
+}
+
+test "under split islands a popupmenu's anchor pixel follows the anchor's layer, window or float" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    const g = &core.grid;
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    // Two windows side by side on 81 x 30 (separator column 40), statuslines
+    // on row 28, cmdline on row 29; margin = padding = gap = 12.
+    try g.resize(30, 81);
+    try g.resizeGrid(2, 28, 40);
+    try g.resizeGrid(3, 28, 40);
+    try g.win_pos.put(g.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try g.win_pos.put(g.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    // A float on the left window at global (5, 38), reaching over the gap.
+    try g.resizeGrid(4, 3, 20);
+    try g.setWinFloatPos(4, 1004, 5, 38, 50, 0, 2, true);
+    g.win_pos.getPtr(4).?.anchor_grid = 2;
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const layers = collectSurfaceLayers(&core, 1);
+    const l = &core.split_layout.?;
+    const rects = core.split_rects[0..l.cards_len];
+    const map = split_islands.toMap(l, rects, 30, 81);
+    const float_layer = for (layers) |ly| {
+        if (ly.grid_id == 4) break ly;
+    } else unreachable;
+    const left = l.cardFor(2).?;
+    try std.testing.expectEqual(left.grid_x_px + 38 * 10, float_layer.x_px);
+
+    // In a split window: the window's own cell, which the published global
+    // cell also names through the map.
+    const in_win = popupmenuAnchorPx(g, 10, 20, l, rects, 3, 7, 9).?;
+    try std.testing.expectEqual(split_islands.cellPx(&map, 3, 7, 9).?, in_win);
+    const cell3 = popupmenuAnchorPlacement(g, 10, 20, 3, 7, 9);
+    try std.testing.expectEqual(in_win, split_islands.cellPx(&map, 1, cell3.row, cell3.col).?);
+
+    // In the float, at its cell (1, 6): global (6, 44), a cell of the right
+    // window. The pixel is the float layer's; the map puts that global cell
+    // a gap's 26 px further right.
+    const in_float = popupmenuAnchorPx(g, 10, 20, l, rects, 4, 1, 6).?;
+    try std.testing.expectEqual([2]i32{ float_layer.x_px + 6 * 10, float_layer.y_px + 1 * 20 }, in_float);
+    const cell4 = popupmenuAnchorPlacement(g, 10, 20, 4, 1, 6);
+    try std.testing.expectEqual(@as(i32, 44), cell4.col);
+    try std.testing.expectEqual(in_float[0] + 26, split_islands.cellPx(&map, 1, cell4.row, cell4.col).?[0]);
+
+    // On grid 1 itself (the cmdline row): where its segment draws the cell.
+    try std.testing.expectEqual(split_islands.cellPx(&map, 1, 29, 50).?, popupmenuAnchorPx(g, 10, 20, l, rects, 1, 29, 50).?);
+    // In an external window: no main-surface pixel.
+    try g.external_grids.put(g.alloc, 9, .{ .win = 1009, .start_row = -1, .start_col = -1 });
+    try std.testing.expect(popupmenuAnchorPx(g, 10, 20, l, rects, 9, 3, 4) == null);
+
+    // The core keeps the pixel for the frontend while the popup shows.
+    try std.testing.expect(core.popupmenuAnchorPx() == null);
+    core.setPopupmenuAnchorPx(.{ -3, 70000 });
+    try std.testing.expectEqual([2]i32{ -3, 70000 }, core.popupmenuAnchorPx().?);
+    core.setPopupmenuAnchorPx(null);
+    try std.testing.expect(core.popupmenuAnchorPx() == null);
+
+    // The visible-grid snapshot carries each layer's drawn origin, which the
+    // pointer hit test uses for a float (pointer_target.resolvePx); its cell
+    // box stays Neovim's.
+    var infos: [8]c_api.GridInfo = undefined;
+    const n = core.getVisibleGrids(&infos);
+    for (infos[0..n]) |info| {
+        const ly = for (layers) |x| {
+            if (x.grid_id == info.grid_id) break x;
+        } else unreachable;
+        try std.testing.expectEqual([2]i32{ ly.x_px, ly.y_px }, [2]i32{ info.x_px, info.y_px });
+    }
+    try std.testing.expectEqual(@as(usize, 4), n);
+    // Off: the lattice.
+    core.split_islands_cfg = null;
+    _ = collectSurfaceLayers(&core, 1);
+    const off = core.getVisibleGrids(&infos);
+    for (infos[0..off]) |info| {
+        try std.testing.expectEqual([2]i32{ info.start_col * 10, info.start_row * 20 }, [2]i32{ info.x_px, info.y_px });
+    }
+}
+
 test "a popupmenu anchored in a grid with its own font is published in global cells" {
     var core = Core.initForTest(std.testing.allocator);
     defer core.deinitForTest();
@@ -21286,6 +21646,431 @@ test "an aborted flush hands its stamps and clear markers to the flush that comm
     try std.testing.expectEqual(@as(usize, 1), state.deliveries);
     try std.testing.expectEqual(@as(usize, 1), state.got_len);
     try std.testing.expectEqual(grid_mod.CellStamp{ .row = 0, .col = 0, .count = 0, .grid = 1 }, state.got[0]);
+}
+
+test "split islands place split layers in their cards and publish the cards once" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    // Two windows side by side on 81 x 30: cols 0-39, separator 40, 41-80,
+    // statuslines on row 28.
+    try core.grid.resize(30, 81);
+    try core.grid.resizeGrid(2, 28, 40);
+    try core.grid.resizeGrid(3, 28, 40);
+    try core.grid.win_pos.put(core.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+
+    // Off: cell placement.
+    var layers = collectSurfaceLayers(&core, 1);
+    try std.testing.expectEqual(@as(i32, 410), layers[2].x_px);
+
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    layers = collectSurfaceLayers(&core, 1);
+    const l = core.split_layout.?;
+    try std.testing.expectEqual(l.cardFor(2).?.grid_x_px, layers[1].x_px);
+    try std.testing.expectEqual(l.cardFor(3).?.grid_x_px, layers[2].x_px);
+    try std.testing.expectEqual(l.cardFor(3).?.grid_y_px, layers[2].y_px);
+    // Margin and padding before the first grid; gap and two paddings between.
+    try std.testing.expectEqual(@as(i32, 24), layers[1].x_px);
+    try std.testing.expectEqual(@as(i32, 24 + 400 + 12 + 12 + 12), layers[2].x_px);
+
+    const Sink = struct {
+        var calls: usize = 0;
+        var count: usize = 0;
+        fn cards(_: ?*anyopaque, _: i64, _: [*]const c_api.Card, n: usize, _: i32, _: i32, _: ?*const c_api.SplitMap) callconv(.c) void {
+            calls += 1;
+            count = n;
+        }
+    };
+    core.cb.on_surface_cards = Sink.cards;
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 1), Sink.calls);
+    try std.testing.expectEqual(@as(usize, 2), Sink.count);
+
+    // Other window cells under the same cards (the map's rows change) are
+    // published, even though the cards' pixels are unchanged.
+    var same = core.split_layout.?;
+    core.split_rects[0].rows -= 1;
+    core.split_layout = same;
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 2), Sink.calls);
+    core.split_rects[0].rows += 1;
+    same = core.split_layout.?;
+    core.split_layout = same;
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 3), Sink.calls);
+
+    // Windows that cannot be laid out get the one editor card: grid 1 whole,
+    // the split layers on the plain lattice from its grid origin.
+    try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 30, .anchor_grid = 1 });
+    layers = collectSurfaceLayers(&core, 1);
+    try std.testing.expectEqual(@as(?split_islands.LayoutError, error.InvalidLayout), core.split_refused);
+    const editor = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 1), editor.cards().len);
+    try std.testing.expectEqual(split_islands.root_grid_id, editor.cards()[0].grid_id);
+    try std.testing.expectEqual(@as(i32, 12), editor.cards()[0].x_px);
+    try std.testing.expectEqual(@as(i32, 24 + 300), layers[2].x_px);
+    try std.testing.expectEqual(@as(i32, 24), layers[2].y_px);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 4), Sink.calls);
+    try std.testing.expectEqual(@as(usize, 1), Sink.count);
+    // The same state again: nothing republished.
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 4), Sink.calls);
+}
+
+test "split islands: more windows than a layout holds get the one editor card, with its margin" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(30, 200);
+    var id: i64 = 2;
+    while (id < 2 + split_islands.max_splits + 1) : (id += 1) {
+        try core.grid.resizeGrid(id, 28, 3);
+        try core.grid.win_pos.put(core.alloc, id, .{ .row = 0, .col = @intCast((id - 2) * 4), .anchor_grid = 1 });
+    }
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    core.drawable_w_px = 2100;
+    core.drawable_h_px = 700;
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expectEqual(@as(?split_islands.LayoutError, error.TooManySplits), core.split_refused);
+    const l = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 1), l.cards().len);
+    const c = l.cards()[0];
+    // The card ends a margin from every edge of the drawable.
+    try std.testing.expectEqual([4]i32{ 12, 12, 2100 - 12, 700 - 12 }, [4]i32{ c.x_px, c.y_px, c.x_px + c.w_px, c.y_px + c.h_px });
+    // The grid is fitted inside the card's padding, not edge to edge.
+    const cfg = core.split_islands_cfg.?;
+    const size = Core.mainGridSize(cfg, &l, 2100, 700, 10, 20);
+    try std.testing.expectEqual(@as(u32, (2100 - 48) / 10), size.cols);
+    try std.testing.expectEqual(@as(u32, (700 - 48) / 20), size.rows);
+    // Before any layout the first size clears the same margin and padding.
+    try std.testing.expectEqual(size.cols, Core.mainGridSize(cfg, null, 2100, 700, 10, 20).cols);
+    try std.testing.expectEqual(size.rows, Core.mainGridSize(cfg, null, 2100, 700, 10, 20).rows);
+}
+
+test "split islands do not republish the cards when another window draws last" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(30, 81);
+    try core.grid.resizeGrid(2, 28, 40);
+    try core.grid.resizeGrid(3, 28, 40);
+    try core.grid.win_pos.put(core.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    try core.grid.win_layer.put(core.alloc, 2, .{ .zindex = 0, .compindex = 0, .order = 1 });
+    try core.grid.win_layer.put(core.alloc, 3, .{ .zindex = 0, .compindex = 0, .order = 2 });
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+
+    const Sink = struct {
+        var calls: usize = 0;
+        fn cards(_: ?*anyopaque, _: i64, _: [*]const c_api.Card, _: usize, _: i32, _: i32, _: ?*const c_api.SplitMap) callconv(.c) void {
+            calls += 1;
+        }
+    };
+    core.cb.on_surface_cards = Sink.cards;
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 1), Sink.calls);
+
+    // Window 2 draws last: the layers' tie-break order flips, the cards not.
+    core.grid.noteGridLine(2);
+    _ = collectSurfaceLayers(&core, 1);
+    try std.testing.expect(emitSurfaceCards(&core));
+    try std.testing.expectEqual(@as(usize, 1), Sink.calls);
+    try std.testing.expectEqual(@as(i64, 2), core.split_rects[0].grid_id);
+}
+
+test "mainGridSize leaves the split layout's gaps out of the grid" {
+    const m: split_islands.Metrics = .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 30, 81, m, .{});
+    const cfg: nvim_core.SplitIslandsConfig = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    // Plain: 810 px is 81 cols. With the cards: 2 * 24 of margin and padding
+    // and one boundary of 36 - 10 = 26 px more leave 73 cols.
+    try std.testing.expectEqual(@as(u32, 81), Core.mainGridSize(null, null, 810, 600, 10, 20).cols);
+    try std.testing.expectEqual(@as(u32, 73), Core.mainGridSize(cfg, &l, 810, 600, 10, 20).cols);
+}
+
+/// How Neovim answers nvim_ui_try_resize for one window tree, as far as the
+/// main grid's fit depends on it. The tree: a row of `cols_n` columns, the
+/// first a stack of `stack_n` windows, the others one window each (so
+/// side by side with stack_n == 1, stacked with cols_n == 1).
+///
+/// Assumptions (Neovim's window.c and screen_resize, checked against a
+/// running Neovim with 'winminwidth', 'winwidth', 'winminheight' and
+/// 'winheight' at 1):
+///   - A window keeps at least 1 column and 1 text row; a separator column
+///     parts two columns; the upper of two stacked windows has a statusline
+///     row ('laststatus' 0 to 2) or a separator row (3) below it; the bottom
+///     windows have a statusline under 'laststatus' 2, and under 1 with two
+///     windows or more; 'laststatus' 3 has one global statusline row; one
+///     cmdline row; `tabline` rows on top.
+///   - Rows below the tree's minimum are not granted: Neovim answers with
+///     the minimum. Columns are only held at 12 or more.
+///   - Columns the tree cannot hold: every column is at its minimum and the
+///     windows run off the grid's right edge.
+///   - A shrink takes from the last window first, down to its minimum; a
+///     growth goes to the last window. (Which windows take the change does
+///     not matter to the fit; the model keeps Neovim's order.)
+const NvimModel = struct {
+    const max_n = 40;
+    cols_n: u32,
+    stack_n: u32,
+    tabline: u32,
+    laststatus: u8,
+    rows: u32 = 0,
+    cols: u32 = 0,
+    widths: [max_n]u32 = @splat(1),
+    heights: [max_n]u32 = @splat(1),
+
+    fn windows(self: *const NvimModel) u32 {
+        return self.cols_n + self.stack_n - 1;
+    }
+
+    fn bottomStatus(self: *const NvimModel) u32 {
+        return @intFromBool(self.laststatus == 2 or (self.laststatus == 1 and self.windows() >= 2));
+    }
+
+    /// Rows that are not the windows' frame: tabline, cmdline, global statusline.
+    fn chromeRows(self: *const NvimModel) u32 {
+        return self.tabline + 1 + @intFromBool(self.laststatus == 3);
+    }
+
+    fn minRows(self: *const NvimModel) u32 {
+        return self.chromeRows() + self.stack_n + (self.stack_n - 1) + self.bottomStatus();
+    }
+
+    /// Shrink from the last, grow the last; false when `n` sizes of at least
+    /// 1 cannot add up to `target`.
+    fn distribute(sizes: []u32, target: u32) bool {
+        var sum: u32 = 0;
+        for (sizes) |s| sum += s;
+        if (target >= sum) {
+            sizes[sizes.len - 1] += target - sum;
+            return true;
+        }
+        var deficit = sum - target;
+        var i = sizes.len;
+        while (i > 0 and deficit > 0) {
+            i -= 1;
+            const take = @min(sizes[i] - 1, deficit);
+            sizes[i] -= take;
+            deficit -= take;
+        }
+        return deficit == 0;
+    }
+
+    /// Answer a request: the size Neovim gives, with its windows laid out.
+    fn resize(self: *NvimModel, rows: u32, cols: u32) grid_mod.GridSize {
+        self.rows = @max(rows, self.minRows());
+        self.cols = @max(cols, 12);
+        _ = distribute(self.widths[0..self.cols_n], self.cols -| (self.cols_n - 1));
+        const stack_rows = self.rows - self.chromeRows() - (self.stack_n - 1) - self.bottomStatus();
+        std.debug.assert(distribute(self.heights[0..self.stack_n], stack_rows));
+        return .{ .rows = self.rows, .cols = self.cols };
+    }
+
+    /// The windows on `core`'s grid, as a redraw batch leaves them.
+    fn apply(self: *const NvimModel, core: *Core) !void {
+        try core.grid.resize(self.rows, self.cols);
+        const frame_rows = self.rows - self.chromeRows() - self.bottomStatus();
+        var id: i64 = 1000;
+        var col: u32 = 0;
+        for (self.widths[0..self.cols_n], 0..) |w, j| {
+            var row: u32 = self.tabline;
+            const n: u32 = if (j == 0) self.stack_n else 1;
+            for (0..n) |k| {
+                const h = if (j == 0) self.heights[k] else frame_rows;
+                try core.grid.resizeGrid(id, h, w);
+                try core.grid.win_pos.put(core.alloc, id, .{ .row = row, .col = col, .anchor_grid = 1 });
+                id += 1;
+                row += h + 1;
+            }
+            col += w + 1;
+        }
+    }
+};
+
+/// Drives the core's own size requests against a NvimModel until nothing is
+/// asked: the loop "ask a size, Neovim grants one and lays the windows out,
+/// ask again". The test has no session, so `accept` finishes what an
+/// accepted nvim_ui_try_resize does (Core.noteMainGridAskedLocked).
+const FitLoop = struct {
+    core: *Core,
+    model: *NvimModel,
+    queue: [8]grid_mod.GridSize = undefined,
+    queued: usize = 0,
+    /// Every size asked, in order.
+    asked: [8]grid_mod.GridSize = undefined,
+    asked_len: usize = 0,
+    /// Changes of the reason logged (Core.split_refused).
+    reasons: usize = 0,
+
+    fn accept(self: *FitLoop) !void {
+        const core = self.core;
+        if (!core.pending_resize_valid) return;
+        core.pending_resize_valid = false;
+        const want = core.wantedMainGridLocked();
+        try std.testing.expectEqual([2]u32{ core.pending_resize_rows, core.pending_resize_cols }, [2]u32{ want.rows, want.cols });
+        core.noteMainGridAskedLocked(want);
+        if (self.asked_len == self.asked.len) return error.TooManyRequests;
+        self.asked[self.asked_len] = .{ .rows = want.rows, .cols = want.cols };
+        self.asked_len += 1;
+        self.queue[self.queued] = .{ .rows = want.rows, .cols = want.cols };
+        self.queued += 1;
+    }
+
+    fn flushOnce(self: *FitLoop) !void {
+        const before = self.core.split_refused;
+        _ = collectSurfaceLayers(self.core, 1);
+        if (!std.meta.eql(before, self.core.split_refused)) self.reasons += 1;
+        refitMainGridToSplitLayout(self.core);
+        try self.accept();
+    }
+
+    /// rpc_session's post-processing of a batch that carried a grid 1 size.
+    fn postprocess(self: *FitLoop, granted: grid_mod.GridSize) !void {
+        _ = self.core.mainGridAnswerLocked(granted.rows, granted.cols);
+        try self.accept();
+    }
+
+    /// `flush_first`: the flush is in the notification that carried the grid
+    /// 1 size; otherwise in a later one (a batch Neovim sent in pieces).
+    fn run(self: *FitLoop, dw: u32, dh: u32, cw: u32, ch: u32, flush_first: bool) !void {
+        _ = self.core.updateLayoutPxLocked(dw, dh, cw, ch);
+        try self.accept();
+        while (self.queued > 0) {
+            const req = self.queue[0];
+            std.mem.copyForwards(grid_mod.GridSize, self.queue[0 .. self.queued - 1], self.queue[1..self.queued]);
+            self.queued -= 1;
+            const granted = self.model.resize(req.rows, req.cols);
+            try self.model.apply(self.core);
+            if (flush_first) try self.flushOnce();
+            try self.postprocess(granted);
+            try self.flushOnce();
+        }
+    }
+};
+
+const fit_loop_cfg: nvim_core.SplitIslandsConfig = .{ .margin_px = 12, .padding_px = 12, .gap_px = 16 };
+
+test "split islands: 32 windows that hold in the editor card's columns and not in the cards' settle on the editor card" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.split_islands_cfg = fit_loop_cfg;
+    var model: NvimModel = .{ .cols_n = 32, .stack_n = 1, .tabline = 0, .laststatus = 2 };
+    var loop: FitLoop = .{ .core = &core, .model = &model };
+    // Cell 22 x 49 in 1642 px: 72 columns in the editor card. The cards'
+    // 31 boundaries take 31 * (16 + 24 - 22) px more and leave 47, where 32
+    // windows and 31 separators (63 columns) run off the grid.
+    try loop.run(1642, 920, 22, 49, true);
+    const asked = loop.asked[0..loop.asked_len];
+    try std.testing.expectEqual(@as(usize, 3), asked.len);
+    try std.testing.expectEqual([3]u32{ 72, 47, 72 }, [3]u32{ asked[0].cols, asked[1].cols, asked[2].cols });
+    try std.testing.expectEqual(@as(?split_islands.Fallback, error.FitRefused), core.split_refused);
+    try std.testing.expect(core.split_layout.?.isEditorCard());
+    try std.testing.expectEqual(@as(u32, 72), core.grid.cols);
+    // Reasons logged: InvalidLayout at 47 columns, FitRefused at 72.
+    try std.testing.expectEqual(@as(usize, 2), loop.reasons);
+    // Idle flushes ask and log nothing more.
+    for (0..4) |_| try loop.flushOnce();
+    try std.testing.expectEqual(@as(usize, 3), loop.asked_len);
+    try std.testing.expectEqual(@as(usize, 2), loop.reasons);
+
+    // A wider drawable is another fit: asked once, and the cards hold.
+    try loop.run(2400, 920, 22, 49, true);
+    try std.testing.expect(!core.split_layout.?.isEditorCard());
+    try std.testing.expectEqual(@as(?split_islands.Fallback, null), core.split_refused);
+    // (2400 - 48 - 31 * 18) / 22.
+    try std.testing.expectEqual(@as(u32, 81), core.grid.cols);
+}
+
+test "split islands: stacked windows Neovim answers with its minimum rows settle on the editor card" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.split_islands_cfg = fit_loop_cfg;
+    // 14 windows with statuslines and a cmdline: 29 rows at least.
+    var model: NvimModel = .{ .cols_n = 1, .stack_n = 14, .tabline = 0, .laststatus = 2 };
+    var loop: FitLoop = .{ .core = &core, .model = &model };
+    // 32 rows in the editor card; 13 boundaries of 40 px leave 21.
+    try loop.run(1200, 48 + 32 * 49, 22, 49, true);
+    const asked = loop.asked[0..loop.asked_len];
+    try std.testing.expectEqual(@as(usize, 3), asked.len);
+    try std.testing.expectEqual([3]u32{ 32, 21, 32 }, [3]u32{ asked[0].rows, asked[1].rows, asked[2].rows });
+    try std.testing.expectEqual(@as(?split_islands.Fallback, error.FitRefused), core.split_refused);
+    try std.testing.expectEqual(@as(u32, 32), core.grid.rows);
+    for (0..4) |_| try loop.flushOnce();
+    try std.testing.expectEqual(@as(usize, 3), loop.asked_len);
+}
+
+test "split islands: the size asked for a window tree in a drawable reaches a fixed point in three requests" {
+    const Tree = struct { cols_n: u32, stack_n: u32 };
+    var trees: [40 + 15 + 20]Tree = undefined;
+    var trees_len: usize = 0;
+    // Side by side 1..40 (past max_splits too), stacked 2..16, mixed.
+    for (1..41) |n| {
+        trees[trees_len] = .{ .cols_n = @intCast(n), .stack_n = 1 };
+        trees_len += 1;
+    }
+    for (2..17) |n| {
+        trees[trees_len] = .{ .cols_n = 1, .stack_n = @intCast(n) };
+        trees_len += 1;
+    }
+    for ([_]u32{ 2, 3, 5, 9, 20 }) |c| for ([_]u32{ 2, 3, 6, 11 }) |s| {
+        trees[trees_len] = .{ .cols_n = c, .stack_n = s };
+        trees_len += 1;
+    };
+    const drawables = [_][2]u32{ .{ 1642, 920 }, .{ 700, 500 }, .{ 2880, 1700 }, .{ 1200, 2100 }, .{ 330, 260 }, .{ 1100, 1300 } };
+    var cards: usize = 0;
+    var editor: usize = 0;
+    for (trees[0..trees_len]) |tree| for ([_]u8{ 0, 1, 2, 3 }) |laststatus| for ([_]u32{ 0, 1 }) |tabline| for (drawables) |d| for ([_]bool{ true, false }) |flush_first| {
+        var core = Core.initForTest(std.testing.allocator);
+        defer core.deinitForTest();
+        core.split_islands_cfg = fit_loop_cfg;
+        core.laststatus.store(laststatus, .release);
+        var model: NvimModel = .{ .cols_n = tree.cols_n, .stack_n = tree.stack_n, .tabline = tabline, .laststatus = laststatus };
+        var loop: FitLoop = .{ .core = &core, .model = &model };
+        errdefer std.debug.print("tree {d}x{d} laststatus={d} tabline={d} drawable {d}x{d} flush_first={any} asked={any}\n", .{ tree.cols_n, tree.stack_n, laststatus, tabline, d[0], d[1], flush_first, loop.asked[0..loop.asked_len] });
+        try loop.run(d[0], d[1], 22, 49, flush_first);
+        try std.testing.expect(loop.asked_len <= 3);
+        // The fixed point: nothing asked or logged by later flushes, and the
+        // size wanted is the one last asked.
+        const reasons = loop.reasons;
+        for (0..3) |_| try loop.flushOnce();
+        try std.testing.expect(loop.asked_len <= 3);
+        try std.testing.expectEqual(reasons, loop.reasons);
+        const want = core.wantedMainGridLocked();
+        try std.testing.expectEqual([2]u32{ core.last_layout_rows, core.last_layout_cols }, [2]u32{ want.rows, want.cols });
+        const l = core.split_layout.?;
+        if (l.isEditorCard()) {
+            editor += 1;
+            try std.testing.expect(want.cards_fit == null);
+        } else {
+            cards += 1;
+            // Cards only at their own fit, inside the drawable. The one
+            // exception is no fit at all: a drawable below Neovim's own
+            // minimum even for the editor card, whose fit Neovim does not
+            // give either (the grid is cut off with any card, as without
+            // split islands).
+            const e = Core.mainGridSize(fit_loop_cfg, null, d[0], d[1], 22, 49);
+            if (e.rows < model.minRows() or e.cols < 12) continue;
+            try std.testing.expectEqual([2]u32{ core.grid.rows, core.grid.cols }, [2]u32{ want.rows, want.cols });
+            try std.testing.expect(l.x.extentPx(core.grid.cols, l.end_w_px) <= @as(i32, @intCast(d[0])));
+            try std.testing.expect(l.y.extentPx(core.grid.rows, l.end_h_px) <= @as(i32, @intCast(d[1])));
+        }
+    };
+    // Both outcomes are exercised.
+    try std.testing.expect(cards > 500);
+    try std.testing.expect(editor > 500);
 }
 
 test "a scaled float is placed on the global lattice and an east anchor keeps its right edge" {

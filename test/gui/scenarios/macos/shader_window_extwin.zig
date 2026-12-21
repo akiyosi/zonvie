@@ -44,21 +44,33 @@ fn whole(img: common.Image) common.Rect {
     return .{ .x0 = 0, .y0 = 0, .x1 = img.w, .y1 = img.h };
 }
 
+/// A normal external window draws its grid in the editor card: on an edge no
+/// chrome band holds, the grid sits island_margin_pt + island_padding_pt in
+/// from the surface (src/core/frontend_rules.zig cardLayoutPx).
+const card_grid_inset_pt: f64 = 6 + 6;
+
+/// `card_grid_inset_pt` in the capture's px; `win` is the captured window.
+fn cardInsetPx(img: common.Image, win: anytype) usize {
+    const scale = @as(f64, @floatFromInt(img.w)) / win.bounds.w;
+    return @intFromFloat(@round(card_grid_inset_pt * scale));
+}
+
 /// The rows of an external window's capture that hold its grid of `grid_h`
-/// px. macOS: the grid's view is at the bottom of the OS window, under a
-/// title bar that holds red of its own. Linux and Windows: the capture has no
-/// title bar and the grid starts at its top; rows the grid does not fill are
-/// below it.
-fn gridRows(img: common.Image, grid_h: usize) [2]usize {
-    if (builtin.os.tag != .macos) return .{ 0, grid_h };
-    return .{ img.h - grid_h, img.h };
+/// px, the card inset `inset_px` from the bare edges. macOS: the card is at
+/// the bottom of the OS window, under a title bar that holds red of its own.
+/// Linux and Windows: the capture has no title bar and the card starts at its
+/// top; rows the grid does not fill are below it.
+fn gridRows(img: common.Image, grid_h: usize, inset_px: usize) [2]usize {
+    if (builtin.os.tag != .macos) return .{ inset_px, inset_px + grid_h };
+    return .{ img.h - inset_px - grid_h, img.h - inset_px };
 }
 
 /// The red block a `win_left_half_red` chain paints must be the left half of
-/// a `tex[0]` x `tex[1]` grid, and no red may lie right of it.
-fn expectLeftHalfRed(label: []const u8, img: common.Image, tex: [2]usize) !common.Found {
-    if (tex[1] > img.h) return error.CaptureSmallerThanGrid;
-    const rows = gridRows(img, tex[1]);
+/// a `tex[0]` x `tex[1]` grid that starts `inset_px` in from the left, and no
+/// red may lie right of it.
+fn expectLeftHalfRed(label: []const u8, img: common.Image, tex: [2]usize, inset_px: usize) !common.Found {
+    if (tex[1] + inset_px > img.h) return error.CaptureSmallerThanGrid;
+    const rows = gridRows(img, tex[1], inset_px);
     const view: common.Rect = .{ .x0 = 0, .y0 = rows[0], .x1 = img.w, .y1 = rows[1] };
     const red = common.find(img, view, common.isRed);
     std.debug.print(
@@ -69,6 +81,7 @@ fn expectLeftHalfRed(label: []const u8, img: common.Image, tex: [2]usize) !commo
     const half = tex[0] / 2;
     if (red.width() + 2 < half or red.width() > half + 2) return error.RedNotHalfTheWindow;
     if (red.height() + 2 < tex[1] or red.height() > tex[1] + 2) return error.RedNotTheWindowHeight;
+    if (red.x0 + 2 < inset_px or red.x0 > inset_px + 2) return error.RedNotAtTheCardInset;
     // The grid starts where the red does; its right half holds none.
     const right = common.find(img, .{ .x0 = red.x1 + 1, .y0 = view.y0, .x1 = img.w, .y1 = img.h }, common.isRed);
     if (right.n != 0) return error.RedInRightHalf;
@@ -117,7 +130,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     defer main_after.deinit(alloc);
 
     const tex = try lastTextures(alloc);
-    const red = try expectLeftHalfRed("external window", shaded, tex);
+    const inset_px = cardInsetPx(shaded, win);
+    const red = try expectLeftHalfRed("external window", shaded, tex, inset_px);
     const float_diff = try common.regionDiff(hosted, shaded, float_rect.x0, float_rect.y0, float_rect.x1, float_rect.y1);
     const float_in_red = float_rect.x0 >= red.x0 and float_rect.x1 <= red.x1 and float_rect.y0 >= red.y0 and float_rect.y1 <= red.y1;
     const frame = common.frameRect(main_after, try common.view(alloc, log_path, main_after));
@@ -135,7 +149,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     var cleared = try driver.captureWindowStable(alloc, win.number, 8000);
     defer cleared.deinit(alloc);
     // Not the title bar, whose close button is red.
-    const grid_rows = gridRows(cleared, tex[1]);
+    const grid_rows = gridRows(cleared, tex[1], inset_px);
     const left = common.find(cleared, .{ .x0 = 0, .y0 = grid_rows[0], .x1 = cleared.w, .y1 = grid_rows[1] }, common.isRed);
     const back = try common.regionDiff(hosted, cleared, 0, 0, cleared.w, cleared.h);
     std.debug.print("[gui] chain removed from the external window: {d} red px; {d} px differ from before the chain\n", .{ left.n, back });
@@ -212,7 +226,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try common.waitChain(alloc, log_path, "chain='win_left_half_red'", " attached", mark);
     var moved_img = try driver.captureWindowStable(alloc, moved.number, 8000);
     defer moved_img.deinit(alloc);
-    const moved_red = try expectLeftHalfRed("split moved to an external window", moved_img, try lastTextures(alloc));
+    const moved_red = try expectLeftHalfRed("split moved to an external window", moved_img, try lastTextures(alloc), cardInsetPx(moved_img, moved));
     // The cursor is in this window, at its first cell: it is part of what
     // the chain read, so the red the chain paints covers it, and no cursor
     // is drawn over the result. The upper half only: the OS window's bottom

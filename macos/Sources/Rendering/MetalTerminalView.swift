@@ -264,12 +264,55 @@ final class MetalTerminalView: GridInputView {
             GridSurfaceRenderer.Island(
                 leftPx: (i.left * backingScale).rounded(), rightPx: (i.right * backingScale).rounded(),
                 topPx: (i.top * backingScale).rounded(), bottomPx: (i.bottom * backingScale).rounded(),
-                radiusPx: (Self.islandCornerRadiusPt * backingScale).rounded())
+                radiusPx: (EditorCardLayout.radiusPt * backingScale).rounded())
         }
         renderer.setIsland(island)
+        syncSplitIslands()
     }
 
-    static let islandCornerRadiusPt: CGFloat = 10
+    /// Split islands (ViewController.setGridArea): every split window gets
+    /// its own card, laid out by the core from EditorCardLayout's sizes.
+    var splitIslandsEnabled = false {
+        didSet {
+            guard splitIslandsEnabled != oldValue else { return }
+            syncSplitIslands()
+            requestRedraw()
+        }
+    }
+    /// The metrics last handed to the core; nil while off. Main thread.
+    private var appliedSplitIslandsPx: zonvie_split_islands_metrics?
+
+    /// Hand the core the card sizes in device pixels, or turn the cards off.
+    /// Only on a change: the core relayouts the main grid on every call.
+    private func syncSplitIslands() {
+        guard let core else { return }
+        let wanted: zonvie_split_islands_metrics? = splitIslandsEnabled ? zonvie_split_islands_metrics(
+            margin_px: Int32((EditorCardLayout.marginPt * backingScale).rounded()),
+            padding_px: Int32((EditorCardLayout.paddingPt * backingScale).rounded()),
+            gap_px: Int32((EditorCardLayout.splitGapPt * backingScale).rounded())) : nil
+        let same: Bool
+        switch (wanted, appliedSplitIslandsPx) {
+        case (nil, nil): same = true
+        case let (w?, a?): same = w.margin_px == a.margin_px && w.padding_px == a.padding_px && w.gap_px == a.gap_px
+        default: same = false
+        }
+        if same { return }
+        appliedSplitIslandsPx = wanted
+        core.setSplitIslands(wanted)
+    }
+
+    /// The grid 1 size the core fits to a grid area of `wPx` x `hPx` under
+    /// split islands: by the committed layout's map, and before the first
+    /// layout by the editor card's. Nil while split islands are off.
+    private func splitGridSize(wPx: Int, hPx: Int, cellW: Int, cellH: Int) -> (rows: UInt32, cols: UInt32)? {
+        guard let metrics = appliedSplitIslandsPx else { return nil }
+        if let split = renderer.committedSplitCardsSnapshot() {
+            return split.gridSize(wPx: Int32(clamping: wPx), hPx: Int32(clamping: hPx))
+        }
+        return GridSurfaceRenderer.SplitCards.editorCardGridSize(
+            metrics: metrics, cellWPx: Int32(clamping: cellW), cellHPx: Int32(clamping: cellH),
+            wPx: Int32(clamping: wPx), hPx: Int32(clamping: hPx))
+    }
 
     /// Insets of the rounded editor card from the drawable edges; nil draws
     /// no card. The grid sits inside it (gridInsetsPt), and the drawable
@@ -295,6 +338,8 @@ final class MetalTerminalView: GridInputView {
 
     override weak var core: ZonvieCore? {
         didSet {
+            appliedSplitIslandsPx = nil
+            syncSplitIslands()
             core?.requestRedraw = { [weak self] in
                 DispatchQueue.main.async {
                     self?.setNeedsDisplay(self?.bounds ?? .zero)
@@ -314,6 +359,8 @@ final class MetalTerminalView: GridInputView {
     /// set overflowed), so the frame is cell-aligned. Main thread.
     private var drewWithoutScrollTransform = false
     private var gridInfoMapScratch: [Int64: ZonvieCore.GridInfo] = [:]
+    /// Split islands: each split's committed layer top, px (updateScrollShaderOffset).
+    private var splitLayerTopPxScratch: [Int64: Float] = [:]
     private var visibleGridIdsScratch: Set<Int64> = []
     // Tracks whether the previous updateScrollShaderOffset call had any
     // offsets, so the idle (empty) case can skip rebuilding the
@@ -558,6 +605,8 @@ final class MetalTerminalView: GridInputView {
         renderer?.committedLayerCells(gridId)
     }
 
+    override var committedSplitCards: GridSurfaceRenderer.SplitCards? { renderer?.committedSplitCardsSnapshot() }
+
     override func layout() {
         super.layout()
         ZonvieCore.appLog("[DEBUG-LAYOUT] bounds=\(bounds) drawableSize=\(drawableSize)")
@@ -689,8 +738,14 @@ final class MetalTerminalView: GridInputView {
         // cols=1. Require BOTH axes to exceed the placeholder size and to
         // be at least one full cell wide before signalling.
         if pxWi >= cellWi && pxHi >= cellHi {
-            let cols = UInt32(max(1, pxWi / cellWi))
-            let rows = UInt32(max(1, pxHi / cellHi))
+            // The grid the core just fitted to this grid area: whole cells,
+            // or under split islands what the cards' margins, paddings and
+            // gaps leave. Naming any other size here makes Neovim's first
+            // grid differ from the one the core asks for next, which reads
+            // as a resize of Neovim's own and moves the window.
+            let fitted = splitGridSize(wPx: pxWi, hPx: pxHi, cellW: cellWi, cellH: cellHi)
+            let cols = fitted?.cols ?? UInt32(max(1, pxWi / cellWi))
+            let rows = fitted?.rows ?? UInt32(max(1, pxHi / cellHi))
             core.notifyInitialLayout(rows: rows, cols: cols)
 
             // Track the user's desired terminal size as the reference the main
@@ -847,6 +902,18 @@ final class MetalTerminalView: GridInputView {
         // Taken before scrollOffsetLock: the renderer's lock is never nested
         // inside the scroll model's.
         let committedFonts = renderer.committedGridFontTable()
+        // Under split islands a split sits in its card, below its lattice row
+        // by the boundary steps, margin and padding above it: its content
+        // bounds start at the committed layer's origin. Read here, outside
+        // the scroll model's lock, as the fonts are. Empty, so the lattice
+        // row, without a split layout.
+        splitLayerTopPxScratch.removeAll(keepingCapacity: true)
+        if hasSplitLayout {
+            for g in grids {
+                if let origin = renderer.committedLayerOriginPx(g.gridId) { splitLayerTopPxScratch[g.gridId] = origin.y }
+            }
+        }
+        let splitLayerTopPx = splitLayerTopPxScratch
 
         scrollOffsetInfoScratch.removeAll(keepingCapacity: true)
         scrollModel.collectFrameOffsets(
@@ -859,7 +926,7 @@ final class MetalTerminalView: GridInputView {
             // MAIN renderer is the one drawing it.
             guard let info = gridInfoMap[gridId], mainSurfaceDraws(info) else { return }
 
-            let gridTopPx = Float(info.startRow) * cellHeightPx
+            let gridTopPx = splitLayerTopPx[gridId] ?? Float(info.startRow) * cellHeightPx
             let gridTopYNDC = 1.0 - gridTopPx * ndcScale
 
             let gridFont = committedFonts[gridId]
@@ -917,7 +984,7 @@ final class MetalTerminalView: GridInputView {
         renderer.updateScrollOffsets(scrollOffsetInfoScratch, drawableHeight: drawableHeight, cellHeightPx: cellHeightPx)
 
         if !scrollOffsetInfoScratch.isEmpty {
-            renderer.markAllRowsDirty()
+            renderer.markAllRowsDirty(contentChanged: false)
         }
     }
 
@@ -1180,6 +1247,39 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     func committedLayerOriginPx(_ gridId: Int64) -> CGPoint? { nil }
 
+    /// Split islands: the committed layout's cards and map, which every
+    /// hook below reads; nil without a split layout.
+    var committedSplitCards: GridSurfaceRenderer.SplitCards? { nil }
+
+    /// Split islands: the grid 1 cell `event` reports at `pointPx`
+    /// (grid-area pixels) by the committed pointer map; nil without a split
+    /// layout.
+    func splitRootCellAt(_ pointPx: CGPoint, event: PointerCellEvent) -> (row: Int32, col: Int32)? {
+        committedSplitCards?.cellAt(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)),
+                                    rule: event.splitCellRule)
+    }
+
+    /// Split islands: where the committed map draws cell (`row`, `col`) of
+    /// `gridId` (a split window, or grid 1), in grid-area pixels: the
+    /// inverse of splitRootCellAt by either rule. Nil without a split
+    /// layout, and for a grid the map does not place (a float, the message
+    /// grid), whose cells run on in plain cells from its layer's origin.
+    func splitCellPx(gridId: Int64, row: Int32, col: Int32) -> CGPoint? {
+        committedSplitCards?.cellPx(gridId: gridId, row: row, col: col)
+            .map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }
+    }
+
+    /// Split islands: the drag a press at `pointPx` (grid-area pixels) that
+    /// chose grid 1 begins, by the committed map; all zero without a split
+    /// layout.
+    func splitRootDragBegin(_ pointPx: CGPoint) -> zonvie_split_drag {
+        committedSplitCards?.dragBegin(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
+            ?? zonvie_split_drag()
+    }
+
+    /// Whether a split layout is committed (splitRootCellAt answers).
+    var hasSplitLayout: Bool { committedSplitCards != nil }
+
     /// The layer's rows and columns in its own cells, as the hit test clamps by.
     func committedLayerCells(_ gridId: Int64) -> (rows: Int32, cols: Int32)? { nil }
 
@@ -1197,22 +1297,51 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// (resolveDisplacedFollowerHit), and the cell is measured in the grid's
     /// own cells with its ease undone (gridCellAt). `requireScrollable` is the
     /// wheel's rule: a non-scrollable float is transparent to it.
+    ///
+    /// Pre: `event` asks what the pointer is on (a press, the wheel, a
+    /// hover); a drag and a release stay on the pressed grid
+    /// (rebasePointerTarget). Post under split islands: the cell lies inside
+    /// the named grid, for every pixel.
     func resolvePointerTarget(
-        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, requireScrollable: Bool
+        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, requireScrollable: Bool,
+        event: PointerCellEvent
     ) -> (gridId: Int64, row: Int32, col: Int32) {
+        assert(event.splitCellRule == .hit)
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
-        let latticeRow = Int32((pointPx.y / cellH).rounded(.down))
-        let latticeCol = Int32((pointPx.x / cellW).rounded(.down))
+        // Under split islands grid 1's cells are not a plain lattice: the map
+        // names the cell, by the rule the core picks the grid with below, so
+        // the grid and the cell cannot disagree. A card's pixels are its own
+        // window's and the gap between two cards is the separator or
+        // statusline that parts them, so a press there resizes windows. One
+        // snapshot of the map serves the whole resolution.
+        let split = committedSplitCards
+        let splitCell = split?.cellAt(xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)),
+                                      rule: event.splitCellRule)
+        let latticeRow = splitCell?.row ?? Int32((pointPx.y / cellH).rounded(.down))
+        let latticeCol = splitCell?.col ?? Int32((pointPx.x / cellW).rounded(.down))
         // Refreshes the snapshot resolvePointerGrid reads.
         let grids = core.getVisibleGridsCached()
-        var hit = core.resolvePointerGrid(surfaceId: surfaceId, row: latticeRow, col: latticeCol,
-                                          requireScrollable: requireScrollable)
+        // Under split islands the core resolves from the pixel: a float is
+        // drawn in plain cells from where its anchor puts it, on no cell of
+        // the map, and is hit by its drawn rect.
+        var hit = split.map {
+            core.resolvePointerPx(surfaceId: surfaceId, split: $0, pointPx: pointPx, cellW: cellW, cellH: cellH,
+                                  requireScrollable: requireScrollable)
+        } ?? core.resolvePointerGrid(surfaceId: surfaceId, row: latticeRow, col: latticeCol,
+                                     requireScrollable: requireScrollable)
         let followers = drawnFollowerOffsetsPx(cellH: cellH)
         let ranks = followers.isEmpty ? [:] : committedPaintRanks()
         switch resolveDisplacedFollowerHit(
             pointPxY: pointPx.y, cellHeightPx: cellH, globalCol: latticeCol,
             staticGridId: hit?.gridId ?? surfaceId, followers: followers,
             paintRankOf: { ranks[$0] },
+            resolveAtY: split.map { split in
+                { y, excluded in
+                    core.resolvePointerPx(surfaceId: self.surfaceId, split: split,
+                                          pointPx: CGPoint(x: pointPx.x, y: y), cellW: cellW, cellH: cellH,
+                                          requireScrollable: requireScrollable, excluding: excluded)
+                }
+            },
             resolveExcluding: { row, col, excluded in
                 core.resolvePointerGrid(surfaceId: self.surfaceId, row: row, col: col,
                                         requireScrollable: requireScrollable, excluding: excluded)
@@ -1227,12 +1356,18 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             break
         }
         let target = hit?.gridId ?? surfaceId
+        if let splitCell, target == surfaceId {
+            ZonvieCore.appLog("[hitTest] surface=\(surfaceId) split root row=\(splitCell.row) col=\(splitCell.col) px=(\(Int(pointPx.x.rounded(.down))),\(Int(pointPx.y.rounded(.down))))")
+            return (target, splitCell.row, splitCell.col)
+        }
         guard let info = grids.first(where: { $0.gridId == target }) else {
             return hit.map { ($0.gridId, $0.row, $0.col) } ?? (surfaceId, latticeRow, latticeCol)
         }
-        let cell = pointerCell(pointPx: pointPx, cellW: cellW, cellH: cellH, grid: info,
+        // A window named for a pixel in its card's padding: its edge cell.
+        let cell = pointerCell(pointPx: splitWindowPointerPx(pointPx, gridId: target, event: event, split: split),
+                               cellW: cellW, cellH: cellH, grid: info,
                                scrollOffsetPx: drawnScrollOffsetPx(target, cellH: cellH))
-        ZonvieCore.appLog("[hitTest] surface=\(surfaceId) gridId=\(target) row=\(cell.row) col=\(cell.col)")
+        ZonvieCore.appLog("[hitTest] surface=\(surfaceId) gridId=\(target) row=\(cell.row) col=\(cell.col) px=(\(Int(pointPx.x.rounded(.down))),\(Int(pointPx.y.rounded(.down))))")
         return (target, cell.row, cell.col)
     }
 
@@ -1241,17 +1376,51 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// the cells under the pointer. A follower is drawn displaced bodily and
     /// has no ease of its own to undo. A grid that has gone falls back to this
     /// surface's root in surface cells, never the window under the pointer.
+    ///
+    /// Pre: `event` reports where the pointer has gone (a drag, a release).
+    /// `rootDrag` is the press's when it chose grid 1 under split islands
+    /// (splitRootDragBegin), all zero otherwise.
     func rebasePointerTarget(
-        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, pinned: Int64
+        pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, pinned: Int64, event: PointerCellEvent,
+        rootDrag: zonvie_split_drag
     ) -> (gridId: Int64, row: Int32, col: Int32) {
+        assert(event.splitCellRule == .position)
         guard let core, cellW > 0, cellH > 0 else { return (surfaceId, 0, 0) }
+        // A drag pinned to grid 1 under split islands: a pressed separator
+        // or statusline moves a cell per cell the pointer has travelled
+        // since the press, whatever the layout has become (the core's rule,
+        // zonvie_split_map_drag_cell_at); any other cell is the pixel's
+        // position on the map.
+        if pinned == surfaceId, let split = committedSplitCards {
+            let cell = split.dragCellAt(rootDrag, xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)))
+            return (surfaceId, cell.row, cell.col)
+        }
         guard let info = core.getVisibleGridsCached().first(where: { $0.gridId == pinned }) else {
+            if let splitCell = splitRootCellAt(pointPx, event: event) { return (surfaceId, splitCell.row, splitCell.col) }
             return (surfaceId, Int32((pointPx.y / cellH).rounded(.down)), Int32((pointPx.x / cellW).rounded(.down)))
         }
         let displacedPx = drawnFollowerOffsetsPx(cellH: cellH)[pinned] ?? 0
-        let cell = pointerCell(pointPx: CGPoint(x: pointPx.x, y: pointPx.y - displacedPx), cellW: cellW, cellH: cellH,
+        // A split window's cell runs on past its layer, so Neovim scrolls a
+        // drag that leaves the window. The padding and the slack of the
+        // window's own card are not past it: a press there named the edge
+        // cell, and a drag resting there or its release must name it too.
+        let at = splitWindowPointerPx(pointPx, gridId: pinned, event: event, split: committedSplitCards)
+        let cell = pointerCell(pointPx: CGPoint(x: at.x, y: at.y - displacedPx), cellW: cellW, cellH: cellH,
                                grid: info, scrollOffsetPx: displacedPx != 0 ? 0 : drawnScrollOffsetPx(pinned, cellH: cellH))
         return (pinned, cell.row, cell.col)
+    }
+
+    /// Split islands: the pixel to read split window `gridId`'s cell at for
+    /// `event` at `pointPx`, by the core's rule (SplitCards.windowPointerPx).
+    /// `pointPx` itself without a split layout and for a grid that is no
+    /// split window (a float, grid 1).
+    private func splitWindowPointerPx(
+        _ pointPx: CGPoint, gridId: Int64, event: PointerCellEvent, split: GridSurfaceRenderer.SplitCards?
+    ) -> CGPoint {
+        guard let at = split?.windowPointerPx(
+            gridId: gridId, xPx: Int32(pointPx.x.rounded(.down)), yPx: Int32(pointPx.y.rounded(.down)),
+            rule: event.splitCellRule) else { return pointPx }
+        return CGPoint(x: CGFloat(at.x), y: CGFloat(at.y))
     }
 
     /// The cell `pointPx` names in `grid`. In its own font it is measured from
@@ -1261,7 +1430,10 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         pointPx: CGPoint, cellW: CGFloat, cellH: CGFloat, grid: ZonvieCore.GridInfo,
         scrollOffsetPx: CGFloat
     ) -> (row: Int32, col: Int32) {
-        let lattice = CGPoint(x: CGFloat(grid.startCol) * cellW, y: CGFloat(grid.startRow) * cellH)
+        // Under split islands a split sits in its card, off the lattice: its
+        // cells count from the committed layer's origin.
+        let lattice = (hasSplitLayout ? committedLayerOriginPx(grid.gridId) : nil)
+            ?? CGPoint(x: CGFloat(grid.startCol) * cellW, y: CGFloat(grid.startRow) * cellH)
         if let gf = core?.gridCellPx(grid.gridId) {
             let origin = committedLayerOriginPx(grid.gridId) ?? lattice
             return fontGridCellAt(localX: pointPx.x - origin.x, localY: pointPx.y - origin.y,
@@ -1322,16 +1494,24 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let gf = core.gridCellPx(grid)
         let cellW = gf.map { CGFloat($0.cellWidthPx) } ?? g.cellW
         let cellH = gf.map { CGFloat($0.cellHeightPx) } ?? g.cellH
-        var origin = committedLayerOriginPx(grid)
-        if origin == nil, let info = core.getVisibleGridsCached().first(where: { $0.gridId == grid }) {
-            origin = CGPoint(x: CGFloat(info.startCol) * g.cellW, y: CGFloat(info.startRow) * g.cellH)
+        // Under split islands the map places a cell of a split window or of
+        // grid 1 (the cmdline, off the lattice by the cards above it). A
+        // grid in its own font is laid out in that font's cells.
+        var topLeft = gf == nil ? splitCellPx(gridId: grid, row: cursor.row, col: cursor.col) : nil
+        if topLeft == nil {
+            var origin = committedLayerOriginPx(grid)
+            if origin == nil, let info = core.getVisibleGridsCached().first(where: { $0.gridId == grid }) {
+                origin = CGPoint(x: CGFloat(info.startCol) * g.cellW, y: CGFloat(info.startRow) * g.cellH)
+            }
+            topLeft = origin.map {
+                CGPoint(x: $0.x + CGFloat(cursor.col) * cellW, y: $0.y + CGFloat(cursor.row) * cellH)
+            }
         }
-        guard let origin else { return nil }
+        guard let topLeft else { return nil }
         // A follower is drawn displaced bodily and has no ease of its own.
         let drawnDy = drawnFollowerOffsetsPx(cellH: g.cellH)[grid] ?? drawnScrollOffsetPx(grid, cellH: g.cellH)
         return viewRect(
-            contentTopLeftPx: CGPoint(x: origin.x + CGFloat(cursor.col) * cellW,
-                                      y: origin.y + CGFloat(cursor.row) * cellH + drawnDy),
+            contentTopLeftPx: CGPoint(x: topLeft.x, y: topLeft.y + drawnDy),
             cellW: cellW, cellH: cellH)
     }
 
@@ -1624,13 +1804,73 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// hovering read the drawn row, so mid-ease the hand showed over a row a
     /// click missed.
     func urlHoverCell(at location: CGPoint) -> (gridId: Int64, row: Int32, col: Int32)? {
-        hitTestGrid(at: location)
+        hitTestGrid(at: location, event: .hover)
     }
 
     /// One area over the bounds serves the URL hand and the scrollbar hover;
     /// AppKit asks for it on geometry changes, so it is not rebuilt per layout.
     private var urlTrackingArea: NSTrackingArea?
-    private var lastUrlCursorIsHand = false
+    /// The shape last set over this surface; the cursor is set only when it
+    /// changes.
+    private var pointerShape = PointerShape.arrow
+
+    private func setPointerShape(_ shape: PointerShape) {
+        guard shape != pointerShape else { return }
+        if shape.divider != pointerShape.divider {
+            ZonvieCore.appLog("[cursor] split divider: \(shape.divider)")
+        }
+        pointerShape = shape
+        shape.cursor.set()
+    }
+
+    /// The divider `drag` moves, by the core's rule (zonvie_split_drag_divider).
+    private static func splitDivider(of drag: zonvie_split_drag) -> SplitDivider {
+        withUnsafePointer(to: drag) { SplitDivider(rawValue: zonvie_split_drag_divider($0)) ?? .none }
+    }
+
+    /// The divider the press this surface holds drags, until its release;
+    /// none with no press held and for a press that moves none.
+    private var heldDivider: SplitDivider {
+        pressGridId == surfaceId ? Self.splitDivider(of: pressRootDrag) : .none
+    }
+
+    /// The shape of the pointer resting at `event`'s location, by what a
+    /// press there would do (PointerShape.resting): under split islands the
+    /// resize arrow where it would drag a divider, by the press's own steps
+    /// (the hit test, then the drag it begins on grid 1; include/zonvie_core.h,
+    /// zonvie_split_drag_divider), else the hand over a URL, else the arrow.
+    /// The hit test is the one the URL hover makes; no map, no divider.
+    private func updateRestingPointerShape(with event: NSEvent) {
+        guard let core else { return }
+        let location = convert(event.locationInWindow, from: nil)
+        guard let cell = urlHoverCell(at: location) else { return }
+        var divider = SplitDivider.none
+        if cell.gridId == surfaceId, hasSplitLayout, let g = pointerGeometry(at: location) {
+            divider = Self.splitDivider(of: splitRootDragBegin(g.pointPx))
+            // A press here may be another view's (the scroller, the sidebar,
+            // the title bar over this one): asked only over a divider, where
+            // the answer matters.
+            if divider != .none, !pressReachesSelf(event) { divider = .none }
+        }
+        setPointerShape(.resting(divider: divider,
+                                 hasURL: core.cellHasURL(gridId: cell.gridId, row: cell.row, col: cell.col)))
+    }
+
+    /// The shape after a divider drag's release at `event`'s location: what
+    /// the pointer rests on inside the view, the arrow outside it.
+    private func restorePointerShapeAfterDrag(_ event: NSEvent) {
+        if tracksURLHover, bounds.contains(convert(event.locationInWindow, from: nil)) {
+            updateRestingPointerShape(with: event)
+        } else {
+            setPointerShape(.arrow)
+        }
+    }
+
+    /// Whether a press at `event`'s location is this view's own mouseDown.
+    private func pressReachesSelf(_ event: NSEvent) -> Bool {
+        guard let frameView = window?.contentView?.superview else { return true }
+        return frameView.hitTest(event.locationInWindow) === self
+    }
 
     // Entered/exited too: a hand set over a URL stayed when the pointer left
     // for another window, which sets no cursor of its own there.
@@ -1664,13 +1904,8 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         if hoverScrollbarEnabled {
             updateScrollbarHover(overStrip: pointerIsOverScrollbarStrip(event))
         }
-        guard tracksURLHover, let core,
-              let cell = urlHoverCell(at: convert(event.locationInWindow, from: nil))
-        else { return }
-        let hasUrl = core.cellHasURL(gridId: cell.gridId, row: cell.row, col: cell.col)
-        guard hasUrl != lastUrlCursorIsHand else { return }
-        lastUrlCursorIsHand = hasUrl
-        (hasUrl ? NSCursor.pointingHand : NSCursor.arrow).set()
+        guard tracksURLHover else { return }
+        updateRestingPointerShape(with: event)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -1678,10 +1913,9 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             if hoverScrollbarEnabled {
                 updateScrollbarHover(overStrip: false)
             }
-            if lastUrlCursorIsHand {
-                lastUrlCursorIsHand = false
-                NSCursor.arrow.set()
-            }
+            // A divider being dragged keeps its resize arrow past the view's
+            // edge, until the release.
+            if heldDivider == .none { setPointerShape(.arrow) }
         }
         super.mouseExited(with: event)
     }
@@ -1798,6 +2032,9 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// when the claim ends is the core's rule (zonvie_press_claim).
     private var pressClaim = zonvie_press_claim()
     private var pressGridId: Int64?
+    /// Split islands: the drag the claiming press began when it chose grid 1
+    /// (a separator, a statusline), all zero for any other press.
+    private var pressRootDrag = zonvie_split_drag()
 
     private static func pressButtonCode(_ button: String) -> UInt8 {
         switch button {
@@ -1814,22 +2051,24 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// naming the root applies the press to the window underneath instead.
     /// `requireScrollable`: a non-scrollable float is transparent to a wheel,
     /// which falls through to the scrollable grid beneath it.
-    func hitTestGrid(at location: CGPoint, requireScrollable: Bool = false) -> (gridId: Int64, row: Int32, col: Int32) {
+    /// `event` is what asks (a press, the wheel, a hover).
+    func hitTestGrid(
+        at location: CGPoint, event: PointerCellEvent, requireScrollable: Bool = false
+    ) -> (gridId: Int64, row: Int32, col: Int32) {
         guard let g = pointerGeometry(at: location) else { return (surfaceId, 0, 0) }
         return resolvePointerTarget(pointPx: g.pointPx, cellW: g.cellW, cellH: g.cellH,
-                                    requireScrollable: requireScrollable)
-    }
-
-    /// The grid an event's point names.
-    func resolvePointerTarget(_ event: NSEvent, requireScrollable: Bool) -> (gridId: Int64, row: Int32, col: Int32) {
-        hitTestGrid(at: convert(event.locationInWindow, from: nil), requireScrollable: requireScrollable)
+                                    requireScrollable: requireScrollable, event: event)
     }
 
     /// The pinned grid at its CURRENT placement, so a grid that moves
     /// mid-drag keeps receiving the cells under the pointer; nil sends nothing.
-    func rebaseToPinnedGrid(_ event: NSEvent, pinned: Int64) -> (gridId: Int64, row: Int32, col: Int32)? {
+    /// `cellEvent` is the drag or the release.
+    func rebaseToPinnedGrid(
+        _ event: NSEvent, pinned: Int64, cellEvent: PointerCellEvent
+    ) -> (gridId: Int64, row: Int32, col: Int32)? {
         guard let g = pointerGeometry(at: convert(event.locationInWindow, from: nil)) else { return nil }
-        return rebasePointerTarget(pointPx: g.pointPx, cellW: g.cellW, cellH: g.cellH, pinned: pinned)
+        return rebasePointerTarget(pointPx: g.pointPx, cellW: g.cellW, cellH: g.cellH, pinned: pinned,
+                                   event: cellEvent, rootDrag: pressRootDrag)
     }
 
     private var scrollTargetLock = ScrollTargetLock()
@@ -1839,7 +2078,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let location = convert(event.locationInWindow, from: nil)
         scroll.handleGridScrollWheel(
             event, lock: &scrollTargetLock, scale: backingScale, logTag: "scroll surface=\(surfaceId)",
-            resolve: { hitTestGrid(at: location, requireScrollable: $0) },
+            resolve: { hitTestGrid(at: location, event: .wheel, requireScrollable: $0) },
             // The draw propagates the shader uniforms (updateScrollShaderOffset
             // runs before every draw), and handleScrollInput wakes the draw
             // loop of the view showing the target grid.
@@ -1853,18 +2092,41 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let target: (gridId: Int64, row: Int32, col: Int32)
         let code = Self.pressButtonCode(button)
         if action == "press" {
-            let hit = resolvePointerTarget(event, requireScrollable: false)
-            if zonvie_core_press_claim_press(&pressClaim, code) { pressGridId = hit.gridId }
+            let location = convert(event.locationInWindow, from: nil)
+            let hit = hitTestGrid(at: location, event: .press)
+            if zonvie_core_press_claim_press(&pressClaim, code) {
+                pressGridId = hit.gridId
+                pressRootDrag = hit.gridId == surfaceId
+                    ? pointerGeometry(at: location).map { splitRootDragBegin($0.pointPx) } ?? zonvie_split_drag()
+                    : zonvie_split_drag()
+                // The drag this press began decides the shape until its
+                // release: its divider's arrow, and none left from a layout
+                // that has changed under the resting pointer.
+                if let shape = PointerShape.dragging(heldDivider) {
+                    setPointerShape(shape)
+                } else if pointerShape.divider != .none {
+                    setPointerShape(.arrow)
+                }
+            }
             target = hit
         } else {
             var pinned = pressGridId
             if action == "release" {
+                let dragged = heldDivider
                 let r = UInt32(zonvie_core_press_claim_release(&pressClaim, code))
-                if r & ZONVIE_PRESS_RELEASE_ENDS != 0 { pressGridId = nil }
+                if r & ZONVIE_PRESS_RELEASE_ENDS != 0 {
+                    pressGridId = nil
+                    // A divider drag has ended: the shape is again that of
+                    // what the pointer rests on, without waiting for a move.
+                    if dragged != .none { restorePointerShapeAfterDrag(event) }
+                }
                 // Its press never reached Neovim.
                 if r & ZONVIE_PRESS_RELEASE_SEND == 0 { pinned = nil }
             }
-            guard let pinned, let rebased = rebaseToPinnedGrid(event, pinned: pinned) else { return }
+            guard let pinned,
+                  let rebased = rebaseToPinnedGrid(event, pinned: pinned,
+                                                   cellEvent: action == "release" ? .release : .drag)
+            else { return }
             target = rebased
         }
         core.sendMouseInput(button: button, action: action, modifier: neovimModifierString(event.modifierFlags),
@@ -2086,6 +2348,18 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     @objc func scrollerDidScroll(_ sender: NSScroller) {
         scrollbarController.scrollerDidScroll(sender)
+    }
+}
+
+extension PointerShape {
+    /// The system cursor for the shape. Pure.
+    var cursor: NSCursor {
+        switch self {
+        case .arrow: return .arrow
+        case .hand: return .pointingHand
+        case .columnResize: return .resizeLeftRight
+        case .rowResize: return .resizeUpDown
+        }
     }
 }
 

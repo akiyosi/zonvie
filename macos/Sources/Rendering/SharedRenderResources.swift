@@ -251,9 +251,9 @@ final class SharedRenderResources {
     /// XPC compiler service after fork().
     var copyPipeline: MTLRenderPipelineState?
     var copyVertexBuffer: MTLBuffer?
-    /// The main surface's rounded editor card (ps_island); nil leaves the
+    /// The main surface's pane composite (ps_panes); nil leaves the
     /// card undrawn and the composite falls back to the plain inset pad.
-    var islandPipeline: MTLRenderPipelineState?
+    var panesPipeline: MTLRenderPipelineState?
 
     /// The bloom chain: extract, the Dual Kawase down/up pair, the composite,
     /// the occlusion pass that keeps glow off covered rows, and the bilinear
@@ -1719,16 +1719,20 @@ extension SharedRenderResources {
     /// Built on both creation paths, like the copy pipeline it shares a
     /// vertex stage with. Failure only leaves the editor card undrawn.
     private func buildIslandPipeline(lib: MTLLibrary, vsCopy: MTLFunction, copyVertexDesc: MTLVertexDescriptor, pixelFormat: MTLPixelFormat) {
-        guard let fs = lib.makeFunction(name: "ps_island") else {
-            ZonvieCore.appLog("WARNING: Missing ps_island shader (editor card disabled)")
+        guard let vs = lib.makeFunction(name: "vs_panes"), let fs = lib.makeFunction(name: "ps_panes") else {
+            ZonvieCore.appLog("WARNING: Missing vs_panes/ps_panes shader (editor card disabled)")
             return
         }
-        let desc = Self.makeCopyPipelineDescriptor(
-            vsCopy: vsCopy, fsCopy: fs, vertexDescriptor: copyVertexDesc, pixelFormat: pixelFormat)
+        // One instanced quad per pane, placed from its entry: no vertex buffer.
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vs
+        desc.fragmentFunction = fs
+        desc.colorAttachments[0].pixelFormat = pixelFormat
+        desc.colorAttachments[0].isBlendingEnabled = false
         do {
-            islandPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            panesPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
-            ZonvieCore.appLog("WARNING: Failed to make island pipeline: \(error)")
+            ZonvieCore.appLog("WARNING: Failed to make panes pipeline: \(error)")
         }
     }
 

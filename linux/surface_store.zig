@@ -11,6 +11,7 @@ pub const ScrollInput = grid_ease.ScrollInput;
 const layer_geom = @import("layer_geom.zig");
 pub const GridFont = layer_geom.GridFont;
 const frame_damage = @import("frame_damage.zig");
+const split_plan = core.split_plan;
 
 pub const Row = struct {
     verts: std.ArrayListUnmanaged(Vertex) = .empty,
@@ -208,6 +209,11 @@ pub const SurfaceStore = struct {
     /// What the commits since the main view last drew changed on it, in view
     /// px (gl_renderer.render takes it). Caller holds App.mu.
     damage: frame_damage.Pending = .{},
+    /// Under split islands, grid 1's segments for the commit in progress
+    /// (split_plan.State.segments of the cards it commits with): its row
+    /// damage goes where they put the rows. Null without split islands.
+    /// Set by the caller before `commit`; the slice outlives it.
+    root_segments: ?[]const split_plan.Segment = null,
     /// The committed cursor changed since the main view last drew.
     cursor_changed: bool = false,
 
@@ -415,9 +421,15 @@ pub const SurfaceStore = struct {
         } else return;
         if (g.staged_clear or (g.staged_len != null and g.staged_len.? != g.front.items.len)) return self.damage.markFull();
         const geom = layer_geom.Geom.of(placed, self.gridFont(grid_id), 0, surface_row_h_px);
+        // Under split islands grid 1's rows are where its segments put them.
+        const pieces: ?[]const split_plan.Segment = if (grid_id == 1) self.root_segments else null;
         if (g.staged_shift) |s| {
-            const b = geom.rowsBandPx(s.row_start, s.row_end);
-            self.damage.add(placed.y_px + @as(i32, @intCast(b[0])), placed.y_px + @as(i32, @intCast(b[1])));
+            if (pieces) |segs| {
+                self.addRootRows(segs, .{ s.row_start, s.row_end }, surface_row_h_px);
+            } else {
+                const b = geom.rowsBandPx(s.row_start, s.row_end);
+                self.damage.add(placed.y_px + @as(i32, @intCast(b[0])), placed.y_px + @as(i32, @intCast(b[1])));
+            }
         }
         const len = @min(g.front.items.len, g.dirty.bit_length);
         var it = g.dirty.iterator(.{});
@@ -429,10 +441,23 @@ pub const SurfaceStore = struct {
                 run.?[1] = row + 1;
                 continue;
             };
-            if (run) |r| self.addRows(placed, geom, r);
+            if (run) |r| self.addRunRows(pieces, placed, geom, r, surface_row_h_px);
             run = .{ row, row + 1 };
         }
-        if (run) |r| self.addRows(placed, geom, r);
+        if (run) |r| self.addRunRows(pieces, placed, geom, r, surface_row_h_px);
+    }
+
+    fn addRunRows(self: *SurfaceStore, pieces: ?[]const split_plan.Segment, placed: core.Layer, geom: layer_geom.Geom, rows: [2]u32, row_h_px: u32) void {
+        if (pieces) |segs| return self.addRootRows(segs, rows, row_h_px);
+        self.addRows(placed, geom, rows);
+    }
+
+    /// Grid 1 rows under split islands, at their segments' places
+    /// (split_plan.rootRowBands).
+    fn addRootRows(self: *SurfaceStore, segs: []const split_plan.Segment, rows: [2]u32, row_h_px: u32) void {
+        var bands: [split_plan.max_cards + 2][2]i32 = undefined;
+        const n = split_plan.rootRowBands(segs, rows[0], rows[1], @intCast(row_h_px), &bands);
+        for (bands[0..n]) |b| self.damage.add(b[0], b[1]);
     }
 
     fn addRows(self: *SurfaceStore, placed: core.Layer, geom: layer_geom.Geom, rows: [2]u32) void {

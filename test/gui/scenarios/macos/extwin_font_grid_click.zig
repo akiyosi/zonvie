@@ -31,9 +31,15 @@ const frame_marker = "[trace] event=frame_done";
 const open_rows: i64 = 20;
 const open_cols: i64 = 60;
 
-/// Points inside the window's bottom edge, so the press is on the grid rather
-/// than on the frame's resize band; less than a row of the half-size font.
-const edge_inset_pt: f64 = 6;
+/// A normal external window draws its grid in the editor card: on the left,
+/// right and bottom edges the grid sits island_margin_pt + island_padding_pt
+/// in from the frame (src/core/frontend_rules.zig cardLayoutPx).
+const card_grid_inset_pt: f64 = 6 + 6;
+
+/// Points inside the grid's bottom and right edges, so the press is on the
+/// grid rather than on the card's margin or the frame's resize band; less
+/// than a row of the half-size font.
+const edge_inset_pt: f64 = card_grid_inset_pt + 3;
 
 
 const Cell = struct { line: i64, col: i64 };
@@ -92,12 +98,12 @@ pub fn run(alloc: std.mem.Allocator) !void {
     const right = try clickCell(g, win, right_x, win.bounds.y + win.bounds.h * 0.5);
     const middle = try clickCell(g, win, win.bounds.x + win.bounds.w * 0.5, win.bounds.y + win.bounds.h * 0.5);
 
-    // The frame is the grid's columns exactly, so a column is the window's
-    // width over them; the right edge's resize band is wider than a column of
-    // this font, so the press there names a column counted from that width
-    // rather than the last one.
-    const col_pt = win.bounds.w / @as(f64, @floatFromInt(size.cols));
-    const want_right: i64 = @min(size.cols, @as(i64, @intFromFloat(@floor((right_x - win.bounds.x) / col_pt))) + 1);
+    // The frame is the grid's columns exactly plus the card inset on either
+    // side, so a column is the grid's width over them; the press near the
+    // right edge names a column counted from that width rather than the last.
+    const grid_x = win.bounds.x + card_grid_inset_pt;
+    const col_pt = (win.bounds.w - 2 * card_grid_inset_pt) / @as(f64, @floatFromInt(size.cols));
+    const want_right: i64 = @min(size.cols, @as(i64, @intFromFloat(@floor((right_x - grid_x) / col_pt))) + 1);
 
     std.debug.print(
         "[gui] extwin font click: bottom row {d}/{d}, right col {d} (want {d} of {d}), middle ({d},{d})\n",

@@ -580,7 +580,9 @@ fn handleRpcStreamFailure(self: *Core, reason: anyerror) void {
 
 fn requestRedrawRecoveryAttach(self: *Core) !void {
     // Serialize the attach size with the latest-wins resize state, matching the
-    // initial session attach path.
+    // initial session attach path (grid_mu first, for noteAttachSizeLocked).
+    self.grid_mu.lockUncancelable(clock.io());
+    defer self.grid_mu.unlock(clock.io());
     self.pending_resize_mu.lockUncancelable(clock.io());
     defer self.pending_resize_mu.unlock(clock.io());
 
@@ -598,6 +600,7 @@ fn requestRedrawRecoveryAttach(self: *Core) !void {
         @max(1, self.ui_attach_cols);
 
     const id = try self.requestUiAttachTracked(rows, cols);
+    self.noteAttachSizeLocked(rows, cols);
     self.redraw_recovery_attach_rows = rows;
     self.redraw_recovery_attach_cols = cols;
     self.redraw_recovery_msgid = id;
@@ -1920,6 +1923,34 @@ pub fn setupMouseScrollReporter(self: *Core) void {
     self.log.write("mousescroll reporter installed\n", .{});
 }
 
+/// Report 'laststatus' and keep reporting it when the option changes: split
+/// islands put a split window's statusline into its card only when the window
+/// has one of its own (split_islands.hasStatus). Fire-and-forget; augroup
+/// clear=true keeps re-injection idempotent.
+pub fn setupLastStatusReporter(self: *Core) void {
+    const lua_code =
+        \\local function report()
+        \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_laststatus', vim.o.laststatus)
+        \\end
+        \\report()
+        \\local grp = vim.api.nvim_create_augroup('zonvie_laststatus', { clear = true })
+        \\vim.api.nvim_create_autocmd('OptionSet', {
+        \\  group = grp,
+        \\  pattern = 'laststatus',
+        \\  callback = function() report() end,
+        \\})
+        \\-- OptionSet does not fire while startup sources the user's config,
+        \\-- which runs after the UI attaches: report the value it left.
+        \\if vim.v.vim_did_enter == 0 then
+        \\  vim.api.nvim_create_autocmd('VimEnter', { group = grp, once = true, callback = function() report() end })
+        \\end
+    ;
+    self.requestExecLua(lua_code) catch |e| {
+        self.log.write("setupLastStatusReporter: requestExecLua failed: {any}\n", .{e});
+        return;
+    };
+}
+
 /// Borrow 'smoothscroll' for the duration of a trackpad gesture, and hand it
 /// back when the gesture ends.
 ///
@@ -2260,7 +2291,10 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
                 // to resize its window to match.
                 if (self.grid.pending_main_grid_size) |sz| {
                     self.grid.pending_main_grid_size = null;
-                    const answers_request = self.requested_main_sizes.consumeAnswer(sz.rows, sz.cols);
+                    // Also an answer: the size Neovim gave in place of a split
+                    // cards' fit it does not hold. The frontend keeps its
+                    // window and the surface gets the editor card.
+                    const answers_request = self.mainGridAnswerLocked(sz.rows, sz.cols);
                     if (!answers_request and
                         self.last_layout_rows != 0 and self.last_layout_cols != 0 and
                         (sz.rows != self.last_layout_rows or sz.cols != self.last_layout_cols))
@@ -2388,6 +2422,12 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
             const v = params[1].int;
             const clamped: u32 = if (v <= 0) 0 else if (v > 256) 256 else @intCast(v);
             self.mousescroll_hor.store(clamped, .release);
+        }
+    } else if (std.mem.eql(u8, method, "zonvie_laststatus")) {
+        // 'laststatus' is 0..3; anything else keeps the last value.
+        if (params.len > 0 and params[0] == .int and params[0].int >= 0 and params[0].int <= 3) {
+            self.laststatus.store(@intCast(params[0].int), .release);
+            self.log.write("laststatus={d}\n", .{params[0].int});
         }
     } else if (std.mem.eql(u8, method, "zonvie_ts_cursor")) {
         // The Tree-sitter layer's cursor: [function id, scope id, nested],
@@ -3032,6 +3072,10 @@ pub fn runLoop(self: *Core) void {
         // below; one that arrives after waits until attach+drain complete.
         var attach_failed = false;
         {
+            // grid_mu first (the order updateLayoutPx takes them in): the
+            // attach size joins the requested-size record under it.
+            self.grid_mu.lockUncancelable(clock.io());
+            defer self.grid_mu.unlock(clock.io());
             self.pending_resize_mu.lockUncancelable(clock.io());
             defer self.pending_resize_mu.unlock(clock.io());
             // A resize successfully queued to the previous session can be
@@ -3060,6 +3104,7 @@ pub fn runLoop(self: *Core) void {
                 self.ui_attached.store(true, .seq_cst);
                 self.ui_attach_rows = attach_rows;
                 self.ui_attach_cols = attach_cols;
+                self.noteAttachSizeLocked(attach_rows, attach_cols);
                 self.pending_resize_valid = false;
                 self.pending_resize_sequence = 0;
                 self.flushPendingUiStateLocked();
@@ -3081,6 +3126,8 @@ pub fn runLoop(self: *Core) void {
         // Report 'mousescroll' so the trackpad path and the message float's
         // wheel know how many rows one wheel event is worth.
         setupMouseScrollReporter(self);
+        // Split islands read 'laststatus' to place statuslines in cards.
+        setupLastStatusReporter(self);
         if (self.perGridFontsEnabled()) setupWindowFontHelper(self);
 
         // Unlink the shader's declared groups in this session's Neovim.

@@ -19,7 +19,8 @@ const sidebar_caption = @import("ui/sidebar_caption.zig");
 const ImeExternalSurface = struct { hwnd: c.HWND, root_grid_id: i64, x_px: c.LONG, y_px: c.LONG };
 
 /// Where core content starts inside a decorated external surface: the
-/// cmdline's icon strip and padding, a message window's padding. The IME wrote
+/// cmdline's icon strip and padding, a message window's padding, a normal
+/// window's editor card. The IME wrote
 /// the cmdline's out by hand, twice, and gave a message window none.
 fn imeDecoratedOrigin(app: *App, surface: ?ImeExternalSurface) [2]c.LONG {
     const s = surface orelse return .{ 0, 0 };
@@ -397,7 +398,13 @@ pub const CellPos = struct { row: i32, col: i32 };
 /// the grid's size from the committed layers and the sub-row ease this frame
 /// drew it with. `gf` null = the global font, `cell_w` x `row_h`. Call
 /// outside app.mu (UI thread: the ease is UI-thread state).
-pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32) CellPos {
+pub fn gridCellAt(app: *App, grid_id: i64, gf: ?app_mod.GridFontPx, x: i32, y: i32, cell_w: u32, row_h: u32, rule: CellRule) CellPos {
+    // Grid 1 under split islands is off its lattice: the map names its cell.
+    if (grid_id == 1 and sidebar_caption.splitIslands(app)) {
+        app.mu.lockUncancelable(core.clock.io());
+        defer app.mu.unlock(core.clock.io());
+        if (splitMapFor(app, grid_id)) |m| return rootCellAt(m, x, y, cell_w, row_h, rule);
+    }
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     var margin_top: i32 = 0;
     var margin_bottom: i32 = 0;
@@ -456,42 +463,24 @@ fn committedGridSizeLocked(app: *App, grid_id: i64) ?struct { rows: u32, cols: u
     return null;
 }
 
-/// `allow_negative` keeps a position above or left of the grid as a negative
-/// cell instead of clamping it to 0. A drag needs that: Neovim scrolls the
-/// window while the pointer is held past its edge, and row 0 reads as "at the
-/// first line", which stops the scroll. Everything else clamps, because a
-/// press cannot land outside the grid it was captured in.
-pub fn clientPxToCell(
-    app: *App,
-    is_main_window: bool,
-    x: i32,
-    y: i32,
-    cell_w: u32,
-    row_h: u32,
-    allow_negative: bool,
-) CellPos {
-    // Single early return rather than an is_main_window term inside each
-    // offset: this way removing the guard makes the parameter unused, which
-    // Zig rejects. An external window silently taking the main window's
-    // chrome offsets is otherwise invisible until someone clicks.
-    if (!is_main_window) return cellAt(x, y, cell_w, row_h, allow_negative);
-    const origin = surfaceOriginPx(app, true);
-    return cellAt(x - origin.x, y - origin.y, cell_w, row_h, allow_negative);
-}
-
-/// Offset from a window's client origin to its SURFACE origin -- grid 1's cell
-/// (0,0). Only the main window draws chrome inside its own client area, so it
-/// is zero everywhere else, which is why an external window can pass client
-/// pixels to a layer test unchanged and the main window cannot.
+/// Offset from a window's client origin to its SURFACE origin -- the root
+/// grid's cell (0,0): past the main window's chrome, or a normal external
+/// window's editor card (external_windows.normalCardPx). `is_main_window`
+/// false means a normal external surface; a decorated one places its content
+/// through external_windows.decoratedContentOriginPx instead.
 ///
-/// Split out of clientPxToCell because a hit test has to reach surface space
+/// A hit test has to reach surface space
 /// BEFORE comparing against `zonvie_layer.x_px`, which is surface-local
 /// (include/zonvie_core.h), and must not then pay the offset a second time on
 /// the way to the core.
 pub fn surfaceOriginPx(app: *App, is_main_window: bool) render_helpers.SurfaceOrigin {
+    if (!is_main_window) {
+        const card = external_windows.normalCardPx(app, .normal) orelse return .{};
+        return .{ .x = card.grid.left, .y = card.grid.top };
+    }
     // Inside an editor card the grid starts past its margin and padding,
     // whichever side the sidebar is on.
-    if (is_main_window and sidebar_caption.island(app) != null) {
+    if (is_main_window and sidebar_caption.editorCard(app) != null) {
         const insets = sidebar_caption.gridInsetsPx(app);
         return .{ .x = insets.left, .y = insets.top };
     }
@@ -514,7 +503,7 @@ pub fn pointInMainChrome(app: *App, hwnd: c.HWND, px: i32, py: i32) bool {
     if (!app.ext_tabline_enabled) return false;
     const origin = surfaceOriginPx(app, true);
     if (px < origin.x or py < origin.y) return true;
-    const card = sidebar_caption.island(app) != null;
+    const card = sidebar_caption.editorCard(app) != null;
     if (card or (app.tabline_style == .sidebar and app.sidebar_position_right)) {
         var client: c.RECT = undefined;
         if (c.GetClientRect(hwnd, &client) == 0) return false;
@@ -533,7 +522,7 @@ pub fn resolveMainWindowTarget(app: *App, x: i32, y: i32) MouseTarget {
 }
 
 /// resolveMainWindowTarget for any surface: `tbs` and `root_grid_id` name the
-/// surface, and `is_main_window` picks its origin (an external window's is 0).
+/// surface, and `is_main_window` picks its origin (surfaceOriginPx).
 pub fn resolveSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root_grid_id: i64, is_main_window: bool, x: i32, y: i32) MouseTarget {
     const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
     app.mu.lockUncancelable(core.clock.io());
@@ -547,6 +536,7 @@ pub fn resolveSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root
         y - origin.y,
         app.cell_w_px,
         app.rowHeightPx(),
+        if (is_main_window) splitStateFor(app, root_grid_id) else null,
     );
 }
 
@@ -561,9 +551,15 @@ pub fn rebaseSurfaceTarget(app: *App, tbs: *app_mod.TripleBufferedSurface, root_
     app.mu.lockUncancelable(core.clock.io());
     defer app.mu.unlock(core.clock.io());
     const origin = surfaceOriginPx(app, is_main_window);
-    return rebaseToGrid(tbs.committed_layers.slice(), root_grid_id, grid_id, x - origin.x, y - origin.y);
+    const split = if (is_main_window) splitStateFor(app, root_grid_id) else null;
+    return rebaseInCard(tbs.committed_layers.slice(), split, .drag, root_grid_id, grid_id, x - origin.x, y - origin.y);
 }
 
+/// `allow_negative` keeps a position above or left of the grid as a negative
+/// cell instead of clamping it to 0. A drag needs that: Neovim scrolls the
+/// window while the pointer is held past its edge, and row 0 reads as "at the
+/// first line", which stops the scroll. Everything else clamps, because a
+/// press cannot land outside the grid it was captured in.
 fn cellAt(content_x: i32, content_y: i32, cell_w: u32, row_h: u32, allow_negative: bool) CellPos {
     return .{
         .col = axisCell(content_x, cell_w, allow_negative),
@@ -894,7 +890,7 @@ pub fn showUrlCursor(app: *App, target: ?MouseTarget) bool {
         const cell_w = app.cell_w_px;
         const row_h = app.rowHeightPx();
         app.mu.unlock(core.clock.io());
-        const cell = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h);
+        const cell = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h, .hit);
         const col = cell.col;
         const row = cell.row;
         const result = core.zonvie_core_try_cell_has_url(corep, t.grid_id, row, col);
@@ -911,6 +907,107 @@ pub fn showUrlCursor(app: *App, target: ?MouseTarget) bool {
     if (!app.cursor_is_hand) return false;
     _ = c.SetCursor(loadSystemCursor(32649)); // IDC_HAND
     return true;
+}
+
+/// The system cursor for a split islands divider (IDC_SIZEWE, IDC_SIZENS);
+/// null for none, which leaves the pointer to the URL hand and the window
+/// class's arrow. Pure.
+pub fn dividerCursorId(divider: core.split_islands.Divider) ?usize {
+    return switch (divider) {
+        .none => null,
+        .cols => 32644, // IDC_SIZEWE
+        .rows => 32645, // IDC_SIZENS
+    };
+}
+
+test "dividerCursorId: a separator column sizes west-east, a row north-south" {
+    try std.testing.expectEqual(@as(?usize, null), dividerCursorId(.none));
+    try std.testing.expectEqual(@as(?usize, 32644), dividerCursorId(.cols));
+    try std.testing.expectEqual(@as(?usize, 32645), dividerCursorId(.rows));
+}
+
+/// What a press at a main-window point would address, for the pointer's
+/// shape: the press's own target, and the divider its drag would move.
+pub const MainHover = struct {
+    target: MouseTarget,
+    divider: core.split_islands.Divider,
+};
+
+/// The divider a press that resolved to `target` begins a drag of, by the
+/// core's rule (include/zonvie_core.h, zonvie_split_drag_divider): the drag
+/// pressEditorButton begins for a grid 1 target under split islands, none
+/// for any other grid and on the lattice (`split` null). Pure.
+pub fn splitDividerAt(split: ?*const app_mod.split_plan.State, target: MouseTarget) core.split_islands.Divider {
+    const st = split orelse return .none;
+    if (target.grid_id != 1) return .none;
+    var drag: core.split_islands.Drag = .{};
+    core.zonvie_split_map_drag_begin(&st.map, target.x, target.y, &drag);
+    return core.split_islands.dragDivider(drag);
+}
+
+/// resolveMainWindowTarget for a resting pointer, with the divider under it,
+/// from one read of the committed layers and split state: the same lock a
+/// URL hover already took, and nothing more off split islands.
+pub fn resolveMainWindowHover(app: *App, x: i32, y: i32) MainHover {
+    const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
+    app.mu.lockUncancelable(core.clock.io());
+    defer app.mu.unlock(core.clock.io());
+    const origin = surfaceOriginPx(app, true);
+    const split = splitStateFor(app, 1);
+    const target = resolveMouseTarget(app.surf.tbs.committed_layers.slice(), grids, 1, x - origin.x, y - origin.y, app.cell_w_px, app.rowHeightPx(), split);
+    return .{ .target = target, .divider = splitDividerAt(split, target) };
+}
+
+/// The divider the editor drag in progress moves: its press's, until the
+/// release, wherever the pointer has gone. None with no press held on grid 1.
+pub fn heldSplitDivider(app: *const App) core.split_islands.Divider {
+    if (app.press_claim.owner == 0 or app.mouse_press_grid_id != 1) return .none;
+    return core.split_islands.dragDivider(app.mouse_press_split_drag);
+}
+
+/// Show the resize cursor for `divider`; true when it did (the caller
+/// returns TRUE from WM_SETCURSOR). `.none` sets nothing: the pointer is the
+/// URL hand's or the class cursor's, as without split islands. Logs the
+/// divider when it changes, so a run without a display can be checked.
+pub fn showSplitDividerCursor(app: *App, divider: core.split_islands.Divider) bool {
+    if (app.split_divider_shown != divider) {
+        app.split_divider_shown = divider;
+        if (applog.isEnabled()) applog.appLog("[cursor] split divider: {s}\n", .{@tagName(divider)});
+    }
+    const id = dividerCursorId(divider) orelse return false;
+    _ = c.SetCursor(loadSystemCursor(id));
+    return true;
+}
+
+/// Whether a button release must ask for the cursor again: the release ends
+/// the claim (capture is let go) while a resize cursor is the one shown.
+/// Keyed on the shown class, not on the press's drag, so a resize cursor
+/// left from any source is recomputed at release; a release with the arrow
+/// or hand shown needs nothing (set cursor only on class change). Pure.
+pub fn releaseRefreshesCursor(shown: core.split_islands.Divider, left_drag_continues: bool) bool {
+    return !left_drag_continues and shown != .none;
+}
+
+test "releaseRefreshesCursor: only a claim-ending release with a resize cursor shown" {
+    try std.testing.expect(releaseRefreshesCursor(.cols, false));
+    try std.testing.expect(releaseRefreshesCursor(.rows, false));
+    try std.testing.expect(!releaseRefreshesCursor(.cols, true));
+    try std.testing.expect(!releaseRefreshesCursor(.none, false));
+    try std.testing.expect(!releaseRefreshesCursor(.none, true));
+}
+
+/// Ask the window under the pointer for its cursor again, as a pointer move
+/// would: after a divider drag's release no WM_SETCURSOR comes until the
+/// pointer moves, and the resize cursor would stay over whatever it rests on.
+pub fn refreshCursor(hwnd: c.HWND) void {
+    var pt: c.POINT = undefined;
+    if (c.GetCursorPos(&pt) == 0 or c.WindowFromPoint(pt) != hwnd) {
+        if (applog.isEnabled()) applog.appLog("[cursor] refresh skipped: pointer not over the window\n", .{});
+        return;
+    }
+    const at: c.LPARAM = @bitCast(@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.x))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.y))))) << 16));
+    const hit: usize = @bitCast(c.SendMessageW(hwnd, c.WM_NCHITTEST, 0, at));
+    _ = c.SendMessageW(hwnd, c.WM_SETCURSOR, @intFromPtr(hwnd), @bitCast((hit & 0xffff) | (@as(usize, c.WM_MOUSEMOVE) << 16)));
 }
 
 /// The button a mouse message names, and its held-button code (the one
@@ -944,7 +1041,19 @@ pub fn mouseButtonResult(msg: c.UINT) c.LRESULT {
 pub fn pressEditorButton(app: *App, hwnd: c.HWND, msg: c.UINT, wParam: c.WPARAM, target: MouseTarget) void {
     if (uiOwnsCapture(app.press_claim.owner, msg, c.GetCapture() == hwnd)) return;
     const b = mouseButton(msg, wParam);
-    if (app.press_claim.press(b.code)) app.mouse_press_grid_id = target.grid_id;
+    if (app.press_claim.press(b.code)) {
+        app.mouse_press_grid_id = target.grid_id;
+        app.mouse_press_split_drag = .{};
+        if (target.grid_id == 1) {
+            app.mu.lockUncancelable(core.clock.io());
+            defer app.mu.unlock(core.clock.io());
+            if (splitMapFor(app, 1)) |m| core.zonvie_split_map_drag_begin(m, target.x, target.y, &app.mouse_press_split_drag);
+        }
+        // The drag this press began decides the shape until its release:
+        // capture stops WM_SETCURSOR, so it is set here once.
+        const divider = heldSplitDivider(app);
+        if (divider != .none) _ = showSplitDividerCursor(app, divider);
+    }
     if (c.GetCapture() != hwnd) _ = c.SetCapture(hwnd);
     sendMouseButton(app, target.grid_id, b.name, .press, target.x, target.y, wParam);
 }
@@ -1021,20 +1130,125 @@ pub fn resolveMouseTarget(
     y: i32,
     cell_w: u32,
     row_h: u32,
+    /// Split islands' cards and map of the main surface (splitStateFor),
+    /// whose cells are off grid 1's lattice; null on the lattice.
+    split: ?*const app_mod.split_plan.State,
 ) MouseTarget {
     const target = MouseTarget{ .grid_id = root_grid_id, .x = x, .y = y };
     if (cell_w == 0 or row_h == 0 or layers.len <= 1 or grids.len == 0) return target;
+    // The pixel's cell (rootCellAt's) and, under split islands, each float
+    // by the rect it is drawn in: a float over a gap is off the map's cells.
     var hit: app_mod.zonvie_pointer_hit = undefined;
-    if (app_mod.zonvie_core_resolve_pointer_grid(
+    if (core.zonvie_core_resolve_pointer_px(
         grids.ptr,
         grids.len,
         root_grid_id,
-        @divFloor(y, @as(i32, @intCast(row_h))),
-        @divFloor(x, @as(i32, @intCast(cell_w))),
+        if (split) |st| &st.map else null,
+        x,
+        y,
+        cell_w,
+        row_h,
         0, // a click
         &hit,
     ) == 0) return target;
-    return rebaseToGrid(layers, root_grid_id, hit.grid_id, x, y);
+    return rebaseInCard(layers, split, .owned, root_grid_id, hit.grid_id, x, y);
+}
+
+/// rebaseToGrid for a pointer event on a surface that may be laid out as
+/// split islands (`split`, null on the lattice). A split window's card is
+/// wider than its layer: the pixel the window's cell is read at is the
+/// core's (zonvie_split_map_window_pointer_px), by `rule`:
+///   - `.owned` (a press, a wheel event, a hover the core's hit test gave to
+///     `grid_id`): a pixel of the layer, so the cell lies inside the grid;
+///   - `.drag` (a drag in the grid a press chose, and its release): on the
+///     card's padding or stretched slack the layer's edge pixel, so a drag
+///     resting where it was pressed does not scroll the window; past the
+///     card the pixel itself, so the rows and columns run on.
+/// Any other grid (a float, a grid on the lattice) and the root keep their
+/// own pixel, as rebaseToGrid. Pure.
+pub fn rebaseInCard(
+    layers: []const app_mod.SurfaceLayer,
+    split: ?*const app_mod.split_plan.State,
+    rule: core.split_islands.PointerRule,
+    root_grid_id: i64,
+    grid_id: i64,
+    x: i32,
+    y: i32,
+) MouseTarget {
+    var at_x = x;
+    var at_y = y;
+    if (split) |st| _ = core.zonvie_split_map_window_pointer_px(&st.map, &st.cards, st.len, grid_id, @intFromEnum(rule), x, y, &at_x, &at_y);
+    const t = rebaseToGrid(layers, root_grid_id, grid_id, at_x, at_y);
+    // A layer that has gone leaves the root its own pixel.
+    return if (t.grid_id == grid_id) t else .{ .grid_id = t.grid_id, .x = x, .y = y };
+}
+
+/// Which of the core's two pixel -> grid 1 cell rules under split islands a
+/// pointer event reads (include/zonvie_core.h). On the lattice they are one.
+pub const CellRule = union(enum) {
+    /// A press, a wheel event, a hover: the cell that owns the pixel
+    /// (zonvie_split_map_hit_cell_at). A card's pixels are its window's.
+    hit,
+    /// A drag in progress and its release, with the drag its press began
+    /// (App.mouse_press_split_drag): zonvie_split_map_drag_cell_at. A
+    /// pressed separator or statusline moves a cell per cell the pointer has
+    /// travelled; any other cell, and every cell of an all-zero drag, is the
+    /// pixel's position (zonvie_split_map_cell_at).
+    position: core.split_islands.Drag,
+};
+
+/// The root grid cell at surface px (x, y): on its lattice, or under split
+/// islands the cell the core's map gives by `rule`. By either rule the gap
+/// between two cards is the separator or statusline cell that parts them,
+/// so a press and drag there resize the windows as on the lattice. Pure.
+pub fn rootCellAt(split_map: ?*const core.SplitMap, x: i32, y: i32, cell_w: u32, row_h: u32, rule: CellRule) CellPos {
+    if (split_map) |m| {
+        var row: i32 = 0;
+        var col: i32 = 0;
+        switch (rule) {
+            .hit => core.zonvie_split_map_hit_cell_at(m, x, y, &row, &col),
+            .position => |drag| core.zonvie_split_map_drag_cell_at(m, &drag, x, y, &row, &col),
+        }
+        return .{ .row = row, .col = col };
+    }
+    std.debug.assert(cell_w > 0 and row_h > 0);
+    return .{ .row = @divFloor(y, @as(i32, @intCast(row_h))), .col = @divFloor(x, @as(i32, @intCast(cell_w))) };
+}
+
+/// The main surface's split map while split islands are drawn, else null:
+/// the one published with the committed set, which the next paint draws.
+/// Caller holds `app.mu` for as long as it reads the map.
+pub fn splitMapFor(app: *const App, root_grid_id: i64) ?*const core.SplitMap {
+    return if (splitStateFor(app, root_grid_id)) |st| &st.map else null;
+}
+
+/// splitMapFor with the cards the map was published with. Caller holds
+/// `app.mu` for as long as it reads the state.
+pub fn splitStateFor(app: *const App, root_grid_id: i64) ?*const app_mod.split_plan.State {
+    if (root_grid_id != 1) return null;
+    const st = app.splitOfSet(app.surf.tbs.committed_index);
+    if (!st.active or !sidebar_caption.splitIslands(app)) return null;
+    return st;
+}
+
+/// Where cell (`row`, `col`) of `grid_id` is drawn on the main surface, in
+/// surface px (add surfaceOriginPx for client px): the one cell -> pixel rule
+/// for everything placed against a main-surface cell (the IME caret, an
+/// external popup's anchor). render_helpers.surfaceCellPx with the map the
+/// next paint draws and the grid's committed layer: under split islands the
+/// core's place for a grid 1 cell or a split window's, else plain cells of
+/// `cell_w` x `row_h` from the grid's layer. A grid in its own font is laid
+/// out in its font's cells, which the caller passes. `app.mu` held.
+pub fn mainSurfaceCellPxLocked(app: *const App, grid_id: i64, row: i32, col: i32, cell_w: u32, row_h: u32) [2]i32 {
+    return render_helpers.surfaceCellPx(
+        if (app.gridCellPx(grid_id) == null) splitMapFor(app, 1) else null,
+        grid_id,
+        row,
+        col,
+        render_helpers.layerOriginPx(app_mod.SurfaceLayer, app.surf.tbs.committed_layers.slice(), grid_id, 1),
+        @intCast(cell_w),
+        @intCast(row_h),
+    );
 }
 
 /// Rebase a surface-local point into the layer a press already chose, for the
@@ -1092,7 +1306,9 @@ pub fn sendMouseButton(
     app.mu.unlock(core.clock.io());
 
     const drag = action == .drag;
-    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h);
+    // A press names the cell that owns the pixel, as the hit test that chose
+    // `grid_id` did; the drag and release after it report positions.
+    const cell = gridCellAt(app, grid_id, gf, x, y, cell_w, row_h, if (action == .press) .hit else .{ .position = app.mouse_press_split_drag });
     const mod_buf = buildMouseModifiers(wParam);
 
     core.zonvie_core_send_mouse_input(
@@ -1139,15 +1355,39 @@ pub fn handleMouseWheel(
 
     // Calculate cell position (include linespace in row height).
     // Mirror the click handler's content-offset rules (window.zig WM_LBUTTONDOWN):
-    // titlebar tabline shifts Y, left sidebar shifts X. External windows
-    // (floating windows) have neither, so only apply offsets for the main window.
+    // the surface origin (surfaceOriginPx) is taken off first.
     const is_main_window = if (app.hwnd) |main_hwnd| hwnd == main_hwnd else false;
+    // surfaceOriginPx's non-main origin is a normal surface's card; a
+    // decorated surface's sentinel grid has no card and keeps client pixels.
+    const origin: render_helpers.SurfaceOrigin = if (is_main_window or external_windows.classifyExternalSurface(grid_id) == .normal)
+        surfaceOriginPx(app, is_main_window)
+    else
+        .{};
     const px: i32 = @intCast(pt.x);
     const py: i32 = @intCast(pt.y);
     // Clicks there are the chrome's; a wheel clamped its negative cell to 0
     // and scrolled whatever window sat at row 0 or column 0.
     if (is_main_window and pointInMainChrome(app, hwnd, px, py)) return;
-    const cell = clientPxToCell(app, is_main_window, px, py, cell_w, row_h, false);
+    // The surface cell under the pointer, as a click names it
+    // (resolveMouseTarget): under split islands the map's, so the wheel
+    // scrolls the window whose card the pointer is over and not the one the
+    // plain lattice would put there.
+    // The map is copied out of the lock for the resolve below, which tests
+    // each float by its drawn rect (zonvie_core_resolve_pointer_px).
+    var split_map: core.SplitMap = undefined;
+    var have_split_map = false;
+    const cell = blk: {
+        if (is_main_window and sidebar_caption.splitIslands(app)) {
+            app.mu.lockUncancelable(core.clock.io());
+            defer app.mu.unlock(core.clock.io());
+            if (splitMapFor(app, grid_id)) |m| {
+                split_map = m.*;
+                have_split_map = true;
+                break :blk rootCellAt(m, px - origin.x, py - origin.y, cell_w, row_h, .hit);
+            }
+        }
+        break :blk cellAt(px - origin.x, py - origin.y, cell_w, row_h, false);
+    };
     const col = cell.col;
     const row = cell.row;
 
@@ -1167,18 +1407,15 @@ pub fn handleMouseWheel(
         // window, and that one hit-tested floats an external surface hosts.
         const grids: []const app_mod.GridInfo = if (corep) |cp| app.getVisibleGridsCached(cp) else &.{};
         var hit: app_mod.zonvie_pointer_hit = undefined;
-        if (grids.len > 0 and app_mod.zonvie_core_resolve_pointer_grid(
-            grids.ptr,
-            grids.len,
-            grid_id,
-            row,
-            col,
-            // Vertical wheel only: a float showing all its lines lets it
-            // through. "Can scroll" is a line-count test, so a sideways wheel
-            // over a nowrap float must still reach the float (as on macOS).
-            if (horizontal) 0 else 1,
-            &hit,
-        ) != 0) {
+        // Vertical wheel only: a float showing all its lines lets it
+        // through. "Can scroll" is a line-count test, so a sideways wheel
+        // over a nowrap float must still reach the float (as on macOS).
+        const require_scrollable: c_int = if (horizontal) 0 else 1;
+        const found = grids.len > 0 and (if (have_split_map)
+            core.zonvie_core_resolve_pointer_px(grids.ptr, grids.len, grid_id, &split_map, px - origin.x, py - origin.y, cell_w, row_h, require_scrollable, &hit)
+        else
+            app_mod.zonvie_core_resolve_pointer_grid(grids.ptr, grids.len, grid_id, row, col, require_scrollable, &hit)) != 0;
+        if (found) {
             target_grid_id = hit.grid_id;
             target_row = hit.row;
             target_col = hit.col;
@@ -1188,15 +1425,15 @@ pub fn handleMouseWheel(
     // resolver answers in the surface's global cells, not the grid's font.
     {
         app.mu.lockUncancelable(core.clock.io());
-        const origin = surfaceOriginPx(app, is_main_window);
         const layers: []const app_mod.SurfaceLayer = if (is_main_window)
             app.surf.tbs.committed_layers.slice()
         else if (app.external_windows.get(grid_id)) |w| w.surf.tbs.committed_layers.slice() else &.{};
-        const t = rebaseToGrid(layers, grid_id, target_grid_id, px - origin.x, py - origin.y);
+        const split = if (is_main_window) splitStateFor(app, grid_id) else null;
+        const t = rebaseInCard(layers, split, .owned, grid_id, target_grid_id, px - origin.x, py - origin.y);
         const gf = app.gridCellPx(t.grid_id);
         app.mu.unlock(core.clock.io());
         if (gf != null and t.grid_id == target_grid_id) {
-            const local = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h);
+            const local = gridCellAt(app, t.grid_id, gf, t.x, t.y, cell_w, row_h, .hit);
             target_row = @max(0, local.row);
             target_col = @max(0, local.col);
         }
@@ -1305,7 +1542,9 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
     var row_h_px = global_row_h_px;
     var font_id: u32 = 0;
     var ease_px: i32 = 0;
-    var main_layer: [2]i32 = .{ 0, 0 };
+    // The cell's place on its surface: an external surface's layers are on
+    // the lattice; the main surface's by its own rule.
+    var cell_px: [2]i32 = .{ 0, 0 };
     const ext_surface = blk: {
         app.mu.lockUncancelable(core.clock.io());
         defer app.mu.unlock(core.clock.io());
@@ -1317,7 +1556,10 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
         }
         ease_px = @intFromFloat(@round(drawnEaseOffsetPxLocked(app, grid_id)));
         const es = imeExternalSurfaceLocked(app, grid_id);
-        if (es == null) main_layer = render_helpers.layerOriginPx(app_mod.SurfaceLayer, app.surf.tbs.committed_layers.slice(), grid_id, 1);
+        cell_px = if (es == null)
+            mainSurfaceCellPxLocked(app, grid_id, row, col, cell_w, row_h_px)
+        else
+            .{ col * @as(i32, @intCast(cell_w)), row * @as(i32, @intCast(row_h_px)) };
         break :blk es;
     };
     const decorated = imeDecoratedOrigin(app, ext_surface);
@@ -1330,11 +1572,11 @@ fn imeCursorClientPoint(app: *App, corep: *app_mod.zonvie_core, main_hwnd: c.HWN
         origin_y += es.y_px;
     } else {
         const origin = surfaceOriginPx(app, true);
-        origin_x += origin.x + main_layer[0];
-        origin_y += origin.y + main_layer[1];
+        origin_x += origin.x;
+        origin_y += origin.y;
     }
-    const x = origin_x + col * @as(c.LONG, @intCast(cell_w));
-    const y = origin_y + row * @as(c.LONG, @intCast(row_h_px)) + ease_px;
+    const x = origin_x + cell_px[0];
+    const y = origin_y + cell_px[1] + ease_px;
     return .{
         .coord_hwnd = coord_hwnd,
         .pt_cursor = .{ .x = x, .y = y },
@@ -1838,4 +2080,58 @@ pub fn updateExternalWindowsBlinkState(app: *App) void {
             _ = c.InvalidateRect(ext_hwnd, null, c.FALSE);
         }
     }
+}
+
+test "rebaseInCard: a card's padding is its window's edge cell for a press and a resting drag; past the card a drag runs on" {
+    // Two windows side by side at 100 %: cell 11 x 22, margin 6, padding 6,
+    // gap 8. Grid 2: card x 6..479, grid x 12..473. Grid 3: card x 488..,
+    // grid x 494..; both grids y 12..231, a statusline row in each card.
+    const si = core.split_islands;
+    const splits = [_]si.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 10, .cols = 42, .has_status = true },
+    };
+    const l = try si.layout(&splits, 12, 85, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const map = si.toMap(&l, &splits, 12, 85);
+    var cards: [2]core.Card = undefined;
+    var layers: [3]app_mod.SurfaceLayer = undefined;
+    layers[0] = .{ .grid_id = 1, .anchor_grid = 0, .x_px = 0, .y_px = 0, .rows = 12, .cols = 85, .z = 0, .follows_scroll = false };
+    for (l.cards(), splits, 0..) |card, s, i| {
+        cards[i] = .{ .grid_id = card.grid_id, .x_px = card.x_px, .y_px = card.y_px, .w_px = card.w_px, .h_px = card.h_px };
+        layers[i + 1] = .{ .grid_id = card.grid_id, .anchor_grid = 1, .x_px = card.grid_x_px, .y_px = card.grid_y_px, .rows = s.rows, .cols = s.cols, .z = @intCast(i + 1), .follows_scroll = false };
+    }
+    var st: app_mod.split_plan.State = .{};
+    st.set(&cards, &map);
+    try std.testing.expectEqual(@as(i32, 494), layers[2].x_px);
+    const cellOf = struct {
+        // The window-local cell sendMouseButton reads at the target.
+        fn f(t: MouseTarget) [3]i64 {
+            var row: i32 = 0;
+            var col: i32 = 0;
+            core.zonvie_core_pointer_cell_in_grid(@floatFromInt(t.x), @floatFromInt(t.y), 0, 11, 22, 42 * 11, 10 * 22, 10, 42, 0, 0, &row, &col);
+            return .{ t.grid_id, row, col };
+        }
+    }.f;
+    const y: i32 = 12 + 3 * 22 + 4; // row 3
+    for ([_]core.split_islands.PointerRule{ .owned, .drag }) |rule| {
+        // Grid 3's left padding (488..493), top padding (6..11) and right
+        // padding: its first column, first row, last column.
+        try std.testing.expectEqual([3]i64{ 3, 3, 0 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 488, y)));
+        try std.testing.expectEqual([3]i64{ 3, 3, 0 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 493, y)));
+        try std.testing.expectEqual([3]i64{ 3, 0, 5 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 494 + 5 * 11, 6)));
+        try std.testing.expectEqual([3]i64{ 3, 3, 41 }, cellOf(rebaseInCard(&layers, &st, rule, 1, 3, 494 + 42 * 11 + 5, y)));
+        // In the grid the pixel is the layer's own.
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = 7, .y = y - 12 }, rebaseInCard(&layers, &st, rule, 1, 3, 501, y));
+        // The root keeps its pixel, as does a grid whose layer has gone.
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 1, .x = 490, .y = 8 }, rebaseInCard(&layers, &st, rule, 1, 1, 490, 8));
+        try std.testing.expectEqual(MouseTarget{ .grid_id = 1, .x = 490, .y = 8 }, rebaseInCard(layers[0..2], &st, rule, 1, 3, 490, 8));
+    }
+    // A drag past the card: the gap (480..487) and the margin above run on,
+    // so Neovim scrolls the window; the statusline row is the row past it.
+    try std.testing.expectEqual([3]i64{ 3, 3, -1 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 487, y)));
+    try std.testing.expectEqual([3]i64{ 3, -1, 5 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 494 + 5 * 11, 5)));
+    try std.testing.expectEqual([3]i64{ 3, 10, 5 }, cellOf(rebaseInCard(&layers, &st, .drag, 1, 3, 494 + 5 * 11, 12 + 10 * 22)));
+    // On the lattice (no split state) nothing is moved.
+    try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = -6, .y = -6 }, rebaseInCard(&layers, null, .drag, 1, 3, 488, 6));
+    try std.testing.expectEqual(MouseTarget{ .grid_id = 3, .x = -6, .y = -6 }, rebaseInCard(&layers, null, .owned, 1, 3, 488, 6));
 }

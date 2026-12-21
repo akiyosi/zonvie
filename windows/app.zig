@@ -16,6 +16,7 @@ const external_windows = @import("ui/external_windows.zig");
 const sidebar_caption = @import("ui/sidebar_caption.zig");
 const caption_reveal = @import("ui/caption_reveal.zig");
 const scroll_ease = core.scroll_ease;
+pub const split_plan = core.split_plan;
 pub const PaintRetryState = render_pipeline_helpers.PaintRetryState;
 
 // Re-export core types used across modules
@@ -2970,6 +2971,17 @@ pub const SurfacePaintState = struct {
     /// (planLayerFrame), reused so a paint does not allocate.
     damage_spans: std.ArrayListUnmanaged(core.damage_bands.Band) = .empty,
     bands: std.ArrayListUnmanaged(core.damage_bands.Band) = .empty,
+    /// Split islands only: each damage span with its owner's columns
+    /// (content px), so the present leaves out what the full-width bands
+    /// only redrew unchanged. Empty without split islands.
+    split_damage: std.ArrayListUnmanaged(c.RECT) = .empty,
+    /// A span could not be recorded there: the present falls back to the
+    /// bands, which cover it.
+    split_damage_lost: bool = false,
+    /// Split islands only: the client px rects this partial frame restores
+    /// to the ground and the cards before its rows (planSplitBaseRestores).
+    /// Empty unless a translucent layer blends outside the window grids.
+    split_restore: std.ArrayListUnmanaged(c.RECT) = .empty,
     /// The layers where the paint being drawn places them (planLayerFrame),
     /// reused so a paint does not allocate.
     drawn_layers: std.ArrayListUnmanaged(SurfaceLayer) = .empty,
@@ -3031,6 +3043,8 @@ pub const SurfacePaintState = struct {
         }
         self.layers.deinit(alloc);
         self.damage_spans.deinit(alloc);
+        self.split_damage.deinit(alloc);
+        self.split_restore.deinit(alloc);
         self.bands.deinit(alloc);
         self.drawn_layers.deinit(alloc);
         self.root_ease.release(row_vb_budget, &self.row_vb_retained_bytes);
@@ -3637,6 +3651,21 @@ pub fn rootRowBandPx(row: u32, row_count: usize, row_h_px: i32, extent_h_px: u32
     return .{ top, bottom };
 }
 
+/// One piece of grid 1 under split islands, as drawSurfaceRowsVBFromSlots
+/// draws its rows: moved by (dx, dy) surface px, its scissor's left and
+/// right edges `left`/`right` in client px (the piece's cells).
+pub const RootPiece = struct {
+    dx: i32,
+    dy: i32,
+    left: i32,
+    right: i32,
+
+    /// Piece `p` of a surface whose content starts at `x_offset`.
+    pub fn of(p: split_plan.Piece, x_offset: i32) RootPiece {
+        return .{ .dx = p.dx, .dy = p.dy, .left = x_offset + p.cells.x, .right = x_offset + p.cells.right() };
+    }
+};
+
 pub fn drawSurfaceRowsVBFromSlots(
     g: *d3d11.Renderer,
     budget: *RowVBPhysicalBudget,
@@ -3670,8 +3699,20 @@ pub fn drawSurfaceRowsVBFromSlots(
     ease_offset_px: ?f32,
     log_enabled: bool,
     metrics: *SurfaceRowDrawMetrics,
+    /// Split islands: these rows drawn as one piece of grid 1, moved to
+    /// where the map shows them and cut to its cells. Null on the lattice.
+    piece: ?RootPiece,
 ) !void {
+    // A piece is drawn only under its own scissor: unclipped, its rows'
+    // full-width backgrounds would cover the cards and the gaps.
+    std.debug.assert(piece == null or (rs_set_sc_fn != null and ease_offset_px == null));
     const row_count: usize = if (rows_to_draw) |rows| rows.len else row_map.len;
+    const shift_x: f32 = if (piece) |p| @floatFromInt(p.dx) else 0;
+    const shift_y: i32 = if (piece) |p| p.dy else 0;
+    const sc_left: i32 = if (piece) |p| p.left else x_offset;
+    const sc_right: i32 = if (piece) |p| p.right else content_right;
+    // The bands are where rows are shown: a piece's rows by its place.
+    const band_origin_y_px = root_origin_y_px + shift_y;
     var vp_dirty = false;
     var i: usize = 0;
     while (i < row_count) : (i += 1) {
@@ -3712,10 +3753,10 @@ pub fn drawSurfaceRowsVBFromSlots(
             // the row's alpha is reset rather than compounded.
             if (ctx_ptr != null and rs_set_sc_fn != null and row_h_px > 0) {
                 const band = rootRowBandPx(row, row_map.len, row_h_px, root_extent_h_px);
-                const clear_top = y_offset + band[0];
-                const clear_bot = y_offset + band[1];
-                var sc: c.D3D11_RECT = .{ .left = x_offset, .top = clear_top, .right = content_right, .bottom = clear_bot };
-                if (!clipRootRowToBand(&sc, damage_bands, y_offset, root_origin_y_px, row, row_h_px)) {
+                const clear_top = y_offset + band[0] + shift_y;
+                const clear_bot = y_offset + band[1] + shift_y;
+                var sc: c.D3D11_RECT = .{ .left = sc_left, .top = clear_top, .right = sc_right, .bottom = clear_bot };
+                if (!clipRootRowToBand(&sc, damage_bands, y_offset, band_origin_y_px, row, row_h_px)) {
                     metrics.drawn_rows += 1;
                     continue;
                 }
@@ -3774,16 +3815,16 @@ pub fn drawSurfaceRowsVBFromSlots(
         const row_shift = render_pipeline_helpers.rootRowShift(slotRowShiftPx(slot, row, row_h_px), ease_offset_px != null);
         if (ctx_ptr != null and rs_set_sc_fn != null and row_h_px > 0) {
             const band = rootRowBandPx(row, row_map.len, row_h_px, root_extent_h_px);
-            const top = y_offset + band[0];
-            const bottom = y_offset + band[1];
+            const top = y_offset + band[0] + shift_y;
+            const bottom = y_offset + band[1] + shift_y;
             var sc: c.D3D11_RECT = .{
-                .left = x_offset,
+                .left = sc_left,
                 .top = top,
-                .right = content_right,
+                .right = sc_right,
                 .bottom = bottom,
             };
             if (ease_offset_px == null) {
-                if (!clipRootRowToBand(&sc, damage_bands, y_offset, root_origin_y_px, row, row_h_px)) {
+                if (!clipRootRowToBand(&sc, damage_bands, y_offset, band_origin_y_px, row, row_h_px)) {
                     metrics.drawn_rows += 1;
                     continue;
                 }
@@ -3840,7 +3881,7 @@ pub fn drawSurfaceRowsVBFromSlots(
         }
         // Core row vertices are grid-local pixels against this viewport,
         // offset by where the layer sits inside it.
-        g.setLayerTransformScrolled(layer_origin_x_px, layer_origin_y_px + row_shift.transform_dy_px, base_vp.w, base_vp.h, ease_offset_px orelse 0) catch {
+        g.setLayerTransformScrolled(layer_origin_x_px + shift_x, layer_origin_y_px + @as(f32, @floatFromInt(shift_y)) + row_shift.transform_dy_px, base_vp.w, base_vp.h, ease_offset_px orelse 0) catch {
             metrics.skipped_empty += 1;
             metrics.failed_rows += 1;
             continue;
@@ -3919,6 +3960,7 @@ pub fn drawRowModeSetupAndRowsFromSlots(
             .sidebar_x_px = params.sidebar_x_px,
             .tabbar_bg_color = params.tabbar_bg_color,
             .island = params.island,
+            .split = if (params.split) |s| s.cards else null,
         },
     );
 
@@ -3942,6 +3984,19 @@ pub fn drawRowModeSetupAndRowsFromSlots(
     };
 
     // 3. Draw row VBs (no app_mu needed — TBS refcount protects data).
+    // Split islands: grid 1 in pieces, each under its own scissor.
+    if (params.split) |split| {
+        // What translucent layers blend onto outside the window grids, put
+        // back before the pieces and strips that are drawn over it. Empty on
+        // every frame without such a layer: no draw, no state change.
+        if (params.split_restore.len != 0) {
+            std.debug.assert(params.preserve_back);
+            try g.restoreSplitBase(split.cards, params.split_restore);
+            g.setContentViewport(vp_x_offset, vp_y_offset, vp_width, params.content_height);
+        }
+        try drawSplitRootRows(g, budget, surface_retained_bytes, row_map, pool, row_vbs, rows_to_draw, &result, rs_set_vp_fn, base_vp, params, split, log_enabled);
+        return result;
+    }
     if (!params.use_row_scissor) {
         if (log_enabled) applog.appLog("[row-mode] full scissor (no per-row)\n", .{});
         if (result.rs_set_sc_fn) |f| {
@@ -4011,6 +4066,7 @@ pub fn drawRowModeSetupAndRowsFromSlots(
             if (eased) params.root_ease.?.offset_px else null,
             log_enabled,
             &result.metrics,
+            null,
         );
         if (eased) result.metrics.failed_rows += params.root_ease.?.drawRetained(
             g,
@@ -4023,6 +4079,94 @@ pub fn drawRowModeSetupAndRowsFromSlots(
     }
 
     return result;
+}
+
+/// Grid 1's rows under split islands: each piece's rows of `rows_to_draw`
+/// moved to where the map shows them and cut to its cells (RootPiece), then
+/// the run-on strips the frame's bands reach. Rows in no piece (the
+/// separators, which are the gaps, and the rows under the windows) are not
+/// drawn. Grid 1 never eases under the windows that cover it, so there is no
+/// eased region here. No allocation.
+fn drawSplitRootRows(
+    g: *d3d11.Renderer,
+    budget: *RowVBPhysicalBudget,
+    surface_retained_bytes: *usize,
+    row_map: []const RowMapping,
+    pool: *const SlotPool,
+    row_vbs: []RowVB,
+    rows_to_draw: []const u32,
+    result: *RowModeDrawResult,
+    rs_set_vp_fn: ?RSSetViewportsFn,
+    base_vp: BaseViewport,
+    params: RowModeDrawParams,
+    split: SplitDraw,
+    log_enabled: bool,
+) !void {
+    const set_sc = result.rs_set_sc_fn orelse return;
+    for (split.prepared.pieceSlice()) |p| {
+        const lo = std.sort.lowerBound(u32, rows_to_draw, p.row, orderU32);
+        const hi = std.sort.lowerBound(u32, rows_to_draw, p.row + p.rows, orderU32);
+        if (lo == hi) continue;
+        try drawSurfaceRowsVBFromSlots(
+            g,
+            budget,
+            surface_retained_bytes,
+            row_map,
+            pool,
+            row_vbs,
+            rows_to_draw[lo..hi],
+            result.ctx_ptr,
+            set_sc,
+            rs_set_vp_fn,
+            base_vp,
+            params.x_offset,
+            params.y_offset,
+            params.content_right,
+            params.row_h_px,
+            params.layer_origin_x_px,
+            params.layer_origin_y_px,
+            params.root_rows_may_be_empty,
+            0,
+            params.damage_bands,
+            params.root_origin_y_px,
+            null,
+            log_enabled,
+            &result.metrics,
+            RootPiece.of(p, params.x_offset),
+        );
+    }
+
+    // The strips run a row's edge backgrounds on past its piece; drawn with
+    // it, so wherever a band redraws the row (all of them on a frame that
+    // redraws everything, which has no bands to clip to).
+    for (split.prepared.stripSlice()) |s| {
+        var sc: c.D3D11_RECT = .{
+            .left = params.x_offset + s.rect.x,
+            .top = params.y_offset + s.rect.y,
+            .right = params.x_offset + s.rect.right(),
+            .bottom = params.y_offset + s.rect.bottom(),
+        };
+        if (params.damage_bands.len != 0) {
+            const band = for (params.damage_bands) |b| {
+                if (s.rect.y < b.bottom_px and s.rect.bottom() > b.top_px) break b;
+            } else continue;
+            sc.top = @max(sc.top, params.y_offset + band.top_px);
+            sc.bottom = @min(sc.bottom, params.y_offset + band.bottom_px);
+        } else if (params.preserve_back) continue;
+        if (sc.right <= sc.left or sc.bottom <= sc.top) continue;
+        set_sc(result.ctx_ptr, 1, &sc);
+        g.drawStripRect(
+            @floatFromInt(s.rect.x),
+            @floatFromInt(s.rect.y),
+            @floatFromInt(s.rect.right()),
+            @floatFromInt(s.rect.bottom()),
+            base_vp.w,
+            base_vp.h,
+            s.color,
+        ) catch {
+            result.metrics.failed_rows += 1;
+        };
+    }
 }
 
 fn orderU32(key: u32, item: u32) std.math.Order {
@@ -4241,6 +4385,59 @@ pub fn snappedContentHeight(client_h: u32, cell_total_h_px: u32, y_offset: u32) 
     return @max(snapped, safe_cell_h);
 }
 
+/// Split islands as a row frame draws them. Only the main surface has them.
+/// Invariant: `prepared` was made from the cards in `cards` and the pinned
+/// grid 1 rows of this frame.
+pub const SplitDraw = struct {
+    cards: d3d11.Renderer.SplitCards,
+    /// The pieces of grid 1, the run-on strips and grid 1's bottom
+    /// (split_plan.prepareFrom), surface px.
+    prepared: *const split_plan.Prepared,
+    /// The segments the pieces came from (split_plan.State.segments), for
+    /// carrying grid 1's damage through the map (planLayerFrame).
+    segments: []const split_plan.Segment,
+
+    /// The shift that draws row `row` of grid 1 where the map shows it, or
+    /// null when no piece holds it (a separator, a row under a window).
+    pub fn pieceOf(self: SplitDraw, row: u32) ?split_plan.Piece {
+        for (self.prepared.pieceSlice()) |p| {
+            if (row >= p.row and row < p.row + p.rows) return p;
+        }
+        return null;
+    }
+};
+
+/// Grid 1's committed rows as split_plan.prepareFrom reads them: a row's
+/// slot vertices, empty for a row with no slot, null past the grid.
+pub const RootRowVerts = struct {
+    row_map: []const RowMapping,
+    pool: *const SlotPool,
+
+    pub fn rowVerts(self: RootRowVerts, row: u32) ?[]const Vertex {
+        if (row >= self.row_map.len) return null;
+        const m = self.row_map[row];
+        if (m.slot == SLOT_NONE) return &.{};
+        return self.pool.slotPtrConst(m.slot).verts.items;
+    }
+};
+
+/// What a split islands frame owes to its own previous frame: the cards,
+/// the grid 1 segments and where the surface sits in the client. Only a
+/// cleared frame draws the ground, the gaps and the cards' padding, so a
+/// frame whose key differs from the last presented one redraws everything.
+/// A float that moved or closed is not in the key: every commit of a new
+/// layer list already redraws the surface whole, in any mode
+/// (TripleBufferedSurface.commitFlush sets pending_paint_full). Pure; no
+/// allocation.
+pub fn splitLayoutKey(cards: []const core.Card, segs: []const split_plan.Segment, origin_px: [2]i32, w_px: u32, h_px: u32) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.sliceAsBytes(cards));
+    h.update(std.mem.sliceAsBytes(segs));
+    const frame = [_]i64{ origin_px[0], origin_px[1], w_px, h_px };
+    h.update(std.mem.asBytes(&frame));
+    return h.final();
+}
+
 /// Parameters for shared row-mode draw sequence (drawEx setup + drawSurfaceRowsVBFromSlots + bloom collect).
 /// Used by both main window WM_PAINT and external window paint path.
 pub const RowModeDrawParams = struct {
@@ -4279,6 +4476,13 @@ pub const RowModeDrawParams = struct {
     sidebar_x_px: ?i32 = null,
     tabbar_bg_color: ?[4]f32 = null,
     island: ?d3d11.Renderer.Island = null,
+    /// Split islands: the cards drawEx draws on a cleared frame, and grid 1
+    /// drawn in pieces (drawSplitRootRows) instead of on its lattice.
+    split: ?SplitDraw = null,
+    /// Split islands, a frame that keeps back_tex: client px rects put back
+    /// to the ground and the cards before any row is drawn
+    /// (planSplitBaseRestores), else empty.
+    split_restore: []const c.RECT = &.{},
     /// The root grid's smooth scroll, when this frame draws it eased.
     root_ease: ?*const GridEase = null,
 
@@ -4407,6 +4611,16 @@ pub const LayerFramePlanParams = struct {
     root_scroll_rect: ?c.RECT = null,
     /// Smooth scrolling for this frame; null draws every layer at rest.
     ease: ?LayerEaseInput = null,
+    /// Split islands: where grid 1's rows are shown (SplitDraw.segments).
+    /// Its damage then lies at those places, and a band redraws the rows
+    /// shown in it, not those its lattice would put there. Null without
+    /// split islands; empty for a layout that shows no grid 1 row (windows
+    /// without statuslines and no row under them), whose grid 1 rows then
+    /// damage nothing and are drawn nowhere.
+    root_segments: ?[]const split_plan.Segment = null,
+    /// The pieces drawn from those segments (SplitDraw.prepared), whose
+    /// columns bound grid 1's present damage. Empty otherwise.
+    root_pieces: []const split_plan.Piece = &.{},
     log_enabled: bool,
 };
 
@@ -4512,6 +4726,9 @@ pub fn planLayerFrame(
 ) error{OutOfMemory}!void {
     const paint = src.paint;
     paint.bands.clearRetainingCapacity();
+    paint.split_damage.clearRetainingCapacity();
+    paint.split_damage_lost = false;
+    paint.split_restore.clearRetainingCapacity();
     // Filled before any early return: the draw places the layers from it.
     paint.drawn_layers.clearRetainingCapacity();
     try paint.drawn_layers.appendSlice(src.alloc, layers);
@@ -4711,15 +4928,47 @@ pub fn planLayerFrame(
     spans.clearRetainingCapacity();
     const root = drawn[0];
     try spans.ensureUnusedCapacity(src.alloc, p.rows_to_draw.items.len + 3);
-    for (p.rows_to_draw.items) |row| {
+    if (p.root_segments) |segs| {
+        // Each row at every place a segment shows it (side-by-side
+        // statuslines share a row); a row in none is not shown.
+        var at: [split_plan.max_segments][2]i32 = undefined;
+        for (p.rows_to_draw.items) |row| {
+            const k = split_plan.rootRowBands(segs, row, row + 1, root_h, &at);
+            for (at[0..k]) |b| try spans.append(src.alloc, .{ .top_px = root.y_px + b[0], .bottom_px = root.y_px + b[1] });
+        }
+    } else for (p.rows_to_draw.items) |row| {
         const top = root.y_px + @as(i32, @intCast(row)) * root_h;
         spans.appendAssumeCapacity(.{ .top_px = top, .bottom_px = top + root_h });
     }
     if (p.root_scroll_rect) |sr| spans.appendAssumeCapacity(.{ .top_px = sr.top - p.y_offset, .bottom_px = sr.bottom - p.y_offset });
+    const split = p.root_segments != null;
+    if (split) {
+        // Grid 1's spans across the columns its pieces paint; a root scroll
+        // moved the full width.
+        var at: [split_plan.max_segments]split_plan.Rect = undefined;
+        for (p.rows_to_draw.items) |row| {
+            const k = split_plan.rootRowRects(p.root_pieces, row, row + 1, root_h, &at);
+            for (at[0..k]) |r| try paint.split_damage.append(src.alloc, .{
+                .left = root.x_px + r.x,
+                .top = root.y_px + r.y,
+                .right = root.x_px + r.right(),
+                .bottom = root.y_px + r.bottom(),
+            });
+        }
+        if (p.root_scroll_rect) |sr| try paint.split_damage.append(src.alloc, .{
+            .left = -p.x_offset,
+            .top = sr.top - p.y_offset,
+            .right = p.content_right - p.x_offset,
+            .bottom = sr.bottom - p.y_offset,
+        });
+    }
     for (drawn[1..n]) |layer| {
         const state = paint.layerState(layer.grid_id) orelse continue;
         const row_limit = src.rows(layer).len;
         if (row_limit == 0) continue;
+        // Under split islands each span this layer owes stays in its columns.
+        const first_span = spans.items.len;
+        defer if (split) oweSplitColumns(paint, src.alloc, spans.items[first_span..], layer, p.cell_w_px);
         // A layer that moved (step 1b) leaves pixels where the previous
         // frame drew it, which may lie outside its anchor.
         if (state.follow_dy_px != state.prev_follow_dy_px) {
@@ -4758,9 +5007,82 @@ pub fn planLayerFrame(
             const rows = layer.rowsForBand(band, layer.y_px, @intCast(src.rows(layer).len), h) orelse continue;
             markDrawRows(state, rows[0], @as(usize, rows[1]) + 1);
         }
+        if (p.root_segments) |segs| {
+            for (segs) |seg| {
+                var shown = seg;
+                shown.y_px += root.y_px;
+                const rows = split_plan.segmentRowsForBand(shown, band, root_h) orelse continue;
+                const hi = @min(rows[1] + 1, p.root_rows);
+                if (rows[0] >= hi) continue;
+                if (!render_pipeline_helpers.mergeSortedRowsWithRange(src.alloc, p.rows_to_draw, p.scroll_rows_merge_scratch, rows[0], hi))
+                    return error.OutOfMemory;
+            }
+            continue;
+        }
         const root_rows = core.damage_bands.layerRowsForBand(band, root.y_px, p.root_rows, root_h) orelse continue;
         if (!render_pipeline_helpers.mergeSortedRowsWithRange(src.alloc, p.rows_to_draw, p.scroll_rows_merge_scratch, root_rows[0], root_rows[1] + 1))
             return error.OutOfMemory;
+    }
+
+    // 5. Split islands, a frame that keeps back_tex. Contract: every pixel a
+    //    partial frame blends onto was restored to its opaque base in this
+    //    same frame, or is not touched. The bands above repaint every layer
+    //    that meets them, which is that base inside the window grids; the
+    //    ground and the cards' padding are no layer's, so what a translucent
+    //    layer blends onto there is restored first (drawn before the rows,
+    //    drawRowModeSetupAndRowsFromSlots). A frame that clears draws them
+    //    whole and owes nothing here.
+    if (split and p.preserve_back) try planSplitBaseRestores(paint, src, drawn, p);
+}
+
+/// planLayerFrame's step 5: record, for each translucent layer and each band
+/// it meets, the rect to restore (render_pipeline_helpers.blendBaseRestoreRect)
+/// in `paint.split_restore`, and the same rect as present damage in
+/// `paint.split_damage`: every pixel restored and redrawn is copied and
+/// presented. Pre: `paint.bands` is this frame's, and every layer redraws its
+/// rows in them. Appends nothing, and so allocates nothing, unless a
+/// translucent layer reaches outside the window grids beneath it.
+fn planSplitBaseRestores(
+    paint: *SurfacePaintState,
+    src: LayerFrameSource,
+    drawn: []const SurfaceLayer,
+    p: LayerFramePlanParams,
+) error{OutOfMemory}!void {
+    const clip: render_pipeline_helpers.BlitRectPx = .{ .left = 0, .top = 0, .right = p.content_right - p.x_offset, .bottom = p.content_height };
+    // The window grids beneath the layer in hand: their rows cover their
+    // cells opaquely. One past the capacity is left out, which only restores
+    // more.
+    var opaque_under: [split_plan.max_cards]render_pipeline_helpers.BlitRectPx = undefined;
+    var opaque_len: usize = 0;
+    for (drawn[1..]) |layer| {
+        const rows_px = layer.rowsBandPx(0, @intCast(src.rows(layer).len), p.row_h_px);
+        const rect: render_pipeline_helpers.BlitRectPx = .{
+            .left = layer.x_px,
+            .top = layer.y_px + rows_px[0],
+            .right = layer.x_px + layer.widthPx(p.cell_w_px),
+            .bottom = layer.y_px + rows_px[1],
+        };
+        if (!layer.is_translucent) {
+            if (!layer.is_float and opaque_len < opaque_under.len) {
+                opaque_under[opaque_len] = rect;
+                opaque_len += 1;
+            }
+            continue;
+        }
+        for (paint.bands.items) |band| {
+            const r = render_pipeline_helpers.blendBaseRestoreRect(rect, band.top_px, band.bottom_px, clip, opaque_under[0..opaque_len]) orelse continue;
+            try paint.split_restore.append(src.alloc, .{
+                .left = p.x_offset + r.left,
+                .top = p.y_offset + r.top,
+                .right = p.x_offset + r.right,
+                .bottom = p.y_offset + r.bottom,
+            });
+            try paint.split_damage.append(src.alloc, .{ .left = r.left, .top = r.top, .right = r.right, .bottom = r.bottom });
+            if (p.log_enabled) applog.appLog(
+                "[split_base_restore] gridId={d} rect=({d},{d})-({d},{d})\n",
+                .{ layer.grid_id, p.x_offset + r.left, p.y_offset + r.top, p.x_offset + r.right, p.y_offset + r.bottom },
+            );
+        }
     }
 }
 
@@ -4782,6 +5104,60 @@ pub fn appendBandPresentRects(
         .right = client_right,
         .bottom = @min(client_bottom, y_offset + band.bottom_px),
     });
+}
+
+/// Split islands: record `spans` (content px rows) owed by `layer` across its
+/// columns. A failed append marks the record lost, and the present then uses
+/// the bands, so no span is dropped.
+fn oweSplitColumns(
+    paint: *SurfacePaintState,
+    alloc: std.mem.Allocator,
+    spans: []const core.damage_bands.Band,
+    layer: SurfaceLayer,
+    surface_cell_w_px: i32,
+) void {
+    const cell_w: i32 = if (layer.font_cell_w_px > 0) @intCast(layer.font_cell_w_px) else surface_cell_w_px;
+    const right = layer.x_px + @as(i32, @intCast(layer.cols)) * cell_w;
+    for (spans) |s| paint.split_damage.append(alloc, .{
+        .left = layer.x_px,
+        .top = s.top_px,
+        .right = right,
+        .bottom = s.bottom_px,
+    }) catch {
+        paint.split_damage_lost = true;
+        return;
+    };
+}
+
+/// Split islands: queue each recorded span, in its owner's columns, as
+/// present damage instead of the full-width bands
+/// (render_pipeline_helpers.splitSpanPresentRect). False when the record is
+/// incomplete and the caller has to queue the bands.
+pub fn appendSplitPresentRects(
+    paint: *const SurfacePaintState,
+    x_offset: i32,
+    y_offset: i32,
+    cell_w_px: i32,
+    row_h_px: i32,
+    client_right: i32,
+    client_bottom: i32,
+    present: *PresentRectBuilder,
+) bool {
+    if (paint.split_damage_lost) return false;
+    for (paint.split_damage.items) |r| present.addOpt(render_pipeline_helpers.splitSpanPresentRect(
+        c.RECT,
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        x_offset,
+        y_offset,
+        cell_w_px,
+        row_h_px,
+        client_right,
+        client_bottom,
+    ));
+    return true;
 }
 
 /// Queue the rectangle each accepted layer copy rewrote as present damage.
@@ -4938,6 +5314,11 @@ const LayerRowDrawCtx = struct {
     ease_offset_px: ?f32 = null,
     /// The frame's damage bands, which clip every row (drawLayerRow).
     bands: []const core.damage_bands.Band = &.{},
+    /// Client px no row reaches past: under split islands grid 1's mapped
+    /// bottom (split_plan.Prepared.root_bottom), where the grid's own edge
+    /// cuts a layer without cards (the message grid, as tall as grid 1 and
+    /// placed at the cmdline row).
+    bottom_px: i32 = std.math.maxInt(i32),
 };
 
 /// The surface rectangle of rows [row_start, row_end) of a layer, clipped to
@@ -4949,7 +5330,7 @@ fn layerRowsScissor(d: LayerRowDrawCtx, row_start: u32, row_end: u32) ?c.D3D11_R
         .left = @max(d.x_offset, d.x_offset + d.layer.x_px),
         .top = d.y_offset + d.layer.y_px + band[0],
         .right = @min(d.content_right, d.x_offset + d.layer.x_px + d.layer_w_px),
-        .bottom = d.y_offset + d.layer.y_px + band[1],
+        .bottom = @min(d.bottom_px, d.y_offset + d.layer.y_px + band[1]),
     };
     if (sc.right <= sc.left or sc.bottom <= sc.top) return null;
     return sc;
@@ -5019,6 +5400,8 @@ pub fn drawSurfaceLayers(
     ctx_ptr: ?*c.ID3D11DeviceContext,
     rs_set_sc_fn: ?RSSetScissorRectsFn,
     log_enabled: bool,
+    /// See LayerRowDrawCtx.bottom_px; maxInt for none.
+    bottom_px: i32,
 ) LayerDrawOutcome {
     if (layers.len <= 1 or row_h_px <= 0) return .{};
     var failed_rows: u32 = 0;
@@ -5049,6 +5432,7 @@ pub fn drawSurfaceLayers(
             .ctx_ptr = ctx_ptr,
             .rs_set_sc_fn = rs_set_sc_fn,
             .bands = src.paint.bands.items,
+            .bottom_px = bottom_px,
         };
 
         var encoded: u32 = 0;
@@ -5085,7 +5469,7 @@ pub fn drawSurfaceLayers(
                         .left = @max(x_offset, x_offset + layer.x_px),
                         .top = y_offset + layer.y_px + band.top_px,
                         .right = @min(content_right, x_offset + layer.x_px + d.layer_w_px),
-                        .bottom = y_offset + layer.y_px + band.bottom_px,
+                        .bottom = @min(bottom_px, y_offset + layer.y_px + band.bottom_px),
                     };
                     if (sc.right > sc.left and sc.bottom > sc.top) {
                         f(ctx_ptr, 1, &sc);
@@ -5441,7 +5825,58 @@ const BloomRowsContext = struct {
     cursor_layer_origin: [2]f32 = .{ 0, 0 },
     /// The root's smooth-scroll offset, so its glow follows its text.
     root_ease_offset_px: f32 = 0,
+    /// Split islands: grid 1 extracted in its pieces, where they are drawn.
+    split: ?SplitDraw = null,
 };
+
+/// Grid 1's glow under split islands: each piece's rows extracted where the
+/// frame drew them (RootPiece), cut to the piece's cells at the extract's
+/// half resolution, so a statusline or the cmdline glows in place and the
+/// rows under the windows add nothing. Leaves the extract's whole scissor
+/// bound. False when a transform could not be bound.
+fn drawBloomSplitRoot(
+    ctx: *const BloomRowsContext,
+    split: SplitDraw,
+    g: *d3d11.Renderer,
+    d3d_ctx: *c.ID3D11DeviceContext,
+    viewport_x: f32,
+    viewport_y: f32,
+    extent_w_px: f32,
+    extent_h_px: f32,
+) bool {
+    const set_sc = d3d_ctx.*.lpVtbl.*.RSSetScissorRects orelse return true;
+    for (split.prepared.pieceSlice()) |p| {
+        var sc: c.D3D11_RECT = .{
+            .left = @intFromFloat(@floor(viewport_x + @as(f32, @floatFromInt(p.cells.x)) / 2.0)),
+            .top = @intFromFloat(@floor(viewport_y + @as(f32, @floatFromInt(p.cells.y)) / 2.0)),
+            .right = @intFromFloat(@ceil(viewport_x + @as(f32, @floatFromInt(p.cells.right())) / 2.0)),
+            .bottom = @intFromFloat(@ceil(viewport_y + @as(f32, @floatFromInt(p.cells.bottom())) / 2.0)),
+        };
+        set_sc(d3d_ctx, 1, &sc);
+        var row = p.row;
+        while (row < p.row + p.rows) : (row += 1) {
+            if (row >= ctx.row_map.len or row >= ctx.row_vbs.len) break;
+            const mapping = ctx.row_map[row];
+            if (mapping.slot == SLOT_NONE) continue;
+            const vb = ctx.row_vbs[row].vb orelse continue;
+            const slot = ctx.pool.slotPtrConst(mapping.slot);
+            if (slot.verts.items.len == 0) continue;
+            const row_dy = slotRowShiftPx(slot, row, ctx.row_h_px);
+            g.setLayerTransform(@floatFromInt(p.dx), @as(f32, @floatFromInt(p.dy)) + row_dy, extent_w_px, extent_h_px) catch return false;
+            g.drawVB(vb, slot.verts.items.len) catch return false;
+        }
+    }
+    // The extract's own scissor (drawBloomPasses), for the layers and the
+    // cursor drawn after.
+    var whole: c.D3D11_RECT = .{
+        .left = @intFromFloat(viewport_x),
+        .top = @intFromFloat(viewport_y),
+        .right = @intFromFloat(@ceil(viewport_x + extent_w_px / 2.0)),
+        .bottom = @intFromFloat(@ceil(viewport_y + extent_h_px / 2.0)),
+    };
+    set_sc(d3d_ctx, 1, &whole);
+    return true;
+}
 
 /// False when a transform could not be bound, so the extract is missing rows
 /// and the frame may not be presented.
@@ -5467,7 +5902,9 @@ fn drawBloomRowBuffers(
     const extent_w_px = viewport_w * 2.0;
     const extent_h_px = viewport_h * 2.0;
 
-    for (ctx.row_map, 0..) |mapping, row_index| {
+    if (ctx.split) |split| {
+        if (!drawBloomSplitRoot(ctx, split, g, d3d_ctx, viewport_x, viewport_y, extent_w_px, extent_h_px)) return false;
+    } else for (ctx.row_map, 0..) |mapping, row_index| {
         if (row_index >= ctx.row_vbs.len or mapping.slot == SLOT_NONE) continue;
         const vb = ctx.row_vbs[row_index].vb orelse continue;
         const slot = ctx.pool.slotPtrConst(mapping.slot);
@@ -5501,6 +5938,20 @@ fn drawBloomRowBuffers(
         .MaxDepth = 1,
     };
     set_viewport(d3d_ctx, 1, &base_viewport);
+
+    // Split islands: no layer glows past grid 1's mapped bottom, where the
+    // frame cut it (LayerRowDrawCtx.bottom_px); the cursor after keeps it.
+    if (ctx.split) |split| {
+        if (d3d_ctx.*.lpVtbl.*.RSSetScissorRects) |set_sc| {
+            var sc: c.D3D11_RECT = .{
+                .left = @intFromFloat(viewport_x),
+                .top = @intFromFloat(viewport_y),
+                .right = @intFromFloat(@ceil(viewport_x + viewport_w)),
+                .bottom = @intFromFloat(@ceil(viewport_y + @as(f32, @floatFromInt(split.prepared.root_bottom)) / 2.0)),
+            };
+            set_sc(d3d_ctx, 1, &sc);
+        }
+    }
 
     // Non-root layers glow too: under ext_multigrid the root grid holds only
     // chrome, so extracting root rows alone leaves the whole buffer unlit.
@@ -5706,6 +6157,35 @@ fn drawRootRowsWhole(
     const left = p.x_offset - shift_x_px;
     const right = p.content_right - shift_x_px;
     const top = p.y_offset - shift_y_px;
+    // Split islands: grid 1 in its pieces, where the frame drew them.
+    if (p.split) |split| {
+        for (split.prepared.pieceSlice()) |piece| {
+            var sc: c.D3D11_RECT = .{
+                .left = left + piece.cells.x,
+                .top = top + piece.cells.y,
+                .right = left + piece.cells.right(),
+                .bottom = top + piece.cells.bottom(),
+            };
+            sc_fn(ctx, 1, &sc);
+            const end = @min(piece.row + piece.rows, @min(in.row_map.len, surface.row_vbs.len));
+            var ri: usize = piece.row;
+            while (ri < end) : (ri += 1) {
+                drawBelowRow(g, &surface.row_vbs[ri], in.row_map[ri], surface.pool, ri, p.layer_origin_x_px + @as(f32, @floatFromInt(piece.dx)), p.layer_origin_y_px + @as(f32, @floatFromInt(piece.dy)), p.row_h_px, vp_w, vp_h, null) catch {
+                    ok = false;
+                };
+            }
+        }
+        // The run-on strips, as the frame drew them (drawSplitRootRows), in
+        // the viewport's px like the rows.
+        for (split.prepared.stripSlice()) |s| {
+            var sc: c.D3D11_RECT = .{ .left = left + s.rect.x, .top = top + s.rect.y, .right = left + s.rect.right(), .bottom = top + s.rect.bottom() };
+            sc_fn(ctx, 1, &sc);
+            g.drawStripRect(@floatFromInt(s.rect.x), @floatFromInt(s.rect.y), @floatFromInt(s.rect.right()), @floatFromInt(s.rect.bottom()), vp_w, vp_h, s.color) catch {
+                ok = false;
+            };
+        }
+        return ok;
+    }
     const root_region: [2]u32 = if (p.root_ease) |e| e.region(in.row_map.len) else .{ 0, 0 };
     const root_n = @min(in.row_map.len, surface.row_vbs.len);
     for (0..root_n) |ri| {
@@ -5925,6 +6405,7 @@ pub fn drawSurfaceRowFrame(
     if (in.layer_src) |src| {
         root_params.damage_bands = src.paint.bands.items;
         root_params.root_origin_y_px = in.layers[0].y_px;
+        root_params.split_restore = src.paint.split_restore.items;
     }
     out.rows = drawRowModeSetupAndRowsFromSlots(
         g,
@@ -5985,6 +6466,7 @@ pub fn drawSurfaceRowFrame(
             out.rows.ctx_ptr,
             out.rows.rs_set_sc_fn,
             log_enabled,
+            if (in.draw_params.split) |s| in.draw_params.y_offset + s.prepared.root_bottom else std.math.maxInt(i32),
         );
         if (out.layers.budget_exceeded) out.row_vb_budget_exceeded = true;
     }
@@ -6020,6 +6502,12 @@ pub fn drawSurfaceRowFrame(
     var cursor_ease: ?CursorEase = null;
     // The cursor's rows are its own grid's, in that grid's font.
     var cursor_row_h_px = row_h_px;
+    // Under split islands a grid 1 cursor's row is bounded by the piece that
+    // shows it (its origin already moved with it, planMainCursor), so its
+    // erase never reaches the cards beside it.
+    if (cursor_on_root) if (in.draw_params.split) |s| if (in.cursor_row) |r| if (s.pieceOf(r)) |p| {
+        cursor_layer_w_px = p.cells.right() - p.dx;
+    };
     if (cursor_on_root) {
         if (in.draw_params.root_ease) |ease| {
             const r = ease.region(in.row_map.len);
@@ -6553,6 +7041,8 @@ pub fn drawSurfaceRowPass(
             .root_rows = in.total_rows,
             .root_scroll_rect = scroll_damage,
             .ease = in.ease,
+            .root_segments = if (p.split) |s| s.segments else null,
+            .root_pieces = if (p.split) |s| s.prepared.pieceSlice() else &.{},
             .log_enabled = in.frame.log_enabled,
         });
         // Everything below draws each layer where the plan placed it, and
@@ -6561,7 +7051,17 @@ pub fn drawSurfaceRowPass(
         if (paint.layerState(in.snapshot.cursor_layer_grid_id)) |st|
             in.frame.cursor_layer_origin[1] += @floatFromInt(st.follow_dy_px);
         if (in.layer_present) |lp| {
-            appendBandPresentRects(
+            const split_done = p.split != null and appendSplitPresentRects(
+                paint,
+                p.x_offset,
+                p.y_offset,
+                in.cell_w_px,
+                p.layerRowHeightPx(),
+                lp.right,
+                lp.bottom,
+                lp.present,
+            );
+            if (!split_done) appendBandPresentRects(
                 paint.bands.items,
                 p.x_offset,
                 p.y_offset,
@@ -6650,6 +7150,7 @@ pub fn drawBloomRowsOverlay(
         .layer_src = layer_src,
         .cursor_layer_origin = cursor_layer_origin,
         .root_ease_offset_px = if (draw_params.root_ease) |e| e.offset_px else 0,
+        .split = draw_params.split,
     };
     const bvp = draw_params.bloomViewport(g.width);
     return g.drawBloomFromRowBuffers(&rows_ctx, drawBloomRowBuffers, cursor_verts, glow_intensity, bvp.x, bvp.y, bvp.w, bvp.h);
@@ -7006,6 +7507,10 @@ pub const App = struct {
     // Row-mode seed tracking: require a full set of rows before presenting.
     seed_pending: bool = true,
     seed_clear_pending: bool = true,
+    /// The core has published a main grid size (on_vertices_row's
+    /// total_rows / total_cols): from then the surface's rows and columns
+    /// are the core's, not the client's bootstrap (clientGridSize). `mu`.
+    main_grid_core_sized: bool = false,
     row_valid: std.DynamicBitSetUnmanaged = .{},
     row_valid_count: u32 = 0,
     row_layout_gen: u64 = 0,
@@ -7024,6 +7529,32 @@ pub const App = struct {
     // without necessarily resizing the swapchain. macOS analogue:
     // hasPresentedOnce on GridSurfaceRenderer.
     back_tex_valid: bool = false,
+
+    /// Split islands (sidebar_caption.splitIslands): the main surface's
+    /// cards and map from on_surface_cards. Staged by the flush and
+    /// committed with its layers in onFlushEnd, both under `mu`.
+    split_staged: split_plan.State = .{},
+    /// split_staged holds cards no commit has published yet.
+    split_staged_new: bool = false,
+    split_committed: split_plan.State = .{},
+    split_committed_gen: u64 = 0,
+    /// The cards of each TBS vertex set, indexed like `surf.tbs.sets`: the
+    /// commit that publishes a set writes its cards here (onFlushEnd, under
+    /// `mu`), so a paint reads the cards of the very set it pinned
+    /// (splitOfSet), nested paints included. A pinned set is never the write
+    /// set, so its entry is not rewritten while a paint reads it lock-free.
+    split_sets: [TripleBufferedSurface.SET_COUNT]split_plan.State = @splat(.{}),
+    split_set_gen: [TripleBufferedSurface.SET_COUNT]u64 = @splat(0),
+    /// What this paint draws for the cards (split_plan.prepareFrom), worked
+    /// out per paint from the pinned set's cards and grid 1 rows. UI thread.
+    split_prepared: split_plan.Prepared = .{},
+    /// The cards and layer placement the last presented frame drew, so a
+    /// change redraws the whole surface (the gaps and padding are drawn
+    /// only by a cleared frame). UI thread.
+    split_painted_key: u64 = 0,
+    /// The metrics last handed to zonvie_core_set_split_islands; null while
+    /// off. UI thread.
+    split_metrics_sent: ?core.zonvie_split_islands_metrics = null,
 
     linespace_px: i32 = 0,
 
@@ -7064,6 +7595,14 @@ pub const App = struct {
     /// moment the pointer leaves the float it started in. Zero means the
     /// press did not resolve to a layer and the surface's own grid stands.
     mouse_press_grid_id: i64 = 0,
+    /// Split islands: the drag the claiming press began on grid 1
+    /// (zonvie_split_map_drag_begin), all zero for any other press. Read by
+    /// the drag and the release that follow; the next claiming press
+    /// replaces it.
+    mouse_press_split_drag: core.split_islands.Drag = .{},
+    /// Split islands: the divider the pointer's shape last showed on the
+    /// main window (input.showSplitDividerCursor), for logging its changes.
+    split_divider_shown: core.split_islands.Divider = .none,
 
     // Track last cursor grid to detect transitions from external windows
     last_cursor_grid: i64 = 1,
@@ -7449,6 +7988,30 @@ pub const App = struct {
         }
 
         return self.cached_visible_grids.items;
+    }
+
+    /// The split cards published with TBS set `committed_index`. Read it for
+    /// a set the caller pinned (acquireForPaint), or under `mu`.
+    pub fn splitOfSet(self: *const App, committed_index: u8) *const split_plan.State {
+        return &self.split_sets[committed_index];
+    }
+
+    /// Publish the committed cards with the set the main surface just
+    /// committed; a set that already holds them is left alone. Core thread,
+    /// under `mu`, right after app.surf.tbs.commitFlush.
+    pub fn publishSplitWithCommittedSet(self: *App) void {
+        const tbs = &self.surf.tbs;
+        // committed_index is written by this thread alone (commitFlush).
+        if (self.split_set_gen[tbs.committed_index] == self.split_committed_gen) return;
+        tbs.rotation_mu.lockUncancelable(core.clock.io());
+        const ci = tbs.committed_index;
+        // A commit of layers alone keeps the committed set, which a paint may
+        // hold: its cards wait for the next set rather than change under it.
+        const pinned = tbs.ui_read_refcount[ci] != 0;
+        tbs.rotation_mu.unlock(core.clock.io());
+        if (pinned or self.split_set_gen[ci] == self.split_committed_gen) return;
+        self.split_sets[ci] = self.split_committed;
+        self.split_set_gen[ci] = self.split_committed_gen;
     }
 
     /// Scale a pixel value by the current DPI factor.
@@ -8001,36 +8564,77 @@ pub fn effectiveContentWidthAt(app: *App, client_width: u32, dpi_scale: f32) u32
     return client_width;
 }
 
+/// The main window's: under split islands, frontend_rules.splitLayoutWidthPx.
 pub fn getEffectiveContentWidth(app: *App, client_width: u32) u32 {
+    if (sidebar_caption.splitIslands(app)) return core.frontend_rules.splitLayoutWidthPx(
+        client_width,
+        app.config.scrollbar.isColumn(),
+        @intFromFloat(scrollbarReservedWidth(app.dpi_scale)),
+        @intCast(@max(0, splitIslandsMetrics(app).margin_px)),
+    );
     return effectiveContentWidthAt(app, client_width, app.dpi_scale);
 }
 
-/// Terminal content area in pixels (client rect minus sidebar/scrollbar/tabbar chrome).
-pub fn contentSizePx(hwnd: c.HWND, app: *App) struct { w: u32, h: u32 } {
-    var rc: c.RECT = undefined;
-    _ = c.GetClientRect(hwnd, &rc);
+/// The split islands metrics the core lays the main window's cards out
+/// with, device px: the editor card's margin and padding and the gap
+/// between two cards (split_plan.split_gap_pt), each scaled as the editor
+/// card's are (App.scalePx).
+pub fn splitIslandsMetrics(app: *const App) core.zonvie_split_islands_metrics {
+    return .{
+        .margin_px = app.scalePx(core.frontend_rules.island_margin_pt),
+        .padding_px = app.scalePx(core.frontend_rules.island_padding_pt),
+        .gap_px = app.scalePx(split_plan.split_gap_pt),
+    };
+}
 
-    const client_w: u32 = @intCast(@max(1, rc.right - rc.left));
-    const client_h: u32 = @intCast(@max(1, rc.bottom - rc.top));
+/// Hand the core the split islands' metrics, or turn them off; only on a
+/// change, as the core relayouts the main grid on every call. Before the
+/// layout it applies them to. UI thread.
+pub fn syncSplitIslands(app: *App) void {
+    const cp = app.corep orelse return;
+    const wanted: ?core.zonvie_split_islands_metrics = if (sidebar_caption.splitIslands(app)) splitIslandsMetrics(app) else null;
+    if (std.meta.eql(wanted, app.split_metrics_sent)) return;
+    app.split_metrics_sent = wanted;
+    core.zonvie_core_set_split_islands(cp, if (wanted) |*m| m else null);
+}
 
-    // Subtract sidebar width for sidebar mode
+/// The main window's client pixels outside its drawable, for
+/// render_pipeline_helpers.drawableFromClientPx / clientFromDrawablePx: the
+/// sidebar's, a title band's or titlebar tabs' (the DWM custom titlebar is
+/// inside the client area), an editor card's margins and padding, and a
+/// "column" scrollbar's strip.
+pub fn mainChromePx(app: *App) render_pipeline_helpers.MainChromePx {
     const insets = sidebar_caption.gridInsetsPx(app);
-    const sidebar_w: u32 = @intCast(insets.left + insets.right);
+    // What the scrollbar takes off any width past its strip, by the rule the
+    // renderer's viewport reads (getEffectiveContentWidth): under split
+    // islands the strip less the margin handed back.
+    const ref_w_px: u32 = 1 << 16;
+    const strip_px = ref_w_px - getEffectiveContentWidth(app, ref_w_px);
+    return .{
+        .w_px = @as(u32, @intCast(insets.left + insets.right)) + strip_px,
+        .h_px = @intCast(insets.top + insets.bottom),
+    };
+}
 
-    // In "column" layout, reserve space for the scrollbar
-    const w_after_scrollbar = getEffectiveContentWidth(app, client_w);
-    const w = if (w_after_scrollbar > sidebar_w) w_after_scrollbar - sidebar_w else 1;
+/// The main window's drawable: what zonvie_core_update_layout_px is handed
+/// (drawableFromClientPx of the client area and mainChromePx).
+pub fn contentSizePx(hwnd: c.HWND, app: *App) render_pipeline_helpers.SizePx {
+    return render_pipeline_helpers.drawableFromClientPx(clientSizePx(hwnd), mainChromePx(app));
+}
 
-    // The DWM custom titlebar is inside the client area: the tab bar's or the
-    // title band's rows are not Neovim's, nor an editor card's margins.
-    const chrome_h: u32 = @intCast(insets.top + insets.bottom);
-    const h = if (client_h > chrome_h) client_h - chrome_h else 1;
-
-    return .{ .w = w, .h = h };
+/// The split map the next paint or a later one draws with, while split
+/// islands are on: the one the open flush staged, else the committed one.
+/// For sizing the window to a grid Neovim chose, whose layout is the newest.
+/// `app.mu` held for as long as the map is read.
+pub fn newestSplitMapLocked(app: *const App) ?*const core.SplitMap {
+    if (!sidebar_caption.splitIslands(app)) return null;
+    const st = if (app.split_staged_new) &app.split_staged else &app.split_committed;
+    return if (st.active) &st.map else null;
 }
 
 pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
     if (app.corep == null) return;
+    syncSplitIslands(app);
 
     const content = contentSizePx(hwnd, app);
     const w = content.w;
@@ -8087,16 +8691,160 @@ pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
     core.zonvie_core_update_layout_px(app.corep, w, h, cw, ch);
 }
 
+/// The main grid size a client area implies, or null when the core's own
+/// size stands. Pure.
+///
+/// Contract: the size is what the core will ask for this client before its
+/// first layout. The client goes through the one client -> drawable rule
+/// (drawableFromClientPx with `chrome`, as contentSizePx does for
+/// zonvie_core_update_layout_px) and the drawable through the core's own
+/// rule (Core.wantedMainGrid with no layout): whole cells, or under split
+/// islands (`split` their metrics) the cells inside the editor card's margin
+/// and padding. It is the size nvim_ui_attach goes out with
+/// (zonvie_core_notify_layout_ready reads it from the surface), so the
+/// core's first layout update for the same client asks Neovim for nothing.
+/// Any client, chrome or cell size that changes before the attach must
+/// therefore be followed by a call: a size kept from an earlier client (the
+/// one before WM_NCCALCSIZE gives the caption to the client area) costs a
+/// second resize and a second seed at every start.
+///
+/// Once the core has sent a size under split islands (`core_sized`), the
+/// core's stands: it fits the grid to the cards' gaps and paddings
+/// (split_islands.gridSizeFor) and publishes it as on_vertices_row's
+/// total_rows, which this size, the editor card's, can differ from;
+/// overriding it re-armed the seed on every paint that consumed
+/// need_full_seed. On the lattice the two rules are the same one, and the
+/// client's size is given at any time.
+pub fn clientGridSize(
+    split: ?core.zonvie_split_islands_metrics,
+    core_sized: bool,
+    client: render_pipeline_helpers.SizePx,
+    chrome: render_pipeline_helpers.MainChromePx,
+    cell_w_px: u32,
+    cell_h_px: u32,
+) ?struct { rows: u32, cols: u32 } {
+    const Core = core.nvim_core.Core;
+    const cw: u32 = @max(1, cell_w_px);
+    const ch: u32 = @max(1, cell_h_px);
+    const d = render_pipeline_helpers.drawableFromClientPx(client, chrome);
+    if (split) |m| {
+        if (core_sized) return null;
+        const want = Core.wantedMainGrid(.{ .margin_px = m.margin_px, .padding_px = m.padding_px, .gap_px = m.gap_px }, null, null, d.w, d.h, cw, ch);
+        return .{ .rows = want.rows, .cols = want.cols };
+    }
+    const want = Core.wantedMainGrid(null, null, null, d.w, d.h, cw, ch);
+    return .{ .rows = want.rows, .cols = want.cols };
+}
+
+test "clientGridSize: the attach size is what the core asks for the client before its first layout" {
+    const Core = core.nvim_core.Core;
+    const SizePx = render_pipeline_helpers.SizePx;
+    const Chrome = render_pipeline_helpers.MainChromePx;
+    const split: core.zonvie_split_islands_metrics = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const cfg: core.nvim_core.SplitIslandsConfig = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const client: SizePx = .{ .w = 1440, .h = 843 };
+    // A 32 px title band; an overlay scrollbar takes no width under split.
+    const band: Chrome = .{ .h_px = 32 };
+
+    // Split, client 1440 x 843 at cell 11 x 22: drawable 1440 x 811, less
+    // the editor card's 24 px a side pair: 1416 / 11 = 128, 787 / 22 = 35.
+    const boot = clientGridSize(split, false, client, band, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 35), boot.rows);
+    try std.testing.expectEqual(@as(u32, 128), boot.cols);
+    // The client of the same window before its caption joined the client
+    // area (1424 x 804) gives another size: the attach must not keep it.
+    const framed = clientGridSize(split, false, .{ .w = 1424, .h = 804 }, band, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 34), framed.rows);
+    try std.testing.expectEqual(@as(u32, 127), framed.cols);
+
+    // The contract, for the chromes that change the drawable: a title band,
+    // a column scrollbar's strip less the margin handed back (16 - 6), a
+    // 200 px sidebar. The core's first layout update gets the same drawable
+    // and wants the same size: no request follows the attach.
+    for ([_]Chrome{ band, .{ .w_px = 10, .h_px = 32 }, .{ .w_px = 200, .h_px = 32 }, .{ .w_px = 210 } }) |chrome| {
+        const d = render_pipeline_helpers.drawableFromClientPx(client, chrome);
+        const size = clientGridSize(split, false, client, chrome, 11, 22).?;
+        const asked = Core.wantedMainGrid(cfg, null, null, d.w, d.h, 11, 22);
+        try std.testing.expectEqual(asked.rows, size.rows);
+        try std.testing.expectEqual(asked.cols, size.cols);
+        try std.testing.expectEqual((d.w - 24) / 11, size.cols);
+        try std.testing.expectEqual((d.h - 24) / 22, size.rows);
+    }
+    const column = clientGridSize(split, false, client, .{ .w_px = 10, .h_px = 32 }, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 127), column.cols);
+    const sidebar = clientGridSize(split, false, client, .{ .w_px = 200, .h_px = 32 }, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 110), sidebar.cols);
+
+    // Split with a size from the core: the core's stands.
+    try std.testing.expect(clientGridSize(split, true, client, band, 11, 22) == null);
+
+    // Non-split: whole cells of the drawable, before and after the core's
+    // size. The editor card's margins and padding are chrome there (24 px
+    // across, 32 + 6 + 12 down): 1416 / 11 = 128, 793 / 22 = 36.
+    const card: Chrome = .{ .w_px = 24, .h_px = 50 };
+    for ([_]bool{ false, true }) |core_sized| {
+        const whole = clientGridSize(null, core_sized, client, card, 11, 22).?;
+        try std.testing.expectEqual(@as(u32, 36), whole.rows);
+        try std.testing.expectEqual(@as(u32, 128), whole.cols);
+    }
+    // Degenerate sizes stay at least 1 x 1.
+    const tiny = clientGridSize(null, false, .{ .w = 1, .h = 1 }, .{}, 11, 0).?;
+    try std.testing.expectEqual(@as(u32, 1), tiny.rows);
+    try std.testing.expectEqual(@as(u32, 1), tiny.cols);
+    const tiny_split = clientGridSize(split, false, .{ .w = 1, .h = 1 }, band, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 1), tiny_split.rows);
+    try std.testing.expectEqual(@as(u32, 1), tiny_split.cols);
+}
+
+test "clientGridSize: one request after the first flush only where the cards' fit is below the editor card's" {
+    const Core = core.nvim_core.Core;
+    const cfg: core.nvim_core.SplitIslandsConfig = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const metrics: core.split_islands.Metrics = .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const split: core.zonvie_split_islands_metrics = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    // One window, its statusline, the cmdline: the rows need 32 px beside
+    // their cells against the editor card's 24, the columns 24 against 24.
+    // So the first layout asks for a row fewer exactly when the drawable's
+    // height leaves under 8 px past the editor card's rows:
+    // (drawable_h - 24) mod 22 < 8.
+    var client_h: u32 = 843;
+    while (client_h < 843 + 22) : (client_h += 1) {
+        const boot = clientGridSize(split, false, .{ .w = 1440, .h = client_h }, .{ .h_px = 32 }, 11, 22).?;
+        const one = [_]core.split_islands.SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = boot.rows - 2, .cols = boot.cols, .has_status = true }};
+        const layout = try core.split_islands.layout(&one, boot.rows, boot.cols, metrics, .{});
+        const cards = Core.wantedMainGrid(cfg, &layout, null, 1440, client_h - 32, 11, 22);
+        const slack_px = (client_h - 32 - 24) % 22;
+        try std.testing.expectEqual(boot.cols, cards.cols);
+        try std.testing.expectEqual(if (slack_px < 8) boot.rows - 1 else boot.rows, cards.rows);
+    }
+    // The measured client, 843 px high: 787 mod 22 = 17, no request.
+    try std.testing.expect((843 - 32 - 24) % 22 >= 8);
+}
+
+/// The main window's client area, at least 1 x 1.
+fn clientSizePx(hwnd: c.HWND) render_pipeline_helpers.SizePx {
+    var rc: c.RECT = undefined;
+    _ = c.GetClientRect(hwnd, &rc);
+    return .{
+        .w = @intCast(@max(1, rc.right - rc.left)),
+        .h = @intCast(@max(1, rc.bottom - rc.top)),
+    };
+}
+
+/// Sync the surface's rows and columns to the client area by clientGridSize.
+/// Until the core has sent a size this is the attach size, so every change
+/// of the client, the chrome or the cell size before the attach calls it
+/// (WM_SIZE, the font and linespace callbacks, the init paths).
 pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
-    const content = contentSizePx(hwnd, app);
-    const w = content.w;
-    const h = content.h;
+    const client = clientSizePx(hwnd);
+    const chrome = mainChromePx(app);
 
     const cw: u32 = @max(1, app.cell_w_px);
     const ch: u32 = app.rowHeightPx();
 
-    const rows: u32 = @intCast(@max(1, h / ch));
-    const cols: u32 = @intCast(@max(1, w / cw));
+    const split: ?core.zonvie_split_islands_metrics = if (sidebar_caption.splitIslands(app)) splitIslandsMetrics(app) else null;
+    const size = clientGridSize(split, app.main_grid_core_sized, client, chrome, cw, ch) orelse return;
+    const rows = size.rows;
+    const cols = size.cols;
 
     if (rows != app.surf.surface.rows or cols != app.surf.surface.cols) {
         app.surf.surface.rows = rows;
@@ -8112,10 +8860,13 @@ pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
         } else if (app.row_valid.bit_length != 0) {
             app.row_valid.unsetAll();
         }
-        if (applog.isEnabled()) applog.appLog(
-            "[win] bootstrap rows/cols from client rows={d} cols={d} cell={d}x{d} client={d}x{d} row_mode_max_row_end=0\n",
-            .{ rows, cols, cw, ch, w, h },
-        );
+        if (applog.isEnabled()) {
+            const content = render_pipeline_helpers.drawableFromClientPx(client, chrome);
+            applog.appLog(
+                "[win] bootstrap rows/cols from client rows={d} cols={d} cell={d}x{d} client={d}x{d} row_mode_max_row_end=0\n",
+                .{ rows, cols, cw, ch, content.w, content.h },
+            );
+        }
     }
 }
 
@@ -8817,6 +9568,106 @@ test "a band redraws the root rows and layer rows one row past its edges" {
     for (0..20) |r| {
         try std.testing.expectEqual(r >= 8 and r <= 12, layerRowDrawn(&fx.paint, 2, @intCast(r)));
     }
+}
+
+test "split islands: a partial frame restores what a translucent float blends onto outside the window grids" {
+    const alloc = std.testing.allocator;
+    // Rows 10 px, cells 8 px. A window grid at (20,10)-(180,110) and a
+    // translucent float at (100,30)-(220,50): its right 40 px lie past the
+    // grid, over the card's padding and the gap.
+    const base = [_]SurfaceLayer{
+        .{ .grid_id = 1, .anchor_grid = 0, .x_px = 0, .y_px = 0, .rows = 20, .cols = 50, .z = 0, .follows_scroll = false },
+        .{ .grid_id = 2, .anchor_grid = 1, .x_px = 20, .y_px = 10, .rows = 10, .cols = 20, .z = 1, .follows_scroll = false },
+        .{ .grid_id = 3, .anchor_grid = 2, .x_px = 100, .y_px = 30, .rows = 2, .cols = 15, .z = 2, .follows_scroll = false, .is_float = true, .is_translucent = true },
+    };
+    var fx = LayerPlanFixture{};
+    defer fx.deinit(alloc);
+    try fx.init(alloc, &.{ 2, 3 }, &.{ 10, 2 }, &base);
+    // Only the window under the float changes: its row 3, surface y 40..50,
+    // so the band is 30..60 and the float's rows are redrawn in it unasked.
+    (fx.damage.getOrAdd(alloc, 2, 10) orelse return error.OutOfMemory).rows.set(3);
+    var rows_to_draw: std.ArrayListUnmanaged(u32) = .empty;
+    defer rows_to_draw.deinit(alloc);
+    var scratch: std.ArrayListUnmanaged(u32) = .empty;
+    defer scratch.deinit(alloc);
+    // Grid 1's cmdline row as its one piece, clear of the band.
+    var seg = std.mem.zeroes(split_plan.Segment);
+    seg.row = 19;
+    seg.rows = 1;
+    seg.cols = 50;
+    seg.y_px = 190;
+    const segs = [_]split_plan.Segment{seg};
+
+    const plan = struct {
+        fn f(
+            fx_: *LayerPlanFixture,
+            a: std.mem.Allocator,
+            layers: []const SurfaceLayer,
+            preserve_back: bool,
+            root_segments: ?[]const split_plan.Segment,
+            rows: *std.ArrayListUnmanaged(u32),
+            scratch_: *std.ArrayListUnmanaged(u32),
+        ) !void {
+            var g: d3d11.Renderer = undefined;
+            g.height = 1000;
+            rows.clearRetainingCapacity();
+            try planLayerFrame(&g, fx_.src(a), layers, .{
+                .x_offset = 5,
+                .y_offset = 7,
+                .content_right = 405,
+                .content_height = 200,
+                .row_h_px = 10,
+                .cell_w_px = 8,
+                .preserve_back = preserve_back,
+                .cursor_grid = 1,
+                .last_cursor_row = null,
+                .rows_to_draw = rows,
+                .scroll_rows_merge_scratch = scratch_,
+                .root_rows = 20,
+                .root_segments = root_segments,
+                .log_enabled = false,
+            });
+        }
+    }.f;
+
+    // The float's cut of the band, in client px, restored and presented.
+    try plan(&fx, alloc, &base, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 1), fx.paint.bands.items.len);
+    try std.testing.expectEqual(core.damage_bands.Band{ .top_px = 30, .bottom_px = 60 }, fx.paint.bands.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), fx.paint.split_restore.items.len);
+    try std.testing.expectEqual(c.RECT{ .left = 105, .top = 37, .right = 225, .bottom = 57 }, fx.paint.split_restore.items[0]);
+    var presented = false;
+    for (fx.paint.split_damage.items) |r| {
+        if (r.left <= 100 and r.top <= 30 and r.right >= 220 and r.bottom >= 50) presented = true;
+    }
+    try std.testing.expect(presented);
+
+    // Inside the window grid the band's repaint of the window is the base.
+    var inside = base;
+    inside[2].x_px = 40;
+    try plan(&fx, alloc, &inside, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // An opaque float covers what it is drawn over.
+    var solid = base;
+    solid[2].is_translucent = false;
+    try plan(&fx, alloc, &solid, true, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // A frame that clears draws the ground and the cards whole.
+    try plan(&fx, alloc, &base, false, &segs, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+
+    // Without split islands the root's rows are the base everywhere.
+    try plan(&fx, alloc, &base, true, null, &rows_to_draw, &scratch);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_restore.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fx.paint.split_damage.items.len);
+
+    // A split layout that shows no grid 1 row is still one: the window's
+    // damage is recorded in its columns, and the float's base is restored.
+    try plan(&fx, alloc, &base, true, &.{}, &rows_to_draw, &scratch);
+    try std.testing.expect(fx.paint.split_restore.items.len != 0);
+    try std.testing.expect(fx.paint.split_damage.items.len != 0);
 }
 
 test "a layer's accepted copy is present damage, and a layer without one adds none" {

@@ -1165,6 +1165,27 @@ test "paint policy refuses to preserve a back buffer that is not valid" {
     try std.testing.expect(!p.preserve_back);
 }
 
+test "damage over two fifths of the surface warrants a whole present" {
+    // The measured j frame: titlebar, scrolled card, scrollbar and a statusline.
+    const j = [_]Rect{
+        .{ .left = 0, .top = 0, .right = 1430, .bottom = 32 },
+        .{ .left = 714, .top = 22, .right = 1429, .bottom = 770 },
+        .{ .left = 1416, .top = 34, .right = 1428, .bottom = 822 },
+        .{ .left = 714, .top = 726, .right = 1429, .bottom = 748 },
+    };
+    try std.testing.expect(helpers.damageWarrantsFullPresent(Rect, &j, 1430, 824));
+    // A typing frame: a few rows of one card.
+    const typing = [_]Rect{
+        .{ .left = 6, .top = 38, .right = 711, .bottom = 104 },
+        .{ .left = 6, .top = 380, .right = 711, .bottom = 402 },
+    };
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &typing, 1430, 824));
+    // Empty rects add nothing; a zero surface never asks.
+    const empty = [_]Rect{.{ .left = 5, .top = 5, .right = 5, .bottom = 900 }};
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &empty, 1430, 824));
+    try std.testing.expect(!helpers.damageWarrantsFullPresent(Rect, &j, 0, 824));
+}
+
 test "present rect clamping drops rects that clamp away and keeps the rest" {
     var rects = [_]Rect{
         .{ .left = -5, .top = -5, .right = 40, .bottom = 40 },
@@ -1578,6 +1599,133 @@ test "an accepted blit owes its whole rectangle as present damage, clipped to th
     try std.testing.expectEqual(@as(?R, null), helpers.blitPresentRect(R, blit, 800, 200));
 }
 
+// Two cards side by side with an 8 px gap, each window grid inset by a 6 px
+// padding: grids at x 12..212 and 232..432, y 12..232. Content 444 x 300.
+const split_grids = [_]helpers.BlitRectPx{
+    .{ .left = 12, .top = 12, .right = 212, .bottom = 232 },
+    .{ .left = 232, .top = 12, .right = 432, .bottom = 232 },
+};
+const split_content: helpers.BlitRectPx = .{ .left = 0, .top = 0, .right = 444, .bottom = 300 };
+
+test "a translucent layer inside one window grid restores nothing" {
+    const float: helpers.BlitRectPx = .{ .left = 40, .top = 60, .right = 200, .bottom = 120 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(float, 40, 140, split_content, &split_grids),
+    );
+    // Flush with the grid's edges is still inside it.
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(split_grids[0], 0, 300, split_content, &split_grids),
+    );
+}
+
+test "a translucent layer over the gap or a card's padding restores what the band holds of it" {
+    // Across the gap between the cards: inside neither grid.
+    const across: helpers.BlitRectPx = .{ .left = 150, .top = 60, .right = 300, .bottom = 120 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 150, .top = 60, .right = 300, .bottom = 120 }),
+        helpers.blendBaseRestoreRect(across, 40, 140, split_content, &split_grids),
+    );
+    // One pixel into the right padding of the first card.
+    const padding: helpers.BlitRectPx = .{ .left = 100, .top = 60, .right = 213, .bottom = 120 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 100, .top = 60, .right = 213, .bottom = 120 }),
+        helpers.blendBaseRestoreRect(padding, 40, 140, split_content, &split_grids),
+    );
+    // Below the grid, into the bottom padding.
+    const below: helpers.BlitRectPx = .{ .left = 40, .top = 200, .right = 200, .bottom = 240 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 40, .top = 200, .right = 200, .bottom = 240 }),
+        helpers.blendBaseRestoreRect(below, 180, 260, split_content, &split_grids),
+    );
+}
+
+test "a base restore never leaves the band or the content" {
+    const across: helpers.BlitRectPx = .{ .left = 150, .top = 60, .right = 300, .bottom = 120 };
+    // Only the band's rows of the layer: the rest of it is not blended.
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 150, .top = 80, .right = 300, .bottom = 100 }),
+        helpers.blendBaseRestoreRect(across, 80, 100, split_content, &split_grids),
+    );
+    // A band that misses the layer owes nothing.
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(across, 120, 200, split_content, &split_grids),
+    );
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(across, 0, 60, split_content, &split_grids),
+    );
+    // A layer hanging off the content is cut to it, as its scissor is.
+    const off: helpers.BlitRectPx = .{ .left = -20, .top = 280, .right = 500, .bottom = 340 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 0, .top = 280, .right = 444, .bottom = 300 }),
+        helpers.blendBaseRestoreRect(off, 260, 400, split_content, &split_grids),
+    );
+    // Wholly outside the content: nothing is drawn, nothing restored.
+    const out: helpers.BlitRectPx = .{ .left = 450, .top = 60, .right = 500, .bottom = 120 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(out, 40, 140, split_content, &split_grids),
+    );
+}
+
+test "the band's cut of a layer decides, not the whole layer" {
+    // The layer leaves the grid only below row 232; a band above that holds
+    // nothing of it outside the grid.
+    const tall: helpers.BlitRectPx = .{ .left = 40, .top = 100, .right = 200, .bottom = 260 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, null),
+        helpers.blendBaseRestoreRect(tall, 100, 180, split_content, &split_grids),
+    );
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 40, .top = 200, .right = 200, .bottom = 260 }),
+        helpers.blendBaseRestoreRect(tall, 200, 280, split_content, &split_grids),
+    );
+}
+
+test "with nothing opaque beneath, every blended pixel is restored" {
+    const float: helpers.BlitRectPx = .{ .left = 40, .top = 60, .right = 200, .bottom = 120 };
+    try std.testing.expectEqual(
+        @as(?helpers.BlitRectPx, .{ .left = 40, .top = 60, .right = 200, .bottom = 120 }),
+        helpers.blendBaseRestoreRect(float, 40, 140, split_content, &.{}),
+    );
+}
+
+test "base restore property: null only inside one opaque rect, else exactly the cut" {
+    // Sweep layer rects and bands over the two-card layout.
+    var x: i32 = -10;
+    while (x < 450) : (x += 37) {
+        var w: i32 = 5;
+        while (w < 300) : (w += 71) {
+            var top: i32 = 0;
+            while (top < 300) : (top += 43) {
+                const layer: helpers.BlitRectPx = .{ .left = x, .top = top, .right = x + w, .bottom = top + 44 };
+                const band_top = top - 22;
+                const band_bottom = top + 30;
+                const cut: helpers.BlitRectPx = .{
+                    .left = @max(layer.left, 0),
+                    .top = @max(layer.top, band_top, 0),
+                    .right = @min(layer.right, 444),
+                    .bottom = @min(layer.bottom, band_bottom, 300),
+                };
+                const empty = cut.right <= cut.left or cut.bottom <= cut.top;
+                var inside = false;
+                for (split_grids) |g| {
+                    if (g.left <= cut.left and cut.right <= g.right and g.top <= cut.top and cut.bottom <= g.bottom) inside = true;
+                }
+                const got = helpers.blendBaseRestoreRect(layer, band_top, band_bottom, split_content, &split_grids);
+                if (empty or inside) {
+                    try std.testing.expectEqual(@as(?helpers.BlitRectPx, null), got);
+                } else {
+                    try std.testing.expectEqual(@as(?helpers.BlitRectPx, cut), got);
+                }
+            }
+        }
+    }
+}
+
 fn bitsFrom(alloc: std.mem.Allocator, len: usize, set: []const usize) !std.DynamicBitSetUnmanaged {
     var bits = try std.DynamicBitSetUnmanaged.initEmpty(alloc, len);
     for (set) |i| bits.set(i);
@@ -1757,6 +1905,19 @@ test "the unified title band shifts a sidebar surface down as well" {
     // Never for an external window: the band is the main window's.
     const external = helpers.surfaceOriginPx(.{ .is_main_window = false, .title_band = true, .tab_bar_height_px = 30 });
     try std.testing.expectEqual(@as(i32, 0), external.y);
+}
+
+test "externalCardLayoutPx: the card fills the client less its margin, the strip replaces the right padding" {
+    try std.testing.expect(helpers.externalCardLayoutPx(false, false, 1.0) == null);
+    const rules = core.frontend_rules;
+    const m = rules.island_margin_pt * 2;
+    const p = rules.island_padding_pt * 2;
+    const l = helpers.externalCardLayoutPx(true, false, 2.0).?;
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m, .top = m, .right = m, .bottom = m }, l.card);
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m + p, .top = m + p, .right = m + p, .bottom = m + p }, l.grid);
+    const col = helpers.externalCardLayoutPx(true, true, 2.0).?;
+    try std.testing.expectEqual(m, col.grid.right);
+    try std.testing.expectEqual(m + p, col.grid.left);
 }
 
 test "a blink-off frame draws no cursor vertices" {
@@ -2317,3 +2478,4 @@ test "a layer row is reset before it is drawn, unless it composites over what is
         try std.testing.expect(!clears(.{ .opacity = opacity, .blur_enabled = blur, .row_is_empty = empty, .easing = false, .layer_is_translucent = true }));
     };
 }
+

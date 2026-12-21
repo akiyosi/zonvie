@@ -49,7 +49,14 @@ pub const Candidate = struct {
     placed_by_surface: i64,
     /// win_float_pos' mouse_enabled. Always 1 for a root or a split.
     mouse_enabled: u8,
+    /// Where the grid's layer is drawn on its surface. Only resolvePx reads
+    /// it, for a float.
+    x_px: i32 = 0,
+    y_px: i32 = 0,
 };
+
+/// A surface pixel, and the cell size the surface's layers are drawn in.
+pub const PixelPoint = struct { x_px: i32, y_px: i32, cell_w_px: u32, cell_h_px: u32 };
 
 pub const Hit = extern struct {
     grid_id: i64,
@@ -105,7 +112,50 @@ pub fn resolve(
     col: i32,
     require_scrollable: bool,
 ) ?Hit {
+    return pick(Grid, grids, surface_id, row, col, null, require_scrollable);
+}
+
+/// resolve() for a surface whose floats are not on its cell lattice: the main
+/// surface under split islands, where a window's cells are moved apart by the
+/// gaps and a float is drawn in plain cells from where its anchor puts it
+/// (flush.placedGridOriginPx). A float reaching over a gap covers pixels
+/// whose cells (split_islands.cellAtPx) are not the cells Neovim placed it
+/// on, so its cell box and its drawn box are a gap apart.
+///
+/// (`row`, `col`) is the surface cell that owns `at`, by the surface's own
+/// pixel -> cell rule (split_islands.hitCellAtPx). Each grid is hit where it
+/// is drawn:
+///   - a float (zindex > 0): inside its layer's pixel rect, `rows` x `cols`
+///     cells of `at`'s size from (x_px, y_px); the hit is its plain cell
+///     under the pixel;
+///   - any other grid (a split window, the root): by (`row`, `col`), as
+///     resolve(); the surface's rule already names the window drawn there.
+/// Every other rule (surface, mouse flag, scrollability, front-most) is
+/// resolve()'s. Pre: `at.cell_w_px` and `at.cell_h_px` > 0, else null.
+pub fn resolvePx(
+    comptime Grid: type,
+    grids: []const Grid,
+    surface_id: i64,
+    row: i32,
+    col: i32,
+    at: PixelPoint,
+    require_scrollable: bool,
+) ?Hit {
+    if (at.cell_w_px == 0 or at.cell_h_px == 0) return null;
+    return pick(Grid, grids, surface_id, row, col, at, require_scrollable);
+}
+
+fn pick(
+    comptime Grid: type,
+    grids: []const Grid,
+    surface_id: i64,
+    row: i32,
+    col: i32,
+    at: ?PixelPoint,
+    require_scrollable: bool,
+) ?Hit {
     var best: ?Grid = null;
+    var best_cell: [2]i64 = .{ 0, 0 };
     for (grids) |g| {
         // A window of its own is not a region of this one.
         if (g.is_external != 0) continue;
@@ -117,17 +167,26 @@ pub fn resolve(
         // mouse_find_win_inner's `else if (*gridp > 1) return NULL`), so naming
         // it swallows the event instead of letting it reach what is underneath.
         if (g.mouse_enabled == 0) continue;
-        if (row < g.start_row or row >= g.start_row + g.rows) continue;
-        if (col < g.start_col or col >= g.start_col + g.cols) continue;
+        // The pointer in the grid's own cells: from its drawn origin for a
+        // float given a pixel, from its placement in surface cells otherwise.
+        const cell: [2]i64 = if (at != null and g.zindex > 0) .{
+            @divFloor(@as(i64, at.?.y_px) - g.y_px, @as(i64, at.?.cell_h_px)),
+            @divFloor(@as(i64, at.?.x_px) - g.x_px, @as(i64, at.?.cell_w_px)),
+        } else .{ @as(i64, row) - g.start_row, @as(i64, col) - g.start_col };
+        if (cell[0] < 0 or cell[0] >= g.rows) continue;
+        if (cell[1] < 0 or cell[1] >= g.cols) continue;
         if (require_scrollable and g.zindex > 0 and !capturesScroll(g)) continue;
         // Front-most wins, by the order the surface published. A grid not
         // published yet carries 0, the root's z, so grid_id decides between it
         // and the container grid.
         const dominated = if (best) |b| drawnInFrontOf(g, b) else true;
-        if (dominated) best = g;
+        if (dominated) {
+            best = g;
+            best_cell = cell;
+        }
     }
     const b = best orelse return null;
-    return .{ .grid_id = b.grid_id, .row = row - b.start_row, .col = col - b.start_col };
+    return .{ .grid_id = b.grid_id, .row = @intCast(best_cell[0]), .col = @intCast(best_cell[1]) };
 }
 
 /// NaN maps to 0; other values clamp to +-2^24 cells so the i32 conversion cannot trap.
@@ -337,6 +396,194 @@ test "a scaled float's scrollability counts its own rows, not its footprint" {
     try testing.expect(!capturesScroll(f));
     f.line_count = 19;
     try testing.expect(capturesScroll(f));
+}
+
+test "under split islands a float reaching over a gap is hit where it is drawn" {
+    const split_islands = @import("split_islands.zig");
+    // Two windows side by side, cells 10 x 20, a 36 px step over the
+    // separator column 40: the right grid starts 26 px past the lattice.
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 30, 81, .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 }, .{});
+    const m = split_islands.toMap(&l, &splits, 30, 81);
+    const left = l.cardFor(2).?;
+    const right = l.cardFor(3).?;
+    // A float on the left window at cells (5, 35), 3 x 10: drawn in plain
+    // cells from the left grid, so it ends 50 px past that grid's last column.
+    var f = float(5, 5, 35, 3, 10, 400);
+    f.x_px = left.grid_x_px + 35 * 10;
+    f.y_px = left.grid_y_px + 5 * 20;
+    var w2 = win(2, 0, 0, 28, 40);
+    w2.layer_z = 1;
+    var w3 = win(3, 0, 41, 28, 40);
+    w3.layer_z = 2;
+    const grids = [_]Candidate{ win(1, 0, 0, 30, 81), w2, w3, f };
+    const hitAt = struct {
+        fn hit(map: *const split_islands.Map, gs: []const Candidate, x: i32, py: i32, by_px: bool) Hit {
+            const cell = split_islands.hitCellAtPx(map, x, py);
+            const row: i32 = @intCast(cell.row);
+            const col: i32 = @intCast(cell.col);
+            const p: PixelPoint = .{ .x_px = x, .y_px = py, .cell_w_px = 10, .cell_h_px = 20 };
+            return (if (by_px) resolvePx(Candidate, gs, 1, row, col, p, false) else resolve(Candidate, gs, 1, row, col, false)).?;
+        }
+    }.hit;
+    const y = f.y_px + 25;
+
+    // In the gap, where the float is drawn: its own cell (1, 6). By cells
+    // the pixel is the separator, which the float's box happens to hold.
+    try testing.expectEqual(Hit{ .grid_id = 5, .row = 1, .col = 6 }, hitAt(&m, &grids, f.x_px + 65, y, true));
+    // The float's last drawn pixel column, over the right window.
+    try testing.expectEqual(Hit{ .grid_id = 5, .row = 1, .col = 9 }, hitAt(&m, &grids, f.x_px + 99, y, true));
+    // One pixel on: the right window. By cells the float's box runs on for
+    // the 26 px the gap adds, and takes a click on the window beside it.
+    const past = f.x_px + 100;
+    try testing.expect(past + 20 < right.grid_x_px + 4 * 10);
+    try testing.expectEqual(@as(i64, 3), hitAt(&m, &grids, past, y, true).grid_id);
+    try testing.expectEqual(@as(i64, 3), hitAt(&m, &grids, past + 20, y, true).grid_id);
+    try testing.expectEqual(@as(i64, 5), hitAt(&m, &grids, past + 20, y, false).grid_id);
+
+    // A float placed past the gap (cells (5, 42)) on the same anchor starts
+    // inside the gap: by cells its first 16 px name the separator or the
+    // right window's first column, and miss it.
+    var g2 = f;
+    g2.start_col = 42;
+    g2.x_px = left.grid_x_px + 42 * 10;
+    const grids2 = [_]Candidate{ win(1, 0, 0, 30, 81), w2, w3, g2 };
+    try testing.expect(g2.x_px + 5 < right.grid_x_px);
+    try testing.expectEqual(Hit{ .grid_id = 5, .row = 1, .col = 0 }, hitAt(&m, &grids2, g2.x_px + 5, y, true));
+    try testing.expectEqual(@as(i64, 1), hitAt(&m, &grids2, g2.x_px + 2, y, false).grid_id);
+    try testing.expectEqual(@as(i64, 3), hitAt(&m, &grids2, g2.x_px + 5, y, false).grid_id);
+
+    // A window is hit by its cells either way, and a wheel passes a float
+    // that shows all its lines.
+    try testing.expectEqual(Hit{ .grid_id = 3, .row = 2, .col = 3 }, hitAt(&m, &grids, right.grid_x_px + 35, right.grid_y_px + 45, true));
+    var shown = f;
+    shown.line_count = 3;
+    const grids3 = [_]Candidate{ win(1, 0, 0, 30, 81), w2, w3, shown };
+    const c = split_islands.cellAtPx(&m, f.x_px + 5, y);
+    const at: PixelPoint = .{ .x_px = f.x_px + 5, .y_px = y, .cell_w_px = 10, .cell_h_px = 20 };
+    try testing.expectEqual(@as(i64, 2), resolvePx(Candidate, &grids3, 1, @intCast(c.row), @intCast(c.col), at, true).?.grid_id);
+    // No cell size: nothing to measure a float with.
+    try testing.expect(resolvePx(Candidate, &grids, 1, 0, 0, .{ .x_px = 0, .y_px = 0, .cell_w_px = 0, .cell_h_px = 20 }, false) == null);
+}
+
+test "under split islands a float is hit on its drawn pixels and on none beside them" {
+    const split_islands = @import("split_islands.zig");
+    // Three windows side by side at cell 11 x 22, margin 6, padding 6, gap 8
+    // (cards at x 6..479, 488..961, 970..1433), and a float of 4 x 50 cells
+    // drawn at x 452..1001, y 100..187: from the left card over the gap and
+    // the middle card into the second gap and the right card.
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 35, 127, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const m = split_islands.toMap(&l, &splits, 35, 127);
+    var f = float(9, 4, 40, 4, 50, 400);
+    f.x_px = 452;
+    f.y_px = 100;
+    const grids = [_]Candidate{ win(1, 0, 0, 35, 127), win(2, 0, 0, 33, 42), win(3, 0, 43, 33, 42), win(4, 0, 86, 33, 41), f };
+    const gridAt = struct {
+        fn at(map: *const split_islands.Map, gs: []const Candidate, x: i32, y: i32, wheel: bool) Hit {
+            const cell = split_islands.hitCellAtPx(map, x, y);
+            return resolvePx(Candidate, gs, 1, @intCast(cell.row), @intCast(cell.col), .{ .x_px = x, .y_px = y, .cell_w_px = 11, .cell_h_px = 22 }, wheel).?;
+        }
+    }.at;
+    for ([_]bool{ false, true }) |wheel| {
+        // Its four corner pixels, in its own cells.
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 0, .col = 0 }, gridAt(&m, &grids, 452, 100, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 0, .col = 49 }, gridAt(&m, &grids, 1001, 100, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 3, .col = 0 }, gridAt(&m, &grids, 452, 187, wheel));
+        try testing.expectEqual(Hit{ .grid_id = 9, .row = 3, .col = 49 }, gridAt(&m, &grids, 1001, 187, wheel));
+        // One pixel outside each edge: what is drawn there. Left and above,
+        // the left window; right, the right window (x 1002 is in its grid,
+        // which starts at 976); below, the middle window.
+        try testing.expectEqual(@as(i64, 2), gridAt(&m, &grids, 451, 140, wheel).grid_id);
+        try testing.expectEqual(@as(i64, 2), gridAt(&m, &grids, 460, 99, wheel).grid_id);
+        try testing.expectEqual(Hit{ .grid_id = 4, .row = 5, .col = 2 }, gridAt(&m, &grids, 1002, 140, wheel));
+        try testing.expectEqual(@as(i64, 4), gridAt(&m, &grids, 1005, 140, wheel).grid_id);
+        try testing.expectEqual(@as(i64, 3), gridAt(&m, &grids, 700, 188, wheel).grid_id);
+        // Over a gap it is the float inside its rect, and the separator
+        // (grid 1) one pixel under its last row.
+        try testing.expectEqual(@as(i64, 9), gridAt(&m, &grids, 484, 187, wheel).grid_id);
+        try testing.expectEqual(Hit{ .grid_id = 1, .row = 8, .col = 42 }, gridAt(&m, &grids, 484, 188, wheel));
+    }
+}
+
+test "under split islands the pointer's divider is the drag a press at the pixel begins, and none under a float" {
+    const split_islands = @import("split_islands.zig");
+    // The scene above: three cards at x 6..479, 488..961, 970..1433 and a
+    // float drawn at x 452..1001, y 100..187, over both gaps.
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 35, 127, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const m = split_islands.toMap(&l, &splits, 35, 127);
+    var f = float(9, 4, 40, 4, 50, 400);
+    f.x_px = 452;
+    f.y_px = 100;
+    const grids = [_]Candidate{ win(1, 0, 0, 35, 127), win(2, 0, 0, 33, 42), win(3, 0, 43, 33, 42), win(4, 0, 86, 33, 41), f };
+    // The steps of include/zonvie_core.h's zonvie_split_drag_divider: the
+    // press's hit test, then the press's drag where it named grid 1.
+    const Press = struct { grid_id: i64, drag: split_islands.Drag };
+    const press = struct {
+        fn at(map: *const split_islands.Map, gs: []const Candidate, x: i32, y: i32) Press {
+            const cell = split_islands.hitCellAtPx(map, x, y);
+            const hit = resolvePx(Candidate, gs, 1, @intCast(cell.row), @intCast(cell.col), .{ .x_px = x, .y_px = y, .cell_w_px = 11, .cell_h_px = 22 }, false).?;
+            return .{ .grid_id = hit.grid_id, .drag = if (hit.grid_id == 1) split_islands.dragBegin(map, x, y) else .{} };
+        }
+    }.at;
+    const Divider = split_islands.Divider;
+    // Down the first gap (x 484): the separator above the float, the float,
+    // the separator again one pixel under its last row.
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids, 484, 99).drag));
+    for ([_]i32{ 100, 140, 187 }) |y| {
+        const p = press(&m, &grids, 484, y);
+        try testing.expectEqual(@as(i64, 9), p.grid_id);
+        try testing.expectEqual(Divider.none, split_islands.dragDivider(p.drag));
+    }
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids, 484, 188).drag));
+    // A float that refuses the mouse takes no press, and hides no divider.
+    var unfocusable = f;
+    unfocusable.mouse_enabled = 0;
+    const grids2 = [_]Candidate{ grids[0], grids[1], grids[2], grids[3], unfocusable };
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids2, 484, 140).drag));
+    // Over every pixel a divider shows exactly where the press is grid 1's
+    // and its drag moves one; a window's and a float's pixels show none.
+    var y: i32 = 0;
+    while (y < 811) : (y += 3) {
+        var x: i32 = 0;
+        while (x < 1440) : (x += 1) {
+            const p = press(&m, &grids, x, y);
+            const divider = split_islands.dragDivider(p.drag);
+            if (p.grid_id != 1) try testing.expectEqual(Divider.none, divider);
+            try testing.expectEqual(divider != .none, p.drag.by_row != 0 or p.drag.by_col != 0);
+        }
+    }
+}
+
+test "on the lattice resolvePx and resolve name the same grid and cell" {
+    var f = float(5, 10, 20, 10, 30, 400);
+    f.x_px = 20 * 8;
+    f.y_px = 10 * 16;
+    const grids = [_]Candidate{ win(1, 0, 0, 40, 100), win(2, 0, 0, 40, 100), f };
+    var y: i32 = 0;
+    while (y < 40 * 16) : (y += 7) {
+        var x: i32 = 0;
+        while (x < 100 * 8) : (x += 5) {
+            const row = @divFloor(y, 16);
+            const col = @divFloor(x, 8);
+            try testing.expectEqual(
+                resolve(Candidate, &grids, 1, row, col, false),
+                resolvePx(Candidate, &grids, 1, row, col, .{ .x_px = x, .y_px = y, .cell_w_px = 8, .cell_h_px = 16 }, false),
+            );
+        }
+    }
 }
 
 test "a button reaches Neovim for its own grids and never for a surface the core reserved" {

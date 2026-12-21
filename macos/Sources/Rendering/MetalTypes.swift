@@ -920,17 +920,40 @@ func packSurfaceBgRGB(red: Double, green: Double, blue: Double) -> UInt32 {
     return (r << 16) | (g << 8) | b
 }
 
-/// Mirrors `IslandUniforms` in Shaders.metal. Rects are (minX, minY, maxX,
-/// maxY) in drawable px from the top-left.
-struct IslandUniforms {
-    var island: SIMD4<Float>
-    var grid: SIMD4<Float>
-    var uvScale: SIMD2<Float>
-    var radius: Float
-    var pad: Float
+/// Mirrors `PanesHeader` in Shaders.metal (ps_panes, fragment buffer 0).
+struct PanesHeader {
     var bg: SIMD4<Float>
+    /// What shows where no pane does.
     var ground: SIMD4<Float>
+    var radius: Float
+    var pad0: UInt32 = 0
+    /// The target's size in px, for the pane quads' clip coordinates.
+    var drawableSize: SIMD2<Float>
 }
+
+/// Mirrors `PaneEntry` in Shaders.metal (ps_panes, fragment buffer 1). Rects
+/// are (minX, minY, maxX, maxY) in drawable px from the top-left.
+struct PaneEntry {
+    /// The rounded card of a framed pane.
+    var card: SIMD4<Float>
+    /// Where the pane's texture shows.
+    var content: SIMD4<Float>
+    /// Where the texture's logical (0, 0) lands (x, y) and its logical size (z, w).
+    var texRect: SIMD4<Float>
+    var uvScale: SIMD2<Float>
+    /// 1: a card with its border; 0: the content rect alone; 2: the overlay
+    /// (shown where covered; `texRect.xy` its origin, `uvScale` 1 / its size);
+    /// 3: the content rect, its cells only in `card.x..card.z`, past them the
+    /// edge cells' backgrounds (RGBA8 bit patterns in `card.y` / `card.w`,
+    /// 0 for the default background).
+    var framed: Float
+    /// The texture slot (fragment texture index).
+    var texIndex: Float
+}
+
+/// The most panes a surface composites: 32 split cards and the full-width
+/// rows. ps_panes' texture array and entries hold one more, the overlay.
+let surfacePanesMax = 34
 
 /// The clear colour a surface's load action uses: its 8-bit background plus
 /// the alpha its kind resolves to. GridSurfaceRenderer resolves that alpha
@@ -1511,6 +1534,12 @@ final class SurfaceLayerDrawState {
     var drawRows: [Int] = []
     var drawScroll: SurfaceRowScroll? = nil
     var drawAllRows = false
+    /// The grid's own work this frame as consumed (rows, a shift or a full
+    /// redraw), before surface damage bands widen `drawRows` with rows other
+    /// layers expose. Split panes redraw for this, as they share no pixels.
+    var drawOwnWork = false
+    /// `drawRows` as consumed, before the bands widen it; capacity is reused.
+    var drawOwnRows: [Int] = []
     /// The band this frame's accepted GPU scroll copy vacated, in the layer's
     /// own pixel space, or nil when no blit ran for this layer.
     var drawBlitClearBand: (clearTopPx: Int, clearBottomPx: Int)? = nil
@@ -3321,6 +3350,11 @@ struct HorizontalScrollAccumulator {
 /// what is drawn there now. Grid 1 cannot stand in for that: Neovim resolves
 /// it to splits only, skipping any float underneath.
 ///
+/// `resolveAtY` is the resolver of a surface whose grids are not on a plain
+/// cell lattice (split islands): the grid under the point moved to another
+/// y, the named grids left out. Given, it stands in for `resolveExcluding`
+/// of row `y / cellHeightPx`, column `globalCol`.
+///
 /// Returns nil when the static hit stands.
 func resolveDisplacedFollowerHit(
     pointPxY: CGFloat,
@@ -3329,15 +3363,19 @@ func resolveDisplacedFollowerHit(
     staticGridId: Int64,
     followers: [Int64: CGFloat],
     paintRankOf: (Int64) -> Int?,
+    resolveAtY: ((CGFloat, (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)?)? = nil,
     resolveExcluding: (Int32, Int32, (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)?
 ) -> DisplacedFollowerHit? {
     guard cellHeightPx > 0, !followers.isEmpty else { return nil }
+    func resolve(_ y: CGFloat, _ excluded: @escaping (Int64) -> Bool) -> (gridId: Int64, row: Int32, col: Int32)? {
+        if let resolveAtY { return resolveAtY(y, excluded) }
+        return resolveExcluding(Int32((y / cellHeightPx).rounded(.down)), globalCol, excluded)
+    }
     let minDisplacementPx: CGFloat = 0.5
     var best: (gridId: Int64, row: Int32, col: Int32, rank: Int)?
     for (followerId, offsetPx) in followers where abs(offsetPx) >= minDisplacementPx {
         guard let rank = paintRankOf(followerId) else { continue }
-        let sourceRow = Int32(((pointPxY - offsetPx) / cellHeightPx).rounded(.down))
-        guard let hit = resolveExcluding(sourceRow, globalCol, { $0 != followerId }),
+        guard let hit = resolve(pointPxY - offsetPx, { $0 != followerId }),
               hit.gridId == followerId else { continue }
         if let b = best, (rank, followerId) <= (b.rank, b.gridId) { continue }
         best = (followerId, hit.row, hit.col, rank)
@@ -3347,7 +3385,7 @@ func resolveDisplacedFollowerHit(
         return .follower(gridId: best.gridId, row: best.row, col: best.col)
     }
     if staticMoved {
-        return .uncovered(resolveExcluding(Int32((pointPxY / cellHeightPx).rounded(.down)), globalCol) {
+        return .uncovered(resolve(pointPxY) {
             abs(followers[$0] ?? 0) >= minDisplacementPx
         })
     }
@@ -3360,6 +3398,86 @@ enum DisplacedFollowerHit {
     /// Replaces the static hit (nil: nothing is under the point); the caller
     /// treats it as it would the static hit.
     case uncovered((gridId: Int64, row: Int32, col: Int32)?)
+}
+
+/// Which of the core's two pointer rules under split islands an event reads
+/// (include/zonvie_core.h), for a grid 1 cell and for the pixel a split
+/// window's cell is read at. On the lattice they are one.
+enum SplitCellRule: Equatable {
+    /// What OWNS the pixel. Grid 1: zonvie_split_map_hit_cell_at, the rule
+    /// zonvie_core_resolve_pointer_px picks the grid with; every pixel of a
+    /// card is its own window's, never the neighbour's across the gap. A
+    /// split window: ZONVIE_SPLIT_POINTER_OWNED, the pixel clamped into the
+    /// window's grid.
+    case hit
+    /// Where the pointer has GONE. Grid 1: zonvie_split_map_drag_cell_at; a
+    /// pressed separator or statusline moves a cell per cell the pointer has
+    /// travelled since the press, any other cell is the pixel's position on
+    /// the map. A split window: ZONVIE_SPLIT_POINTER_DRAG; its own card's
+    /// padding and slack are its edge cells, past the card the cells run on
+    /// and Neovim scrolls the drag.
+    case position
+}
+
+/// A pointer event, as far as the cell it reports goes.
+enum PointerCellEvent: CaseIterable {
+    case press, wheel, hover, drag, release
+
+    /// A press, the wheel and a hover ask which grid and cell the pointer is
+    /// ON, and must agree with the grid the hit test names. A drag and its
+    /// release stay on the grid the press chose and report WHERE the pointer
+    /// has gone, the same rule for both so a release adds no motion.
+    var splitCellRule: SplitCellRule {
+        switch self {
+        case .press, .wheel, .hover: return .hit
+        case .drag, .release: return .position
+        }
+    }
+}
+
+/// What a drag on grid 1 moves under split islands: the core's answer
+/// (zonvie_split_drag_divider, ZONVIE_SPLIT_DIVIDER_*).
+enum SplitDivider: Int32 {
+    case none = 0
+    /// A separator column: the windows beside it change width.
+    case cols = 1
+    /// A statusline or a separator row: the windows change height.
+    case rows = 2
+}
+
+/// The shape the pointer shows over a grid surface.
+enum PointerShape: Equatable {
+    case arrow, hand, columnResize, rowResize
+
+    /// The shape of a pointer resting where a press would begin a drag of
+    /// `divider`, over a cell that holds a URL or not. Pure. In order:
+    ///   1. a divider's resize arrow: the press there resizes windows,
+    ///      whatever the cell holds (`hasURL` is not asked);
+    ///   2. the hand over a URL;
+    ///   3. the arrow.
+    static func resting(divider: SplitDivider, hasURL: @autoclosure () -> Bool) -> PointerShape {
+        if let shape = dragging(divider) { return shape }
+        return hasURL() ? .hand : .arrow
+    }
+
+    /// The shape while a drag of `divider` is in progress; nil for a drag
+    /// that moves none, which leaves the shape as it is. Pure.
+    static func dragging(_ divider: SplitDivider) -> PointerShape? {
+        switch divider {
+        case .none: return nil
+        case .cols: return .columnResize
+        case .rows: return .rowResize
+        }
+    }
+
+    /// The divider this shape stands for; none for the arrow and the hand.
+    var divider: SplitDivider {
+        switch self {
+        case .arrow, .hand: return .none
+        case .columnResize: return .cols
+        case .rowResize: return .rows
+        }
+    }
 }
 
 /// A float's two running counters as they stood when its debt was last zero,
@@ -4026,6 +4144,9 @@ func encodeSurfaceBloomPasses(
     /// default radius. It sets how far each Kawase tap reaches; how deep the
     /// chain goes is already decided, in `chain`.
     radiusScale: Float,
+    /// False when the caller composites the halos itself
+    /// (encodeSurfaceGlowComposite) onto another target.
+    compositeIntoBackTex: Bool = true,
     encodeExtractVertices: (MTLRenderCommandEncoder) -> Void
 ) -> Bool {
     guard let extractTex = glowTextures.extractTex,
@@ -4091,24 +4212,44 @@ func encodeSurfaceBloomPasses(
         }
     }
 
-    // Composite → backBuffer (additive blend)
+    // A surface that composites the halos elsewhere (split islands: onto the
+    // composited frame) leaves the back buffer as drawn.
+    guard compositeIntoBackTex else { return true }
+    // No viewport: the full back buffer, so blur bleed extends naturally
+    // into margin areas beyond the grid viewport.
+    return encodeSurfaceGlowComposite(
+        cmd: cmd, target: backTex, viewport: nil, uvScale: fullUVScale,
+        glowTextures: glowTextures, compositePipeline: compositePipeline,
+        copyVertexBuffer: copyVertexBuffer, bilinearSampler: bilinearSampler)
+}
+
+/// The bloom's last pass: the blurred extract added over `target` (additive
+/// blend), the extract's full extent mapped onto `viewport` (nil: the whole
+/// target) with `uvScale` selecting the part of it that lands there.
+/// Pre: encodeSurfaceBloomPasses encoded this frame's extract and blur into
+/// `glowTextures` earlier in the same command buffer.
+func encodeSurfaceGlowComposite(
+    cmd: MTLCommandBuffer, target: MTLTexture, viewport: MTLViewport?, uvScale: SIMD2<Float>,
+    glowTextures: SurfaceGlowTextures, compositePipeline: MTLRenderPipelineState,
+    copyVertexBuffer: MTLBuffer, bilinearSampler: MTLSamplerState
+) -> Bool {
+    guard let extractTex = glowTextures.extractTex, let intensityBuf = glowTextures.intensityBuffer else { return false }
     let compositeRPD = MTLRenderPassDescriptor()
-    compositeRPD.colorAttachments[0].texture = backTex
+    compositeRPD.colorAttachments[0].texture = target
     compositeRPD.colorAttachments[0].loadAction = .load
     compositeRPD.colorAttachments[0].storeAction = .store
 
     guard let compositeEnc = cmd.makeRenderCommandEncoder(descriptor: compositeRPD) else { return false }
     compositeEnc.setRenderPipelineState(compositePipeline)
-    // No explicit viewport: default = full backBuffer so blur bleed
-    // extends naturally into margin areas beyond the grid viewport.
+    if let viewport { compositeEnc.setViewport(viewport) }
+    var scale = uvScale
     compositeEnc.setVertexBuffer(copyVertexBuffer, offset: 0, index: 0)
-    compositeEnc.setVertexBytes(&fullUVScale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
+    compositeEnc.setVertexBytes(&scale, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
     compositeEnc.setFragmentTexture(extractTex, index: 0)
     compositeEnc.setFragmentSamplerState(bilinearSampler, index: 0)
     compositeEnc.setFragmentBuffer(intensityBuf, offset: 0, index: 0)
     compositeEnc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
     compositeEnc.endEncoding()
-
     return true
 }
 

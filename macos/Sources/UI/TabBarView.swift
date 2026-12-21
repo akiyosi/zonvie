@@ -190,6 +190,118 @@ struct TitlebarLayout: Equatable {
     }
 }
 
+/// Insets from a surface's edges, in points.
+struct EdgeInsetsPt: Equatable {
+    var left: CGFloat = 0
+    var right: CGFloat = 0
+    var top: CGFloat = 0
+    var bottom: CGFloat = 0
+
+    var horizontal: CGFloat { left + right }
+    var vertical: CGFloat { top + bottom }
+}
+
+/// The editor card in what the chrome leaves of a surface (`TitlebarLayout.island`),
+/// in points. The card rule mirrors `cardLayoutPx` in src/core/frontend_rules.zig;
+/// the scrollbar's place inside the card is this frontend's. The main window
+/// and normal external windows both take their card from here.
+struct EditorCardLayout: Equatable {
+    /// Ground between the card and the window edges or the sidebar.
+    static let marginPt: CGFloat = 6
+    /// Background between the card's edge and the grid; at least
+    /// (1 - 1/√2) of the corner radius, so no cell reaches into a corner.
+    static let paddingPt: CGFloat = 6
+    static let radiusPt: CGFloat = 10
+    /// Card background between the scrollbar and the card's right edge.
+    static let scrollbarGapPt: CGFloat = 2
+    /// Ground between two split islands' cards (window.island_mode = "split").
+    static let splitGapPt: CGFloat = 8
+    /// How far the border moves from the bg toward white (dark bg) or black
+    /// (light bg): ISLAND_BORDER_MIX in Shaders.metal.
+    static let borderMix: CGFloat = 0.12
+
+    /// The card's insets from the surface edges.
+    let card: EdgeInsetsPt
+    /// The grid's insets from the surface edges.
+    let grid: EdgeInsetsPt
+    /// The scroller's insets from the surface edges (`left` unused): it runs
+    /// along the card's right edge, level with the grid's top and bottom.
+    let scrollbar: EdgeInsetsPt
+
+    /// Pre: `area` and `columnPt` are >= 0. A band above already holds the
+    /// card off the top; a "column" scrollbar strip takes the right padding's
+    /// place, a gap in from the card's edge.
+    init(area: EdgeInsetsPt, columnPt: CGFloat) {
+        precondition(area.left >= 0 && area.right >= 0 && area.top >= 0 && area.bottom >= 0 && columnPt >= 0)
+        let m = Self.marginPt, p = Self.paddingPt, gap = Self.scrollbarGapPt
+        card = EdgeInsetsPt(left: area.left + m, right: area.right + m,
+                            top: max(area.top, m), bottom: area.bottom + m)
+        grid = EdgeInsetsPt(left: card.left + p,
+                            right: card.right + (columnPt > 0 ? gap + columnPt : p),
+                            top: card.top + p, bottom: card.bottom + p)
+        scrollbar = EdgeInsetsPt(right: card.right + gap, top: grid.top, bottom: grid.bottom)
+    }
+
+    /// The border from the card's bg (0xRRGGBB).
+    static func borderRGB(bgRGB: UInt32) -> UInt32 {
+        let r = CGFloat((bgRGB >> 16) & 0xFF), g = CGFloat((bgRGB >> 8) & 0xFF), b = CGFloat(bgRGB & 0xFF)
+        let toward: CGFloat = (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.5 ? 255 : 0
+        func mix(_ c: CGFloat) -> UInt32 { UInt32((c + (toward - c) * borderMix).rounded()) }
+        return mix(r) << 16 | mix(g) << 8 | mix(b)
+    }
+}
+
+/// Where a normal external window puts its grid view and grid, in points from
+/// its content edges, given its chrome: the title band, the "column"
+/// scrollbar strip and, with `TitlebarLayout.island`, the editor card. The
+/// one source the window's size, its grid size, the view's frame and the
+/// grid's place in the view all derive from.
+struct ExternalWindowChrome: Equatable {
+    /// The grid view's insets: the card's with an island, else the band's.
+    let view: EdgeInsetsPt
+    /// The grid's insets, the scrollbar strip included on the right.
+    let grid: EdgeInsetsPt
+    /// The scroller's insets from the view edges (`left` unused).
+    let scrollbarInView: EdgeInsetsPt
+    let hasCard: Bool
+
+    init(layout: TitlebarLayout, bandPt: CGFloat, columnPt: CGFloat) {
+        if layout.island {
+            let c = EditorCardLayout(area: EdgeInsetsPt(top: bandPt), columnPt: columnPt)
+            view = c.card
+            grid = c.grid
+            scrollbarInView = EdgeInsetsPt(right: c.scrollbar.right - c.card.right,
+                                           top: c.scrollbar.top - c.card.top,
+                                           bottom: c.scrollbar.bottom - c.card.bottom)
+        } else {
+            view = EdgeInsetsPt(top: bandPt)
+            grid = EdgeInsetsPt(right: columnPt, top: bandPt)
+            scrollbarInView = EdgeInsetsPt()
+        }
+        hasCard = layout.island
+    }
+
+    /// The grid's top-left in the view (`ExternalGridView.viewportOriginPt`).
+    var gridOriginInView: CGPoint { CGPoint(x: grid.left - view.left, y: grid.top - view.top) }
+
+    func contentSize(gridSize: CGSize) -> CGSize {
+        CGSize(width: gridSize.width + grid.horizontal, height: gridSize.height + grid.vertical)
+    }
+
+    /// Inverse of contentSize(gridSize:), clamped at zero.
+    func gridSize(contentSize: CGSize) -> CGSize {
+        CGSize(width: max(0, contentSize.width - grid.horizontal),
+               height: max(0, contentSize.height - grid.vertical))
+    }
+
+    /// The view's frame in a bottom-origin content view of `contentSize`.
+    func viewFrame(contentSize: CGSize) -> NSRect {
+        NSRect(x: view.left, y: view.bottom,
+               width: max(0, contentSize.width - view.horizontal),
+               height: max(0, contentSize.height - view.vertical))
+    }
+}
+
 /// Keeps a window's standard buttons, and an optional companion control in
 /// the band (the sidebar toggle), hidden until the pointer is over the
 /// titlebar, unless pinned shown. Lives as long as its owner holds it; the

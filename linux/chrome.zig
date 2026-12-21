@@ -108,6 +108,53 @@ pub fn effectiveStyle(style: Config.TitlebarStyle, tabline: Config.TablinePlacem
     return style;
 }
 
+/// Every split window of the main window in a card of its own: the core's
+/// rule (Config.WindowConfig.splitIslands: island_mode "split" under a
+/// unified titlebar) on a layout that draws an island, as the macOS and
+/// Windows frontends decide it. Post: false for any `titlebar_style` but
+/// unified, whatever the desktop or the tabline.
+pub fn splitIslands(window: Config.WindowConfig, layout: Config.TitlebarLayout) bool {
+    return layout.island() and window.splitIslands();
+}
+
+/// Whether the rows come by the core's blur rule (zonvie_core_set_blur_enabled:
+/// a default-background cell at a fixed half alpha, none on a root under its
+/// layers) instead of at [window] opacity. That rule suits a view cleared to
+/// its background, which those cells then lie over. Split islands' cards are
+/// the windows' background themselves, cut out under the cells (gl_renderer
+/// buildSplitCards), so there the cells carry the opacity whatever
+/// [window] blur says, and a card is one alpha from its ring to its cells.
+/// The compositor's blur itself is asked for by [window] blur alone.
+/// Post: false without [window] blur, and under splitIslands.
+pub fn cellBlur(window: Config.WindowConfig, layout: Config.TitlebarLayout) bool {
+    return window.blur and !splitIslands(window, layout);
+}
+
+test "cellBlur: [window] blur, but never under split islands" {
+    for ([_]Config.TitlebarStyle{ .native, .hidden, .unified }) |style| {
+        for ([_]Config.IslandMode{ .editor, .split }) |mode| {
+            for ([_]bool{ false, true }) |blur| {
+                const window: Config.WindowConfig = .{ .titlebar_style = style, .island_mode = mode, .blur = blur };
+                const layout: Config.TitlebarLayout = .{ .style = effectiveStyle(style, .other, true), .tabline = .other };
+                // Without split islands it is [window] blur, unchanged.
+                try std.testing.expectEqual(blur and !(style == .unified and mode == .split), cellBlur(window, layout));
+            }
+        }
+    }
+}
+
+test "splitIslands: only a unified titlebar, on any desktop and tabline" {
+    for ([_]Config.TitlebarStyle{ .native, .hidden, .unified }) |style| {
+        for ([_]Config.TablinePlacement{ .titlebar, .sidebar, .other }) |tabline| {
+            for ([_]bool{ false, true }) |desktop_titlebar| {
+                const layout: Config.TitlebarLayout = .{ .style = effectiveStyle(style, tabline, desktop_titlebar), .tabline = tabline };
+                try std.testing.expectEqual(style == .unified, splitIslands(.{ .titlebar_style = style, .island_mode = .split }, layout));
+                try std.testing.expect(!splitIslands(.{ .titlebar_style = style, .island_mode = .editor }, layout));
+            }
+        }
+    }
+}
+
 test "native falls back to hidden where the desktop draws no titlebar" {
     try std.testing.expect(!desktopDrawsTitlebar("Hyprland"));
     try std.testing.expect(!desktopDrawsTitlebar("ubuntu:niri"));
@@ -252,7 +299,9 @@ pub fn insets(app: *App, tabline_visible: bool) struct { top: i32, left: i32, ri
         if (sidebarRight(app)) right = w else left = w;
     }
     var bottom: i32 = 0;
-    if (app.island()) {
+    // Split islands: the core lays the cards out in the whole area, margin
+    // and padding included (split_plan.metrics).
+    if (app.island() and !app.splitIslands()) {
         // The card's margin of ground, then its padding, on every side.
         // Titlebar tabs sit on the card's top edge, with no ground between.
         const pad = cardPaddingPx(app);
@@ -482,24 +531,26 @@ fn menuBox(app: *App, b: *Builder, in: *const Inputs, pal: *const Palette, label
     }
 }
 
-/// The editor card (Config.TitlebarLayout.island): the ground around the
-/// card, then its edge and rounded corners. The card's inside, the view and
-/// the padding around it, is the renderer's (gl_renderer clearCardPadding).
-fn card(app: *const App, b: *Builder, in: *const Inputs, pal: *const Palette) void {
-    const s = in.scale;
-    const pad = cardPaddingPx(app);
-    const r = rules.island_radius_pt * s;
-    const c: Rect = .{ .x = in.view.x - pad, .y = in.view.y - pad, .w = in.view.w + 2 * pad, .h = in.view.h + 2 * pad };
+/// The editor card (Config.TitlebarLayout.island) of a window `win_w` x
+/// `win_h` whose view is `view` (device px): the ground around the card,
+/// then its edge and rounded corners. The card is `view` grown by `pad_px`;
+/// its inside, the view and that padding, is the renderer's (gl_renderer
+/// clearCardPadding). The main window's chrome and every external window
+/// (ext_window.zig) draw their card with this.
+pub fn card(b: *Builder, view: Rect, pad_px: i32, win_w: i32, win_h: i32, scale: i32, bg: u32) void {
+    const r = rules.island_radius_pt * scale;
+    const c: Rect = .{ .x = view.x - pad_px, .y = view.y - pad_px, .w = view.w + 2 * pad_px, .h = view.h + 2 * pad_px };
     const x1 = c.x + c.w;
     const y1 = c.y + c.h;
-    const ground = pal.strip;
-    b.rect(.{ .x = 0, .y = 0, .w = in.win_w, .h = c.y }, ground);
-    b.rect(.{ .x = 0, .y = y1, .w = in.win_w, .h = in.win_h - y1 }, ground);
+    // The colour palette() gives the strip on a card's ground.
+    const ground = op(rules.oklabLightnessShifted(rgb3(bg), .island_ground));
+    b.rect(.{ .x = 0, .y = 0, .w = win_w, .h = c.y }, ground);
+    b.rect(.{ .x = 0, .y = y1, .w = win_w, .h = win_h - y1 }, ground);
     b.rect(.{ .x = 0, .y = c.y, .w = c.x, .h = c.h }, ground);
-    b.rect(.{ .x = x1, .y = c.y, .w = in.win_w - x1, .h = c.h }, ground);
+    b.rect(.{ .x = x1, .y = c.y, .w = win_w - x1, .h = c.h }, ground);
     // The card's outermost device pixel, as the other frontends' shaders
     // draw it (Shaders.metal ps_island).
-    const edge = op(rules.islandBorder(rgb3(in.bg)));
+    const edge = op(rules.islandBorder(rgb3(bg)));
     b.rect(.{ .x = c.x + r, .y = c.y, .w = c.w - 2 * r, .h = 1 }, edge);
     b.rect(.{ .x = c.x + r, .y = y1 - 1, .w = c.w - 2 * r, .h = 1 }, edge);
     b.rect(.{ .x = c.x, .y = c.y + r, .w = 1, .h = c.h - 2 * r }, edge);
@@ -516,6 +567,18 @@ fn card(app: *const App, b: *Builder, in: *const Inputs, pal: *const Palette) vo
     }
 }
 
+/// The card's ground round `view` (device px), for split islands, whose
+/// cards are inside the view.
+fn groundAround(b: *Builder, view: Rect, win_w: i32, win_h: i32, bg: u32) void {
+    const ground = op(rules.oklabLightnessShifted(rgb3(bg), .island_ground));
+    const x1 = view.x + view.w;
+    const y1 = view.y + view.h;
+    b.rect(.{ .x = 0, .y = 0, .w = win_w, .h = view.y }, ground);
+    b.rect(.{ .x = 0, .y = y1, .w = win_w, .h = win_h - y1 }, ground);
+    b.rect(.{ .x = 0, .y = view.y, .w = view.x, .h = view.h }, ground);
+    b.rect(.{ .x = x1, .y = view.y, .w = win_w - x1, .h = view.h }, ground);
+}
+
 /// Draws the chrome around `in.view` and its hit regions. Returns where it
 /// drew the tabs, which the caller keeps for a drop (State.tabs).
 pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
@@ -529,7 +592,11 @@ pub fn build(app: *App, b: *Builder, in: *const Inputs) TabExtents {
     const header_h = header_pt * scale;
 
     // Under everything else: the sidebar and the header are on its ground.
-    if (island) card(app, b, in, &pal);
+    // Split islands: the ground round the view; the renderer draws the cards
+    // inside it (gl_renderer drawSplitCards).
+    if (island and app.splitIslands()) {
+        groundAround(b, in.view, in.win_w, in.win_h, in.bg);
+    } else if (island) card(b, in.view, cardPaddingPx(app), in.win_w, in.win_h, scale, in.bg);
 
     // The sidebar: the strip's ground, its tabs, its toggle and width handle.
     if (sidebarStyle(app) and tabs_shown and st.sidebar_shown) {

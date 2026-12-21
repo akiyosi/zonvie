@@ -27,6 +27,13 @@ const pairs = .{
     .{ c.zonvie_glyph_bitmap, c_api.GlyphBitmap },
     .{ c.zonvie_vertex, c_api.Vertex },
     .{ c.zonvie_layer, c_api.Layer },
+    .{ c.zonvie_card, c_api.Card },
+    .{ c.zonvie_split_boundary, c_api.split_islands.Boundary },
+    .{ c.zonvie_split_axis, c_api.split_islands.AxisMap },
+    .{ c.zonvie_split_window, c_api.split_islands.MapWindow },
+    .{ c.zonvie_root_segment, c_api.split_islands.Segment },
+    .{ c.zonvie_split_map, c_api.split_islands.Map },
+    .{ c.zonvie_split_islands_metrics, c_api.zonvie_split_islands_metrics },
     .{ c.zonvie_cmdline_chunk, c_api.CmdlineChunk },
     .{ c.zonvie_cmdline_block_line, c_api.CmdlineBlockLine },
     .{ c.zonvie_msg_chunk, c_api.MsgChunk },
@@ -180,9 +187,13 @@ test "the shader chain structs match field by field and the callback is the last
     }
     const cf = @typeInfo(c.zonvie_callbacks).@"struct".fields;
     const zf = @typeInfo(c_api.Callbacks).@"struct".fields;
-    try std.testing.expectEqualStrings("on_shader_chains_changed", cf[cf.len - 1].name);
-    try std.testing.expectEqualStrings("on_shader_chains_changed", zf[zf.len - 1].name);
-    try std.testing.expectEqual(@sizeOf(c.zonvie_callbacks), @offsetOf(c.zonvie_callbacks, "on_shader_chains_changed") + @sizeOf(?*const fn (?*anyopaque) callconv(.c) void));
+    try std.testing.expectEqualStrings("on_surface_cards", cf[cf.len - 1].name);
+    try std.testing.expectEqualStrings("on_surface_cards", zf[zf.len - 1].name);
+    try std.testing.expectEqual(@sizeOf(c.zonvie_callbacks), @offsetOf(c.zonvie_callbacks, "on_surface_cards") + @sizeOf(?*const fn (?*anyopaque) callconv(.c) void));
+    try std.testing.expectEqual(@sizeOf(c.zonvie_card), @sizeOf(c_api.Card));
+    inline for (@typeInfo(c_api.Card).@"struct".fields) |f| {
+        try std.testing.expectEqual(@offsetOf(c.zonvie_card, f.name), @offsetOf(c_api.Card, f.name));
+    }
 }
 
 test "the window chain list entry is 72 bytes with the name at 8, and the cap is the registry's" {

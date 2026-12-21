@@ -21,11 +21,22 @@ const input = @import("input.zig");
 const dialogs = @import("ui/dialogs.zig");
 const drop_target = @import("ui/drop_target.zig");
 const render_helpers = @import("render_pipeline_helpers.zig");
+const split_plan = app_mod.split_plan;
 
 /// The window draws its own caption (WM_NCCALCSIZE drops the native one):
 /// the titlebar tabline, or a captionless window (sidebar_caption.zig).
 fn customFrame(app: *const App) bool {
     return sidebar_caption.layout(app).removesNativeCaption();
+}
+
+/// Whether a left press at main-window client (x, y) outside the chrome is
+/// taken before the editor, by a caption button or the scrollbar
+/// (WM_LBUTTONDOWN's order): the editor's pointer shape is not shown there.
+fn mainUiTakesPress(hwnd: c.HWND, app: *App, x: i32, y: i32) bool {
+    if (sidebar_caption.takesPressAt(hwnd, app, x, y)) return true;
+    var client: c.RECT = undefined;
+    _ = c.GetClientRect(hwnd, &client);
+    return scrollbar.hitTest(app, scrollbar.mainSurface(hwnd, app), client.right, client.bottom, x, y) != .none;
 }
 
 /// Hover reveal of the main window's self-drawn buttons. `source` is the
@@ -1702,6 +1713,7 @@ fn makeCoreCbs() core.Callbacks {
         .on_cell_text_row = callbacks.onCellTextRow,
         .on_grid_row_scroll = callbacks.onGridRowScroll,
         .on_surface_layout = callbacks.onSurfaceLayout,
+        .on_surface_cards = callbacks.onSurfaceCards,
         .on_grid_destroy = callbacks.onGridDestroy,
         .on_callback_error = callbacks.onCallbackError,
         .on_font_slot_load = callbacks.onFontSlotLoad,
@@ -2109,8 +2121,13 @@ fn paintMainWindow(hwnd: c.HWND, app: *App, log_enabled: bool) void {
             .timing = timing,
             .log_enabled = log_enabled,
         })) {
-            .abort => return,
-            .failed => {},
+            // A frame that never reached the screen owes the next one the
+            // whole split layout (planMainSplit).
+            .abort => {
+                app.split_painted_key = 0;
+                return;
+            },
+            .failed => app.split_painted_key = 0,
             .rendered => render_ok = true,
         }
     }
@@ -2434,18 +2451,27 @@ const MainContentGeom = struct {
     content_x_offset_i32: i32,
     content_y_offset_i32: i32,
     content_right_i32: i32,
-    /// Snapped to cell boundaries.
+    /// Snapped to cell boundaries; under split islands the whole drawable
+    /// height, which the core lays the cards out in.
     content_height: u32,
-    /// The editor card the grid is drawn in (sidebar_caption.island).
+    /// The editor card the grid is drawn in (sidebar_caption.editorCard).
     island: ?d3d11.Renderer.Island,
+    /// Split islands' cards on the island ground (sidebar_caption.splitIslands
+    /// with cards committed), instead of the one editor card.
+    split: ?d3d11.Renderer.SplitCards,
+    /// What the row frame draws for `split` (drawMainFrame), and whether its
+    /// layout differs from the last frame's (app.split_painted_key).
+    split_draw: ?app_mod.SplitDraw = null,
+    split_relayout: bool = false,
 };
 
-fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
+fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32, split_state: *const app_mod.split_plan.State) MainContentGeom {
     // Calculate content width for the "column" scrollbar layout
     var client_for_content: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client_for_content);
     const client_width_u32: u32 = @intCast(@max(1, client_for_content.right - client_for_content.left));
-    const content_width: ?u32 = if (app.config.scrollbar.isColumn())
+    const split_islands = sidebar_caption.splitIslands(app);
+    const content_width: ?u32 = if (app.config.scrollbar.isColumn() or split_islands)
         getEffectiveContentWidth(app, client_width_u32)
     else
         null;
@@ -2508,12 +2534,21 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
         // The core computes NDC using grid_rows * cell_h (snapped to cell boundaries),
         // so the D3D11 viewport must use the same snapped height to prevent sub-pixel
         // misalignment between vertex positions and scissor rects (which causes stripes).
-        .content_height = app_mod.snappedContentHeight(
-            @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom)),
-            row_h_px,
-            content_y_offset orelse 0,
-        ),
-        .island = if (sidebar_caption.island(app)) |card| .{
+        .content_height = if (split_islands)
+            @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom - @as(i32, @intCast(content_y_offset orelse 0))))
+        else
+            app_mod.snappedContentHeight(
+                @intCast(@max(1, client_for_content.bottom - client_for_content.top - sidebar_caption.gridInsetsPx(app).bottom)),
+                row_h_px,
+                content_y_offset orelse 0,
+            ),
+        .split = if (split_islands and split_state.active) .{
+            .cards = split_state.slice(),
+            .origin_px = .{ @intCast(content_x_offset orelse 0), @intCast(content_y_offset orelse 0) },
+            .radius_px = @intCast(app.scalePx(sidebar_caption.ISLAND_RADIUS_PT)),
+            .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
+        } else null,
+        .island = if (sidebar_caption.editorCard(app)) |card| .{
             .left_px = card.left,
             .top_px = card.top,
             .right_px = client_for_content.right - card.right,
@@ -2522,6 +2557,26 @@ fn mainContentGeom(hwnd: c.HWND, app: *App, row_h_px: u32) MainContentGeom {
             .ground_rgb = tabline_mod.islandGroundRgb(app.colorscheme_bg),
         } else null,
     };
+}
+
+/// Split islands' draw for this paint: grid 1's pieces and run-on strips
+/// from the pinned rows (split_plan.prepareFrom, a few rows read), and
+/// whether the layout moved since the last frame, which then redraws whole.
+/// UI thread; reads only what this paint pinned. No allocation.
+fn planMainSplit(app: *App, in: MainFrameInputs, geom: *MainContentGeom, cards: d3d11.Renderer.SplitCards) void {
+    const committed = &app.surf.tbs.sets[in.tbs_snapshot.committed_index];
+    const row_h: i32 = @intCast(@max(1, in.snap.row_h_px));
+    const cell_w: i32 = @intCast(@max(1, app.cell_w_px));
+    const st = app.splitOfSet(in.tbs_snapshot.committed_index);
+    app_mod.split_plan.prepareFrom(&app.split_prepared, st, app_mod.RootRowVerts{
+        .row_map = committed.row_map.items,
+        .pool = &app.surf.tbs.pool,
+    }, cell_w, row_h);
+    const segs = st.segments();
+    geom.split_draw = .{ .cards = cards, .prepared = &app.split_prepared, .segments = segs };
+    const key = app_mod.splitLayoutKey(cards.cards, segs, cards.origin_px, @intCast(@max(0, geom.content_right_i32)), geom.content_height);
+    geom.split_relayout = key != app.split_painted_key;
+    app.split_painted_key = key;
 }
 
 /// Update tabline/sidebar texture (rendered via GDI offscreen -> D3D11 texture)
@@ -2564,8 +2619,9 @@ fn drawMainFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInput
         return .abort;
     };
 
-    const geom = mainContentGeom(hwnd, app, in.snap.row_h_px);
+    var geom = mainContentGeom(hwnd, app, in.snap.row_h_px, app.splitOfSet(in.tbs_snapshot.committed_index));
     renderMainChromeTextures(app, geom.client);
+    if (geom.split) |cards| planMainSplit(app, in, &geom, cards);
 
     // Edit-effect shader inputs, on the UI thread that draws with them.
     // The chain renders over the full backbuffer, so iGridOrigin is where
@@ -2616,7 +2672,7 @@ fn drawMainFlatFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameI
     // Do NOT hold app.mu here: Present can pump
     // Win32 messages, and a re-entrant handler taking
     // app.mu would self-deadlock.
-    g.drawEx(&.{}, &.{}, dirty, .{ .content_width = geom.content_width, .content_y_offset = geom.content_y_offset, .content_x_offset = geom.content_x_offset, .sidebar_right_width = geom.sidebar_right_width, .sidebar_x_px = geom.sidebar_x_px, .content_height = geom.content_height, .tabbar_bg_color = geom.tabbar_bg_color, .island = geom.island, .glow_enabled = in.glow.enabled, .glow_intensity = in.glow.intensity }) catch |e| {
+    g.drawEx(&.{}, &.{}, dirty, .{ .content_width = geom.content_width, .content_y_offset = geom.content_y_offset, .content_x_offset = geom.content_x_offset, .sidebar_right_width = geom.sidebar_right_width, .sidebar_x_px = geom.sidebar_x_px, .content_height = geom.content_height, .tabbar_bg_color = geom.tabbar_bg_color, .island = geom.island, .split = geom.split, .glow_enabled = in.glow.enabled, .glow_intensity = in.glow.intensity }) catch |e| {
         if (log_enabled) applog.appLog("gpu.draw failed: {any}\n", .{e});
         return .failed;
     };
@@ -2659,9 +2715,17 @@ const MainRowPlan = struct {
     max_valid_row: u32,
 };
 
+/// Under split islands, a frame that redraws everything: the layout moved
+/// (planMainSplit), or grid 1 scrolled, whose GPU copy (applyScrollShift)
+/// would move the full-width lattice band across the cards and gaps.
+fn mainSplitForcesFull(geom: MainContentGeom, in: MainFrameInputs) bool {
+    if (geom.split_draw == null) return false;
+    return geom.split_relayout or in.tbs_snapshot.scroll_rect != null;
+}
+
 /// Which rows this paint redraws. Fills app.surf.paint.rows_to_draw.
 /// Null when the paint was abandoned.
-fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs, resized_before_draw: bool) ?MainRowPlan {
+fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs, resized_before_draw: bool, split_force_full: bool) ?MainRowPlan {
     const snap = in.snap;
     const log_enabled = in.log_enabled;
     const rows_to_draw = &app.surf.paint.rows_to_draw;
@@ -2720,7 +2784,8 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
             snap.paint_full or
             snap.surface_paint_full or
             snap.seed_clear_pending or
-            (snap.seed_pending and !snap.back_tex_valid),
+            (snap.seed_pending and !snap.back_tex_valid) or
+            split_force_full,
         .cursor_grid_changed = cursor_grid_changed,
         .glow_enabled = in.glow.enabled,
         .opacity = g.opacity,
@@ -2730,7 +2795,7 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
 
     if (log_enabled) {
         applog.appLog(
-            "[win] force_full_rows={d} seed={d} nodirty={d} paintfull={d} seedclear={d} seedpend_notex={d} glow={d} opacity={d}\n",
+            "[win] force_full_rows={d} seed={d} nodirty={d} paintfull={d} seedclear={d} seedpend_notex={d} glow={d} opacity={d} resized={d} surfacefull={d} split={d} cursorgrid={d}\n",
             .{
                 @intFromBool(force_full_rows),
                 @intFromBool(in.did_need_seed),
@@ -2740,6 +2805,10 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
                 @intFromBool(snap.seed_pending and !snap.back_tex_valid),
                 @intFromBool(in.glow.enabled),
                 @intFromBool(g.opacity < 1.0),
+                @intFromBool(resized_before_draw),
+                @intFromBool(snap.surface_paint_full),
+                @intFromBool(split_force_full),
+                @intFromBool(cursor_grid_changed),
             },
         );
     }
@@ -2831,12 +2900,19 @@ fn planMainCursor(app: *App, in: MainFrameInputs, geom: MainContentGeom) MainCur
     // anything in screen space.
     // Keyed on the grid the snapshot says holds the cursor,
     // the same transaction as the vertices.
-    const cursor_layer_origin_px = render_helpers.layerOriginPx(
+    var cursor_layer_origin_px = render_helpers.layerOriginPx(
         app_mod.SurfaceLayer,
         tbs_snapshot.layers.slice(),
         tbs_snapshot.cursor_layer_grid_id,
         1,
     );
+    // Under split islands a cursor on grid 1 (the cmdline, a statusline)
+    // moves with the piece that shows its cell.
+    if (geom.split_draw != null and tbs_snapshot.cursor_layer_grid_id == 1) {
+        const d = app_mod.split_plan.cursorShift(app.splitOfSet(tbs_snapshot.committed_index), cursor_verts_snapshot, @intCast(@max(1, app.cell_w_px)), @intCast(@max(1, in.snap.row_h_px)));
+        cursor_layer_origin_px[0] += d[0];
+        cursor_layer_origin_px[1] += d[1];
+    }
     const cursor_layer_x_px: f32 = @floatFromInt(cursor_layer_origin_px[0]);
     const cursor_layer_y_px: f32 = @floatFromInt(cursor_layer_origin_px[1]);
 
@@ -3047,7 +3123,7 @@ fn drawMainRowFrame(
     }
 
     // --- Plan ---
-    const plan = planMainRows(hwnd, app, g, in, resized_before_draw) orelse return .abort;
+    const plan = planMainRows(hwnd, app, g, in, resized_before_draw, mainSplitForcesFull(geom, in)) orelse return .abort;
     const force_full_rows = plan.policy.force_full_rows;
     const max_valid_row = plan.max_valid_row;
 
@@ -3102,7 +3178,29 @@ fn drawMainRowFrame(
     // Build full-width present_rects initially.
     // Add content_y_offset for ext_tabline (present_rects are in screen coords)
     const present_y_offset: i32 = geom.content_y_offset_i32;
-    if (rows_to_draw.items.len != 0) {
+    if (geom.split_draw) |sd| {
+        // Split islands: each row only where its pieces paint it, not the
+        // full width across the cards and gaps.
+        const cell_w_px: i32 = @intCast(@max(1, app.cell_w_px));
+        var at: [split_plan.max_segments]split_plan.Rect = undefined;
+        for (rows_to_draw.items) |row| {
+            const k = split_plan.rootRowRects(sd.prepared.pieceSlice(), row, row + 1, row_h_px, &at);
+            for (at[0..k]) |r| present.addOpt(render_helpers.splitSpanPresentRect(
+                c.RECT,
+                r.x,
+                r.y,
+                r.right(),
+                r.bottom(),
+                geom.content_x_offset_i32,
+                present_y_offset,
+                cell_w_px,
+                row_h_px,
+                client.right,
+                client.bottom,
+            ));
+        }
+        if (rows_to_draw.items.len == 0) present.addOpt(in.dirty);
+    } else if (rows_to_draw.items.len != 0) {
         present.addRowSpans(rows_to_draw.items, present_y_offset, client.right, row_h_px);
     } else {
         present.addOpt(in.dirty);
@@ -3111,7 +3209,7 @@ fn drawMainRowFrame(
     // Always include explicit paint rects (cursor damage) in present set.
     for (paint_rects_snapshot.items) |r| present.add(r);
     // Shared with the external driver.
-    const cursor_damage = render_helpers.cursorDamageRects(
+    var cursor_damage = render_helpers.cursorDamageRects(
         c.RECT,
         cursor.erase_rows,
         cursor.bounds,
@@ -3123,6 +3221,23 @@ fn drawMainRowFrame(
         client.right,
         client.bottom,
     );
+    // Split islands: a window's cursor rows are that window's columns (its
+    // scissor is layer-bounded); the content-wide bands would reach across
+    // the other cards.
+    if (geom.split_draw != null and cursor.grid != 1) {
+        for (tbs_snapshot.layers.slice()) |l| {
+            if (l.grid_id != cursor.grid) continue;
+            const cell_w_px = app_mod.layerCellPx(tbs_snapshot.layers.slice(), cursor.grid, @intCast(@max(1, app.cell_w_px)), row_h_px)[0];
+            const left = geom.content_x_offset_i32 + l.x_px - cell_w_px;
+            const right = geom.content_x_offset_i32 + l.x_px + @as(i32, @intCast(l.cols)) * cell_w_px + cell_w_px;
+            for (cursor_damage[0..2]) |*slot| {
+                const rc = slot.* orelse continue;
+                const clipped: c.RECT = .{ .left = @max(rc.left, left), .top = rc.top, .right = @min(rc.right, right), .bottom = rc.bottom };
+                slot.* = if (clipped.right > clipped.left) clipped else null;
+            }
+            break;
+        }
+    }
     for (cursor_damage) |rc| present.addOpt(rc);
 
     // row-setup drawEx is the ONLY drawEx in row-mode WM_PAINT.
@@ -3175,6 +3290,7 @@ fn drawMainRowFrame(
         .sidebar_x_px = geom.sidebar_x_px,
         .tabbar_bg_color = geom.tabbar_bg_color,
         .island = geom.island,
+        .split = geom.split_draw,
         // The root layer drives the pixel space core
         // vertices arrive in. It sits at the surface origin
         // today; an anchored float will carry its own
@@ -3482,7 +3598,12 @@ fn presentMainRowFrame(
     // overflowed the rect list since the gate ran.
     present_in.present_rects_overflowed = present.full;
     const present_gate = render_helpers.presentGate(present_in.*);
-    const force_full_present = present_gate.full;
+    // Split islands: narrow column rects made Present1 dearer than a whole
+    // copy and present once they cover much of the client (measured), so
+    // such a frame goes whole. Non-split keeps its rects.
+    const force_full_present = present_gate.full or
+        (sidebar_caption.splitIslands(app) and
+            render_helpers.damageWarrantsFullPresent(c.RECT, present_rects.items, client.right, client.bottom));
     const present_rects_slice: []const c.RECT =
         if (force_full_present) &[_]c.RECT{} else present_rects.items;
 
@@ -4703,6 +4824,11 @@ pub export fn WndProc(
                 // Do not resize a maximized window: SetWindowPos here would
                 // shrink it while Windows still reports it as zoomed.
                 if (c.IsZoomed(hwnd) != 0) return 0;
+                // Split islands: the drawable is no multiple of the cell
+                // (margins, paddings and gaps lie in it), and the core runs
+                // the edge cards on over what the grid leaves, so no strip
+                // is left uncovered and there is nothing to snap to.
+                if (sidebar_caption.splitIslands(app)) return 0;
 
                 var window_rc: c.RECT = undefined;
                 if (c.GetWindowRect(hwnd, &window_rc) == 0) return 0;
@@ -4753,9 +4879,15 @@ pub export fn WndProc(
 
         app_mod.WM_APP_RESIZE_TO_GRID => {
             // Neovim resized the global grid itself (`:set columns=` /
-            // `:set lines=`). Grow/shrink the main window by the delta between
-            // the current terminal content area and the requested cell grid,
-            // so sidebar/tabbar/scrollbar chrome keeps its size.
+            // `:set lines=`). Contract: the window becomes the one whose
+            // drawable is exactly what that grid needs, so the layout update
+            // the resize sends fits the same rows x cols and a repeat of the
+            // command changes nothing. The drawable is the cells on the
+            // lattice, and under split islands the core's size for the grid
+            // from the drawable now (drawableForGridPx: margins, paddings
+            // and gaps included, and an axis whose count did not change
+            // keeps its pixels); the client is that drawable plus the chrome
+            // (clientFromDrawablePx), and the frame keeps its size.
             // wParam = rows, lParam = cols.
             if (getApp(hwnd)) |app| {
                 const rows: u32 = @intCast(wParam);
@@ -4764,16 +4896,24 @@ pub export fn WndProc(
 
                 var window_rc: c.RECT = undefined;
                 if (c.GetWindowRect(hwnd, &window_rc) == 0) return 0;
+                var client_rc: c.RECT = undefined;
+                if (c.GetClientRect(hwnd, &client_rc) == 0) return 0;
 
+                const chrome = app_mod.mainChromePx(app);
+                const current = render_helpers.drawableFromClientPx(.{
+                    .w = @intCast(@max(1, client_rc.right - client_rc.left)),
+                    .h = @intCast(@max(1, client_rc.bottom - client_rc.top)),
+                }, chrome);
                 app.mu.lockUncancelable(core.clock.io());
                 const cell_w: u32 = app.cell_w_px;
                 const cell_h: u32 = app.rowHeightPx();
+                const want = render_helpers.drawableForGridPx(app_mod.newestSplitMapLocked(app), current, rows, cols, cell_w, cell_h);
                 app.mu.unlock(core.clock.io());
                 if (cell_w == 0 or cell_h == 0) return 0;
 
-                const content = app_mod.contentSizePx(hwnd, app);
-                const dw: i32 = @as(i32, @intCast(cols * cell_w)) - @as(i32, @intCast(content.w));
-                const dh: i32 = @as(i32, @intCast(rows * cell_h)) - @as(i32, @intCast(content.h));
+                const client = render_helpers.clientFromDrawablePx(want, chrome);
+                const dw: i32 = @as(i32, @intCast(client.w)) - (client_rc.right - client_rc.left);
+                const dh: i32 = @as(i32, @intCast(client.h)) - (client_rc.bottom - client_rc.top);
                 if (dw == 0 and dh == 0) return 0;
 
                 const new_outer_w: c_int = (window_rc.right - window_rc.left) + dw;
@@ -4781,8 +4921,8 @@ pub export fn WndProc(
                 if (new_outer_w <= 0 or new_outer_h <= 0) return 0;
 
                 if (applog.isEnabled()) applog.appLog(
-                    "[win] WM_APP_RESIZE_TO_GRID: rows={d} cols={d} content=({d},{d}) delta=({d},{d}) outer=({d},{d})\n",
-                    .{ rows, cols, content.w, content.h, dw, dh, new_outer_w, new_outer_h },
+                    "[win] WM_APP_RESIZE_TO_GRID: rows={d} cols={d} drawable=({d},{d}) client=({d},{d}) delta=({d},{d}) outer=({d},{d})\n",
+                    .{ rows, cols, want.w, want.h, client.w, client.h, dw, dh, new_outer_w, new_outer_h },
                 );
                 _ = c.SetWindowPos(
                     hwnd,
@@ -6325,6 +6465,9 @@ pub export fn WndProc(
                 // swallowed gets no release.
                 const up_target = input.rebaseMainWindowTarget(app, rel.press_grid, @as(i32, x_up), @as(i32, y_up));
                 input.releaseEditorButton(app, msg, wParam, rel, up_target);
+                // A divider drag has ended: the shape is again that of what
+                // the pointer rests on, without waiting for it to move.
+                if (input.releaseRefreshesCursor(app.split_divider_shown, rel.left_drag_continues)) input.refreshCursor(hwnd);
                 return input.mouseButtonResult(msg);
             }
         },
@@ -6356,15 +6499,29 @@ pub export fn WndProc(
                     // runs here.
                     const p = input.cursorClientPos(hwnd);
                     if (tabline_mod.sidebarResizeEdgeHit(app, hwnd, p.x, p.y)) {
+                        _ = input.showSplitDividerCursor(app, .none);
                         tabline_mod.setSidebarResizeCursor();
                         return 1;
                     }
-                    const target: ?input.MouseTarget = if (input.pointInMainChrome(app, hwnd, p.x, p.y))
+                    // What a press here would address, in the press's order
+                    // (WM_LBUTTONDOWN): the chrome, a caption button, the
+                    // scrollbar, then the editor. The shape follows: under
+                    // split islands the resize cursor where the editor's
+                    // press would drag a divider, else the URL hand, else
+                    // the class's arrow.
+                    const hover: ?input.MainHover = if (input.pointInMainChrome(app, hwnd, p.x, p.y))
                         null
                     else
-                        input.resolveMainWindowTarget(app, p.x, p.y);
-                    if (input.showUrlCursor(app, target)) return 1;
+                        input.resolveMainWindowHover(app, p.x, p.y);
+                    var divider: core.split_islands.Divider = if (hover) |h| h.divider else .none;
+                    // Asked only over a divider, where the answer matters.
+                    if (divider != .none and mainUiTakesPress(hwnd, app, p.x, p.y)) divider = .none;
+                    if (input.showSplitDividerCursor(app, divider)) return 1;
+                    if (input.showUrlCursor(app, if (hover) |h| h.target else null)) return 1;
+                    return c.DefWindowProcW(hwnd, msg, wParam, lParam);
                 }
+                // Off the client area no divider is under the pointer.
+                _ = input.showSplitDividerCursor(app, .none);
             }
             return c.DefWindowProcW(hwnd, msg, wParam, lParam);
         },

@@ -72,6 +72,8 @@ struct ZonvieConfig {
         var opacity: Double = 0.5  // Only used when blur=true
         var blurRadius: Int = 20   // Blur radius (0-100), only used when blur=true; 0 = translucent without blur
         var titlebarStyle: TitlebarStyle = .native
+        /// `[window] island_mode = "split"` under a unified titlebar: one card per split window.
+        var splitIslands: Bool = false
     }
 
     struct ScrollbarConfig {
@@ -297,6 +299,7 @@ struct ZonvieConfig {
         config.window.opacity = Double(v.window_opacity)
         config.window.blurRadius = Int(v.window_blur_radius)
         config.window.titlebarStyle = TitlebarStyle(rawValue: v.window_titlebar_style) ?? .native
+        config.window.splitIslands = v.window_split_islands
 
         // Scrollbar
         config.scrollbar.enabled = v.scrollbar_enabled

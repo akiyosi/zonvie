@@ -723,11 +723,77 @@ pub const island_margin_pt: i32 = 6;
 /// of the corner radius, so no cell reaches into a corner.
 pub const island_padding_pt: i32 = 6;
 pub const island_radius_pt: i32 = 10;
+
+/// The width a frontend hands the core to lay split islands' cards out in,
+/// for a main view `w_px` wide whose scrollbar takes a strip of `strip_px`
+/// (the bar and its own margins) at its right edge. An overlay bar draws over
+/// the cards, as it draws over the grid without split islands, so the cards
+/// keep the same margin on all four sides. A column bar stands beside them:
+/// its strip comes off and the core's margin after the last card
+/// (`core_margin_px`) is handed back, so the cards stop the bar's margin short
+/// of its track. At least 1 px.
+pub fn splitLayoutWidthPx(w_px: u32, column_bar: bool, strip_px: u32, core_margin_px: u32) u32 {
+    if (!column_bar) return w_px;
+    if (w_px <= strip_px) return @min(w_px, 1);
+    return w_px - strip_px + @min(core_margin_px, strip_px);
+}
+
+test "splitLayoutWidthPx: an overlay bar keeps the margins equal, a column bar stands beside" {
+    // Windows at 1x: client 1440, strip 12 + 2 * 2, margin 6.
+    try std.testing.expectEqual(@as(u32, 1440), splitLayoutWidthPx(1440, false, 16, 6));
+    try std.testing.expectEqual(@as(u32, 1440 - 16 + 6), splitLayoutWidthPx(1440, true, 16, 6));
+    try std.testing.expectEqual(@as(u32, 1), splitLayoutWidthPx(10, true, 16, 6));
+}
 /// How far the card's border moves from the bg toward white (dark bg) or
 /// black (light bg). The renderers that draw the card in a shader hold the
 /// same value and rule: ISLAND_BORDER_MIX in windows/shaders/main.hlsl and
 /// macos/Sources/Rendering/Shaders.metal.
 pub const island_border_mix: f32 = 0.12;
+
+/// Insets from a surface's edges, in device px.
+pub const EdgeInsetsPx = struct { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 };
+
+/// Where the editor card and its grid sit in a surface.
+pub const CardLayoutPx = struct { card: EdgeInsetsPx, grid: EdgeInsetsPx };
+
+/// The editor card in what the chrome leaves of a surface (`area`).
+/// Pre: every inset and `margin_px`, `padding_px` are >= 0.
+/// Post: the card is `area` less `margin_px` on the left, right and bottom; on
+/// top a chrome band already holds it off, so it is `max(area.top,
+/// margin_px)`. The grid is the card less `padding_px` on every side. A
+/// frontend whose scrollbar strip takes the right padding's place replaces
+/// `grid.right` itself.
+pub fn cardLayoutPx(area: EdgeInsetsPx, margin_px: i32, padding_px: i32) CardLayoutPx {
+    std.debug.assert(area.left >= 0 and area.top >= 0 and area.right >= 0 and area.bottom >= 0);
+    std.debug.assert(margin_px >= 0 and padding_px >= 0);
+    const card: EdgeInsetsPx = .{
+        .left = area.left + margin_px,
+        .top = @max(area.top, margin_px),
+        .right = area.right + margin_px,
+        .bottom = area.bottom + margin_px,
+    };
+    return .{ .card = card, .grid = .{
+        .left = card.left + padding_px,
+        .top = card.top + padding_px,
+        .right = card.right + padding_px,
+        .bottom = card.bottom + padding_px,
+    } };
+}
+
+test "cardLayoutPx: margin round a bare surface, padding inside the card" {
+    const l = cardLayoutPx(.{}, 12, 12);
+    try std.testing.expectEqual(EdgeInsetsPx{ .left = 12, .top = 12, .right = 12, .bottom = 12 }, l.card);
+    try std.testing.expectEqual(EdgeInsetsPx{ .left = 24, .top = 24, .right = 24, .bottom = 24 }, l.grid);
+}
+
+test "cardLayoutPx: a band above holds the card off the top without extra margin" {
+    const l = cardLayoutPx(.{ .top = 56, .left = 200 }, 12, 6);
+    try std.testing.expectEqual(@as(i32, 56), l.card.top);
+    try std.testing.expectEqual(@as(i32, 212), l.card.left);
+    try std.testing.expectEqual(@as(i32, 62), l.grid.top);
+    // A band thinner than the margin still leaves the margin.
+    try std.testing.expectEqual(@as(i32, 12), cardLayoutPx(.{ .top = 4 }, 12, 6).card.top);
+}
 
 fn srgbToLinear(v: f32) f32 {
     return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);

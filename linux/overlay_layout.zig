@@ -264,6 +264,11 @@ pub const Inputs = struct {
     cmdline_surface: i64 = 1,
     pum_surface: i64 = 1,
     msg_surface: i64 = 1,
+    /// Where this surface draws a buffer completion's anchor cell (the
+    /// popupmenu's start_row / start_col, a grid 1 cell) when that is not
+    /// the plain cell lattice from its origin: the main view under split
+    /// islands (main_view.cellPx). Null for the lattice.
+    pum_anchor_px: ?[2]i32 = null,
     /// [cmdline] / [messages] copy_button: those panels reserve room for it.
     copy_cmdline: bool = false,
     copy_messages: bool = false,
@@ -321,17 +326,21 @@ pub fn copyButtonRect(kind: Kind, r: Rect, in: Inputs) ?Rect {
 /// `surface_id`, `main_w_px` x `main_h_px`: the anchor's cells (.grid) when
 /// they are on that surface, else the whole of it. Wayland lets no box sit
 /// outside the window, so .display is the main view.
-pub fn msgTargetOn(surface_id: i64, mode: core.config.MsgPosition, anchor: ?core.MsgAnchor, main_w_px: i32, main_h_px: i32, cell_w_px: i32, cell_h_px: i32) rules.Rect {
+/// `drawn`: where the surface draws the anchor's cells when that is not the
+/// plain cell lattice from its origin (the main view under split islands,
+/// main_view.cellsRectPx); null for the lattice.
+pub fn msgTargetOn(surface_id: i64, mode: core.config.MsgPosition, anchor: ?core.MsgAnchor, main_w_px: i32, main_h_px: i32, cell_w_px: i32, cell_h_px: i32, drawn: ?rules.Rect) rules.Rect {
     const view: rules.Rect = .{ .left = 0, .top = 0, .right = main_w_px, .bottom = main_h_px };
     if (mode != .grid) return view;
     const a = anchor orelse return view;
     if (a.anchor_surface != surface_id) return view;
-    return .{
+    const cells: rules.Rect = drawn orelse .{
         .left = a.start_col * cell_w_px,
         .top = a.start_row * cell_h_px,
-        .right = @min(main_w_px, (a.start_col + a.cols) * cell_w_px),
-        .bottom = @min(main_h_px, (a.start_row + a.rows) * cell_h_px),
+        .right = (a.start_col + a.cols) * cell_w_px,
+        .bottom = (a.start_row + a.rows) * cell_h_px,
     };
+    return .{ .left = cells.left, .top = cells.top, .right = @min(main_w_px, cells.right), .bottom = @min(main_h_px, cells.bottom) };
 }
 
 /// The surface msg_pos `mode` hangs the message panels on: the external
@@ -454,8 +463,8 @@ pub fn place(surfaces: *const [4]Surface, in: Inputs) [4]?Rect {
         if (pum.start_row >= 0 and pum.start_col >= 0) {
             // A buffer completion: the anchor cell on the main grid, with no
             // text inset, as Windows places it.
-            const ax = pum.start_col * in.cell_w_px;
-            const ay = pum.start_row * in.cell_h_px;
+            const ax = if (in.pum_anchor_px) |p| p[0] else pum.start_col * in.cell_w_px;
+            const ay = if (in.pum_anchor_px) |p| p[1] else pum.start_row * in.cell_h_px;
             out[@intFromEnum(Kind.popupmenu)] = .{
                 .x = core.zonvie_core_popupmenu_left(ax, wh[0], 0, 0, in.main_w_px),
                 .y = core.zonvie_core_popupmenu_top(ay, in.cell_h_px, wh[1], in.main_h_px, 0),
@@ -542,12 +551,12 @@ test "msg_show stacks below msg_history at the top-right" {
 
 test "msg_pos grid hangs messages from the cursor's window, the rest from the view" {
     const a: core.MsgAnchor = .{ .cursor_surface = 1, .anchor_surface = 1, .anchor_grid = 4, .start_row = 0, .start_col = 40, .rows = 28, .cols = 40 };
-    const grid = msgTargetOn(1, .grid, a, 800, 600, 10, 20);
+    const grid = msgTargetOn(1, .grid, a, 800, 600, 10, 20, null);
     try testing.expectEqual(rules.Rect{ .left = 400, .top = 0, .right = 800, .bottom = 560 }, grid);
-    try testing.expectEqual(rules.Rect{ .left = 0, .top = 0, .right = 800, .bottom = 600 }, msgTargetOn(1, .window, a, 800, 600, 10, 20));
+    try testing.expectEqual(rules.Rect{ .left = 0, .top = 0, .right = 800, .bottom = 600 }, msgTargetOn(1, .window, a, 800, 600, 10, 20, null));
     var ext = a;
     ext.anchor_surface = 7;
-    try testing.expectEqual(@as(i32, 0), msgTargetOn(1, .grid, ext, 800, 600, 10, 20).left);
+    try testing.expectEqual(@as(i32, 0), msgTargetOn(1, .grid, ext, 800, 600, 10, 20, null).left);
 
     var s: [4]Surface = @splat(.{});
     s[@intFromEnum(Kind.msg_show)] = open(1, 20, -2, -2);
@@ -555,6 +564,28 @@ test "msg_pos grid hangs messages from the cursor's window, the rest from the vi
     in.msg_target = .{ .left = 0, .top = 0, .right = 390, .bottom = 600 };
     const m = place(&s, in)[@intFromEnum(Kind.msg_show)].?;
     try testing.expectEqual(@as(i32, 390 - 10), m.x + m.w);
+}
+
+test "an anchor off the cell lattice: the popupmenu and the messages go where its cells are drawn" {
+    // The right one of two cards: its cell (0, 40) is drawn at (452, 24),
+    // a gap and two paddings past where the lattice has it.
+    const a: core.MsgAnchor = .{ .cursor_surface = 1, .anchor_surface = 1, .anchor_grid = 4, .start_row = 0, .start_col = 40, .rows = 28, .cols = 30 };
+    const drawn: rules.Rect = .{ .left = 452, .top = 24, .right = 752, .bottom = 584 };
+    try testing.expectEqual(drawn, msgTargetOn(1, .grid, a, 800, 600, 10, 20, drawn));
+    // Cut at the view like the lattice's rect, and unused off .grid.
+    try testing.expectEqual(@as(i32, 700), msgTargetOn(1, .grid, a, 700, 600, 10, 20, drawn).right);
+    try testing.expectEqual(@as(i32, 0), msgTargetOn(1, .window, a, 800, 600, 10, 20, drawn).left);
+
+    var s: [4]Surface = @splat(.{});
+    s[@intFromEnum(Kind.popupmenu)] = open(3, 10, 5, 42);
+    const lattice = place(&s, in1)[@intFromEnum(Kind.popupmenu)].?;
+    try testing.expectEqual(@as(i32, 420), lattice.x);
+    var in = in1;
+    in.pum_anchor_px = .{ 472, 124 };
+    const p = place(&s, in)[@intFromEnum(Kind.popupmenu)].?;
+    try testing.expectEqual(@as(i32, 472), p.x);
+    // Under the anchor cell's row, as on the lattice.
+    try testing.expectEqual(lattice.y + 24, p.y);
 }
 
 test "a copy button widens its panel and sits at the trailing edge" {
@@ -667,7 +698,7 @@ test "a popupmenu or message panel anchored in an open external window draws the
     try testing.expectEqual(@as(i64, 1), msgSurface(.display, a, @as(i64, 7), Open.f));
     try testing.expectEqual(@as(i64, 1), msgSurface(.grid, a, @as(i64, 9), Open.f));
     // The anchor's cells are its own surface's.
-    try testing.expectEqual(rules.Rect{ .left = 20, .top = 20, .right = 320, .bottom = 220 }, msgTargetOn(7, .grid, a, 400, 300, 10, 20));
+    try testing.expectEqual(rules.Rect{ .left = 20, .top = 20, .right = 320, .bottom = 220 }, msgTargetOn(7, .grid, a, 400, 300, 10, 20, null));
 
     var s: [4]Surface = @splat(.{});
     s[@intFromEnum(Kind.popupmenu)] = pum;

@@ -500,6 +500,310 @@ typedef struct zonvie_layer {
     uint32_t flags;        /* ZONVIE_LAYER_* */
 } zonvie_layer;
 
+/* A card of the main surface (on_surface_cards), surface-local pixels.
+   `grid_id` > 1: a split window's card. Its grid is the layer of that id,
+   inside the card past the padding; its statusline, when it has one in the
+   card, sits at the card's bottom inside the padding.
+   `grid_id` == 1: the editor card, the only card of its call. It holds all
+   of grid 1 (one zonvie_root_segment) and every split layer, on the plain
+   cell lattice from the segment's origin. */
+typedef struct zonvie_card {
+    int64_t grid_id;
+    int32_t x_px;
+    int32_t y_px;
+    int32_t w_px;
+    int32_t h_px;
+} zonvie_card;
+
+/* The split layout's pixel map, plain data a frontend copies from
+   on_surface_cards and reads lock-free.
+   Read directly: `windows` (each split's cells and where its grid is drawn),
+   `segments` (how grid 1 is drawn), `grid_rows` / `grid_cols`,
+   `root_bottom_px`.
+   Read only through the zonvie_split_map_* functions: the axes `x` and `y`
+   (their boundaries and steps) and `end_w_px` / `end_h_px`. A window's grid
+   and a segment are drawn in plain cells from their own origin, which the
+   axes alone do not give: never compute a cell's pixel or a pixel's cell
+   from the axes or from cell sizes; call zonvie_split_map_cell_px and
+   zonvie_split_map_cell_at. */
+#define ZONVIE_SPLIT_MAX 32
+typedef struct zonvie_split_boundary {
+    uint32_t cell;
+    uint32_t kind;  /* 0: the cell becomes the gap; 1: the gap follows it; 2: as 1, between the cards and the full-width rows above or below them (edge_step_px) */
+    int32_t extra_px; /* pixels the step over it runs past its kind's (slack before the rows under the windows) */
+} zonvie_split_boundary;
+typedef struct zonvie_split_axis {
+    int32_t origin_px;
+    int32_t cell_px;
+    int32_t boundary_step_px;
+    int32_t edge_step_px;
+    uint32_t count;
+    zonvie_split_boundary boundaries[ZONVIE_SPLIT_MAX];
+} zonvie_split_axis;
+typedef struct zonvie_split_window {
+    int64_t grid_id;
+    uint32_t row, col, rows, cols;  /* grid 1 cells (win_pos) */
+    int32_t grid_x_px, grid_y_px;
+    uint32_t status;                /* 1: statusline row in the card */
+    int32_t status_y_px;
+} zonvie_split_window;
+/* A block of grid 1 cells the frontend draws as one piece: cell (row, col)
+   at surface pixel (x_px, y_px), the rest running on from it in plain cells
+   (clip to rows x cols, translate). Each statusline goes in its card, or
+   under 'laststatus' 0 in the gap below it; the full-width rows above and
+   below all windows (tabline, global statusline, cmdline) follow the map's
+   x origin, lie in no card, and never overlap one: the top cards start a
+   gap below the rows above them, the bottom cards end a gap above the rows
+   below. Grid 1 cells in no segment are the separators: the gaps, left
+   undrawn. Segments never overlap each other or a split window's grid.
+   With the editor card (zonvie_card grid_id 1) there is one segment: all of
+   grid 1, at the card's grid origin, under the split layers. */
+#define ZONVIE_ROOT_SEGMENT_MAX (ZONVIE_SPLIT_MAX + 2)
+typedef struct zonvie_root_segment {
+    uint32_t row, rows, col, cols;
+    int32_t x_px, y_px;
+} zonvie_root_segment;
+typedef struct zonvie_split_map {
+    zonvie_split_axis x;
+    zonvie_split_axis y;
+    uint32_t count;
+    uint32_t _pad;
+    zonvie_split_window windows[ZONVIE_SPLIT_MAX];
+    uint32_t segment_count;
+    uint32_t _pad2;
+    zonvie_root_segment segments[ZONVIE_ROOT_SEGMENT_MAX];
+    uint32_t grid_rows, grid_cols;  /* grid 1's size in cells */
+    int32_t end_w_px, end_h_px;     /* pixels a drawable needs past the last column / row */
+    int32_t root_bottom_px;         /* where grid 1 ends: its lowest card's or segment's bottom.
+                                       Cut every main-surface layer there (the message grid
+                                       is as tall as grid 1 and reaches past it). */
+    uint32_t _pad3;
+} zonvie_split_map;
+
+/* The Neovim cell (grid 1 row/col) under surface pixel (x_px, y_px) of the
+   main surface laid out by `map`, as a POSITION: the exact inverse of how
+   the surface is drawn (zonvie_split_map_cell_px), monotone in each axis.
+   It is the cell of a pixel no card owns (zonvie_split_map_hit_cell_at), and
+   what a drag on grid 1 that moves no divider reports
+   (zonvie_split_map_drag_cell_at, which a frontend calls for every drag).
+     - Over a window's grid: that window's cell.
+     - Over a segment (a statusline, a full-width row): that segment's cell,
+       in plain cells from the segment's origin. In the rows of a segment as
+       wide as grid 1, left or right of its cells: its first or last cell.
+     - Between a card and its window's statusline standing in the gap below
+       it ('laststatus' 0), and beside that row within the card's width: the
+       statusline cell.
+     - Elsewhere (a gap, a padding, the margin): the separator or statusline
+       cell next to the pixel: the gap between two cards AND the paddings on
+       both sides of it. Between the rows above the windows and the top
+       cards, the first window row.
+   The cell is always inside grid 1. It is NOT the rule for which window a
+   press or a wheel event belongs to: by this function a card's padding next
+   to a gap is the separator, which Neovim counts to the window on its left
+   (or above). That rule is zonvie_core_resolve_pointer_px's, by which every
+   pixel of a card belongs to the card's own window; it also hits a float,
+   which is drawn in plain cells from its layer's origin, off this map. The
+   outputs are left as they were for a NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
+                                         int32_t *out_row, int32_t *out_col);
+
+/* The Neovim cell (grid 1 row/col) that OWNS surface pixel (x_px, y_px) for
+   a press or a wheel event: the cell zonvie_core_resolve_pointer_px resolves
+   split windows and the root with, for a caller that needs the cell itself
+   (the grid 1 cell of a press that resolved to grid 1).
+     - Inside a window's card (its grid, its statusline row when that is in
+       the card, its four paddings, the slack a stretched card covers, and
+       the margin beyond a card at the surface's edge): a cell of that
+       window, the nearest to the pixel; from its statusline row down, the
+       statusline cell under the nearest column.
+     - Anywhere else: zonvie_split_map_cell_at's cell.
+   The cell is always inside grid 1, and for every pixel inside a window's
+   grid, a statusline's or a full-width row's cells it is
+   zonvie_split_map_cell_at's. Not for a drag in progress: see
+   zonvie_split_map_drag_cell_at. The outputs are left as they were for a
+   NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_hit_cell_at(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
+                                             int32_t *out_row, int32_t *out_col);
+
+/* A drag on grid 1 of a split layout, as its press began it: plain data the
+   frontend keeps from the press to the release, beside the grid the press
+   chose. All zero is a drag that moves no divider. */
+typedef struct zonvie_split_drag {
+    uint32_t row, col;      /* the pressed cell (zonvie_split_map_hit_cell_at) */
+    int32_t x_px, y_px;     /* the surface pixel of the press */
+    uint32_t by_row;        /* 1: the press is on a statusline or a separator row */
+    uint32_t by_col;        /* 1: the press is on a separator column */
+} zonvie_split_drag;
+
+/* The drag a press at surface pixel (x_px, y_px) begins, for a press that
+   zonvie_core_resolve_pointer_px gave to grid 1 while `map` was the layout:
+   the cell the press owns and the axes on which that cell is a divider
+   Neovim moves with the drag.
+     - by_row: a window's statusline (in its card, or in the gap under it
+       with 'laststatus' 0) or the separator row between two stacked windows
+       ('laststatus' 3).
+     - by_col: a separator column.
+   Neither for any other cell (a full-width row: a tabline, a global
+   statusline, the cmdline; a cell of the editor card). *out_drag is all
+   zero for a NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_drag_begin(const zonvie_split_map *map, int32_t x_px, int32_t y_px,
+                                            zonvie_split_drag *out_drag);
+
+/* The Neovim cell (grid 1 row/col) a drag in progress on grid 1, and its
+   release, report with the pointer at surface pixel (x_px, y_px). `drag` is
+   the press's (zonvie_split_map_drag_begin); `map` is the CURRENT layout,
+   which changes under the drag as Neovim resizes the windows.
+     - On an axis `drag` moves a divider on: the pressed cell moved by the
+       pointer's travel since the press in whole cells, counted as from the
+       middle of a cell, inside grid 1. A divider's draggable span (the gap,
+       with a statusline in it the whole space between two cards) is wider
+       than its one cell, so no rule from the pixel alone moves it one cell
+       per cell of travel from everywhere in the span. This one does: the
+       cell is the pressed one at the press pixel, never steps back while
+       the pointer goes on, steps once per cell of travel (the first step
+       within half a cell and a pixel), and does not depend on where the
+       layout has moved to, so a resting pointer moves nothing.
+     - On any other axis, and for a NULL or all-zero `drag`:
+       zonvie_split_map_cell_at's.
+   The outputs are left as they were for a NULL map. Pure; any thread. */
+ZONVIE_API void zonvie_split_map_drag_cell_at(const zonvie_split_map *map, const zonvie_split_drag *drag,
+                                              int32_t x_px, int32_t y_px,
+                                              int32_t *out_row, int32_t *out_col);
+
+/* The divider a drag on grid 1 moves: the one rule for the pointer's shape
+   under split islands, on every frontend.
+     - ZONVIE_SPLIT_DIVIDER_ROWS: `drag` has by_row (a statusline, a
+       separator row): the windows change height. Also with by_col set
+       (where a separator column meets such a row): Neovim takes the press
+       for the row's drag.
+     - ZONVIE_SPLIT_DIVIDER_COLS: by_col alone (a separator column): the
+       windows change width.
+     - ZONVIE_SPLIT_DIVIDER_NONE: neither; also a NULL `drag`.
+   The shape a pointer shows is that of the drag a press there would begin,
+   by the press's own steps, so it never promises a resize that would not
+   start and never hides one that would:
+     - resting at a pixel: resolve it as a press does
+       (zonvie_core_resolve_pointer_px with the same map and grids, behind
+       whatever the frontend's own chrome takes first). Named grid 1 under a
+       split map: zonvie_split_map_drag_begin at the pixel, then this call.
+       Any other grid (a split window, a float or a popup lying over the
+       gap), no map (split islands off, an external window): NONE.
+     - while a press holds a drag: this call on the drag the press began,
+       wherever the pointer has gone, until the release.
+   Pure; any thread. */
+#define ZONVIE_SPLIT_DIVIDER_NONE 0
+#define ZONVIE_SPLIT_DIVIDER_COLS 1
+#define ZONVIE_SPLIT_DIVIDER_ROWS 2
+ZONVIE_API int zonvie_split_drag_divider(const zonvie_split_drag *drag);
+
+/* The surface pixel to read split window `grid_id`'s cell at, for a pointer
+   at surface pixel (x_px, y_px): the one rule, for every frontend, of which
+   pixels of a window's card stand for the window's edge cells. The caller
+   then takes the cell from the returned pixel exactly as it takes a cell
+   from the grid's layer (the layer's origin, the grid's font, a scroll
+   ease: zonvie_core_pointer_cell_in_grid), so a pixel this function leaves
+   outside the grid still runs on, negative or past the end.
+
+   `cards` / `card_count` are the cards of the on_surface_cards call `map`
+   came with (the card as drawn, the slack of a stretched card included).
+   The window's grid is its zonvie_split_window: cols x rows cells from
+   (grid_x_px, grid_y_px).
+
+     - ZONVIE_SPLIT_POINTER_OWNED: a press, a wheel event or a hover that
+       zonvie_core_resolve_pointer_px gave to `grid_id`. The pixel clamped
+       into the grid: the result is always inside it, so the event carries
+       a cell of the window and never a row before or past it.
+     - ZONVIE_SPLIT_POINTER_DRAG: a drag in progress in the grid a press
+       chose, and its release. Each axis on its own:
+         * inside the grid: unchanged;
+         * in the card left of, above or right of the grid (the padding,
+           the slack): the grid's first or last pixel on that axis;
+         * in the card under the grid, down to the window's statusline row
+           when that row is in the card, else to the card's bottom: the
+           grid's last pixel. The statusline row and the pixels under it
+           are unchanged: a row past the window, as on the lattice;
+         * outside the card: unchanged. A drag held past the window keeps
+           its distance in cells from the grid's origin, which Neovim
+           scrolls the window by.
+       So a drag resting on the padding it was pressed on reports the cell
+       the press did.
+
+   Returns 1 and fills the outputs. Returns 0, outputs untouched, when
+   `grid_id` is no split window of `map` (a float, grid 1, the message
+   grid), or for a NULL map or one with no cell size: such a grid has no
+   card and its cell is read at the pixel itself. A window with no card in
+   `cards` is clamped for OWNED and unchanged for DRAG. Pure; any thread. */
+#define ZONVIE_SPLIT_POINTER_OWNED 0
+#define ZONVIE_SPLIT_POINTER_DRAG 1
+ZONVIE_API int zonvie_split_map_window_pointer_px(const zonvie_split_map *map,
+                                                  const zonvie_card *cards, size_t card_count,
+                                                  int64_t grid_id, int rule, int32_t x_px, int32_t y_px,
+                                                  int32_t *out_x_px, int32_t *out_y_px);
+
+/* Where cell (row, col) of grid `grid_id` is drawn on the main surface: its
+   top-left in surface pixels. The one cell -> pixel rule under split
+   islands for a cell of grid 1 or of a split window (a cursor, an IME
+   caret, a rect of grid 1 cells). Two questions it does not answer have a
+   call of their own, because a float is on no cell of the map: a completion
+   popup's anchor (zonvie_core_popupmenu_anchor_px) and the grid under a
+   pixel (zonvie_core_resolve_pointer_px).
+     - `grid_id` a window of `map` (a split): the window's own cell, in plain
+       cells from its grid origin. row / col may lie outside the window (the
+       row under its last line, a negative column): the lattice runs on.
+     - `grid_id` 1: a grid 1 (global) cell: where the window holding it
+       draws it, else where its segment draws it, else (a separator) where
+       the axes put its edges. Negative row / col count as 0.
+   Returns 1 and fills the outputs. Returns 0, outputs untouched, for a NULL
+   map, a map with no cell size, or any other grid (a float, the message
+   grid, an external window): such a grid's cells are in plain cells from
+   its zonvie_layer x_px / y_px.
+   zonvie_split_map_cell_at(cell_px(1, r, c)) == (r, c) for every grid 1
+   cell. Pure; any thread. */
+ZONVIE_API int zonvie_split_map_cell_px(const zonvie_split_map *map, int64_t grid_id, int32_t row, int32_t col,
+                                        int32_t *out_x_px, int32_t *out_y_px);
+
+/* The grid 1 size the core asks Neovim for when the main surface's drawable
+   (the size the frontend passes to zonvie_core_update_layout_px) is w_px x
+   h_px and the layout is `map`'s: the cells left by the margins, paddings
+   and gaps. At least 1 x 1. The current grid is settled for a drawable when
+   this returns map->grid_rows x map->grid_cols for it. Returns 0, outputs
+   untouched, for a NULL map or one with no cell size. Pure; any thread. */
+ZONVIE_API int zonvie_split_map_grid_size(const zonvie_split_map *map, int32_t w_px, int32_t h_px,
+                                          uint32_t *out_rows, uint32_t *out_cols);
+
+/* The smallest drawable (as passed to zonvie_core_update_layout_px) that
+   gives a grid 1 of rows x cols with `map`'s layout: the inverse of
+   zonvie_split_map_grid_size (grid_size(size_px(r, c)) == (r, c)). Use it to
+   size the window for a grid Neovim chose (`:set columns` / `:set lines`).
+   Both hold while the window tree keeps its boundaries, as it does through
+   a resize. Returns 0 as zonvie_split_map_grid_size. Pure; any thread. */
+ZONVIE_API int zonvie_split_map_size_px(const zonvie_split_map *map, uint32_t rows, uint32_t cols,
+                                        int32_t *out_w_px, int32_t *out_h_px);
+
+/* The drawable to resize the main surface to when Neovim itself chose a
+   grid 1 of rows x cols (`:set columns` / `:set lines`) and the drawable is
+   now w_px x h_px. Each axis on its own: an axis whose count the current
+   drawable already gives (zonvie_split_map_grid_size) keeps its pixels
+   exactly, slack past the cells included; any other axis gets the smallest
+   size for its count (zonvie_split_map_size_px). So `:set columns` leaves
+   the height alone and `:set lines` the width.
+   Pre: rows, cols >= 1.
+   Post: grid_size(result) == (rows, cols); resize_px(result, rows, cols) ==
+   result (asking twice asks for the same size).
+   Returns 0 as zonvie_split_map_grid_size. Pure; any thread. */
+ZONVIE_API int zonvie_split_map_resize_px(const zonvie_split_map *map, int32_t w_px, int32_t h_px,
+                                          uint32_t rows, uint32_t cols,
+                                          int32_t *out_w_px, int32_t *out_h_px);
+
+/* The surface pixel of grid 1 cell edge `cell` on one axis (the left edge of
+   column `cell` for axis 0, the top edge of row `cell` for axis 1). This is
+   the axis' own map, not where a cell is drawn: a window's grid and a
+   segment run on in plain cells from their origin, so inside a window that
+   another window's boundary crosses, and in a full-width row, the two
+   differ. Use zonvie_split_map_cell_px for a cell's place. 0 for a NULL
+   map. Pure; any thread. */
+ZONVIE_API int32_t zonvie_split_map_edge_px(const zonvie_split_map *map, int32_t axis, uint32_t cell);
+
 /* Full replacement of the layer list for one surface. Fired inside the flush
    bracket, after on_external_window for a new surface, and only when the list
    changed. For the ROOT surface it may arrive after that flush's row vertices
@@ -1262,6 +1566,51 @@ typedef struct zonvie_callbacks {
        that called zonvie_core_shader_chain_result, after that call released
        the core's locks. Appended at the end for ABI compat. */
     void (*on_shader_chains_changed)(void* ctx);
+
+    /* Split islands (zonvie_config_values.window_split_islands, metrics from
+       zonvie_core_set_split_islands): the main surface's cards in surface
+       pixels (the space of zonvie_layer x_px / y_px). Cards never overlap,
+       the gap between two neighbours is the gap the frontend set, and the
+       outermost cards and full-width rows end the frontend's margin from
+       each edge of the drawable.
+       While split islands are on and grid 1 has cells, `count` >= 1 and
+       `map` is not NULL:
+         - one card per split window (grid_id > 1), or
+         - the one editor card (grid_id 1) when the windows cannot have
+           their own: more than ZONVIE_SPLIT_MAX of them, a window layout
+           the core cannot map, or no window yet. It is laid out by the same
+           rules and drawn by the same code: a card, one segment (grid 1
+           whole), the layers at their zonvie_layer x_px / y_px.
+       `count` 0 and `map` NULL: split islands are off (or the metrics were
+       refused, or grid 1 is empty). The frontend then draws as it does with
+       zonvie_config_values.window_split_islands false. There is no other
+       fallback for a frontend to implement.
+       `map` is the layout's pixel map (zonvie_split_map), valid for the
+       call: copy it.
+       `extent_w_px` x `extent_h_px` is informational: the pixels grid 1 as
+       laid out takes from the surface's origin, margins included (the
+       drawable's size once the grid has settled for it). It is no size to
+       draw or clip to: draw to the drawable, and cut layers at
+       map->root_bottom_px.
+       A consumer:
+         - draws each card, then each segment of grid 1 at its place (rows
+           outside the cards run on to the cards' outer edges in their edge
+           cells' backgrounds), then the layers where on_surface_layout puts
+           them; it draws no grid 1 cell outside the segments;
+         - takes every pixel <-> cell conversion on the main surface from
+           zonvie_split_map_cell_at / zonvie_split_map_cell_px, and every
+           drawable <-> grid size conversion from zonvie_split_map_grid_size
+           / zonvie_split_map_size_px, with the map of the frame it shows;
+         - keeps passing the whole grid area to
+           zonvie_core_update_layout_px and takes grid 1's size from the
+           core, never from its own px / cell division.
+       Fired when the cards, the windows' cells or grid 1's size change,
+       after the flush's on_surface_layout for the same surface. Runs on
+       the core thread with grid_mu held. Appended at the end for ABI
+       compat. */
+    void (*on_surface_cards)(void* ctx, int64_t surface_id, const zonvie_card* cards,
+                             size_t count, int32_t extent_w_px, int32_t extent_h_px,
+                             const zonvie_split_map* map);
 } zonvie_callbacks;
 
 ZONVIE_API void zonvie_core_set_log_enabled(zonvie_core *core, int enabled);
@@ -1669,6 +2018,15 @@ typedef struct zonvie_grid_info {
      * footprint in surface cells, the unit start_row/start_col and hit tests
      * use. */
     int32_t grid_rows;
+    /* Where the grid's layer is drawn on the surface that places it, in
+     * surface pixels: the x_px / y_px of its zonvie_layer, from the state of
+     * this snapshot. 0 for a surface root. On the plain cell lattice this is
+     * start_col / start_row in cells; under split islands a float sits where
+     * its anchor puts it, which no cell of grid 1 names, so a hit test of a
+     * float there uses this rect (x_px, y_px, cols x rows cells):
+     * zonvie_core_resolve_pointer_px. */
+    int32_t x_px;
+    int32_t y_px;
 } zonvie_grid_info;
 
 /* Where message boxes (ext-float messages, the toast, the minis) are placed.
@@ -1691,6 +2049,31 @@ typedef struct zonvie_msg_anchor {
    own, never the grid lock: safe from the UI thread while a flush runs.
    False before the first flush of a session. */
 ZONVIE_API bool zonvie_core_msg_anchor(zonvie_core *core, zonvie_msg_anchor *out);
+
+/* Where the main surface draws the anchor of the buffer-completion popup
+   that is showing (ZONVIE_GRID_ID_POPUPMENU), in surface pixels, while split
+   islands lay that surface out. The popup's on_external_window gives the
+   anchor as a global cell (start_row, start_col), which a frontend turns
+   into start_col * cell_w, start_row * cell_h; under split islands the
+   surface is off that lattice, and an anchor in a float is on no cell of the
+   split map either (a float is drawn in plain cells from where its own
+   anchor puts it). This is the pixel to use in place of that product: the
+   top-left of a global cell whose left and bottom edges are the anchor
+   cell's (the anchor cell's own top-left, unless its grid has a font of its
+   own), where the anchor's layer draws it. Everything else about the
+   placement (below the cell or flipped above it, the horizontal shift) is
+   unchanged.
+
+   Returns 1 and fills the outputs only while such a popup is showing, its
+   anchor is on the main surface, and split islands are on. Returns 0,
+   outputs untouched, otherwise (split islands off, cmdline completion, an
+   anchor in an external window, no popup): place from the cell as before.
+
+   The value is set in the flush that shows the popup, before its
+   on_external_window, from that flush's layout, and cleared when the popup
+   hides. Lock-free; any thread. Read it when on_external_window for the
+   popup arrives to pair it with that placement. */
+ZONVIE_API int zonvie_core_popupmenu_anchor_px(zonvie_core *core, int32_t *out_x_px, int32_t *out_y_px);
 
 /* Move the tab at from_idx (0-based) to the drop insertion index drop_idx of
    the tab list before the move, as one command that also makes it current.
@@ -2025,6 +2408,23 @@ ZONVIE_API bool zonvie_core_try_update_layout_px(
 // the main grid's cols stand in.
 ZONVIE_API void zonvie_core_set_screen_cols(zonvie_core *core, uint32_t cols);
 
+/* Split islands' card sizes in device pixels (zonvie_config_values.
+   window_split_islands): the margin round the cards, the padding between a
+   card's edge and its grid, and the gap between two cards. */
+typedef struct zonvie_split_islands_metrics {
+    int32_t margin_px;
+    int32_t padding_px;
+    int32_t gap_px;
+} zonvie_split_islands_metrics;
+
+/* Turn split islands on with `m`, or off with NULL; call again when the
+   scale changes. The main grid is then sized from the drawable less the
+   cards' gaps, margin and padding (the frontend keeps passing the full grid
+   area to zonvie_core_update_layout_px), split layers are placed in their
+   cards, and on_surface_cards reports the cards. A negative metric, or
+   gap + 2 * padding <= 0, turns them off. Any thread but a callback's. */
+ZONVIE_API void zonvie_core_set_split_islands(zonvie_core *core, const zonvie_split_islands_metrics *m);
+
 // Set the cmdline's default width in cells: the width it shows before its
 // content needs more, clamped up by zonvie_core_set_screen_cols. Only the
 // frontend knows the window chrome beside the cmdline grid, so it derives this
@@ -2237,6 +2637,11 @@ typedef struct zonvie_config_values {
     uint8_t window_titlebar_style;
     // scrollbar: 0 = overlay (drawn over the grid), 1 = column (a strip beside it)
     uint8_t scrollbar_layout;
+    // window: island_mode = "split" under a unified titlebar (any other style
+    // keeps one editor card, or none): every split window of the main window
+    // in a card of its own. The frontend then hands the core its card metrics
+    // (zonvie_core_set_split_islands) and draws the cards on_surface_cards gives.
+    bool window_split_islands;
 } zonvie_config_values;
 
 /* Load config from TOML file. path may be NULL for defaults only.

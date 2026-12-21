@@ -20,6 +20,7 @@ const scrollbar = @import("scrollbar.zig");
 const window_size = @import("ui.zig").window_size;
 const lifecycle = @import("lifecycle.zig");
 const tray = @import("ui.zig").tray;
+const split_plan = core.split_plan;
 
 pub const AtlasUpload = struct { x: u32, y: u32, w: u32, h: u32, offset: usize };
 
@@ -80,6 +81,16 @@ pub const App = struct {
     mu: std.Io.Mutex = .init,
     surface: SurfaceStore = .{},
     corep: ?*core.zonvie_core = null,
+    /// Split islands (splitIslands): the cards the current flush staged
+    /// (on_surface_cards), and those committed with its layers.
+    split_staged: split_plan.State = .{},
+    split: split_plan.State = .{},
+    /// What the frames draw for `split`, worked out at each commit
+    /// (split_plan.prepare).
+    split_draw: split_plan.Prepared = .{},
+    /// The metrics last handed to zonvie_core_set_split_islands; null while
+    /// off. Main thread.
+    split_metrics_sent: ?core.zonvie_split_islands_metrics = null,
 
     cell_w_px: u32 = 0,
     /// Font cell height plus linespace, as sent to the core.
@@ -399,6 +410,39 @@ pub const App = struct {
         return self.titlebarLayout().island();
     }
 
+    /// Every split window in a card of its own ([window] island_mode =
+    /// "split" under a unified titlebar; chrome.splitIslands). Every site
+    /// that asks whether split islands are on asks this. Fixed at startup.
+    pub fn splitIslands(self: *const App) bool {
+        return @import("ui.zig").chrome.splitIslands(self.window_cfg, self.titlebarLayout());
+    }
+
+    /// The rows come by the core's blur rule, not at [window] opacity
+    /// (chrome.cellBlur): what the core is told, and what every draw that
+    /// depends on the default-background cells' alpha asks. Fixed at startup.
+    pub fn cellBlur(self: *const App) bool {
+        return @import("ui.zig").chrome.cellBlur(self.window_cfg, self.titlebarLayout());
+    }
+
+    /// The committed split cards are drawn: splitIslands and a committed
+    /// on_surface_cards with cards and a map, which the core sends whenever
+    /// grid 1 has cells (the windows' cards or the one editor card). Caller
+    /// holds `mu`.
+    pub fn splitActive(self: *const App) bool {
+        return self.splitIslands() and self.split.active;
+    }
+
+    /// How far the main view draws a cursor of grid `grid_id` from where
+    /// that grid's layer puts its vertices (`verts`, grid-local px): on
+    /// grid 1 under split islands it moves with the piece holding its cell
+    /// (split_plan.cursorShift); anywhere else not at all, a window's layer
+    /// being at its card already. Every site that places the cursor on the
+    /// main view outside the frame's own draw adds this. Caller holds `mu`.
+    pub fn mainCursorShiftPx(self: *const App, grid_id: i64, verts: []const core.Vertex) [2]i32 {
+        if (grid_id != 1 or !self.splitActive() or self.cell_w_px == 0 or self.cell_h_px == 0) return .{ 0, 0 };
+        return split_plan.cursorShift(&self.split, verts, @intCast(self.cell_w_px), @intCast(self.cell_h_px));
+    }
+
     /// No caption band: the editor reaches the window top under the band
     /// the window buttons reveal in (Config.TitlebarLayout.captionless).
     /// Fixed at startup.
@@ -419,6 +463,13 @@ pub const App = struct {
         else
             .other;
         return .{ .style = @import("ui.zig").chrome.effectiveStyle(self.window_cfg.titlebar_style, tabline, self.desktop_titlebar), .tabline = tabline };
+    }
+
+    /// An external window's layout (ext_window.zig): the configured style
+    /// with no tabline in it. Its `island()` says whether the window draws
+    /// its grid in the editor card. Fixed at startup.
+    pub fn externalTitlebarLayout(self: *const App) core.config.Config.TitlebarLayout {
+        return .{ .style = @import("ui.zig").chrome.effectiveStyle(self.window_cfg.titlebar_style, .other, self.desktop_titlebar), .tabline = .other };
     }
 
     /// main thread: every window draws the committed frame.

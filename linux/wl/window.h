@@ -79,7 +79,8 @@ void zwl_hide(void);
 void zwl_show(const char* app_id, const char* title);
 void zwl_repeat_info(int32_t* rate, int32_t* delay);
 // The pointer's shape over the window: a wp_cursor_shape_device_v1.shape
-// (1 default, 4 pointer, 9 text, 18..25 the resize edges); 0 is text.
+// (1 default, 4 pointer, 9 text, 18..25 the resize edges, 30 col-resize,
+// 31 row-resize); 0 is text.
 void zwl_cursor(int shape);
 // The frontend's own title bar: a move or a resize the compositor takes over
 // (`edge`: xdg_toplevel.resize_edge), from the button press last seen.

@@ -6,6 +6,7 @@ const c = app_mod.c;
 const applog = app_mod.applog;
 const input = @import("../input.zig");
 const sidebar_caption = @import("sidebar_caption.zig");
+const external_windows = @import("external_windows.zig");
 
 pub const ViewportRead = enum { fresh, cached, none };
 
@@ -99,7 +100,7 @@ pub fn mainSurface(hwnd: c.HWND, app: *App) Surface {
     // In an editor card the track runs inside the card, along its right
     // edge and level with the grid's top and bottom, clear of the rounded
     // corners. A "column" one's strip is where the right padding would be.
-    if (sidebar_caption.island(app)) |card| {
+    if (sidebar_caption.editorCard(app)) |card| {
         const grid = sidebar_caption.gridInsetsPx(app);
         return .{
             .hwnd = hwnd,
@@ -125,7 +126,18 @@ pub fn mainSurface(hwnd: c.HWND, app: *App) Surface {
 
 /// dpi_scale is the window's own monitor DPI, which may differ from
 /// app.dpi_scale on a mixed-DPI setup; no tabline sits above its content.
-pub fn externalSurface(ext_win: *app_mod.ExternalWindow, grid_id: i64) Surface {
+/// In an editor card the track sits as in the main window's card.
+pub fn externalSurface(app: *const App, ext_win: *app_mod.ExternalWindow, grid_id: i64) Surface {
+    if (external_windows.normalCardPx(app, external_windows.classifyExternalSurface(grid_id))) |l| return .{
+        .hwnd = ext_win.hwnd,
+        .state = &ext_win.surf.scrollbar,
+        .root_grid = grid_id,
+        .dpi_scale = ext_win.dpi_scale,
+        .top_offset_px = @floatFromInt(l.grid.top),
+        .right_inset_px = @floatFromInt(l.card.right),
+        .bottom_inset_px = l.grid.bottom,
+        .knob_inset_px = 0,
+    };
     return .{
         .hwnd = ext_win.hwnd,
         .state = &ext_win.surf.scrollbar,
@@ -644,7 +656,7 @@ fn nthExternalSurface(app: *App, i: usize) ?Surface {
     var it = app.external_windows.iterator();
     var n: usize = 0;
     while (it.next()) |entry| : (n += 1) {
-        if (n == i) return externalSurface(entry.value_ptr.*, entry.key_ptr.*);
+        if (n == i) return externalSurface(app, entry.value_ptr.*, entry.key_ptr.*);
     }
     return null;
 }

@@ -525,6 +525,15 @@ pub fn build(b: *std.Build) !void {
                 },
                 .objc_header = "include/zonvie_frontend.h",
             },
+            // Split islands: which floats a card's pane draws and which the
+            // overlay draws, so the composite keeps paint order.
+            .{
+                .exe_name = "split-float-placement-tests",
+                .sources = &.{
+                    "macos/Sources/Rendering/SplitFloatPlacement.swift",
+                    "macos/Tests/SplitFloatPlacementTests.swift",
+                },
+            },
         };
         for (swift_tests) |t| {
             const compile = b.addSystemCommand(&.{ "xcrun", "swiftc" });

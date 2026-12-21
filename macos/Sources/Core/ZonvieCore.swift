@@ -1414,9 +1414,9 @@ final class ZonvieCore {
                         // in the core's hl_group_set name table.
                         if colors.bg != 0xFFFF_FFFF { me.defaultColors.bg = colors.bg }
                         if colors.fg != 0xFFFF_FFFF { me.defaultColors.fg = colors.fg }
-                        // Only .normal external windows have a delegate (and a title band).
+                        // Only .normal external windows have a delegate (and a title band or card).
                         for gridId in me.externalWindowDelegates.keys {
-                            if let w = me.externalWindows[gridId] { me.applyExternalTitleBandColors(w) }
+                            if let w = me.externalWindows[gridId] { me.applyExternalChromeColors(w) }
                         }
                         NotificationCenter.default.post(
                             name: ZonvieCore.colorschemeDidChangeNotification,
@@ -1732,6 +1732,18 @@ final class ZonvieCore {
                 DispatchQueue.main.async { [weak me] in
                     me?.terminalView?.renderer?.shared.syncShaderChainsFromCore()
                 }
+            },
+            on_surface_cards: { ctx, surfaceId, cards, count, extentW, extentH, map in
+                guard let ctx, surfaceId == 1 else { return }
+                let me = Unmanaged<ZonvieCore>.fromOpaque(ctx).takeUnretainedValue()
+                // Only when the cards change, so the copy is off the frame path.
+                var staged: GridSurfaceRenderer.SplitCards? = nil
+                if count > 0, let cards, let map {
+                    staged = GridSurfaceRenderer.SplitCards(
+                        cards: Array(UnsafeBufferPointer(start: cards, count: count)),
+                        extentWPx: extentW, extentHPx: extentH, map: map.pointee)
+                }
+                me.onSurfaceCards(staged)
             }
         )
 
@@ -3143,6 +3155,16 @@ final class ZonvieCore {
         return zonvie_core_external_resize_outstanding(core, gridId, rows, cols) != 0
     }
 
+    /// Split islands on with `metrics` (device px), or off with nil.
+    func setSplitIslands(_ metrics: zonvie_split_islands_metrics?) {
+        guard let core else { return }
+        if var m = metrics {
+            zonvie_core_set_split_islands(core, &m)
+        } else {
+            zonvie_core_set_split_islands(core, nil)
+        }
+    }
+
     func updateLayoutPx(drawableW: UInt32, drawableH: UInt32, cellW: UInt32, cellH: UInt32) {
         guard let core else { return }
         zonvie_core_update_layout_px(core, drawableW, drawableH, cellW, cellH)
@@ -3243,7 +3265,13 @@ final class ZonvieCore {
     }
 
     /// Neovim changed the main grid size itself (`:set columns=` / `:set lines=`).
-    /// Resize the main window so the terminal area becomes cols x rows cells.
+    /// Resize the main window so the grid area (the view less its grid
+    /// insets, what zonvie_core_update_layout_px is given) becomes the one
+    /// that holds rows x cols: whole cells, or under split islands the
+    /// layout's own size for that grid, its margins, paddings and gaps
+    /// included, with an axis whose count did not change left at its pixels
+    /// (SplitCards.resizePx). The layout update the resize sends then
+    /// fits the same rows x cols, so repeating the command changes nothing.
     /// Runs on the core thread with grid_mu held, so the window work is
     /// dispatched to the main thread.
     private func onMainGridSize(rows: UInt32, cols: UInt32) {
@@ -3255,10 +3283,17 @@ final class ZonvieCore {
             let scale = window.backingScaleFactor
             guard scale > 0 else { return }
 
-            let target_w_pt = CGFloat(cols) * CGFloat(renderer.cellWidthPx) / scale
-            let target_h_pt = CGFloat(rows) * CGFloat(renderer.cellHeightPx) / scale
-            let dw = target_w_pt - view.bounds.width
-            let dh = target_h_pt - view.bounds.height
+            let cell = renderer.coreCellPx
+            let split = view.splitIslandsEnabled ? renderer.committedSplitCardsSnapshot() : nil
+            let areaPx = view.currentDrawableSize
+            let wantPx = split?.resizePx(
+                wPx: Int32(clamping: Int(areaPx.width)), hPx: Int32(clamping: Int(areaPx.height)), rows: rows, cols: cols
+            ).map { CGSize(width: CGFloat($0.w), height: CGFloat($0.h)) }
+                ?? CGSize(width: CGFloat(cols) * CGFloat(cell.w), height: CGFloat(rows) * CGFloat(cell.h))
+            // Whole points, rounded up: a size a pixel short of the wanted
+            // one would fit a column or a row less.
+            let dw = (wantPx.width / scale).rounded(.up) - (areaPx.width / scale).rounded(.up)
+            let dh = (wantPx.height / scale).rounded(.up) - (areaPx.height / scale).rounded(.up)
             if abs(dw) < 0.5 && abs(dh) < 0.5 { return }
 
             // Apply the terminal-area delta to the window frame so tab bar /
@@ -3444,6 +3479,39 @@ final class ZonvieCore {
         }
         return Self.resolvePointerGrid(in: pointerResolveScratch, surfaceId: surfaceId, row: row, col: col,
                                        requireScrollable: requireScrollable)
+    }
+
+    /// resolvePointerGrid for the main surface under split islands, from the
+    /// pixel (zonvie_core_resolve_pointer_px): a split window and the root
+    /// by `split`'s cell for the pixel, a float by the rect it is drawn in,
+    /// which lies on no cell of the map. `pointPx` is in grid-area pixels,
+    /// the cell size the one the surface's layers are drawn in. `excluding`
+    /// leaves grids out as the cell variant does. Reads the same snapshot.
+    func resolvePointerPx(
+        surfaceId: Int64,
+        split: GridSurfaceRenderer.SplitCards,
+        pointPx: CGPoint,
+        cellW: CGFloat,
+        cellH: CGFloat,
+        requireScrollable: Bool,
+        excluding: (Int64) -> Bool = { _ in false }
+    ) -> (gridId: Int64, row: Int32, col: Int32)? {
+        pointerResolveScratch.removeAll(keepingCapacity: true)
+        for info in cachedVisibleGridsRaw where !excluding(info.grid_id) {
+            pointerResolveScratch.append(info)
+        }
+        var hit = zonvie_pointer_hit()
+        let found = pointerResolveScratch.withUnsafeBufferPointer { buf in
+            withUnsafePointer(to: split.map) { map in
+                zonvie_core_resolve_pointer_px(
+                    buf.baseAddress, buf.count, surfaceId, map,
+                    Int32(pointPx.x.rounded(.down)), Int32(pointPx.y.rounded(.down)),
+                    UInt32(max(0, cellW.rounded())), UInt32(max(0, cellH.rounded())),
+                    requireScrollable ? 1 : 0, &hit)
+            }
+        }
+        guard found != 0 else { return nil }
+        return (hit.grid_id, hit.row, hit.col)
     }
 
     private var pointerResolveScratch: [zonvie_grid_info] = []
@@ -4254,6 +4322,12 @@ final class ZonvieCore {
     private func snapMainWindowContentToCell() {
         guard let view = terminalView else { return }
         guard let window = view.window else { return }
+        // Split islands: the grid area is no multiple of the cell (margins,
+        // paddings and gaps lie in it), and the core runs the edge cards on
+        // over what the grid leaves, so no strip is left uncovered and
+        // there is nothing to snap to. Snapping to whole cells could also
+        // take the pixels a column or a row needs.
+        guard !view.splitIslandsEnabled else { return }
         // Don't fight a maximized/full-screen window's OS-managed size.
         guard !window.isZoomed, !window.styleMask.contains(.fullScreen) else { return }
         guard let renderer = view.renderer else { return }
@@ -4986,15 +5060,13 @@ final class ZonvieCore {
             let scale = window.backingScaleFactor
             let contentSize = window.contentView?.frame.size ?? window.frame.size
 
-            // Calculate rows/cols from window size
-            let widthPx = contentSize.width * scale
-            let heightPx = (contentSize.height - ZonvieCore.externalTitleBandPt) * scale
-
+            // Calculate rows/cols from what the chrome leaves of the window.
             // A grid in its own font counts its rows and columns in that font.
-            // The "column" scrollbar's strip is the window's, not the grid's.
+            let grid = ZonvieCore.externalWindowChrome.gridSize(contentSize: contentSize)
+            let widthPx = grid.width * scale
+            let heightPx = grid.height * scale
             let gf = core.gridCellPx(gridId)
-            let gridWidthPx = max(0, widthPx - ZonvieConfig.shared.scrollbar.columnWidthPt * scale)
-            let cols = UInt32(gridWidthPx / (gf.map { CGFloat($0.cellWidthPx) } ?? cellWidthPx))
+            let cols = UInt32(widthPx / (gf.map { CGFloat($0.cellWidthPx) } ?? cellWidthPx))
             let rows = UInt32(heightPx / (gf.map { CGFloat($0.cellHeightPx) } ?? cellHeightPx))
 
             ZonvieCore.appLog("[external_window] windowDidResize gridId=\(gridId) contentSize=\(contentSize) scale=\(scale) cellH=\(cellHeightPx) cellW=\(cellWidthPx) heightPx=\(heightPx) widthPx=\(widthPx) rows=\(rows) cols=\(cols) lastGridRows=\(lastGridRows) lastGridCols=\(lastGridCols) suppress=\(suppressResizeCallback)")
@@ -5088,57 +5160,54 @@ final class ZonvieCore {
                 // surface's rows for the new metrics (invalidate_glyph_cache),
                 // as Windows relies on. Asking Neovim for rows+1 then rows made
                 // every window grow a row and shrink, with two WinResized.
-                let content = Self.externalContentPx(rows: rows, cols: cols, font: self.gridCellPx(gridId),
-                                                     cellW: cellWidthPx, cellH: cellHeightPx,
-                                                     columnPx: ZonvieConfig.shared.scrollbar.columnWidthPt * window.backingScaleFactor)
+                let grid = Self.externalGridPx(rows: rows, cols: cols, font: self.gridCellPx(gridId),
+                                               cellW: cellWidthPx, cellH: cellHeightPx)
                 self.frameExternalWindow(window, gridView: gridView, delegate: delegate,
-                                         widthPx: content.width, heightPx: content.height,
-                                         applyAnchors: false)
+                                         gridPx: grid, applyAnchors: false)
                 ZonvieCore.appLog("[resizeExternalWindows] gridId=\(gridId) rows=\(rows) cols=\(cols)")
             }
         }
     }
 
-    /// A regular external window's content in pixels. A grid in its own font
+    /// A regular external window's grid in pixels. A grid in its own font
     /// fills the core's extent, its frame; the rest is `rows x cols` cells.
-    /// `columnPx` is the "column" scrollbar strip beside the grid, in the
-    /// window's pixels; windowDidResize takes the same strip off before counting.
-    private static func externalContentPx(rows: UInt32, cols: UInt32, font: GridFontPx?,
-                                          cellW: CGFloat, cellH: CGFloat, columnPx: CGFloat) -> CGSize {
+    /// The chrome round it is ExternalWindowChrome's.
+    private static func externalGridPx(rows: UInt32, cols: UInt32, font: GridFontPx?,
+                                       cellW: CGFloat, cellH: CGFloat) -> CGSize {
         // on_grid_font: a font grid's extent is its frame (zonvie_core.h).
         if let f = font {
-            return CGSize(width: CGFloat(f.extentWidthPx) + columnPx, height: CGFloat(f.extentHeightPx))
+            return CGSize(width: CGFloat(f.extentWidthPx), height: CGFloat(f.extentHeightPx))
         }
-        return CGSize(width: CGFloat(cols) * cellW + columnPx, height: CGFloat(rows) * cellH)
+        return CGSize(width: CGFloat(cols) * cellW, height: CGFloat(rows) * cellH)
     }
 
-    /// Size a regular external window's content to `widthPx x heightPx`
-    /// pixels, in the window's own scale (the main window's put a window on a
-    /// different-DPI screen at a size whose drawable no longer matched the
-    /// viewport). The resize callback is suppressed across setFrame. Anchors:
-    /// top-left, except (`applyAnchors`) during a user drag that fixes the
-    /// bottom or right edge; a font change always keeps the top-left.
+    /// Size a regular external window so its grid is `gridPx` pixels, in the
+    /// window's own scale (the main window's put a window on a different-DPI
+    /// screen at a size whose drawable no longer matched the viewport), with
+    /// the chrome round it. The resize callback is suppressed across setFrame.
+    /// Anchors: top-left, except (`applyAnchors`) during a user drag that
+    /// fixes the bottom or right edge; a font change always keeps the top-left.
     private func frameExternalWindow(
         _ window: NSWindow, gridView: ExternalGridView, delegate: ExternalWindowDelegate,
-        widthPx: CGFloat, heightPx: CGFloat,
+        gridPx: CGSize,
         applyAnchors: Bool = true, display: Bool = false
     ) {
         let scale = window.backingScaleFactor
-        let contentWidth = widthPx / scale
-        let contentHeight = heightPx / scale
+        let chrome = Self.externalWindowChrome
+        let content = chrome.contentSize(gridSize: CGSize(width: gridPx.width / scale, height: gridPx.height / scale))
         delegate.suppressResizeCallback = true
         let oldFrame = window.frame
         let anchorsApply = applyAnchors && (window.inLiveResize || delegate.anchorsDescribeCurrentGesture)
         let anchorBottom = anchorsApply && delegate.userResizeAnchorsBottom
         let anchorRight = anchorsApply && delegate.userResizeAnchorsRight
-        let frameRect = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight + Self.externalTitleBandPt))
+        let frameRect = window.frameRect(forContentRect: NSRect(origin: .zero, size: content))
         window.setFrame(NSRect(
             x: anchorRight ? oldFrame.maxX - frameRect.width : oldFrame.origin.x,
             y: anchorBottom ? oldFrame.origin.y : oldFrame.maxY - frameRect.height,
             width: frameRect.width,
             height: frameRect.height
         ), display: display)
-        gridView.frame = NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight)
+        gridView.frame = chrome.viewFrame(contentSize: content)
         delegate.suppressResizeCallback = false
     }
 
@@ -5624,10 +5693,9 @@ final class ZonvieCore {
         guard let mainView = self.terminalView, let renderer = mainView.renderer else { return }
         // A grid in its own font is framed in that font's cells.
         let gf = font ?? gridCellPx(gridId)
-        let content = Self.externalContentPx(rows: rows, cols: cols, font: gf,
-                                             cellW: CGFloat(renderer.cellWidthPx),
-                                             cellH: CGFloat(renderer.cellHeightPx),
-                                             columnPx: ZonvieConfig.shared.scrollbar.columnWidthPt * window.backingScaleFactor)
+        let gridPx = Self.externalGridPx(rows: rows, cols: cols, font: gf,
+                                         cellW: CGFloat(renderer.cellWidthPx),
+                                         cellH: CGFloat(renderer.cellHeightPx))
         // Regular ext_windows grid: Neovim controls grid dimensions (<C-w>+, :resize, etc.).
         // Resize the OS window to match the grid size. Integer row/col counts
         // on the delegate, not the frame, so floating-point drift cannot
@@ -5643,7 +5711,7 @@ final class ZonvieCore {
             // its answer frames the window.
             if !delegate.resizeOutstanding(rows: rows, cols: cols) {
                 frameExternalWindow(window, gridView: gridView, delegate: delegate,
-                                    widthPx: content.width, heightPx: content.height, display: true)
+                                    gridPx: gridPx, display: true)
             }
             ZonvieCore.appLog("[ext_windows] resized grid=\(gridId) rows=\(rows) cols=\(cols)")
         } else if gf != nil, let delegate = window.delegate as? ExternalWindowDelegate, !window.inLiveResize {
@@ -5652,12 +5720,12 @@ final class ZonvieCore {
             // The core's lock is taken only once the pixels differ: this
             // branch runs on every row-0 update of a font grid.
             let scale = window.backingScaleFactor
-            let current = gridView.frame.size
-            if abs(current.width * scale - content.width) >= 1 || abs(current.height * scale - content.height) >= 1,
+            let contentSize = window.contentView?.frame.size ?? window.frame.size
+            let current = Self.externalWindowChrome.gridSize(contentSize: contentSize)
+            if abs(current.width * scale - gridPx.width) >= 1 || abs(current.height * scale - gridPx.height) >= 1,
                !delegate.resizeOutstanding(rows: rows, cols: cols) {
                 frameExternalWindow(window, gridView: gridView, delegate: delegate,
-                                    widthPx: content.width, heightPx: content.height,
-                                    applyAnchors: false, display: true)
+                                    gridPx: gridPx, applyAnchors: false, display: true)
             }
         }
 
@@ -6428,13 +6496,34 @@ final class ZonvieCore {
         ZonvieConfig.shared.externalTitlebarLayout.titleBand ? TitlebarBand.heightPt : 0
     }
 
-    /// The band takes the editor's default colours; blur keeps it clear.
-    private func applyExternalTitleBandColors(_ window: NSWindow) {
-        guard let band = window.contentView?.subviews.first(where: { $0 is TitleBandView }) as? TitleBandView else { return }
-        let bg = ZonvieConfig.shared.blurEnabled ? NSColor.clear
-            : defaultColors.bg == 0xFFFF_FFFF ? NSColor.windowBackgroundColor : Self.rgbColor(defaultColors.bg)
-        band.setColors(background: bg,
-                       foreground: defaultColors.fg == 0xFFFF_FFFF ? .labelColor : Self.rgbColor(defaultColors.fg))
+    /// A normal external window's chrome round its grid, from the config.
+    private static var externalWindowChrome: ExternalWindowChrome {
+        ExternalWindowChrome(layout: ZonvieConfig.shared.externalTitlebarLayout,
+                             bandPt: externalTitleBandPt,
+                             columnPt: ZonvieConfig.shared.scrollbar.columnWidthPt)
+    }
+
+    /// The band takes the editor's default colours; blur keeps it clear. An
+    /// editor card lies on the ground the main window's has, with its border.
+    private func applyExternalChromeColors(_ window: NSWindow) {
+        if let band = window.contentView?.subviews.first(where: { $0 is TitleBandView }) as? TitleBandView {
+            let bg = ZonvieConfig.shared.blurEnabled ? NSColor.clear
+                : defaultColors.bg == 0xFFFF_FFFF ? NSColor.windowBackgroundColor : Self.rgbColor(defaultColors.bg)
+            band.setColors(background: bg,
+                           foreground: defaultColors.fg == 0xFFFF_FFFF ? .labelColor : Self.rgbColor(defaultColors.fg))
+        }
+        guard Self.externalWindowChrome.hasCard,
+              let container = window.contentView,
+              let card = container.subviews.first(where: { $0 is ExternalGridView }),
+              let containerLayer = container.layer, let cardLayer = card.layer else { return }
+        // Unknown bg until Neovim sends one: the main surface starts black too.
+        let bgRGB = defaultColors.bg == 0xFFFF_FFFF ? 0 : defaultColors.bg
+        let alpha = CGFloat(resolveSurfaceClearAlpha(blurEnabled: ZonvieConfig.shared.blurEnabled, decoratedSurface: false))
+        func cg(_ rgb: UInt32) -> CGColor { Self.rgbColor(rgb).withAlphaComponent(alpha).cgColor }
+        containerLayer.backgroundColor = cg(TabSidebarView.islandGroundRGB(bgRGB: bgRGB))
+        cardLayer.borderColor = cg(EditorCardLayout.borderRGB(bgRGB: bgRGB))
+        // One device pixel, as the main card's shader draws it.
+        cardLayer.borderWidth = 1 / window.backingScaleFactor
     }
 
     private func buildExternalWindowGeometry(
@@ -6459,14 +6548,13 @@ final class ZonvieCore {
             contentWidth = min(contentWidth, maxContentWidth)
         }
 
-        // Only a normal window has a scrollbar (hostsScrollbar), so only it
-        // carries the "column" strip.
-        let scrollbarColumn: CGFloat = kind == .normal ? ZonvieConfig.shared.scrollbar.columnWidthPt : 0.0
-        let containerWidth = contentWidth + (cmdlinePadding * 2) + cmdlineIconTotalWidth + (popupmenuPadding * 2) + (msgPadding * 2) + copyButtonReservedWidth(for: kind) + closeButtonReservedWidth(for: kind) + scrollbarColumn
+        // Only a normal window has chrome round its grid: the title band,
+        // the "column" scrollbar strip (hostsScrollbar) and the editor card.
+        let chrome = kind == .normal ? Self.externalWindowChrome.grid : EdgeInsetsPt()
+        let containerWidth = contentWidth + (cmdlinePadding * 2) + cmdlineIconTotalWidth + (popupmenuPadding * 2) + (msgPadding * 2) + copyButtonReservedWidth(for: kind) + closeButtonReservedWidth(for: kind) + chrome.horizontal
         let containerHeight = contentHeight + (cmdlinePadding * 2) + (popupmenuPadding * 2) + (msgPadding * 2)
         let windowWidth = containerWidth + (shadowMargin * 2)
-        let titleBand: CGFloat = kind == .normal ? Self.externalTitleBandPt : 0.0
-        let windowHeight = containerHeight + (shadowMargin * 2) + titleBand
+        let windowHeight = containerHeight + (shadowMargin * 2) + chrome.vertical
 
         return ExternalWindowGeometry(
             contentWidth: contentWidth,
@@ -6510,19 +6598,38 @@ final class ZonvieCore {
         }
 
         let bandPt = Self.externalTitleBandPt
-        if bandPt > 0 {
-            // The band sits above the grid; the grid keeps the rest.
-            let container = NSView(frame: NSRect(x: 0, y: 0, width: geometry.windowWidth, height: geometry.windowHeight))
-            gridView.frame = NSRect(x: 0, y: 0, width: geometry.windowWidth, height: geometry.windowHeight - bandPt)
+        let chrome = Self.externalWindowChrome
+        if bandPt > 0 || chrome.hasCard {
+            // The band sits above the grid view, and the card's ground round
+            // it; the view keeps the rest. Fixed margins: autoresizing keeps
+            // the chrome's insets through a resize.
+            let contentSize = CGSize(width: geometry.windowWidth, height: geometry.windowHeight)
+            let container = NSView(frame: NSRect(origin: .zero, size: contentSize))
+            gridView.frame = chrome.viewFrame(contentSize: contentSize)
             gridView.autoresizingMask = [.width, .height]
             container.addSubview(gridView)
-            let band = TitleBandView(leadingReservePt: TitlebarBand.controlsWidthPt)
-            band.frame = NSRect(x: 0, y: geometry.windowHeight - bandPt, width: geometry.windowWidth, height: bandPt)
-            band.autoresizingMask = [.width, .minYMargin]
-            band.title = window.title
-            container.addSubview(band)
+            if chrome.hasCard {
+                // The card is the view itself, clipped round; the grid sits
+                // inside its padding, the scroller along its right edge. The
+                // compositor clips and strokes it: no extra pass per frame.
+                container.wantsLayer = true
+                gridView.wantsLayer = true
+                gridView.layer?.cornerRadius = EditorCardLayout.radiusPt
+                gridView.layer?.cornerCurve = .circular
+                gridView.layer?.masksToBounds = true
+                gridView.viewportOriginPt = chrome.gridOriginInView
+                let sb = chrome.scrollbarInView
+                gridView.scrollbarCardInsetsPt = (right: sb.right, top: sb.top, bottom: sb.bottom)
+            }
+            if bandPt > 0 {
+                let band = TitleBandView(leadingReservePt: TitlebarBand.controlsWidthPt)
+                band.frame = NSRect(x: 0, y: geometry.windowHeight - bandPt, width: geometry.windowWidth, height: bandPt)
+                band.autoresizingMask = [.width, .minYMargin]
+                band.title = window.title
+                container.addSubview(band)
+            }
             window.contentView = container
-            applyExternalTitleBandColors(window)
+            applyExternalChromeColors(window)
         } else {
             gridView.frame = NSRect(x: 0, y: 0, width: geometry.windowWidth, height: geometry.windowHeight)
             window.contentView = gridView
@@ -6768,15 +6875,31 @@ final class ZonvieCore {
         guard let anchorWindow = (win > 0 ? self.externalWindows[win] : nil) ?? mainView.window else {
             return nil
         }
+        // The anchor cell's top-left, in screen points: an external window's
+        // cells are on its lattice, the main surface's where it draws them.
+        let scale = anchorWindow.backingScaleFactor
+        let referenceFrame = gridContentScreenFrame(of: anchorWindow)
+        let onExternal = win > 0 && self.externalWindows[win] != nil
+        var anchor = onExternal
+            ? Self.cellScreenRect(content: referenceFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                  cellWPt: cellW / scale, cellHPt: cellH / scale)
+            : mainSurfaceCellScreenRect(content: referenceFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                        cellWPt: cellW / scale, cellHPt: cellH / scale, scale: scale)
+        // Under split islands the core names the anchor's pixel itself: an
+        // anchor in a float is on no cell of the split map
+        // (zonvie_core_popupmenu_anchor_px; 0 when it does not apply).
+        var anchorXPx: Int32 = 0, anchorYPx: Int32 = 0
+        if !onExternal, scale > 0, let core, zonvie_core_popupmenu_anchor_px(core, &anchorXPx, &anchorYPx) != 0 {
+            anchor = NSRect(x: referenceFrame.minX + CGFloat(anchorXPx) / scale,
+                            y: referenceFrame.maxY - CGFloat(anchorYPx) / scale, width: 0, height: 0)
+        }
         return popupmenuWindowRect(
-            anchorRow: startRow,
-            anchorCol: startCol,
+            anchor: anchor,
             windowWidth: windowWidth,
             windowHeight: windowHeight,
-            cellW: cellW,
             cellH: cellH,
-            scale: anchorWindow.backingScaleFactor,
-            referenceFrame: gridContentScreenFrame(of: anchorWindow),
+            scale: scale,
+            referenceFrame: referenceFrame,
             screenTop: (anchorWindow.screen ?? NSScreen.main)?.visibleFrame.maxY ?? .greatestFiniteMagnitude
         )
     }
@@ -6908,8 +7031,8 @@ final class ZonvieCore {
         }
 
         if startRow >= 0 && startCol >= 0, let tvFrame = self.terminalViewScreenFrame() {
-            let cell = Self.cellScreenRect(content: tvFrame, row: startRow, col: startCol, rows: 0, cols: 0,
-                                           cellWPt: cellW / scale, cellHPt: cellH / scale)
+            let cell = mainSurfaceCellScreenRect(content: tvFrame, row: startRow, col: startCol, rows: 0, cols: 0,
+                                                 cellWPt: cellW / scale, cellHPt: cellH / scale, scale: scale)
             let origin = NSPoint(x: cell.minX, y: cell.maxY - geometry.windowHeight)
             ZonvieCore.appLog("[external_window] positioned at (\(origin.x),\(origin.y)) from win_pos (\(startRow),\(startCol))")
             return NSRect(x: origin.x, y: origin.y, width: geometry.windowWidth, height: geometry.windowHeight)
@@ -6919,25 +7042,21 @@ final class ZonvieCore {
     }
 
     /// Position popupmenu relative to the anchor cell from Neovim's
-    /// popupmenu_show event. Per the Neovim UI protocol, (anchorRow, anchorCol)
-    /// is "where the first character of the completed word will be".
+    /// popupmenu_show event. Per the Neovim UI protocol the anchor cell is
+    /// "where the first character of the completed word will be"; `anchor`
+    /// is its top-left in screen points, as its window draws it.
     /// Default: place the popup directly below that row.
     /// Flip above if it would exceed the reference frame bottom.
     private func popupmenuWindowRect(
-        anchorRow: Int32,
-        anchorCol: Int32,
+        anchor: NSRect,
         windowWidth: CGFloat,
         windowHeight: CGFloat,
-        cellW: CGFloat,
         cellH: CGFloat,
         scale: CGFloat,
         referenceFrame: NSRect,
         screenTop: CGFloat
     ) -> NSRect {
         let cellHeight = cellH / scale
-        // The anchor cell's top-left, in screen points.
-        let anchor = Self.cellScreenRect(content: referenceFrame, row: anchorRow, col: anchorCol, rows: 0, cols: 0,
-                                         cellWPt: cellW / scale, cellHPt: cellHeight)
 
         // The popup's text inset is taken off here too: it was only on the
         // cmdline path, so an anchored popup's text sat one inset right of the
@@ -7576,6 +7695,15 @@ final class ZonvieCore {
                 : nil,
             closeButtonFrame: closeButtonWidth > 0 ? closeButtonFrame(containerWidth: containerWidth, containerHeight: containerHeight) : nil
         )
+    }
+
+    /// The main surface's split cards changed (core thread, inside the flush
+    /// bracket). Staged even when the bracket cannot open: the core does not
+    /// resend unchanged cards, so the next commit must still promote them.
+    private func onSurfaceCards(_ cards: GridSurfaceRenderer.SplitCards?) {
+        ZonvieCore.renderTrace("flush=\(renderTraceFlushId) event=cards_stage surface=1 cards=\(cards?.cards.count ?? 0)")
+        _ = beginMainFlushIfNeeded()
+        terminalView?.renderer?.setPendingSplitCards(cards)
     }
 
     /// A surface's layer list was replaced. Runs on the core thread inside the
@@ -8649,6 +8777,24 @@ final class ZonvieCore {
                       width: CGFloat(cols) * cellWPt, height: height)
     }
 
+    /// cellScreenRect for grid 1 cells of the main surface, whose grid
+    /// content occupies `content`: under split islands cell (`row`, `col`)
+    /// is where the committed map draws it (GridInputView.splitCellPx), off
+    /// the lattice by the cards' margins, paddings and gaps, and the cells
+    /// run on from it in plain cells. `scale` is the main window's.
+    private func mainSurfaceCellScreenRect(
+        content: NSRect, row: Int32, col: Int32, rows: Int32, cols: Int32,
+        cellWPt: CGFloat, cellHPt: CGFloat, scale: CGFloat
+    ) -> NSRect {
+        guard scale > 0, let px = terminalView?.splitCellPx(gridId: 1, row: row, col: col) else {
+            return Self.cellScreenRect(content: content, row: row, col: col, rows: rows, cols: cols,
+                                       cellWPt: cellWPt, cellHPt: cellHPt)
+        }
+        let height = CGFloat(rows) * cellHPt
+        return NSRect(x: content.minX + px.x / scale, y: content.maxY - px.y / scale - height,
+                      width: CGFloat(cols) * cellWPt, height: height)
+    }
+
     /// Get target frame for ext-float positioning based on config
     private func getExtFloatTargetFrame() -> NSRect {
         return msgTargetFrame(ZonvieConfig.shared.messages.extFloatPos)
@@ -8677,9 +8823,17 @@ final class ZonvieCore {
         // The anchor window's own scale: an external window lays out its
         // cells with it, as resizeExternalWindows does.
         let scale = window.backingScaleFactor
-        return Self.cellScreenRect(
+        let cellWPt = CGFloat(renderer.cellWidthPx) / scale, cellHPt = CGFloat(renderer.cellHeightPx) / scale
+        // The anchor's cells are its surface's: an external window's are on
+        // its lattice, the main surface's where it draws them.
+        guard window === mainWindow else {
+            return Self.cellScreenRect(
+                content: content, row: anchor.start_row, col: anchor.start_col, rows: anchor.rows, cols: anchor.cols,
+                cellWPt: cellWPt, cellHPt: cellHPt)
+        }
+        return mainSurfaceCellScreenRect(
             content: content, row: anchor.start_row, col: anchor.start_col, rows: anchor.rows, cols: anchor.cols,
-            cellWPt: CGFloat(renderer.cellWidthPx) / scale, cellHPt: CGFloat(renderer.cellHeightPx) / scale)
+            cellWPt: cellWPt, cellHPt: cellHPt, scale: scale)
     }
 
     private func showMessageWindow(kind: String, content: String, hlId: Int32) {

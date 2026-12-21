@@ -29,6 +29,8 @@ const font_spec = @import("font_spec.zig");
 const layer_geom = @import("layer_geom.zig");
 const session = @import("ui.zig").session;
 const shader_inputs = @import("shader_inputs.zig");
+const split_plan = core.split_plan;
+const main_view = @import("main_view.zig");
 
 pub fn makeCallbacks() core.Callbacks {
     return .{
@@ -37,6 +39,7 @@ pub fn makeCallbacks() core.Callbacks {
         .on_flush_begin = onFlushBegin,
         .on_flush_end = onFlushEnd,
         .on_surface_layout = onSurfaceLayout,
+        .on_surface_cards = onSurfaceCards,
         .on_grid_destroy = onGridDestroy,
         .on_grid_row_scroll = onGridRowScroll,
         .on_external_window = onExternalWindow,
@@ -195,6 +198,34 @@ fn onSurfaceLayout(
     lock(app);
     defer unlock(app);
     app.surface.stageLayers(app.alloc, surface_id, layers[0..count]) catch failFlush(app);
+}
+
+/// Split islands' cards and map (zonvie_core.h on_surface_cards), staged
+/// with the flush's layers and committed with them. Sent only on a change,
+/// so the staged copy stays the latest whatever happens to one flush.
+///
+/// The contract this frontend consumes, with no case of its own:
+///   - count >= 1 and a map: the cards are drawn as given, grid 1 in the
+///     map's segments, every layer where on_surface_layout put it. That is
+///     one card per split window, or the one editor card (grid_id 1) round
+///     all of grid 1 when the windows have none of their own (too many, a
+///     layout the core cannot map, no window yet): one segment holding
+///     grid 1 whole, the split layers over it on the plain lattice from the
+///     card's grid origin. Both go through the same draw (gl_renderer
+///     drawSplitCards / drawSplitRoot), the same damage (SurfaceStore
+///     root_segments) and the same pointer map (pointer.splitCell).
+///   - count 0 and no map: split islands are off for this frame (off,
+///     metrics refused, or grid 1 empty); App.splitActive is false and the
+///     view is drawn and hit as without them. There is nothing to show in
+///     that state under split islands, so no card is made up for it.
+fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Card, count: usize, extent_w_px: i32, extent_h_px: i32, map: ?*const core.SplitMap) callconv(.c) void {
+    _ = extent_w_px;
+    _ = extent_h_px;
+    if (surface_id != 1) return;
+    const app = appFrom(ctx);
+    lock(app);
+    defer unlock(app);
+    app.split_staged.set(cards[0..count], map);
 }
 
 /// Immediate (zonvie_core.h): applied now and kept if the flush is refused.
@@ -506,6 +537,16 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             app.msg_anchor = if (have_anchor) anchor else null;
             // The grids this commit frees, released with it.
             for (app.surface.destroyed.items) |id| traceRender(app, "event=destroy_release grid={d}\n", .{id});
+            // The cards placed with these layers, before the rows: grid 1's
+            // damage goes where their segments put its rows. A change of
+            // the cards themselves redraws whole (gl_renderer.frameKey).
+            const cell_was: ?[2]i32 = if (app.split.active) .{ app.split.map.x.cell_px, app.split.map.y.cell_px } else null;
+            app.split = app.split_staged;
+            app.surface.root_segments = if (app.splitActive()) app.split.segments() else null;
+            // The cards are laid out for another cell (a font, a scale): the
+            // snap that change asked for had no map of this cell to size the
+            // window by (main.zig onSnap), and has one now.
+            if (cell_was) |c| if (app.split.active and (c[0] != app.split.map.x.cell_px or c[1] != app.split.map.y.cell_px)) window_size.queueSnap(app);
             app.surface.commit(app.alloc, .{
                 .now_ns = @intCast(clock.nowNs()),
                 .row_h_px = app.cell_h_px,
@@ -516,6 +557,11 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // The text the committed rows show, published with them under
             // App.mu, which each draw holds to read both.
             app.cell_text.commit(1);
+            // The split islands' pieces and run-on strips for the rows just
+            // committed: once here, not in every frame.
+            if (app.splitActive() and app.cell_w_px != 0 and app.cell_h_px != 0) {
+                if (app.surface.committedGrid(1)) |g| split_plan.prepare(&app.split_draw, &app.split, g.committedRows(), @intCast(app.cell_w_px), @intCast(app.cell_h_px));
+            }
             var ext_it = app.surface.others.keyIterator();
             while (ext_it.next()) |id| app.cell_text.commit(id.*);
             scrollbar.commitViews(app);
@@ -569,14 +615,11 @@ const resize_poll_ns = 200 * std.time.ns_per_us;
 /// wait. Main thread.
 pub fn awaitResizeAnswer(app: *App) void {
     lock(app);
-    const cw = app.cell_w_px;
-    const ch = app.cell_h_px;
-    const w = app.drawable_w_px;
-    const h = app.drawable_h_px;
-    const scale = app.scale;
+    // The grid the core just asked for: by the layout committed before the
+    // resize, whose boundaries Neovim keeps through it.
+    const wanted = wantedMainGrid(app);
     unlock(app);
-    if (cw == 0 or ch == 0) return;
-    const want = scrollbar.gridFor(app.scrollbar_cfg, w, h, cw, ch, scale);
+    const want = wanted orelse return;
     const rows = want.rows;
     const cols = want.cols;
     const io = clock.io();
@@ -989,9 +1032,37 @@ fn sendLayout(app: *App) void {
     unlock(app);
     if (w == 0 or h == 0 or cw == 0) return;
     const cols = cmdlineCols(app, w, cw);
-    const grid_w = scrollbar.gridWidthPx(app.scrollbar_cfg, w, scale);
+    const grid_w = layoutWidthPx(app, w, scale);
     // On the redraw thread the core applies this under the grid_mu it holds.
     _ = core.zonvie_core_try_update_layout_px(app.corep, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols);
+}
+
+/// What stands between the main view's width and the drawable handed to the
+/// core at `scale` (main_view.Side): the scrollbar's layout, and split
+/// islands' metrics when they are on. Reads only what is fixed at startup.
+pub fn mainSide(app: *const App, scale: f32) main_view.Side {
+    return .{ .bar = app.scrollbar_cfg, .scale = scale, .split = if (app.splitIslands()) main_view.splitMetrics(scale) else null };
+}
+
+/// The width the main view hands the core for its layout
+/// (main_view.Side.layoutWidthPx).
+pub fn layoutWidthPx(app: *const App, w_px: u32, scale: f32) u32 {
+    return mainSide(app, scale).layoutWidthPx(w_px);
+}
+
+/// The main grid the core asks Neovim for at the main view's size now
+/// (main_view.gridFor): under split islands by the committed layout's map,
+/// and before the first by the editor card's. The committed grid 1 is
+/// settled for the view when it is this grid. Null before the faces gave a
+/// cell. Caller holds App.mu.
+pub fn wantedMainGrid(app: *const App) ?main_view.Grid {
+    if (app.cell_w_px == 0 or app.cell_h_px == 0) return null;
+    return main_view.gridFor(mainSide(app, app.scale), committedSplitMap(app), app.drawable_w_px, app.drawable_h_px, app.cell_w_px, app.cell_h_px);
+}
+
+/// The committed split layout's map; null without one. Caller holds App.mu.
+pub fn committedSplitMap(app: *const App) ?*const core.SplitMap {
+    return if (app.splitActive()) &app.split.map else null;
 }
 
 /// The cmdline's width budget, less the panel chrome and the screen margin:

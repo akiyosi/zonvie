@@ -46,6 +46,7 @@
 		ACF001712F2000010072639A /* SurfaceDamageBands.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF001702F2000010072639A /* SurfaceDamageBands.swift */; };
 		ACF001752F2000010072639A /* SurfaceFramePlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF001742F2000010072639A /* SurfaceFramePlan.swift */; };
 		ACF001772F2000010072639A /* SurfaceWindowChains.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF001762F2000010072639A /* SurfaceWindowChains.swift */; };
+		ACF001792F2000010072639A /* SplitFloatPlacement.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF001782F2000010072639A /* SplitFloatPlacement.swift */; };
 		ACF0013B2F2000010072639A /* VertexRowUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF0013A2F2000010072639A /* VertexRowUpdate.swift */; };
 		ACF001402F2000010072639A /* SurfaceDrawLoop.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF001412F2000010072639A /* SurfaceDrawLoop.swift */; };
 		ACF002012F2000020072639A /* FlushRetryBackoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF002002F2000020072639A /* FlushRetryBackoff.swift */; };
@@ -96,6 +97,7 @@
 		ACF001702F2000010072639A /* SurfaceDamageBands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfaceDamageBands.swift; sourceTree = "<group>"; };
 		ACF001742F2000010072639A /* SurfaceFramePlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfaceFramePlan.swift; sourceTree = "<group>"; };
 		ACF001762F2000010072639A /* SurfaceWindowChains.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfaceWindowChains.swift; sourceTree = "<group>"; };
+		ACF001782F2000010072639A /* SplitFloatPlacement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SplitFloatPlacement.swift; sourceTree = "<group>"; };
 		ACF0013A2F2000010072639A /* VertexRowUpdate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VertexRowUpdate.swift; sourceTree = "<group>"; };
 		ACF001412F2000010072639A /* SurfaceDrawLoop.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SurfaceDrawLoop.swift; sourceTree = "<group>"; };
 		ACF002002F2000020072639A /* FlushRetryBackoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FlushRetryBackoff.swift; sourceTree = "<group>"; };
@@ -203,6 +205,7 @@
 				ACF001702F2000010072639A /* SurfaceDamageBands.swift */,
 				ACF001742F2000010072639A /* SurfaceFramePlan.swift */,
 				ACF001762F2000010072639A /* SurfaceWindowChains.swift */,
+				ACF001782F2000010072639A /* SplitFloatPlacement.swift */,
 				ACF0013A2F2000010072639A /* VertexRowUpdate.swift */,
 				ACF001412F2000010072639A /* SurfaceDrawLoop.swift */,
 				ACF003002F2000030072639A /* FrameTracer.swift */,
@@ -343,6 +346,7 @@
 				ACF001712F2000010072639A /* SurfaceDamageBands.swift in Sources */,
 				ACF001752F2000010072639A /* SurfaceFramePlan.swift in Sources */,
 				ACF001772F2000010072639A /* SurfaceWindowChains.swift in Sources */,
+				ACF001792F2000010072639A /* SplitFloatPlacement.swift in Sources */,
 				ACF0013B2F2000010072639A /* VertexRowUpdate.swift in Sources */,
 				ACF001402F2000010072639A /* SurfaceDrawLoop.swift in Sources */,
 				ACF002012F2000020072639A /* FlushRetryBackoff.swift in Sources */,
