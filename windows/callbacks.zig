@@ -2812,6 +2812,13 @@ pub fn onSurfaceCards(ctx: ?*anyopaque, surface_id: i64, cards: [*]const core.Ca
     defer app.mu.unlock(core.clock.io());
     app.split_staged.set(cards[0..count], map);
     app.split_staged_new = true;
+    // Only on a layout change (the core sends cards when they change).
+    if (applog.isEnabled()) {
+        for (cards[0..count]) |card| applog.appLog(
+            "[split_cards] grid={d} x={d} y={d} w={d} h={d} right={d} bottom={d}\n",
+            .{ card.grid_id, card.x_px, card.y_px, card.w_px, card.h_px, card.x_px + card.w_px, card.y_px + card.h_px },
+        );
+    }
 }
 
 /// A surface's layer list was replaced. Runs on the core thread inside the

@@ -2785,7 +2785,7 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
 
     if (log_enabled) {
         applog.appLog(
-            "[win] force_full_rows={d} seed={d} nodirty={d} paintfull={d} seedclear={d} seedpend_notex={d} glow={d} opacity={d}\n",
+            "[win] force_full_rows={d} seed={d} nodirty={d} paintfull={d} seedclear={d} seedpend_notex={d} glow={d} opacity={d} resized={d} surfacefull={d} split={d} cursorgrid={d}\n",
             .{
                 @intFromBool(force_full_rows),
                 @intFromBool(in.did_need_seed),
@@ -2795,6 +2795,10 @@ fn planMainRows(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameInputs
                 @intFromBool(snap.seed_pending and !snap.back_tex_valid),
                 @intFromBool(in.glow.enabled),
                 @intFromBool(g.opacity < 1.0),
+                @intFromBool(resized_before_draw),
+                @intFromBool(snap.surface_paint_full),
+                @intFromBool(split_force_full),
+                @intFromBool(cursor_grid_changed),
             },
         );
     }
@@ -4870,9 +4874,10 @@ pub export fn WndProc(
             // the resize sends fits the same rows x cols and a repeat of the
             // command changes nothing. The drawable is the cells on the
             // lattice, and under split islands the core's size for the grid
-            // (drawableForGridPx: margins, paddings and gaps included); the
-            // client is that drawable plus the chrome (clientFromDrawablePx),
-            // and the frame keeps its size.
+            // from the drawable now (drawableForGridPx: margins, paddings
+            // and gaps included, and an axis whose count did not change
+            // keeps its pixels); the client is that drawable plus the chrome
+            // (clientFromDrawablePx), and the frame keeps its size.
             // wParam = rows, lParam = cols.
             if (getApp(hwnd)) |app| {
                 const rows: u32 = @intCast(wParam);
@@ -4884,14 +4889,19 @@ pub export fn WndProc(
                 var client_rc: c.RECT = undefined;
                 if (c.GetClientRect(hwnd, &client_rc) == 0) return 0;
 
+                const chrome = app_mod.mainChromePx(app);
+                const current = render_helpers.drawableFromClientPx(.{
+                    .w = @intCast(@max(1, client_rc.right - client_rc.left)),
+                    .h = @intCast(@max(1, client_rc.bottom - client_rc.top)),
+                }, chrome);
                 app.mu.lockUncancelable(core.clock.io());
                 const cell_w: u32 = app.cell_w_px;
                 const cell_h: u32 = app.rowHeightPx();
-                const want = render_helpers.drawableForGridPx(app_mod.newestSplitMapLocked(app), rows, cols, cell_w, cell_h);
+                const want = render_helpers.drawableForGridPx(app_mod.newestSplitMapLocked(app), current, rows, cols, cell_w, cell_h);
                 app.mu.unlock(core.clock.io());
                 if (cell_w == 0 or cell_h == 0) return 0;
 
-                const client = render_helpers.clientFromDrawablePx(want, app_mod.mainChromePx(app));
+                const client = render_helpers.clientFromDrawablePx(want, chrome);
                 const dw: i32 = @as(i32, @intCast(client.w)) - (client_rc.right - client_rc.left);
                 const dh: i32 = @as(i32, @intCast(client.h)) - (client_rc.bottom - client_rc.top);
                 if (dw == 0 and dh == 0) return 0;

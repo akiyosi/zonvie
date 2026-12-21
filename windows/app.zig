@@ -8695,27 +8695,42 @@ pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
 /// publishes it as on_vertices_row's total_rows; whole cells of the drawable
 /// disagree with it, and overriding it re-armed the seed on every paint
 /// that consumed need_full_seed. Before the core has sent a size, the client
-/// size bootstraps it in either mode.
-pub fn clientGridSize(split_islands: bool, cur_rows: u32, cur_cols: u32, w_px: u32, h_px: u32, cell_w_px: u32, cell_h_px: u32) ?struct { rows: u32, cols: u32 } {
-    if (split_islands and cur_rows != 0 and cur_cols != 0) return null;
-    return .{
-        .rows = @max(1, h_px / @max(1, cell_h_px)),
-        .cols = @max(1, w_px / @max(1, cell_w_px)),
-    };
+/// size bootstraps it: whole cells, or under split islands (`split` their
+/// metrics) the size the core itself fits to the drawable before its first
+/// layout (Core.mainGridSize with no layout: the editor card's). That size
+/// is the one nvim_ui_attach goes out with (zonvie_core_notify_layout_ready),
+/// so Neovim's first grid is the one the core's first layout update wants:
+/// whole cells there cost a second resize and a second seed at every start.
+pub fn clientGridSize(split: ?core.zonvie_split_islands_metrics, cur_rows: u32, cur_cols: u32, w_px: u32, h_px: u32, cell_w_px: u32, cell_h_px: u32) ?struct { rows: u32, cols: u32 } {
+    const cw: u32 = @max(1, cell_w_px);
+    const ch: u32 = @max(1, cell_h_px);
+    if (split) |m| {
+        if (cur_rows != 0 and cur_cols != 0) return null;
+        const fit = core.nvim_core.Core.mainGridSize(.{ .margin_px = m.margin_px, .padding_px = m.padding_px, .gap_px = m.gap_px }, null, @max(1, w_px), @max(1, h_px), cw, ch);
+        return .{ .rows = fit.rows, .cols = fit.cols };
+    }
+    return .{ .rows = @max(1, h_px / ch), .cols = @max(1, w_px / cw) };
 }
 
 test "clientGridSize keeps the core's split size and bootstraps from the client" {
+    const split: core.zonvie_split_islands_metrics = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
     // Non-split: whole cells of the content area, as before.
-    const whole = clientGridSize(false, 33, 130, 1430, 792, 11, 22).?;
+    const whole = clientGridSize(null, 33, 130, 1430, 792, 11, 22).?;
     try std.testing.expectEqual(@as(u32, 36), whole.rows);
     try std.testing.expectEqual(@as(u32, 130), whole.cols);
     // Split with a size from the core: the core's stands.
-    try std.testing.expect(clientGridSize(true, 34, 126, 1430, 792, 11, 22) == null);
-    // Split before the core has sent a size: bootstrap from the client.
-    const boot = clientGridSize(true, 0, 0, 1430, 792, 11, 22).?;
-    try std.testing.expectEqual(@as(u32, 36), boot.rows);
+    try std.testing.expect(clientGridSize(split, 34, 126, 1430, 792, 11, 22) == null);
+    // Split before the core has sent a size: what the core asks for in this
+    // drawable before its first layout, the cells inside the editor card's
+    // margin and padding (24 px a side pair), not the 36 x 130 whole cells.
+    const boot = clientGridSize(split, 0, 0, 1431, 811, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 35), boot.rows);
+    try std.testing.expectEqual(@as(u32, 127), boot.cols);
+    const asked = core.nvim_core.Core.wantedMainGrid(.{ .margin_px = 6, .padding_px = 6, .gap_px = 8 }, null, null, 1431, 811, 11, 22);
+    try std.testing.expectEqual(asked.rows, boot.rows);
+    try std.testing.expectEqual(asked.cols, boot.cols);
     // Degenerate sizes stay at least 1 x 1.
-    const tiny = clientGridSize(false, 0, 0, 1, 1, 11, 0).?;
+    const tiny = clientGridSize(null, 0, 0, 1, 1, 11, 0).?;
     try std.testing.expectEqual(@as(u32, 1), tiny.rows);
     try std.testing.expectEqual(@as(u32, 1), tiny.cols);
 }
@@ -8728,7 +8743,8 @@ pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
     const cw: u32 = @max(1, app.cell_w_px);
     const ch: u32 = app.rowHeightPx();
 
-    const size = clientGridSize(sidebar_caption.splitIslands(app), app.surf.surface.rows, app.surf.surface.cols, w, h, cw, ch) orelse return;
+    const split: ?core.zonvie_split_islands_metrics = if (sidebar_caption.splitIslands(app)) splitIslandsMetrics(app) else null;
+    const size = clientGridSize(split, app.surf.surface.rows, app.surf.surface.cols, w, h, cw, ch) orelse return;
     const rows = size.rows;
     const cols = size.cols;
 

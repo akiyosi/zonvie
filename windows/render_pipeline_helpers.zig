@@ -1195,16 +1195,19 @@ pub fn clientFromDrawablePx(drawable: SizePx, chrome: MainChromePx) SizePx {
     return .{ .w = drawable.w + chrome.w_px, .h = drawable.h + chrome.h_px };
 }
 
-/// The drawable a main grid of `rows` x `cols` needs. Under split islands
-/// (`split_map` the layout's map) the core's answer: the cells plus the
-/// margins, paddings and gaps (zonvie_split_map_size_px), so the grid the
-/// core fits back into it (zonvie_split_map_grid_size) is rows x cols again.
-/// On the lattice, whole cells.
-pub fn drawableForGridPx(split_map: ?*const core.SplitMap, rows: u32, cols: u32, cell_w_px: u32, cell_h_px: u32) SizePx {
+/// The drawable to size the main window to for a main grid of `rows` x
+/// `cols` Neovim chose, from the drawable it has now (`current`). Under
+/// split islands (`split_map` the layout's map) the core's answer
+/// (zonvie_split_map_resize_px): an axis `current` already gives the count
+/// of keeps its pixels, any other gets the cells plus the margins, paddings
+/// and gaps, so the grid the core fits back into the result
+/// (zonvie_split_map_grid_size) is rows x cols again. On the lattice, whole
+/// cells, whatever `current`.
+pub fn drawableForGridPx(split_map: ?*const core.SplitMap, current: SizePx, rows: u32, cols: u32, cell_w_px: u32, cell_h_px: u32) SizePx {
     if (split_map) |m| {
         var w: i32 = 0;
         var h: i32 = 0;
-        if (core.zonvie_split_map_size_px(m, rows, cols, &w, &h) != 0)
+        if (core.zonvie_split_map_resize_px(m, @intCast(current.w), @intCast(current.h), rows, cols, &w, &h) != 0)
             return .{ .w = @intCast(@max(1, w)), .h = @intCast(@max(1, h)) };
     }
     return .{ .w = @max(1, cols * cell_w_px), .h = @max(1, rows * cell_h_px) };
@@ -1264,8 +1267,10 @@ test "drawableFromClientPx and clientFromDrawablePx are inverse" {
 
 test "drawableForGridPx: the window sized for a grid gives that grid back, on the lattice and under split islands" {
     const fit = core.split_islands.mapGridSize;
+    // A drawable that gives neither the rows nor the columns asked for.
+    const none: SizePx = .{ .w = 1, .h = 1 };
     // On the lattice: whole cells.
-    try std.testing.expectEqual(SizePx{ .w = 1100, .h = 792 }, drawableForGridPx(null, 36, 100, 11, 22));
+    try std.testing.expectEqual(SizePx{ .w = 1100, .h = 792 }, drawableForGridPx(null, none, 36, 100, 11, 22));
 
     // One window, its statusline, the cmdline: 36 x 130.
     const one = [_]core.split_islands.SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = 34, .cols = 130, .has_status = true }};
@@ -1273,19 +1278,27 @@ test "drawableForGridPx: the window sized for a grid gives that grid back, on th
     // `:set columns=100` sized on the lattice: the core fits the grid inside
     // the margins and paddings, 97 columns, and two rows fewer (the 32 px the
     // rows need beside their cells cost two 22 px rows: 44 px a call).
-    const lattice = drawableForGridPx(null, 36, 100, 11, 22);
+    const lattice = drawableForGridPx(null, none, 36, 100, 11, 22);
     const short = fit(&m, @intCast(lattice.w), @intCast(lattice.h)).?;
     try std.testing.expectEqual(@as(u32, 97), short.cols);
     try std.testing.expectEqual(@as(u32, 34), short.rows);
     // Sized by the map: exactly 36 x 100, and again on a second call.
     const chrome: MainChromePx = .{ .w_px = 10, .h_px = 32 };
-    const want = drawableForGridPx(&m, 36, 100, 11, 22);
+    const want = drawableForGridPx(&m, none, 36, 100, 11, 22);
     try std.testing.expectEqual(SizePx{ .w = 100 * 11 + 24, .h = 36 * 22 + 32 }, want);
     const drawable = drawableFromClientPx(clientFromDrawablePx(want, chrome), chrome);
     const got = fit(&m, @intCast(drawable.w), @intCast(drawable.h)).?;
     try std.testing.expectEqual(@as(u32, 100), got.cols);
     try std.testing.expectEqual(@as(u32, 36), got.rows);
-    try std.testing.expectEqual(want, drawableForGridPx(&m, got.rows, got.cols, 11, 22));
+    try std.testing.expectEqual(want, drawableForGridPx(&m, drawable, got.rows, got.cols, 11, 22));
+    // `:set columns=100` in a drawable 9 px taller than its 36 rows need:
+    // the width alone changes, and a second call changes nothing.
+    const tall: SizePx = .{ .w = 130 * 11 + 24 + 7, .h = 36 * 22 + 32 + 9 };
+    const narrow = drawableForGridPx(&m, tall, 36, 100, 11, 22);
+    try std.testing.expectEqual(SizePx{ .w = 100 * 11 + 24, .h = tall.h }, narrow);
+    try std.testing.expectEqual(narrow, drawableForGridPx(&m, narrow, 36, 100, 11, 22));
+    // `:set lines=40` there: the height alone.
+    try std.testing.expectEqual(SizePx{ .w = tall.w, .h = 40 * 22 + 32 }, drawableForGridPx(&m, tall, 40, 130, 11, 22));
 
     // Two windows side by side: the gap between the cards counts too.
     const two = [_]core.split_islands.SplitRect{
@@ -1293,7 +1306,7 @@ test "drawableForGridPx: the window sized for a grid gives that grid back, on th
         .{ .grid_id = 3, .row = 0, .col = 65, .rows = 34, .cols = 65, .has_status = true },
     };
     const m2 = testSplitMap(&two, 36, 130);
-    const want2 = drawableForGridPx(&m2, 40, 100, 11, 22);
+    const want2 = drawableForGridPx(&m2, none, 40, 100, 11, 22);
     try std.testing.expectEqual(@as(u32, 100 * 11 + 24 + (8 + 12 - 11)), want2.w);
     const got2 = fit(&m2, @intCast(want2.w), @intCast(want2.h)).?;
     try std.testing.expectEqual(@as(u32, 100), got2.cols);
