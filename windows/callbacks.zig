@@ -1031,6 +1031,8 @@ fn storeMainRootRowLocked(app: *App, call: RowCall) void {
 
     // Rows and columns are both part of the published layout. A width-only
     // zero-cell transition has no row payload to overwrite stale contents.
+    // Also when the size equals the bootstrapped one: it is the core's now.
+    app.main_grid_core_sized = true;
     if (total_rows != app.surf.surface.rows or total_cols != app.surf.surface.cols) {
         // Before the layout is recorded, so a failure re-enters this branch on
         // the resend instead of leaving row_valid short of total_rows.

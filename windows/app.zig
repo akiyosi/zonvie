@@ -7507,6 +7507,10 @@ pub const App = struct {
     // Row-mode seed tracking: require a full set of rows before presenting.
     seed_pending: bool = true,
     seed_clear_pending: bool = true,
+    /// The core has published a main grid size (on_vertices_row's
+    /// total_rows / total_cols): from then the surface's rows and columns
+    /// are the core's, not the client's bootstrap (clientGridSize). `mu`.
+    main_grid_core_sized: bool = false,
     row_valid: std.DynamicBitSetUnmanaged = .{},
     row_valid_count: u32 = 0,
     row_layout_gen: u64 = 0,
@@ -8612,12 +8616,7 @@ pub fn mainChromePx(app: *App) render_pipeline_helpers.MainChromePx {
 /// The main window's drawable: what zonvie_core_update_layout_px is handed
 /// (drawableFromClientPx of the client area and mainChromePx).
 pub fn contentSizePx(hwnd: c.HWND, app: *App) render_pipeline_helpers.SizePx {
-    var rc: c.RECT = undefined;
-    _ = c.GetClientRect(hwnd, &rc);
-    return render_pipeline_helpers.drawableFromClientPx(.{
-        .w = @intCast(@max(1, rc.right - rc.left)),
-        .h = @intCast(@max(1, rc.bottom - rc.top)),
-    }, mainChromePx(app));
+    return render_pipeline_helpers.drawableFromClientPx(clientSizePx(hwnd), mainChromePx(app));
 }
 
 /// The split map the next paint or a later one draws with, while split
@@ -8689,62 +8688,158 @@ pub fn updateLayoutToCore(hwnd: c.HWND, app: *App) void {
     core.zonvie_core_update_layout_px(app.corep, w, h, cw, ch);
 }
 
-/// The main grid size the client area implies, or null when the core's
-/// settled size stands. Under split islands the core fits the grid to the
-/// drawable minus margins, paddings and gaps (split_islands.gridSizeFor) and
-/// publishes it as on_vertices_row's total_rows; whole cells of the drawable
-/// disagree with it, and overriding it re-armed the seed on every paint
-/// that consumed need_full_seed. Before the core has sent a size, the client
-/// size bootstraps it: whole cells, or under split islands (`split` their
-/// metrics) the size the core itself fits to the drawable before its first
-/// layout (Core.mainGridSize with no layout: the editor card's). That size
-/// is the one nvim_ui_attach goes out with (zonvie_core_notify_layout_ready),
-/// so Neovim's first grid is the one the core's first layout update wants:
-/// whole cells there cost a second resize and a second seed at every start.
-pub fn clientGridSize(split: ?core.zonvie_split_islands_metrics, cur_rows: u32, cur_cols: u32, w_px: u32, h_px: u32, cell_w_px: u32, cell_h_px: u32) ?struct { rows: u32, cols: u32 } {
+/// The main grid size a client area implies, or null when the core's own
+/// size stands. Pure.
+///
+/// Contract: the size is what the core will ask for this client before its
+/// first layout. The client goes through the one client -> drawable rule
+/// (drawableFromClientPx with `chrome`, as contentSizePx does for
+/// zonvie_core_update_layout_px) and the drawable through the core's own
+/// rule (Core.wantedMainGrid with no layout): whole cells, or under split
+/// islands (`split` their metrics) the cells inside the editor card's margin
+/// and padding. It is the size nvim_ui_attach goes out with
+/// (zonvie_core_notify_layout_ready reads it from the surface), so the
+/// core's first layout update for the same client asks Neovim for nothing.
+/// Any client, chrome or cell size that changes before the attach must
+/// therefore be followed by a call: a size kept from an earlier client (the
+/// one before WM_NCCALCSIZE gives the caption to the client area) costs a
+/// second resize and a second seed at every start.
+///
+/// Once the core has sent a size under split islands (`core_sized`), the
+/// core's stands: it fits the grid to the cards' gaps and paddings
+/// (split_islands.gridSizeFor) and publishes it as on_vertices_row's
+/// total_rows, which this size, the editor card's, can differ from;
+/// overriding it re-armed the seed on every paint that consumed
+/// need_full_seed. On the lattice the two rules are the same one, and the
+/// client's size is given at any time.
+pub fn clientGridSize(
+    split: ?core.zonvie_split_islands_metrics,
+    core_sized: bool,
+    client: render_pipeline_helpers.SizePx,
+    chrome: render_pipeline_helpers.MainChromePx,
+    cell_w_px: u32,
+    cell_h_px: u32,
+) ?struct { rows: u32, cols: u32 } {
+    const Core = core.nvim_core.Core;
     const cw: u32 = @max(1, cell_w_px);
     const ch: u32 = @max(1, cell_h_px);
+    const d = render_pipeline_helpers.drawableFromClientPx(client, chrome);
     if (split) |m| {
-        if (cur_rows != 0 and cur_cols != 0) return null;
-        const fit = core.nvim_core.Core.mainGridSize(.{ .margin_px = m.margin_px, .padding_px = m.padding_px, .gap_px = m.gap_px }, null, @max(1, w_px), @max(1, h_px), cw, ch);
-        return .{ .rows = fit.rows, .cols = fit.cols };
+        if (core_sized) return null;
+        const want = Core.wantedMainGrid(.{ .margin_px = m.margin_px, .padding_px = m.padding_px, .gap_px = m.gap_px }, null, null, d.w, d.h, cw, ch);
+        return .{ .rows = want.rows, .cols = want.cols };
     }
-    return .{ .rows = @max(1, h_px / ch), .cols = @max(1, w_px / cw) };
+    const want = Core.wantedMainGrid(null, null, null, d.w, d.h, cw, ch);
+    return .{ .rows = want.rows, .cols = want.cols };
 }
 
-test "clientGridSize keeps the core's split size and bootstraps from the client" {
+test "clientGridSize: the attach size is what the core asks for the client before its first layout" {
+    const Core = core.nvim_core.Core;
+    const SizePx = render_pipeline_helpers.SizePx;
+    const Chrome = render_pipeline_helpers.MainChromePx;
     const split: core.zonvie_split_islands_metrics = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
-    // Non-split: whole cells of the content area, as before.
-    const whole = clientGridSize(null, 33, 130, 1430, 792, 11, 22).?;
-    try std.testing.expectEqual(@as(u32, 36), whole.rows);
-    try std.testing.expectEqual(@as(u32, 130), whole.cols);
-    // Split with a size from the core: the core's stands.
-    try std.testing.expect(clientGridSize(split, 34, 126, 1430, 792, 11, 22) == null);
-    // Split before the core has sent a size: what the core asks for in this
-    // drawable before its first layout, the cells inside the editor card's
-    // margin and padding (24 px a side pair), not the 36 x 130 whole cells.
-    const boot = clientGridSize(split, 0, 0, 1431, 811, 11, 22).?;
+    const cfg: core.nvim_core.SplitIslandsConfig = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const client: SizePx = .{ .w = 1440, .h = 843 };
+    // A 32 px title band; an overlay scrollbar takes no width under split.
+    const band: Chrome = .{ .h_px = 32 };
+
+    // Split, client 1440 x 843 at cell 11 x 22: drawable 1440 x 811, less
+    // the editor card's 24 px a side pair: 1416 / 11 = 128, 787 / 22 = 35.
+    const boot = clientGridSize(split, false, client, band, 11, 22).?;
     try std.testing.expectEqual(@as(u32, 35), boot.rows);
-    try std.testing.expectEqual(@as(u32, 127), boot.cols);
-    const asked = core.nvim_core.Core.wantedMainGrid(.{ .margin_px = 6, .padding_px = 6, .gap_px = 8 }, null, null, 1431, 811, 11, 22);
-    try std.testing.expectEqual(asked.rows, boot.rows);
-    try std.testing.expectEqual(asked.cols, boot.cols);
+    try std.testing.expectEqual(@as(u32, 128), boot.cols);
+    // The client of the same window before its caption joined the client
+    // area (1424 x 804) gives another size: the attach must not keep it.
+    const framed = clientGridSize(split, false, .{ .w = 1424, .h = 804 }, band, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 34), framed.rows);
+    try std.testing.expectEqual(@as(u32, 127), framed.cols);
+
+    // The contract, for the chromes that change the drawable: a title band,
+    // a column scrollbar's strip less the margin handed back (16 - 6), a
+    // 200 px sidebar. The core's first layout update gets the same drawable
+    // and wants the same size: no request follows the attach.
+    for ([_]Chrome{ band, .{ .w_px = 10, .h_px = 32 }, .{ .w_px = 200, .h_px = 32 }, .{ .w_px = 210 } }) |chrome| {
+        const d = render_pipeline_helpers.drawableFromClientPx(client, chrome);
+        const size = clientGridSize(split, false, client, chrome, 11, 22).?;
+        const asked = Core.wantedMainGrid(cfg, null, null, d.w, d.h, 11, 22);
+        try std.testing.expectEqual(asked.rows, size.rows);
+        try std.testing.expectEqual(asked.cols, size.cols);
+        try std.testing.expectEqual((d.w - 24) / 11, size.cols);
+        try std.testing.expectEqual((d.h - 24) / 22, size.rows);
+    }
+    const column = clientGridSize(split, false, client, .{ .w_px = 10, .h_px = 32 }, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 127), column.cols);
+    const sidebar = clientGridSize(split, false, client, .{ .w_px = 200, .h_px = 32 }, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 110), sidebar.cols);
+
+    // Split with a size from the core: the core's stands.
+    try std.testing.expect(clientGridSize(split, true, client, band, 11, 22) == null);
+
+    // Non-split: whole cells of the drawable, before and after the core's
+    // size. The editor card's margins and padding are chrome there (24 px
+    // across, 32 + 6 + 12 down): 1416 / 11 = 128, 793 / 22 = 36.
+    const card: Chrome = .{ .w_px = 24, .h_px = 50 };
+    for ([_]bool{ false, true }) |core_sized| {
+        const whole = clientGridSize(null, core_sized, client, card, 11, 22).?;
+        try std.testing.expectEqual(@as(u32, 36), whole.rows);
+        try std.testing.expectEqual(@as(u32, 128), whole.cols);
+    }
     // Degenerate sizes stay at least 1 x 1.
-    const tiny = clientGridSize(null, 0, 0, 1, 1, 11, 0).?;
+    const tiny = clientGridSize(null, false, .{ .w = 1, .h = 1 }, .{}, 11, 0).?;
     try std.testing.expectEqual(@as(u32, 1), tiny.rows);
     try std.testing.expectEqual(@as(u32, 1), tiny.cols);
+    const tiny_split = clientGridSize(split, false, .{ .w = 1, .h = 1 }, band, 11, 22).?;
+    try std.testing.expectEqual(@as(u32, 1), tiny_split.rows);
+    try std.testing.expectEqual(@as(u32, 1), tiny_split.cols);
 }
 
+test "clientGridSize: one request after the first flush only where the cards' fit is below the editor card's" {
+    const Core = core.nvim_core.Core;
+    const cfg: core.nvim_core.SplitIslandsConfig = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const metrics: core.split_islands.Metrics = .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    const split: core.zonvie_split_islands_metrics = .{ .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+    // One window, its statusline, the cmdline: the rows need 32 px beside
+    // their cells against the editor card's 24, the columns 24 against 24.
+    // So the first layout asks for a row fewer exactly when the drawable's
+    // height leaves under 8 px past the editor card's rows:
+    // (drawable_h - 24) mod 22 < 8.
+    var client_h: u32 = 843;
+    while (client_h < 843 + 22) : (client_h += 1) {
+        const boot = clientGridSize(split, false, .{ .w = 1440, .h = client_h }, .{ .h_px = 32 }, 11, 22).?;
+        const one = [_]core.split_islands.SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = boot.rows - 2, .cols = boot.cols, .has_status = true }};
+        const layout = try core.split_islands.layout(&one, boot.rows, boot.cols, metrics, .{});
+        const cards = Core.wantedMainGrid(cfg, &layout, null, 1440, client_h - 32, 11, 22);
+        const slack_px = (client_h - 32 - 24) % 22;
+        try std.testing.expectEqual(boot.cols, cards.cols);
+        try std.testing.expectEqual(if (slack_px < 8) boot.rows - 1 else boot.rows, cards.rows);
+    }
+    // The measured client, 843 px high: 787 mod 22 = 17, no request.
+    try std.testing.expect((843 - 32 - 24) % 22 >= 8);
+}
+
+/// The main window's client area, at least 1 x 1.
+fn clientSizePx(hwnd: c.HWND) render_pipeline_helpers.SizePx {
+    var rc: c.RECT = undefined;
+    _ = c.GetClientRect(hwnd, &rc);
+    return .{
+        .w = @intCast(@max(1, rc.right - rc.left)),
+        .h = @intCast(@max(1, rc.bottom - rc.top)),
+    };
+}
+
+/// Sync the surface's rows and columns to the client area by clientGridSize.
+/// Until the core has sent a size this is the attach size, so every change
+/// of the client, the chrome or the cell size before the attach calls it
+/// (WM_SIZE, the font and linespace callbacks, the init paths).
 pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
-    const content = contentSizePx(hwnd, app);
-    const w = content.w;
-    const h = content.h;
+    const client = clientSizePx(hwnd);
+    const chrome = mainChromePx(app);
 
     const cw: u32 = @max(1, app.cell_w_px);
     const ch: u32 = app.rowHeightPx();
 
     const split: ?core.zonvie_split_islands_metrics = if (sidebar_caption.splitIslands(app)) splitIslandsMetrics(app) else null;
-    const size = clientGridSize(split, app.surf.surface.rows, app.surf.surface.cols, w, h, cw, ch) orelse return;
+    const size = clientGridSize(split, app.main_grid_core_sized, client, chrome, cw, ch) orelse return;
     const rows = size.rows;
     const cols = size.cols;
 
@@ -8762,10 +8857,13 @@ pub fn updateRowsColsFromClientForce(hwnd: c.HWND, app: *App) void {
         } else if (app.row_valid.bit_length != 0) {
             app.row_valid.unsetAll();
         }
-        if (applog.isEnabled()) applog.appLog(
-            "[win] bootstrap rows/cols from client rows={d} cols={d} cell={d}x{d} client={d}x{d} row_mode_max_row_end=0\n",
-            .{ rows, cols, cw, ch, w, h },
-        );
+        if (applog.isEnabled()) {
+            const content = render_pipeline_helpers.drawableFromClientPx(client, chrome);
+            applog.appLog(
+                "[win] bootstrap rows/cols from client rows={d} cols={d} cell={d}x{d} client={d}x{d} row_mode_max_row_end=0\n",
+                .{ rows, cols, cw, ch, content.w, content.h },
+            );
+        }
     }
 }
 
