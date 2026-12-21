@@ -754,6 +754,21 @@ ZONVIE_API int zonvie_split_map_grid_size(const zonvie_split_map *map, int32_t w
 ZONVIE_API int zonvie_split_map_size_px(const zonvie_split_map *map, uint32_t rows, uint32_t cols,
                                         int32_t *out_w_px, int32_t *out_h_px);
 
+/* The drawable to resize the main surface to when Neovim itself chose a
+   grid 1 of rows x cols (`:set columns` / `:set lines`) and the drawable is
+   now w_px x h_px. Each axis on its own: an axis whose count the current
+   drawable already gives (zonvie_split_map_grid_size) keeps its pixels
+   exactly, slack past the cells included; any other axis gets the smallest
+   size for its count (zonvie_split_map_size_px). So `:set columns` leaves
+   the height alone and `:set lines` the width.
+   Pre: rows, cols >= 1.
+   Post: grid_size(result) == (rows, cols); resize_px(result, rows, cols) ==
+   result (asking twice asks for the same size).
+   Returns 0 as zonvie_split_map_grid_size. Pure; any thread. */
+ZONVIE_API int zonvie_split_map_resize_px(const zonvie_split_map *map, int32_t w_px, int32_t h_px,
+                                          uint32_t rows, uint32_t cols,
+                                          int32_t *out_w_px, int32_t *out_h_px);
+
 /* The surface pixel of grid 1 cell edge `cell` on one axis (the left edge of
    column `cell` for axis 0, the top edge of row `cell` for axis 1). This is
    the axis' own map, not where a cell is drawn: a window's grid and a

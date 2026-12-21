@@ -197,6 +197,14 @@ pub export fn zonvie_split_map_size_px(map: ?*const SplitMap, rows: u32, cols: u
     return 1;
 }
 
+/// zonvie_split_map_resize_px: split_islands.mapResizePx.
+pub export fn zonvie_split_map_resize_px(map: ?*const SplitMap, w_px: i32, h_px: i32, rows: u32, cols: u32, out_w_px: ?*i32, out_h_px: ?*i32) callconv(.c) c_int {
+    const size = split_islands.mapResizePx(map orelse return 0, w_px, h_px, rows, cols) orelse return 0;
+    if (out_w_px) |w| w.* = size.w_px;
+    if (out_h_px) |h| h.* = size.h_px;
+    return 1;
+}
+
 /// zonvie_split_map_edge_px: split_islands.AxisMap.edgePx of axis 0 (x) or 1 (y).
 pub export fn zonvie_split_map_edge_px(map: ?*const SplitMap, axis: i32, cell: u32) callconv(.c) i32 {
     const m = map orelse return 0;

@@ -576,6 +576,29 @@ pub fn mapSizePx(m: *const Map, rows: u32, cols: u32) ?SizePx {
     return .{ .w_px = fitExtentPx(&m.x, cols, m.end_w_px), .h_px = fitExtentPx(&m.y, rows, m.end_h_px) };
 }
 
+/// The drawable to give the main surface when Neovim itself chose a grid 1
+/// of `rows` x `cols` (`:set columns` / `:set lines`) while the drawable is
+/// `w_px` x `h_px`. Each axis on its own:
+///   - the drawable already gives the requested count (mapGridSize): its
+///     pixels, unchanged. The slack a drawable holds past its cells (up to a
+///     cell, which the stretched cards cover) is the user's window size and
+///     no part of a request on the other axis;
+///   - else the smallest size for the count (mapSizePx), as a window sized
+///     to a grid on the plain lattice has no slack on the axis it was sized.
+/// Null as for mapGridSize. Pre: rows, cols >= 1.
+/// Post:
+///   - mapGridSize(m, result) == (rows, cols);
+///   - idempotent: mapResizePx(m, result, rows, cols) == result;
+///   - an axis whose count mapGridSize(m, w_px, h_px) already gives keeps
+///     its pixels exactly.
+pub fn mapResizePx(m: *const Map, w_px: i32, h_px: i32, rows: u32, cols: u32) ?SizePx {
+    const have = mapGridSize(m, w_px, h_px) orelse return null;
+    return .{
+        .w_px = if (have.cols == cols) w_px else fitExtentPx(&m.x, cols, m.end_w_px),
+        .h_px = if (have.rows == rows) h_px else fitExtentPx(&m.y, rows, m.end_h_px),
+    };
+}
+
 fn mapWindows(m: *const Map) []const MapWindow {
     return m.windows[0..@min(m.len, max_splits)];
 }
@@ -1659,6 +1682,66 @@ test "mapGridSize and mapSizePx are inverse, are gridSizeFor, and leave a stretc
     try std.testing.expectEqual(need.h_px + 9 - test_m.margin_px, m1.root_bottom_px);
     try std.testing.expect(mapGridSize(&std.mem.zeroes(Map), 100, 100) == null);
     try std.testing.expect(mapSizePx(&std.mem.zeroes(Map), 10, 10) == null);
+}
+
+test "the margin, the padding and the gap are the metrics' pixels at every cell size" {
+    // Cells smaller than the gap and the padding too (a 9 pt font at 1x).
+    var cw: i32 = 3;
+    while (cw <= 24) : (cw += 1) {
+        const metrics: Metrics = .{ .cell_w_px = cw, .cell_h_px = 2 * cw + 1, .margin_px = 6, .padding_px = 6, .gap_px = 8 };
+        const l = try layout(&side_by_side, 30, 81, metrics, .{});
+        const left = l.cardFor(2).?;
+        const right = l.cardFor(3).?;
+        try std.testing.expectEqual(@as(i32, 6), left.x_px);
+        try std.testing.expectEqual(@as(i32, 6), left.y_px);
+        try std.testing.expectEqual(@as(i32, 12), left.grid_x_px);
+        try std.testing.expectEqual(left.grid_x_px + 40 * cw + 6, left.x_px + left.w_px);
+        try std.testing.expectEqual(@as(i32, 8), right.x_px - (left.x_px + left.w_px));
+        try std.testing.expectEqual(right.x_px + 6, right.grid_x_px);
+    }
+}
+
+test "mapResizePx: only the axis whose count changes is resized, to its smallest size, and the answer is its own fixed point" {
+    // Windows at 1x: one window, its statusline and the cmdline, in a
+    // drawable of 1431 x 811 that gives 127 x 35 with 9 px of slack below.
+    const one = [_]SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 127, .has_status = true }};
+    const l = try layout(&one, 35, 127, win_m, .{});
+    const m = toMap(&l, &one, 35, 127);
+    try std.testing.expectEqual(GridSize{ .rows = 35, .cols = 127 }, mapGridSize(&m, 1431, 811).?);
+    try std.testing.expectEqual(SizePx{ .w_px = 127 * 11 + 24, .h_px = 35 * 22 + 32 }, mapSizePx(&m, 35, 127).?);
+    // `:set columns=100`: the width for 100 columns, the height as it is.
+    const narrow = mapResizePx(&m, 1431, 811, 35, 100).?;
+    try std.testing.expectEqual(SizePx{ .w_px = 100 * 11 + 24, .h_px = 811 }, narrow);
+    try std.testing.expectEqual(narrow, mapResizePx(&m, narrow.w_px, narrow.h_px, 35, 100).?);
+    // `:set lines=40`: the height for 40 rows, the width as it is.
+    try std.testing.expectEqual(SizePx{ .w_px = 1431, .h_px = 40 * 22 + 32 }, mapResizePx(&m, 1431, 811, 40, 127).?);
+    // The grid the drawable gives already: nothing moves.
+    try std.testing.expectEqual(SizePx{ .w_px = 1431, .h_px = 811 }, mapResizePx(&m, 1431, 811, 35, 127).?);
+
+    // Every layout kind, every slack within a cell, every request.
+    const editor = [_]SplitRect{editorCardSplit(30, 81)};
+    const layouts = [_][]const SplitRect{ &editor, &side_by_side, &tabline_side };
+    for (layouts) |splits| {
+        const lay = try layout(splits, 30, 81, win_m, .{});
+        const map = toMap(&lay, splits, 30, 81);
+        var slack: i32 = 0;
+        while (slack < 22) : (slack += 3) {
+            const base = mapSizePx(&map, 30, 81).?;
+            const w = base.w_px + @mod(slack, 11);
+            const h = base.h_px + slack;
+            for ([_]GridSize{ .{ .rows = 30, .cols = 81 }, .{ .rows = 30, .cols = 100 }, .{ .rows = 40, .cols = 81 }, .{ .rows = 12, .cols = 60 }, .{ .rows = 1, .cols = 1 } }) |want| {
+                const got = mapResizePx(&map, w, h, want.rows, want.cols).?;
+                try std.testing.expectEqual(want, mapGridSize(&map, got.w_px, got.h_px).?);
+                try std.testing.expectEqual(got, mapResizePx(&map, got.w_px, got.h_px, want.rows, want.cols).?);
+                if (want.cols == 81) try std.testing.expectEqual(w, got.w_px);
+                if (want.rows == 30) try std.testing.expectEqual(h, got.h_px);
+                const smallest = mapSizePx(&map, want.rows, want.cols).?;
+                if (want.cols != 81) try std.testing.expectEqual(smallest.w_px, got.w_px);
+                if (want.rows != 30) try std.testing.expectEqual(smallest.h_px, got.h_px);
+            }
+        }
+    }
+    try std.testing.expect(mapResizePx(&std.mem.zeroes(Map), 100, 100, 10, 10) == null);
 }
 
 test "cellPx: a window's own cells run on from its grid origin, not through the axes" {
