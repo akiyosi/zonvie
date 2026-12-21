@@ -513,6 +513,60 @@ test "under split islands a float is hit on its drawn pixels and on none beside 
     }
 }
 
+test "under split islands the pointer's divider is the drag a press at the pixel begins, and none under a float" {
+    const split_islands = @import("split_islands.zig");
+    // The scene above: three cards at x 6..479, 488..961, 970..1433 and a
+    // float drawn at x 452..1001, y 100..187, over both gaps.
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    const l = try split_islands.layout(&splits, 35, 127, .{ .cell_w_px = 11, .cell_h_px = 22, .margin_px = 6, .padding_px = 6, .gap_px = 8 }, .{});
+    const m = split_islands.toMap(&l, &splits, 35, 127);
+    var f = float(9, 4, 40, 4, 50, 400);
+    f.x_px = 452;
+    f.y_px = 100;
+    const grids = [_]Candidate{ win(1, 0, 0, 35, 127), win(2, 0, 0, 33, 42), win(3, 0, 43, 33, 42), win(4, 0, 86, 33, 41), f };
+    // The steps of include/zonvie_core.h's zonvie_split_drag_divider: the
+    // press's hit test, then the press's drag where it named grid 1.
+    const Press = struct { grid_id: i64, drag: split_islands.Drag };
+    const press = struct {
+        fn at(map: *const split_islands.Map, gs: []const Candidate, x: i32, y: i32) Press {
+            const cell = split_islands.hitCellAtPx(map, x, y);
+            const hit = resolvePx(Candidate, gs, 1, @intCast(cell.row), @intCast(cell.col), .{ .x_px = x, .y_px = y, .cell_w_px = 11, .cell_h_px = 22 }, false).?;
+            return .{ .grid_id = hit.grid_id, .drag = if (hit.grid_id == 1) split_islands.dragBegin(map, x, y) else .{} };
+        }
+    }.at;
+    const Divider = split_islands.Divider;
+    // Down the first gap (x 484): the separator above the float, the float,
+    // the separator again one pixel under its last row.
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids, 484, 99).drag));
+    for ([_]i32{ 100, 140, 187 }) |y| {
+        const p = press(&m, &grids, 484, y);
+        try testing.expectEqual(@as(i64, 9), p.grid_id);
+        try testing.expectEqual(Divider.none, split_islands.dragDivider(p.drag));
+    }
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids, 484, 188).drag));
+    // A float that refuses the mouse takes no press, and hides no divider.
+    var unfocusable = f;
+    unfocusable.mouse_enabled = 0;
+    const grids2 = [_]Candidate{ grids[0], grids[1], grids[2], grids[3], unfocusable };
+    try testing.expectEqual(Divider.cols, split_islands.dragDivider(press(&m, &grids2, 484, 140).drag));
+    // Over every pixel a divider shows exactly where the press is grid 1's
+    // and its drag moves one; a window's and a float's pixels show none.
+    var y: i32 = 0;
+    while (y < 811) : (y += 3) {
+        var x: i32 = 0;
+        while (x < 1440) : (x += 1) {
+            const p = press(&m, &grids, x, y);
+            const divider = split_islands.dragDivider(p.drag);
+            if (p.grid_id != 1) try testing.expectEqual(Divider.none, divider);
+            try testing.expectEqual(divider != .none, p.drag.by_row != 0 or p.drag.by_col != 0);
+        }
+    }
+}
+
 test "on the lattice resolvePx and resolve name the same grid and cell" {
     var f = float(5, 10, 20, 10, 30, 400);
     f.x_px = 20 * 8;

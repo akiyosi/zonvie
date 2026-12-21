@@ -149,6 +149,12 @@ pub export fn zonvie_split_map_drag_cell_at(map: ?*const SplitMap, drag: ?*const
     if (out_col) |col| col.* = std.math.lossyCast(i32, c.col);
 }
 
+/// zonvie_split_drag_divider: the divider a grid 1 drag moves
+/// (split_islands.dragDivider), for the pointer's shape. Pure.
+pub export fn zonvie_split_drag_divider(drag: ?*const split_islands.Drag) callconv(.c) c_int {
+    return @intFromEnum(split_islands.dragDivider((drag orelse return 0).*));
+}
+
 /// zonvie_split_map_window_pointer_px: the surface pixel a split window's
 /// cell is read at (split_islands.windowPointerPx), with the window's card
 /// looked up in `cards`. Pure.

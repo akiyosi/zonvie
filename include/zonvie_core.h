@@ -670,6 +670,32 @@ ZONVIE_API void zonvie_split_map_drag_cell_at(const zonvie_split_map *map, const
                                               int32_t x_px, int32_t y_px,
                                               int32_t *out_row, int32_t *out_col);
 
+/* The divider a drag on grid 1 moves: the one rule for the pointer's shape
+   under split islands, on every frontend.
+     - ZONVIE_SPLIT_DIVIDER_ROWS: `drag` has by_row (a statusline, a
+       separator row): the windows change height. Also with by_col set
+       (where a separator column meets such a row): Neovim takes the press
+       for the row's drag.
+     - ZONVIE_SPLIT_DIVIDER_COLS: by_col alone (a separator column): the
+       windows change width.
+     - ZONVIE_SPLIT_DIVIDER_NONE: neither; also a NULL `drag`.
+   The shape a pointer shows is that of the drag a press there would begin,
+   by the press's own steps, so it never promises a resize that would not
+   start and never hides one that would:
+     - resting at a pixel: resolve it as a press does
+       (zonvie_core_resolve_pointer_px with the same map and grids, behind
+       whatever the frontend's own chrome takes first). Named grid 1 under a
+       split map: zonvie_split_map_drag_begin at the pixel, then this call.
+       Any other grid (a split window, a float or a popup lying over the
+       gap), no map (split islands off, an external window): NONE.
+     - while a press holds a drag: this call on the drag the press began,
+       wherever the pointer has gone, until the release.
+   Pure; any thread. */
+#define ZONVIE_SPLIT_DIVIDER_NONE 0
+#define ZONVIE_SPLIT_DIVIDER_COLS 1
+#define ZONVIE_SPLIT_DIVIDER_ROWS 2
+ZONVIE_API int zonvie_split_drag_divider(const zonvie_split_drag *drag);
+
 /* The surface pixel to read split window `grid_id`'s cell at, for a pointer
    at surface pixel (x_px, y_px): the one rule, for every frontend, of which
    pixels of a window's card stand for the window's edge cells. The caller

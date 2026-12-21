@@ -834,6 +834,34 @@ pub fn dragBegin(m: *const Map, x_px: i32, y_px: i32) Drag {
     return d;
 }
 
+/// What a drag moves, for the pointer's shape. Extern: ZONVIE_SPLIT_DIVIDER_*.
+pub const Divider = enum(c_int) {
+    /// No divider: the drag is a position (a selection, a click).
+    none = 0,
+    /// A separator column: the windows beside it change width.
+    cols = 1,
+    /// A statusline or a separator row: the windows change height.
+    rows = 2,
+};
+
+/// The divider drag `d` moves: what the pointer's shape promises over the
+/// pixel `d` was begun at (dragBegin), and shows while `d` is in progress.
+/// Pure.
+///   - `d.by_row`: `.rows`, with `d.by_col` set too. Neovim takes a press on
+///     a statusline or a separator row for that row's drag before it looks
+///     at the column, so where a separator column meets such a row the row
+///     moves.
+///   - `d.by_col` alone: `.cols`.
+///   - neither (an all-zero drag): `.none`.
+/// Post: `.none` exactly when dragCellAtPx(m, d, ..) is cellAtPx(m, ..) on
+/// both axes, so the shape never promises a resize a press does not begin
+/// and never hides one it does.
+pub fn dragDivider(d: Drag) Divider {
+    if (d.by_row != 0) return .rows;
+    if (d.by_col != 0) return .cols;
+    return .none;
+}
+
 /// The Neovim cell (grid 1 coordinates) a drag `d` in progress, or its
 /// release, reports with the pointer at surface pixel (`x_px`, `y_px`). Pure.
 ///
@@ -2121,4 +2149,172 @@ test "dragBegin: only a divider's axis follows the travel, any other drag is a p
     const sep = dragBegin(&m, gap_x, left.grid_y_px + 50);
     try std.testing.expectEqual(@as(u32, 0), dragCellAtPx(&m, sep, -5000, 100).col);
     try std.testing.expectEqual(@as(u32, 80), dragCellAtPx(&m, sep, 5000, 100).col);
+}
+
+fn dividerAt(m: *const Map, x_px: i32, y_px: i32) Divider {
+    return dragDivider(dragBegin(m, x_px, y_px));
+}
+
+fn expectDivider(m: *const Map, want: Divider, x_px: i32, ys: []const i32) !void {
+    for (ys) |y| try std.testing.expectEqual(want, dividerAt(m, x_px, y));
+}
+
+test "dragDivider: every pixel class of cards side by side" {
+    // The layout of "hitCellAtPx: every pixel class of three cards side by
+    // side": cards at x 6..479, 488..961, 970..1433, y 6..774; the
+    // statuslines at y 738..759, the cmdline at y 783..804.
+    const splits = [_]SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 43, .rows = 33, .cols = 42, .has_status = true },
+        .{ .grid_id = 4, .row = 0, .col = 86, .rows = 33, .cols = 41, .has_status = true },
+    };
+    var l = try layout(&splits, 35, 127, win_m, .{});
+    stretchRightEdge(&l, &splits, 127, 1440, win_m, .{});
+    stretchBottomEdge(&l, &splits, 35, 811, win_m, .{});
+    const m = toMap(&l, &splits, 35, 127);
+    const y: i32 = 125;
+    // Across a window row: the outer margin, a card's padding and grid, and
+    // the stretched slack are the window's; only the gap is the separator.
+    for ([_]i32{ 0, 5, 6, 11, 12, 473, 474, 479, 488, 493, 494, 955, 956, 961, 970, 976, 1426, 1433, 1439 }) |x| {
+        try std.testing.expectEqual(Divider.none, dividerAt(&m, x, y));
+    }
+    for ([_]i32{ 480, 487, 962, 969 }) |x| try std.testing.expectEqual(Divider.cols, dividerAt(&m, x, y));
+    // Down a card: the top margin, the top padding and the grid, then the
+    // statusline in the card, the padding and slack under it and the gap
+    // above the cmdline (all the statusline's), then the cmdline and the
+    // margin under it.
+    try expectDivider(&m, .none, 500, &.{ 0, 5, 6, 11, 12, 737 });
+    try expectDivider(&m, .rows, 500, &.{ 738, 759, 760, 774, 775, 782 });
+    try expectDivider(&m, .none, 500, &.{ 783, 804, 805, 810 });
+    // Down the gap between two cards: the separator column, from the top
+    // margin on (no card owns the margin above a gap), then beside the
+    // statuslines their row, which Neovim drags there, then the cmdline.
+    try expectDivider(&m, .cols, 484, &.{ 0, 5, 6, 12, 737 });
+    try std.testing.expectEqual(@as(u32, 1), dragBegin(&m, 484, 745).by_col);
+    try expectDivider(&m, .rows, 484, &.{ 738, 759, 774, 775, 782 });
+    try expectDivider(&m, .none, 484, &.{ 783, 804, 810 });
+}
+
+test "dragDivider: every pixel class of stacked cards under each 'laststatus'" {
+    const x: i32 = 12 + 7 * 11 + 2;
+    // 'laststatus' 2: the upper card's statusline 232..253 and bottom
+    // padding 254..259, the gap 260..267, the lower card from 268.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = true },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        try expectDivider(&m, .none, x, &.{ 12, 231 });
+        try expectDivider(&m, .rows, x, &.{ 232, 253, 254, 259, 260, 267 });
+        try expectDivider(&m, .none, x, &.{ 268, 273, 274 });
+        // The card's side paddings and the margins beside the statusline.
+        for ([_]i32{ 0, 6, 11 }) |px| try std.testing.expectEqual(Divider.rows, dividerAt(&m, px, 240));
+        // The last window's statusline, which Neovim drags against the
+        // cmdline, and the cmdline.
+        const low = l.cards()[1];
+        try std.testing.expectEqual(Divider.rows, dividerAt(&m, x, low.status_y_px.? + 3));
+        try std.testing.expectEqual(Divider.none, dividerAt(&m, x, m.y.edgePx(29) + 3));
+    }
+    // 'laststatus' 3: the upper card ends at 237, the separator row is the
+    // gap 238..245, the lower card starts at 246; under it the gap, the
+    // global statusline and the cmdline.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 17, .cols = 80, .has_status = false },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        try expectDivider(&m, .none, x, &.{ 231, 232, 237 });
+        try expectDivider(&m, .rows, x, &.{ 238, 245 });
+        try expectDivider(&m, .none, x, &.{ 246, 251, 252 });
+        const low = l.cards()[1];
+        const bottom = low.y_px + low.h_px;
+        try expectDivider(&m, .none, x, &.{ bottom - 1, bottom, bottom + 7, bottom + 8, bottom + 8 + 21, bottom + 8 + 22, bottom + 8 + 43 });
+    }
+    // 'laststatus' 0: the upper card ends at 237; the ground above the
+    // statusline 238..251, the row 252..273, the ground below 274..287; the
+    // lower card from 288.
+    {
+        const splits = [_]SplitRect{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+        };
+        const l = try layout(&splits, 30, 80, win_m, .{});
+        const m = toMap(&l, &splits, 30, 80);
+        try expectDivider(&m, .none, x, &.{ 231, 232, 237 });
+        try expectDivider(&m, .rows, x, &.{ 238, 251, 252, 273, 274, 287 });
+        try expectDivider(&m, .none, x, &.{ 288, 293, 294 });
+        // Beside the row, under the card's left padding.
+        try std.testing.expectEqual(Divider.rows, dividerAt(&m, 8, 255));
+    }
+}
+
+/// dragDivider's contract at every pixel of `m` up to (`w_px`, `h_px`):
+/// `.none` exactly where the drag a press begins is a position, `.cols`
+/// where a cell of travel moves the pressed column by one, `.rows` the
+/// pressed row. Returns the pixels counted for each.
+fn expectDividerIsThePress(m: *const Map, w_px: i32, h_px: i32) ![3]u32 {
+    var counts = [3]u32{ 0, 0, 0 };
+    var y: i32 = 0;
+    while (y < h_px) : (y += 1) {
+        var x: i32 = 0;
+        while (x < w_px) : (x += 1) {
+            const d = dragBegin(m, x, y);
+            const divider = dragDivider(d);
+            counts[@intCast(@intFromEnum(divider))] += 1;
+            const to = [2]i32{ x + m.x.cell_px, y + m.y.cell_px };
+            const moved = dragCellAtPx(m, d, to[0], to[1]);
+            const position = cellAtPx(m, to[0], to[1]);
+            switch (divider) {
+                .none => try std.testing.expectEqual(position, moved),
+                .cols => {
+                    try std.testing.expectEqual(@min(d.col + 1, m.grid_cols - 1), moved.col);
+                    try std.testing.expectEqual(position.row, moved.row);
+                },
+                .rows => try std.testing.expectEqual(@min(d.row + 1, m.grid_rows - 1), moved.row),
+            }
+        }
+    }
+    return counts;
+}
+
+test "dragDivider: at every pixel it is the drag a press there begins" {
+    const layouts = [_]struct { splits: []const SplitRect, rows: u32, cols: u32, cols_px: bool, rows_px: bool }{
+        .{ .splits = &side_by_side, .rows = 30, .cols = 81, .cols_px = true, .rows_px = true },
+        .{ .splits = &tabline_side, .rows = 30, .cols = 81, .cols_px = true, .rows_px = true },
+        // Two windows over one as wide as the grid.
+        .{ .splits = &.{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 13, .cols = 40, .has_status = true },
+            .{ .grid_id = 3, .row = 0, .col = 41, .rows = 13, .cols = 40, .has_status = true },
+            .{ .grid_id = 4, .row = 14, .col = 0, .rows = 14, .cols = 81, .has_status = true },
+        }, .rows = 30, .cols = 81, .cols_px = true, .rows_px = true },
+        // 'laststatus' 3 with a tabline: a separator row, a global statusline.
+        .{ .splits = &.{
+            .{ .grid_id = 2, .row = 1, .col = 0, .rows = 10, .cols = 80, .has_status = false },
+            .{ .grid_id = 3, .row = 12, .col = 0, .rows = 16, .cols = 80, .has_status = false },
+        }, .rows = 30, .cols = 80, .cols_px = false, .rows_px = true },
+        // 'laststatus' 0: the statusline in the gap.
+        .{ .splits = &.{
+            .{ .grid_id = 2, .row = 0, .col = 0, .rows = 10, .cols = 80, .has_status = true, .status_in_gap = true },
+            .{ .grid_id = 3, .row = 11, .col = 0, .rows = 18, .cols = 80, .has_status = false },
+        }, .rows = 30, .cols = 80, .cols_px = false, .rows_px = true },
+        // The editor card: one window, no divider anywhere.
+        .{ .splits = &.{editorCardSplit(30, 81)}, .rows = 30, .cols = 81, .cols_px = false, .rows_px = false },
+    };
+    for (layouts) |s| {
+        var l = try layout(s.splits, s.rows, s.cols, test_m, .{});
+        const need = mapSizePx(&toMap(&l, s.splits, s.rows, s.cols), s.rows, s.cols).?;
+        stretchRightEdge(&l, s.splits, s.cols, need.w_px + 7, test_m, .{});
+        stretchBottomEdge(&l, s.splits, s.rows, need.h_px + 9, test_m, .{});
+        const m = toMap(&l, s.splits, s.rows, s.cols);
+        const counts = try expectDividerIsThePress(&m, need.w_px + 7, need.h_px + 9);
+        try std.testing.expect(counts[0] > 0);
+        try std.testing.expectEqual(s.cols_px, counts[1] > 0);
+        try std.testing.expectEqual(s.rows_px, counts[2] > 0);
+    }
+    // An all-zero drag, the one a frontend keeps for any other press.
+    try std.testing.expectEqual(Divider.none, dragDivider(.{}));
 }
