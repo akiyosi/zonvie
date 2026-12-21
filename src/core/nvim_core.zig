@@ -8280,6 +8280,33 @@ test "the size an attach went out with is a requested main grid size" {
     try std.testing.expectEqual(@as(usize, 1), core.requested_main_sizes.len);
 }
 
+test "without split islands the size asked for is whole cells and a grid 1 size is an answer exactly when it was requested" {
+    // The size: mainGridSize's whole cells, never a cards' fit.
+    for ([_][2]u32{ .{ 1594, 866 }, .{ 1440, 811 }, .{ 1, 1 }, .{ 3840, 2160 } }) |d| for ([_][2]u32{ .{ 22, 49 }, .{ 11, 22 }, .{ 7, 15 } }) |cell| {
+        const want = Core.wantedMainGrid(null, null, null, d[0], d[1], cell[0], cell[1]);
+        try std.testing.expectEqual(@max(@as(u32, 1), d[1] / cell[1]), want.rows);
+        try std.testing.expectEqual(@max(@as(u32, 1), d[0] / cell[0]), want.cols);
+        try std.testing.expect(want.cards_fit == null);
+    };
+
+    // The answers: the request log's, with no fit ever asked or refused.
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    var log: LayoutRequestLog = .{};
+    const asked = [_][2]u32{ .{ 17, 72 }, .{ 20, 72 }, .{ 17, 60 }, .{ 20, 72 } };
+    const came = [_][2]u32{ .{ 30, 100 }, .{ 20, 72 }, .{ 17, 72 }, .{ 17, 60 }, .{ 17, 60 }, .{ 20, 72 }, .{ 20, 72 } };
+    for (asked) |a| {
+        core.noteMainGridAskedLocked(Core.wantedMainGrid(null, null, null, a[1] * 22, a[0] * 49, 22, 49));
+        log.record(a[0], a[1]);
+        try std.testing.expectEqual([2]u32{ a[0], a[1] }, [2]u32{ core.last_layout_rows, core.last_layout_cols });
+    }
+    for (came) |c| {
+        try std.testing.expectEqual(log.consumeAnswer(c[0], c[1]), core.mainGridAnswerLocked(c[0], c[1]));
+        try std.testing.expectEqual(log.len, core.requested_main_sizes.len);
+        try std.testing.expect(core.split_fit_asked == null and core.split_fit_refused == null);
+    }
+}
+
 test "a full atlas grows below the maximum, resets once at it, then negative-caches" {
     const max = config.atlas_size_max;
     const base: AtlasFullState = .{

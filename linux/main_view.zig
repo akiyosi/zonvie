@@ -415,6 +415,27 @@ test "gridFor and viewFor without split islands: whole cells beside the strip" {
     try testing.expectEqual(Grid{ .rows = 21, .cols = 76 }, gridFor(side, null, 792, 399, 10, 19));
 }
 
+test "without split islands the view for a grid is whole cells and the strip, at every scale, bar and view in hand" {
+    const cells = [_][2]u32{ .{ 10, 19 }, .{ 11, 22 }, .{ 22, 49 } };
+    const grids = [_]Grid{ .{ .rows = 1, .cols = 1 }, .{ .rows = 17, .cols = 72 }, .{ .rows = 30, .cols = 81 }, .{ .rows = 61, .cols = 240 } };
+    for ([_]f32{ 1, 2, 3 }) |scale| for (bars) |bar| for (cells) |cell| for (grids) |g| {
+        const side: Side = .{ .bar = bar, .scale = scale };
+        const want = [2]u32{ g.cols * cell[0] + scrollbar.columnStripPx(bar, scale), g.rows * cell[1] };
+        try testing.expectEqual(want, viewFor(side, null, g.rows, g.cols, cell[0], cell[1]));
+        // The view in hand has no say: one that gives the grid with slack,
+        // one that gives another grid, a degenerate one.
+        var slack: u32 = 0;
+        while (slack < cell[1]) : (slack += 5) {
+            const loose = [2]u32{ want[0] + @min(slack, cell[0] - 1), want[1] + slack };
+            try testing.expectEqual(g, gridFor(side, null, loose[0], loose[1], cell[0], cell[1]));
+            try testing.expectEqual(want, resizedView(side, null, loose, g.rows, g.cols, cell[0], cell[1]));
+            try testing.expectEqual(want, snappedView(side, null, loose, cell[0], cell[1]));
+        }
+        try testing.expectEqual(want, resizedView(side, null, .{ 1594, 866 }, g.rows, g.cols, cell[0], cell[1]));
+        try testing.expectEqual(want, resizedView(side, null, .{ 1, 1 }, g.rows, g.cols, cell[0], cell[1]));
+    };
+}
+
 test "cellPx and cellsRectPx: a cell where its window draws it" {
     const map = testMap(30, 81);
     const right = map.windows[1];

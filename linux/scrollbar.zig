@@ -440,6 +440,27 @@ test "the knob spans the visible share of the track and stays in it past EOF" {
     try testing.expect(!geometry(.{ .topline = 0, .botline = 10, .line_count = 10 }, 800, 600, 1).scrollable);
 }
 
+test "the knob's pixel is a function of the buffer's line count: a longer buffer at the same top line can sit a pixel higher" {
+    // A view 1594 x 866 px at scale 2 (a 1642 x 986 px window less the
+    // editor card's frame and a 72 px header), a min-height knob, top line
+    // 59 of a 15-row window whose wrapped lines show 1 to 9 buffer lines.
+    // The knob's travel is 866 - 8 - 40 = 818 px, and its offset
+    // 818 * 58 / (lines - visible): 2.02 px for 23444 lines, 1.9999 px for
+    // 23732. A screenshot of a file that grew between two builds differs by
+    // this pixel with no change of the code.
+    var visible: i64 = 1;
+    while (visible <= 9) : (visible += 1) {
+        const shorter = geometry(.{ .topline = 58, .botline = 58 + visible, .line_count = 23444 }, 1594, 866, 2);
+        const longer = geometry(.{ .topline = 58, .botline = 58 + visible, .line_count = 23732 }, 1594, 866, 2);
+        try testing.expectEqual(@as(i32, 6), @as(i32, @intFromFloat(shorter.knob_top)));
+        try testing.expectEqual(@as(i32, 5), @as(i32, @intFromFloat(longer.knob_top)));
+        try testing.expectEqual(@as(f32, 40), shorter.knob_bottom - shorter.knob_top);
+        try testing.expectEqual(@as(f32, 40), longer.knob_bottom - longer.knob_top);
+        try testing.expectEqual(@as(f32, 4), longer.track_top);
+        try testing.expectEqual(@as(f32, 1594 - 28), longer.track_left);
+    }
+}
+
 test "a press finds the knob or the track either side of it" {
     const g = geometry(.{ .topline = 25, .botline = 50, .line_count = 100 }, 800, 604, 1);
     try testing.expectEqual(Hit.knob, hitTest(g, 790, (g.knob_top + g.knob_bottom) / 2));
