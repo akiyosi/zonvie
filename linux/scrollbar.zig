@@ -280,6 +280,18 @@ fn onHideTimer(data: ?*anyopaque) callconv(.c) c_int {
 // Pointer
 // =========================================================================
 
+/// Whether press() would take a press at logical (x, y) on surface `id`:
+/// its own test, with no effect, for a pointer shape that must not promise
+/// the editor's press where the bar takes it.
+pub fn takesPress(app: *App, id: i64, x: f64, y: f64) bool {
+    if (!app.scrollbar_cfg.enabled) return false;
+    const sf = surface(app, id) orelse return false;
+    if (sf.st.alpha <= 0.001 and !app.scrollbar_cfg.isAlways()) return false;
+    const g = surfaceGeometry(app, sf) orelse return false;
+    const px = toPx(app, x, y);
+    return hitTest(g, px[0], px[1]) != .none;
+}
+
 /// A press at logical (x, y) on surface `id`. True when the bar took it.
 pub fn press(app: *App, id: i64, x: f64, y: f64) bool {
     if (!app.scrollbar_cfg.enabled) return false;

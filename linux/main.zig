@@ -873,24 +873,40 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     // over the panel, and the pointer on it rests on the panel.
     p.hover_at = .{ x, y };
     pointer_rules.panelHover(p, .{ x, y });
+    // A split islands divider being dragged keeps its resize arrow until the
+    // release, over whatever the pointer crosses: the window's edges and the
+    // frontend's regions neither take the shape nor stop the drag.
+    const held = pointer_rules.EditorCursor.ofDivider(pointer_rules.heldDivider(p));
     if (ext == null) {
         lock(app);
         const s = app.scale;
         unlock(app);
         const hit = uiHit(app);
         if (chrome.motion(app, @intFromFloat(@floor(wx * s)), @intFromFloat(@floor(wy * s)), hit)) return;
-        if (resizeEdge(app)) |edge| return setCursor(edgeCursor(edge));
-        // Over the frontend's own regions the pointer is an arrow.
-        if (hit != null) return setCursor(1);
-        if (!p.url_hand) setCursor(9);
+        if (held) |cursor| {
+            showEditorCursor(p, cursor);
+            // Again after a region that set its own shape under the drag.
+            setCursor(cursor.shape());
+        } else {
+            if (resizeEdge(app)) |edge| return setCursor(edgeCursor(edge));
+            // Over the frontend's own regions the pointer is an arrow.
+            if (hit != null) return setCursor(1);
+            // Back over the editor: the text shape, or the resize arrow last
+            // shown there; the hover below then says what it is now.
+            if (p.cursor != .hand) setCursor(p.cursor.shape());
+        }
     }
     if (p.panel_press) |*pp| {
         if (!pp.badge) pointer_rules.dragPanel(p, pp, x, y);
         return;
     }
-    if (scrollbar.motion(app, p.surface_id, x, y)) return showUrlHand(p, false);
+    if (scrollbar.motion(app, p.surface_id, x, y)) {
+        // A divider drag crossing the bar keeps its arrow.
+        if (held == null) showEditorCursor(p, .text);
+        return;
+    }
     const cp = app.corep orelse return;
-    const name = claimName(p.claim.owner) orelse return updateUrlHand(p, cp, x, y);
+    const name = claimName(p.claim.owner) orelse return updateHoverCursor(p, cp, x, y);
     const c = pointer_rules.inPressGrid(p, x, y, true) orelse return;
     if (c.row == p.drag_row and c.col == p.drag_col) return;
     p.drag_row = c.row;
@@ -906,22 +922,38 @@ fn onPointerLeave(_: ?*anyopaque) callconv(.c) void {
     if (ext_window.pointer_target == null) chrome.leave(app);
     pointer_rules.panelLeft(p);
     scrollbar.leave(app, p.surface_id);
-    showUrlHand(p, false);
+    showEditorCursor(p, .text);
 }
 
-/// The hand over a cell whose highlight carries a URL, as a click there
-/// would name it. A busy core (-1) keeps the last answer.
-fn updateUrlHand(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) void {
-    if (pointer_rules.panelAt(p, x, y) != null) return showUrlHand(p, false);
-    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse return showUrlHand(p, false);
+/// The shape of a pointer resting over the editor at logical (x, y), by what
+/// a press there would do, in the press's order (onPointerButton): a panel
+/// and the scrollbar take theirs, then
+///   1. split islands: the resize arrow where the press would drag a divider
+///      (the press's own resolve and rootDragBegin; include/zonvie_core.h,
+///      zonvie_split_drag_divider);
+///   2. the hand over a cell whose highlight carries a URL, as a click there
+///      would name it. A busy core (-1) keeps the last hand or text;
+///   3. the text shape.
+fn updateHoverCursor(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) void {
+    if (pointer_rules.panelAt(p, x, y) != null) return showEditorCursor(p, .text);
+    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse return showEditorCursor(p, .text);
+    const divider = core.split_islands.dragDivider(pointer_rules.rootDragBegin(p, c.grid_id, x, y));
+    if (pointer_rules.EditorCursor.ofDivider(divider)) |cursor| {
+        // Asked only over a divider, where the answer matters.
+        return showEditorCursor(p, if (scrollbar.takesPress(p.app, p.surface_id, x, y)) .text else cursor);
+    }
     const has = core.zonvie_core_try_cell_has_url(cp, c.grid_id, c.row, c.col);
-    if (has >= 0) showUrlHand(p, has == 1);
+    if (has >= 0) return showEditorCursor(p, if (has == 1) .hand else .text);
+    if (p.cursor.divider() != .none) showEditorCursor(p, .text);
 }
 
-fn showUrlHand(p: *pointer_rules.Pointer, on: bool) void {
-    if (p.url_hand == on) return;
-    p.url_hand = on;
-    setCursor(if (on) 4 else 9);
+/// Sets the editor's shape when it changes, and logs a change of the split
+/// islands divider it stands for, so a run without a display can be checked.
+fn showEditorCursor(p: *pointer_rules.Pointer, cursor: pointer_rules.EditorCursor) void {
+    if (p.cursor == cursor) return;
+    if (p.cursor.divider() != cursor.divider()) applog.appLog("[cursor] split divider: {s}\n", .{@tagName(cursor.divider())});
+    p.cursor = cursor;
+    setCursor(cursor.shape());
 }
 
 /// The pointer's shape, a wp_cursor_shape_device_v1.shape.
@@ -1061,14 +1093,28 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
             p.press_drag = pointer_rules.rootDragBegin(p, c.grid_id, p.x, p.y);
             p.drag_row = c.row;
             p.drag_col = c.col;
+            // The drag this press began decides the shape until its release:
+            // its divider's arrow, and none left from a layout that has
+            // changed under the resting pointer.
+            const divider = pointer_rules.heldDivider(p);
+            if (pointer_rules.EditorCursor.ofDivider(divider)) |cursor| {
+                showEditorCursor(p, cursor);
+            } else if (p.cursor.divider() != .none) showEditorCursor(p, .text);
         }
         core.zonvie_core_send_mouse_input(cp, b.name, "press", m.ptr, c.grid_id, c.row, c.col);
         return;
     }
     // Every sent press gets its release, to the claim's grid.
-    if (!p.claim.release(b.claim).send) return;
-    const c = pointer_rules.inPressGrid(p, p.x, p.y, false) orelse return;
-    core.zonvie_core_send_mouse_input(cp, b.name, "release", m.ptr, c.grid_id, c.row, c.col);
+    const dragged = pointer_rules.heldDivider(p);
+    const released = p.claim.release(b.claim);
+    if (released.send) {
+        if (pointer_rules.inPressGrid(p, p.x, p.y, false)) |c| {
+            core.zonvie_core_send_mouse_input(cp, b.name, "release", m.ptr, c.grid_id, c.row, c.col);
+        }
+    }
+    // A divider drag has ended: the shape is again that of what the pointer
+    // rests on, without waiting for it to move.
+    if (dragged != .none and released.ends) updateHoverCursor(p, cp, p.x, p.y);
 }
 
 /// A flick: the text keeps moving and slows down (trackpad.zig).

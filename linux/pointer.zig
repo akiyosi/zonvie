@@ -35,8 +35,9 @@ pub const Pointer = struct {
     drag_col: i32 = -1,
     /// The scrollbar took the held press; Neovim never saw it.
     bar_held: bool = false,
-    /// The pointer shows the hand: the cell under it holds a URL.
-    url_hand: bool = false,
+    /// The shape the pointer shows over the editor: the hand where the cell
+    /// under it holds a URL, a resize arrow over a split islands divider.
+    cursor: EditorCursor = .text,
     /// A left press on an ext UI panel, which Neovim never sees.
     panel_press: ?PanelPress = null,
     /// The message grid (-102 / -103) the pointer rests on, 0 for none.
@@ -66,6 +67,64 @@ pub const PanelPress = struct {
 };
 
 pub const Cell = struct { grid_id: i64, row: i32, col: i32 };
+
+/// What the pointer shows over the editor's grids. The frontend's own
+/// regions (the chrome, the window's edges) set their shapes themselves.
+pub const EditorCursor = enum {
+    text,
+    /// Over a cell whose highlight carries a URL.
+    hand,
+    /// Split islands: over a separator column, or dragging one.
+    col_resize,
+    /// Split islands: over a statusline or a separator row, or dragging one.
+    row_resize,
+
+    /// The shape for a split islands divider (core.split_islands.Divider),
+    /// null for none. Pure.
+    pub fn ofDivider(d: core.split_islands.Divider) ?EditorCursor {
+        return switch (d) {
+            .none => null,
+            .cols => .col_resize,
+            .rows => .row_resize,
+        };
+    }
+
+    /// The divider this shape stands for; none for the text and the hand.
+    pub fn divider(self: EditorCursor) core.split_islands.Divider {
+        return switch (self) {
+            .text, .hand => .none,
+            .col_resize => .cols,
+            .row_resize => .rows,
+        };
+    }
+
+    /// As a wp_cursor_shape_device_v1.shape. Pure.
+    pub fn shape(self: EditorCursor) c_int {
+        return switch (self) {
+            .text => 9,
+            .hand => 4,
+            .col_resize => 30,
+            .row_resize => 31,
+        };
+    }
+};
+
+test "EditorCursor: a divider's shape is its resize arrow, and names the divider back" {
+    try std.testing.expectEqual(@as(?EditorCursor, null), EditorCursor.ofDivider(.none));
+    try std.testing.expectEqual(@as(c_int, 30), EditorCursor.ofDivider(.cols).?.shape());
+    try std.testing.expectEqual(@as(c_int, 31), EditorCursor.ofDivider(.rows).?.shape());
+    try std.testing.expectEqual(@as(c_int, 9), EditorCursor.text.shape());
+    try std.testing.expectEqual(@as(c_int, 4), EditorCursor.hand.shape());
+    for ([_]core.split_islands.Divider{ .cols, .rows }) |d| try std.testing.expectEqual(d, EditorCursor.ofDivider(d).?.divider());
+    try std.testing.expectEqual(core.split_islands.Divider.none, EditorCursor.hand.divider());
+}
+
+/// The divider the press this pointer holds drags, until its release; none
+/// with no press held and for a press that moves none. Pure.
+pub fn heldDivider(p: *const Pointer) core.split_islands.Divider {
+    if (p.claim.owner == 0) return .none;
+    return core.split_islands.dragDivider(p.press_drag);
+}
 
 fn refreshGrids(app: *App, cp: *core.zonvie_core) void {
     var total: usize = 0;

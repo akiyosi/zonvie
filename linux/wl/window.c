@@ -555,6 +555,8 @@ static void cursor_names(int shape, const char** name, const char** old) {
     case 24: *name = "sw-resize"; *old = "bottom_left_corner"; break;
     case 25: *name = "w-resize"; *old = "left_side"; break;
     case 26: *name = "ew-resize"; *old = "sb_h_double_arrow"; break;
+    case 30: *name = "col-resize"; *old = "sb_h_double_arrow"; break;
+    case 31: *name = "row-resize"; *old = "sb_v_double_arrow"; break;
     default: *name = "text"; *old = "xterm"; break;
     }
 }
