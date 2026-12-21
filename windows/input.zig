@@ -979,12 +979,32 @@ pub fn showSplitDividerCursor(app: *App, divider: core.split_islands.Divider) bo
     return true;
 }
 
+/// Whether a button release must ask for the cursor again: the release ends
+/// the claim (capture is let go) while a resize cursor is the one shown.
+/// Keyed on the shown class, not on the press's drag, so a resize cursor
+/// left from any source is recomputed at release; a release with the arrow
+/// or hand shown needs nothing (set cursor only on class change). Pure.
+pub fn releaseRefreshesCursor(shown: core.split_islands.Divider, left_drag_continues: bool) bool {
+    return !left_drag_continues and shown != .none;
+}
+
+test "releaseRefreshesCursor: only a claim-ending release with a resize cursor shown" {
+    try std.testing.expect(releaseRefreshesCursor(.cols, false));
+    try std.testing.expect(releaseRefreshesCursor(.rows, false));
+    try std.testing.expect(!releaseRefreshesCursor(.cols, true));
+    try std.testing.expect(!releaseRefreshesCursor(.none, false));
+    try std.testing.expect(!releaseRefreshesCursor(.none, true));
+}
+
 /// Ask the window under the pointer for its cursor again, as a pointer move
 /// would: after a divider drag's release no WM_SETCURSOR comes until the
 /// pointer moves, and the resize cursor would stay over whatever it rests on.
 pub fn refreshCursor(hwnd: c.HWND) void {
     var pt: c.POINT = undefined;
-    if (c.GetCursorPos(&pt) == 0 or c.WindowFromPoint(pt) != hwnd) return;
+    if (c.GetCursorPos(&pt) == 0 or c.WindowFromPoint(pt) != hwnd) {
+        if (applog.isEnabled()) applog.appLog("[cursor] refresh skipped: pointer not over the window\n", .{});
+        return;
+    }
     const at: c.LPARAM = @bitCast(@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.x))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.y))))) << 16));
     const hit: usize = @bitCast(c.SendMessageW(hwnd, c.WM_NCHITTEST, 0, at));
     _ = c.SendMessageW(hwnd, c.WM_SETCURSOR, @intFromPtr(hwnd), @bitCast((hit & 0xffff) | (@as(usize, c.WM_MOUSEMOVE) << 16)));

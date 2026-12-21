@@ -6399,7 +6399,6 @@ pub export fn WndProc(
 
         c.WM_LBUTTONUP, c.WM_RBUTTONUP, c.WM_MBUTTONUP, c.WM_XBUTTONUP => {
             if (getApp(hwnd)) |app| {
-                const drag_divider = input.heldSplitDivider(app);
                 const rel = input.takeButtonRelease(app, msg, wParam);
                 // A press the editor received is released to it, wherever the
                 // pointer is now: the chrome branches below kept the release
@@ -6468,7 +6467,7 @@ pub export fn WndProc(
                 input.releaseEditorButton(app, msg, wParam, rel, up_target);
                 // A divider drag has ended: the shape is again that of what
                 // the pointer rests on, without waiting for it to move.
-                if (drag_divider != .none and !rel.left_drag_continues) input.refreshCursor(hwnd);
+                if (input.releaseRefreshesCursor(app.split_divider_shown, rel.left_drag_continues)) input.refreshCursor(hwnd);
                 return input.mouseButtonResult(msg);
             }
         },
