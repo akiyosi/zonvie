@@ -29,6 +29,16 @@ fn customFrame(app: *const App) bool {
     return sidebar_caption.layout(app).removesNativeCaption();
 }
 
+/// Whether a left press at main-window client (x, y) outside the chrome is
+/// taken before the editor, by a caption button or the scrollbar
+/// (WM_LBUTTONDOWN's order): the editor's pointer shape is not shown there.
+fn mainUiTakesPress(hwnd: c.HWND, app: *App, x: i32, y: i32) bool {
+    if (sidebar_caption.takesPressAt(hwnd, app, x, y)) return true;
+    var client: c.RECT = undefined;
+    _ = c.GetClientRect(hwnd, &client);
+    return scrollbar.hitTest(app, scrollbar.mainSurface(hwnd, app), client.right, client.bottom, x, y) != .none;
+}
+
 /// Hover reveal of the main window's self-drawn buttons. `source` is the
 /// mouse message's kind, null for a leave notice. While a right sidebar pins
 /// the buttons the state still follows the pointer, so it is current when
@@ -6389,6 +6399,7 @@ pub export fn WndProc(
 
         c.WM_LBUTTONUP, c.WM_RBUTTONUP, c.WM_MBUTTONUP, c.WM_XBUTTONUP => {
             if (getApp(hwnd)) |app| {
+                const drag_divider = input.heldSplitDivider(app);
                 const rel = input.takeButtonRelease(app, msg, wParam);
                 // A press the editor received is released to it, wherever the
                 // pointer is now: the chrome branches below kept the release
@@ -6455,6 +6466,9 @@ pub export fn WndProc(
                 // swallowed gets no release.
                 const up_target = input.rebaseMainWindowTarget(app, rel.press_grid, @as(i32, x_up), @as(i32, y_up));
                 input.releaseEditorButton(app, msg, wParam, rel, up_target);
+                // A divider drag has ended: the shape is again that of what
+                // the pointer rests on, without waiting for it to move.
+                if (drag_divider != .none and !rel.left_drag_continues) input.refreshCursor(hwnd);
                 return input.mouseButtonResult(msg);
             }
         },
@@ -6486,15 +6500,29 @@ pub export fn WndProc(
                     // runs here.
                     const p = input.cursorClientPos(hwnd);
                     if (tabline_mod.sidebarResizeEdgeHit(app, hwnd, p.x, p.y)) {
+                        _ = input.showSplitDividerCursor(app, .none);
                         tabline_mod.setSidebarResizeCursor();
                         return 1;
                     }
-                    const target: ?input.MouseTarget = if (input.pointInMainChrome(app, hwnd, p.x, p.y))
+                    // What a press here would address, in the press's order
+                    // (WM_LBUTTONDOWN): the chrome, a caption button, the
+                    // scrollbar, then the editor. The shape follows: under
+                    // split islands the resize cursor where the editor's
+                    // press would drag a divider, else the URL hand, else
+                    // the class's arrow.
+                    const hover: ?input.MainHover = if (input.pointInMainChrome(app, hwnd, p.x, p.y))
                         null
                     else
-                        input.resolveMainWindowTarget(app, p.x, p.y);
-                    if (input.showUrlCursor(app, target)) return 1;
+                        input.resolveMainWindowHover(app, p.x, p.y);
+                    var divider: core.split_islands.Divider = if (hover) |h| h.divider else .none;
+                    // Asked only over a divider, where the answer matters.
+                    if (divider != .none and mainUiTakesPress(hwnd, app, p.x, p.y)) divider = .none;
+                    if (input.showSplitDividerCursor(app, divider)) return 1;
+                    if (input.showUrlCursor(app, if (hover) |h| h.target else null)) return 1;
+                    return c.DefWindowProcW(hwnd, msg, wParam, lParam);
                 }
+                // Off the client area no divider is under the pointer.
+                _ = input.showSplitDividerCursor(app, .none);
             }
             return c.DefWindowProcW(hwnd, msg, wParam, lParam);
         },

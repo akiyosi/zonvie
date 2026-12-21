@@ -505,6 +505,15 @@ pub fn onLeave(hwnd: c.HWND, app: *App) void {
     if (!caption_reveal.pointerInBand(hwnd, bandPx(app))) concealDragBar(hwnd, app);
 }
 
+/// Whether a press at client (x, y) is a caption button's (onMouseDown's
+/// test), for a pointer shape that must not promise the editor's.
+pub fn takesPressAt(hwnd: c.HWND, app: *const App, x: c_int, y: c_int) bool {
+    if (!drawsBand(app)) return false;
+    var client: c.RECT = undefined;
+    _ = c.GetClientRect(hwnd, &client);
+    return shownButtonAt(app, client.right, x, y) != null;
+}
+
 /// A press on a caption button. True when it was one.
 pub fn onMouseDown(hwnd: c.HWND, app: *App, msg: c.UINT, x: c_int, y: c_int) bool {
     if (!drawsBand(app)) return false;

@@ -909,6 +909,87 @@ pub fn showUrlCursor(app: *App, target: ?MouseTarget) bool {
     return true;
 }
 
+/// The system cursor for a split islands divider (IDC_SIZEWE, IDC_SIZENS);
+/// null for none, which leaves the pointer to the URL hand and the window
+/// class's arrow. Pure.
+pub fn dividerCursorId(divider: core.split_islands.Divider) ?usize {
+    return switch (divider) {
+        .none => null,
+        .cols => 32644, // IDC_SIZEWE
+        .rows => 32645, // IDC_SIZENS
+    };
+}
+
+test "dividerCursorId: a separator column sizes west-east, a row north-south" {
+    try std.testing.expectEqual(@as(?usize, null), dividerCursorId(.none));
+    try std.testing.expectEqual(@as(?usize, 32644), dividerCursorId(.cols));
+    try std.testing.expectEqual(@as(?usize, 32645), dividerCursorId(.rows));
+}
+
+/// What a press at a main-window point would address, for the pointer's
+/// shape: the press's own target, and the divider its drag would move.
+pub const MainHover = struct {
+    target: MouseTarget,
+    divider: core.split_islands.Divider,
+};
+
+/// The divider a press that resolved to `target` begins a drag of, by the
+/// core's rule (include/zonvie_core.h, zonvie_split_drag_divider): the drag
+/// pressEditorButton begins for a grid 1 target under split islands, none
+/// for any other grid and on the lattice (`split` null). Pure.
+pub fn splitDividerAt(split: ?*const app_mod.split_plan.State, target: MouseTarget) core.split_islands.Divider {
+    const st = split orelse return .none;
+    if (target.grid_id != 1) return .none;
+    var drag: core.split_islands.Drag = .{};
+    core.zonvie_split_map_drag_begin(&st.map, target.x, target.y, &drag);
+    return core.split_islands.dragDivider(drag);
+}
+
+/// resolveMainWindowTarget for a resting pointer, with the divider under it,
+/// from one read of the committed layers and split state: the same lock a
+/// URL hover already took, and nothing more off split islands.
+pub fn resolveMainWindowHover(app: *App, x: i32, y: i32) MainHover {
+    const grids: []const app_mod.GridInfo = if (app.corep) |cp| app.getVisibleGridsCached(cp) else &.{};
+    app.mu.lockUncancelable(core.clock.io());
+    defer app.mu.unlock(core.clock.io());
+    const origin = surfaceOriginPx(app, true);
+    const split = splitStateFor(app, 1);
+    const target = resolveMouseTarget(app.surf.tbs.committed_layers.slice(), grids, 1, x - origin.x, y - origin.y, app.cell_w_px, app.rowHeightPx(), split);
+    return .{ .target = target, .divider = splitDividerAt(split, target) };
+}
+
+/// The divider the editor drag in progress moves: its press's, until the
+/// release, wherever the pointer has gone. None with no press held on grid 1.
+pub fn heldSplitDivider(app: *const App) core.split_islands.Divider {
+    if (app.press_claim.owner == 0 or app.mouse_press_grid_id != 1) return .none;
+    return core.split_islands.dragDivider(app.mouse_press_split_drag);
+}
+
+/// Show the resize cursor for `divider`; true when it did (the caller
+/// returns TRUE from WM_SETCURSOR). `.none` sets nothing: the pointer is the
+/// URL hand's or the class cursor's, as without split islands. Logs the
+/// divider when it changes, so a run without a display can be checked.
+pub fn showSplitDividerCursor(app: *App, divider: core.split_islands.Divider) bool {
+    if (app.split_divider_shown != divider) {
+        app.split_divider_shown = divider;
+        if (applog.isEnabled()) applog.appLog("[cursor] split divider: {s}\n", .{@tagName(divider)});
+    }
+    const id = dividerCursorId(divider) orelse return false;
+    _ = c.SetCursor(loadSystemCursor(id));
+    return true;
+}
+
+/// Ask the window under the pointer for its cursor again, as a pointer move
+/// would: after a divider drag's release no WM_SETCURSOR comes until the
+/// pointer moves, and the resize cursor would stay over whatever it rests on.
+pub fn refreshCursor(hwnd: c.HWND) void {
+    var pt: c.POINT = undefined;
+    if (c.GetCursorPos(&pt) == 0 or c.WindowFromPoint(pt) != hwnd) return;
+    const at: c.LPARAM = @bitCast(@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.x))))) | (@as(usize, @as(u16, @bitCast(@as(i16, @truncate(pt.y))))) << 16));
+    const hit: usize = @bitCast(c.SendMessageW(hwnd, c.WM_NCHITTEST, 0, at));
+    _ = c.SendMessageW(hwnd, c.WM_SETCURSOR, @intFromPtr(hwnd), @bitCast((hit & 0xffff) | (@as(usize, c.WM_MOUSEMOVE) << 16)));
+}
+
 /// The button a mouse message names, and its held-button code (the one
 /// heldMouseButtonName reads back): 1 left, 2 right, 3 middle, 4/5 X1/X2.
 pub fn mouseButton(msg: c.UINT, wParam: c.WPARAM) struct { name: [*:0]const u8, code: u8 } {
@@ -948,6 +1029,10 @@ pub fn pressEditorButton(app: *App, hwnd: c.HWND, msg: c.UINT, wParam: c.WPARAM,
             defer app.mu.unlock(core.clock.io());
             if (splitMapFor(app, 1)) |m| core.zonvie_split_map_drag_begin(m, target.x, target.y, &app.mouse_press_split_drag);
         }
+        // The drag this press began decides the shape until its release:
+        // capture stops WM_SETCURSOR, so it is set here once.
+        const divider = heldSplitDivider(app);
+        if (divider != .none) _ = showSplitDividerCursor(app, divider);
     }
     if (c.GetCapture() != hwnd) _ = c.SetCapture(hwnd);
     sendMouseButton(app, target.grid_id, b.name, .press, target.x, target.y, wParam);

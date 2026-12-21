@@ -7600,6 +7600,9 @@ pub const App = struct {
     /// the drag and the release that follow; the next claiming press
     /// replaces it.
     mouse_press_split_drag: core.split_islands.Drag = .{},
+    /// Split islands: the divider the pointer's shape last showed on the
+    /// main window (input.showSplitDividerCursor), for logging its changes.
+    split_divider_shown: core.split_islands.Divider = .none,
 
     // Track last cursor grid to detect transitions from external windows
     last_cursor_grid: i64 = 1,
