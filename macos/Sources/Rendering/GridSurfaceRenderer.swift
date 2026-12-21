@@ -2645,12 +2645,14 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             return ok != 0 ? (x, y) : nil
         }
 
-        /// The smallest grid area (the size passed to
-        /// zonvie_core_update_layout_px) that gives a grid 1 of `rows` x
-        /// `cols`; nil for a map with no cell size.
-        func sizePx(rows: UInt32, cols: UInt32) -> (w: Int32, h: Int32)? {
+        /// The grid area (the size passed to zonvie_core_update_layout_px)
+        /// to resize to for a grid 1 of `rows` x `cols` Neovim chose, from
+        /// the area `wPx` x `hPx` it has now: an axis that already gives its
+        /// count keeps its pixels, any other gets the smallest size for it
+        /// (zonvie_split_map_resize_px). Nil for a map with no cell size.
+        func resizePx(wPx: Int32, hPx: Int32, rows: UInt32, cols: UInt32) -> (w: Int32, h: Int32)? {
             var w: Int32 = 0, h: Int32 = 0
-            let ok = withUnsafePointer(to: map) { zonvie_split_map_size_px($0, rows, cols, &w, &h) }
+            let ok = withUnsafePointer(to: map) { zonvie_split_map_resize_px($0, wPx, hPx, rows, cols, &w, &h) }
             return ok != 0 ? (w, h) : nil
         }
 

@@ -3269,7 +3269,8 @@ final class ZonvieCore {
     /// insets, what zonvie_core_update_layout_px is given) becomes the one
     /// that holds rows x cols: whole cells, or under split islands the
     /// layout's own size for that grid, its margins, paddings and gaps
-    /// included (SplitCards.sizePx). The layout update the resize sends then
+    /// included, with an axis whose count did not change left at its pixels
+    /// (SplitCards.resizePx). The layout update the resize sends then
     /// fits the same rows x cols, so repeating the command changes nothing.
     /// Runs on the core thread with grid_mu held, so the window work is
     /// dispatched to the main thread.
@@ -3284,11 +3285,13 @@ final class ZonvieCore {
 
             let cell = renderer.coreCellPx
             let split = view.splitIslandsEnabled ? renderer.committedSplitCardsSnapshot() : nil
-            let wantPx = split?.sizePx(rows: rows, cols: cols).map { CGSize(width: CGFloat($0.w), height: CGFloat($0.h)) }
+            let areaPx = view.currentDrawableSize
+            let wantPx = split?.resizePx(
+                wPx: Int32(clamping: Int(areaPx.width)), hPx: Int32(clamping: Int(areaPx.height)), rows: rows, cols: cols
+            ).map { CGSize(width: CGFloat($0.w), height: CGFloat($0.h)) }
                 ?? CGSize(width: CGFloat(cols) * CGFloat(cell.w), height: CGFloat(rows) * CGFloat(cell.h))
             // Whole points, rounded up: a size a pixel short of the wanted
             // one would fit a column or a row less.
-            let areaPx = view.currentDrawableSize
             let dw = (wantPx.width / scale).rounded(.up) - (areaPx.width / scale).rounded(.up)
             let dh = (wantPx.height / scale).rounded(.up) - (areaPx.height / scale).rounded(.up)
             if abs(dw) < 0.5 && abs(dh) < 0.5 { return }
