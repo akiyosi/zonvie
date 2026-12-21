@@ -213,7 +213,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
     }
     const host = host_win orelse return error.ExternalWindowGone;
     const main_w = main_win orelse return error.MainWindowNotFound;
-    const expect_ax = (host.bounds.x - main_w.bounds.x) * scale + @as(f64, @floatFromInt(col_a)) * cell_w;
+    // The host is a normal external window, so its grid sits in the editor
+    // card, island_margin_pt + island_padding_pt in from the window's left
+    // edge (src/core/frontend_rules.zig cardLayoutPx on a bare edge).
+    const host_card_inset_pt: f64 = 6 + 6;
+    const expect_ax = (host.bounds.x - main_w.bounds.x + host_card_inset_pt) * scale + @as(f64, @floatFromInt(col_a)) * cell_w;
     std.debug.print(
         "[gui] placement A x: got {d:.0} expected {d:.0} (host at {d:.0}, main at {d:.0}, scale {d:.0})\n",
         .{ at_a.x, expect_ax, host.bounds.x, main_w.bounds.x, scale },

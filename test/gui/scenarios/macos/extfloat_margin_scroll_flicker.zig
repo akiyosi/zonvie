@@ -70,9 +70,18 @@ const nudge_steps: u32 = 1;
 /// tear, and a torn frame differs in rows nothing actually drew.
 const margin_hit_threshold: usize = 3;
 
+/// A normal external window's view is its editor card, which stops
+/// island_margin_pt above the window's bottom edge (src/core/frontend_rules.zig
+/// cardLayoutPx); in the capture's px.
+fn cardBottomMarginPx(img: capture.Image, win: platform.MainWindow) usize {
+    const island_margin_pt: f64 = 6;
+    const scale = @as(f64, @floatFromInt(img.w)) / win.bounds.w;
+    return @intFromFloat(@round(island_margin_pt * scale));
+}
+
 /// Rows of the capture the margin occupies, derived from what the app
-/// reports rather than assumed: the grid is the bottom `vpH` pixels of the
-/// capture (the rest is window chrome), and the margin is `marginTop`
+/// reports rather than assumed: the drawable ends `capture_h` px down the
+/// capture (the rest above is window chrome), and the margin is `marginTop`
 /// cells from the grid's top edge.
 fn marginBand(alloc: std.mem.Allocator, capture_h: usize, since_ms: f64) !margin_scroll.Bands {
     const line = (try app_log.lastLineSince(alloc, log_path, scroll_marker, since_ms)) orelse
@@ -217,7 +226,7 @@ pub fn run(alloc: std.mem.Allocator) !void {
         nudge_steps,
         settle_cycles,
         &bands,
-        margin_scroll.LogBands(marginBand){ .alloc = alloc, .capture_h = base.h, .since_ms = t0 },
+        margin_scroll.LogBands(marginBand){ .alloc = alloc, .capture_h = base.h - cardBottomMarginPx(base, float_win), .since_ms = t0 },
     );
 
     if (down.shots < 10) return error.TooFewCaptures;
