@@ -906,7 +906,17 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
         return;
     }
     const cp = app.corep orelse return;
-    const name = claimName(p.claim.owner) orelse return updateHoverCursor(p, cp, x, y);
+    const name = claimName(p.claim.owner) orelse {
+        // No button: a 'mousemoveevent' move on the cell a press would name.
+        // The chrome, the panels and the scrollbar took theirs above; the
+        // core drops it while the option is off and for a cell already sent.
+        const hc = updateHoverCursor(p, cp, x, y) orelse return;
+        if (p.bar_held) return;
+        var mods: [5]u8 = undefined;
+        const m = keymap.mouseModString(zwl_mods(), &mods);
+        core.zonvie_core_send_mouse_move(cp, m.ptr, hc.grid_id, hc.row, hc.col);
+        return;
+    };
     const c = pointer_rules.inPressGrid(p, x, y, true) orelse return;
     if (c.row == p.drag_row and c.col == p.drag_col) return;
     p.drag_row = c.row;
@@ -934,17 +944,29 @@ fn onPointerLeave(_: ?*anyopaque) callconv(.c) void {
 ///   2. the hand over a cell whose highlight carries a URL, as a click there
 ///      would name it. A busy core (-1) keeps the last hand or text;
 ///   3. the text shape.
-fn updateHoverCursor(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) void {
-    if (pointer_rules.panelAt(p, x, y) != null) return showEditorCursor(p, .text);
-    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse return showEditorCursor(p, .text);
+/// Returns the cell a press there names when the press would reach Neovim
+/// (null over a panel or the scrollbar).
+fn updateHoverCursor(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) ?pointer_rules.Cell {
+    if (pointer_rules.panelAt(p, x, y) != null) {
+        showEditorCursor(p, .text);
+        return null;
+    }
+    const c = pointer_rules.resolve(p, cp, x, y, 0) orelse {
+        showEditorCursor(p, .text);
+        return null;
+    };
     const divider = core.split_islands.dragDivider(pointer_rules.rootDragBegin(p, c.grid_id, x, y));
     if (pointer_rules.EditorCursor.ofDivider(divider)) |cursor| {
         // Asked only over a divider, where the answer matters.
-        return showEditorCursor(p, if (scrollbar.takesPress(p.app, p.surface_id, x, y)) .text else cursor);
+        const bar = scrollbar.takesPress(p.app, p.surface_id, x, y);
+        showEditorCursor(p, if (bar) .text else cursor);
+        return if (bar) null else c;
     }
     const has = core.zonvie_core_try_cell_has_url(cp, c.grid_id, c.row, c.col);
-    if (has >= 0) return showEditorCursor(p, if (has == 1) .hand else .text);
-    if (p.cursor.divider() != .none) showEditorCursor(p, .text);
+    if (has >= 0) {
+        showEditorCursor(p, if (has == 1) .hand else .text);
+    } else if (p.cursor.divider() != .none) showEditorCursor(p, .text);
+    return c;
 }
 
 /// Sets the editor's shape when it changes, and logs a change of the split
@@ -1114,7 +1136,7 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
     }
     // A divider drag has ended: the shape is again that of what the pointer
     // rests on, without waiting for it to move.
-    if (dragged != .none and released.ends) updateHoverCursor(p, cp, p.x, p.y);
+    if (dragged != .none and released.ends) _ = updateHoverCursor(p, cp, p.x, p.y);
 }
 
 /// A flick: the text keeps moving and slows down (trackpad.zig).
