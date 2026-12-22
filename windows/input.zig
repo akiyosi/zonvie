@@ -1322,6 +1322,27 @@ pub fn sendMouseButton(
     );
 }
 
+/// A WM_MOUSEMOVE with no button held, at `target` (resolved as for a press),
+/// for 'mousemoveevent'. The cell is the one a press there names; the core
+/// sends only while the option is on and only when the cell changes.
+pub fn sendMouseMove(app: *App, target: MouseTarget, wParam: c.WPARAM) void {
+    app.mu.lockUncancelable(core.clock.io());
+    const gf = app.gridCellPx(target.grid_id);
+    const cell_w = app.cell_w_px;
+    const row_h = app.rowHeightPx();
+    app.mu.unlock(core.clock.io());
+
+    const cell = gridCellAt(app, target.grid_id, gf, target.x, target.y, cell_w, row_h, .hit);
+    const mod_buf = buildMouseModifiers(wParam);
+    core.zonvie_core_send_mouse_move(
+        app.corep,
+        @as([*:0]const u8, @ptrCast(&mod_buf)),
+        target.grid_id,
+        @max(0, cell.row),
+        @max(0, cell.col),
+    );
+}
+
 /// Shared WM_MOUSEWHEEL / WM_MOUSEHWHEEL handler for the main window and
 /// external windows. `grid_id` is the surface this hwnd draws — 1 for the main
 /// window — which the core resolves the target against; only a target in its
