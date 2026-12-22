@@ -1840,10 +1840,12 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// (the hit test, then the drag it begins on grid 1; include/zonvie_core.h,
     /// zonvie_split_drag_divider), else the hand over a URL, else the arrow.
     /// The hit test is the one the URL hover makes; no map, no divider.
-    private func updateRestingPointerShape(with event: NSEvent) {
-        guard let core else { return }
+    /// Returns the cell the pointer rests on, the one a press there names.
+    @discardableResult
+    private func updateRestingPointerShape(with event: NSEvent) -> (gridId: Int64, row: Int32, col: Int32)? {
+        guard let core else { return nil }
         let location = convert(event.locationInWindow, from: nil)
-        guard let cell = urlHoverCell(at: location) else { return }
+        guard let cell = urlHoverCell(at: location) else { return nil }
         var divider = SplitDivider.none
         if cell.gridId == surfaceId, hasSplitLayout, let g = pointerGeometry(at: location) {
             divider = Self.splitDivider(of: splitRootDragBegin(g.pointPx))
@@ -1854,6 +1856,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         }
         setPointerShape(.resting(divider: divider,
                                  hasURL: core.cellHasURL(gridId: cell.gridId, row: cell.row, col: cell.col)))
+        return cell
     }
 
     /// The shape after a divider drag's release at `event`'s location: what
@@ -1905,7 +1908,15 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             updateScrollbarHover(overStrip: pointerIsOverScrollbarStrip(event))
         }
         guard tracksURLHover else { return }
-        updateRestingPointerShape(with: event)
+        let cell = updateRestingPointerShape(with: event)
+        // 'mousemoveevent': motion with no button held, on the cell a press
+        // would name. Not over chrome lying on this view (the scroller, the
+        // sidebar, the title bar); the core drops it while the option is off
+        // and for a cell it already sent.
+        if let core, let cell, pressGridId == nil, pressReachesSelf(event) {
+            core.sendMouseMove(modifier: neovimModifierString(event.modifierFlags),
+                               gridId: cell.gridId, row: cell.row, col: cell.col)
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
