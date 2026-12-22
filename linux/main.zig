@@ -908,10 +908,12 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     const cp = app.corep orelse return;
     const name = claimName(p.claim.owner) orelse {
         // No button: a 'mousemoveevent' move on the cell a press would name.
-        // The chrome, the panels and the scrollbar took theirs above; the
-        // core drops it while the option is off and for a cell already sent.
+        // The chrome and the panels took theirs above. The scrollbar takes no
+        // hover motion of its own, so the cell under it is skipped here as a
+        // press there would be. The core drops the move while the option is
+        // off and for a cell already sent.
         const hc = updateHoverCursor(p, cp, x, y) orelse return;
-        if (p.bar_held) return;
+        if (p.bar_held or scrollbar.takesPress(p.app, p.surface_id, x, y)) return;
         var mods: [5]u8 = undefined;
         const m = keymap.mouseModString(zwl_mods(), &mods);
         core.zonvie_core_send_mouse_move(cp, m.ptr, hc.grid_id, hc.row, hc.col);
