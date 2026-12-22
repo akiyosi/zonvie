@@ -472,7 +472,8 @@ typedef void (*zonvie_on_external_window_close_fn)(
    the paint rank and is >= 1 for every hosted layer, so it cannot tell them
    apart; a fixed-float mask over scrolled content wants only these. */
 #define ZONVIE_LAYER_FLOAT (1u << 2)
-/* This layer is Neovim's message grid (msg_set_pos). It carries FLOAT as
+/* This layer is Neovim's message grid (msg_set_pos) or its separator line
+   (ZONVIE_GRID_ID_MSG_SEP). It carries FLOAT as
    well, since Neovim places it with a zindex, but it is not a win_float_pos
    float: iBelowFloats keeps it and the shader layer table does not mark it
    ZONVIE_SHADER_LAYER_FLOAT (zonvie_shader_layer_flags). */
@@ -2376,9 +2377,9 @@ ZONVIE_API void zonvie_core_send_mouse_input(
    sent with zonvie_core_send_mouse_input, forgets that cell.
    grid_id / row / col: the cell a press at the pointer would name
    (zonvie_core_resolve_pointer_px, then the grid's cell as for a press).
-   Do not call while a button is held (that motion is a "drag" via
-   zonvie_core_send_mouse_input) nor over frontend chrome (tabline,
-   scrollbar, sidebar). A gap between split cards is no chrome: it names the
+   Do not call while any button is held, whoever took its press (motion under
+   a press sent to Neovim is a "drag" via zonvie_core_send_mouse_input), nor
+   over frontend chrome (tabline, sidebar, a scrollbar while it takes presses). A gap between split cards is no chrome: it names the
    separator or statusline cell of grid 1, as for a press.
    modifier: as for zonvie_core_send_mouse_input; NULL is "".
    Lock-free and allocation-free until a send; any thread. */

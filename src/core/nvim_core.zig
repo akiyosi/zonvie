@@ -693,8 +693,8 @@ pub const ShaderColors = struct {
 /// Admits a "move" mouse event only when it names a different cell than the
 /// last one admitted, and none while 'mousemoveevent' is off. A motion
 /// while it is off forgets the last cell, and so does a button event: Neovim
-/// compares a move with the last mouse event of any kind, so after a drag the
-/// cell last moved to is news again.
+/// compares a move with the last button event or move (not the wheel), so after
+/// a drag the cell last moved to is news again.
 /// The cell is packed into one atomic word (grid, row and col truncated to
 /// 32/16/16 bits): a collision only drops a duplicate-looking event.
 pub const MouseMoveFilter = struct {
@@ -1891,6 +1891,9 @@ pub const Core = struct {
         // re-define them and re-place the extmark on the next composition.
         self.preedit_setup_done.store(false, .monotonic);
         self.preedit_visible.store(false, .monotonic);
+
+        // The next server has seen no pointer position yet.
+        self.mouse_move_filter.forget();
 
         if (reset_transport) {
             // Channel-bound state.
