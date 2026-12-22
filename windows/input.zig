@@ -1322,10 +1322,16 @@ pub fn sendMouseButton(
     );
 }
 
-/// A WM_MOUSEMOVE with no button held, at `target` (resolved as for a press),
+/// A WM_MOUSEMOVE that is no drag of the editor's, at `target` (resolved as for a press),
 /// for 'mousemoveevent'. The cell is the one a press there names; the core
-/// sends only while the option is on and only when the cell changes.
+/// sends only while the option is on and only when the cell changes. Nothing is
+/// sent while any button is down, whoever took its press.
 pub fn sendMouseMove(app: *App, target: MouseTarget, wParam: c.WPARAM) void {
+    // A button can be down with neither a claim nor the capture: the tab strip
+    // gives the capture up once the pointer leaves the button it pressed.
+    const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+    if ((wParam & buttons) != 0) return;
+
     app.mu.lockUncancelable(core.clock.io());
     const gf = app.gridCellPx(target.grid_id);
     const cell_w = app.cell_w_px;
