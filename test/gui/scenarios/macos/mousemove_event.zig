@@ -52,23 +52,71 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try expectHover(g, b.x + b.w * 0.75, b.y + b.h * 0.50, "_G.z_right");
     try expectHover(g, b.x + b.w * 0.30, b.y + b.h * 0.25, "_G.z_float");
 
-    // Dedupe: a move within the same cell sends nothing more.
-    const n0 = try g.evalInt("get(g:, 'mmn', 0)");
-    _ = platform.moveTo(g.app_pid, b.x + b.w * 0.30 + 1, b.y + b.h * 0.25);
-    gui_io.sleepNs(400 * std.time.ns_per_ms);
-    const n1 = try g.evalInt("get(g:, 'mmn', 0)");
-    std.debug.print("[gui] same-cell move: count {d} -> {d}\n", .{ n0, n1 });
-    if (n1 != n0) return error.SameCellMoveSent;
+    try expectSameCellDeduped(alloc, g, log_path, b.x + b.w * 0.75, b.y + b.h * 0.50);
 
-    // Off: no event reaches Neovim.
-    try g.exec("luaeval('(function() vim.o.mousemoveevent = false vim.g.mmn = 0 return 1 end)()')");
+    // A drag away and back: the first motion after it names the cell last
+    // moved to, and is sent all the same.
+    const ax = b.x + b.w * 0.70;
+    const ay = b.y + b.h * 0.50;
+    _ = platform.moveTo(g.app_pid, ax, ay) orelse return error.MoveRefused;
+    gui_io.sleepNs(settle_ns);
+    if (!platform.pressAt(g.app_pid, ax, ay)) return error.PressRefused;
+    gui_io.sleepNs(settle_ns);
+    platform.dragHeldTo(ax + 60, ay);
+    gui_io.sleepNs(settle_ns);
+    platform.releaseAt(ax + 60, ay);
+    gui_io.sleepNs(settle_ns);
+    const d0 = try sentMoves(alloc, log_path);
+    _ = platform.moveTo(g.app_pid, ax, ay) orelse return error.MoveRefused;
+    gui_io.sleepNs(settle_ns);
+    const d1 = try sentMoves(alloc, log_path);
+    std.debug.print("[gui] back to the hovered cell after a drag: sent {d} -> {d}\n", .{ d0, d1 });
+    if (d1 != d0 + 1) return error.MoveAfterDragNotSent;
+
+    // Off: nothing is sent.
+    try g.exec("luaeval('(function() vim.o.mousemoveevent = false return 1 end)()')");
     gui_io.sleepNs(300 * std.time.ns_per_ms);
+    const off0 = try sentMoves(alloc, log_path);
     _ = platform.moveTo(g.app_pid, b.x + b.w * 0.75, b.y + b.h * 0.60);
     _ = platform.moveTo(g.app_pid, b.x + b.w * 0.25, b.y + b.h * 0.85);
     gui_io.sleepNs(500 * std.time.ns_per_ms);
-    const off = try g.evalInt("get(g:, 'mmn', 0)");
+    const off = try sentMoves(alloc, log_path) - off0;
     std.debug.print("[gui] moves with mousemoveevent off: {d}\n", .{off});
     if (off != 0) return error.MoveSentWithOptionOff;
+}
+
+const settle_ns = 100 * std.time.ns_per_ms;
+
+/// Moves the app has sent so far. Read from its log, since Neovim itself drops
+/// a move that repeats the last cell: a <MouseMove> count cannot tell whether
+/// one was sent.
+fn sentMoves(alloc: std.mem.Allocator, log: []const u8) !usize {
+    return app_log.countLinesSince(alloc, log, ") move mod=", 0);
+}
+
+/// From (x, y), step right a point at a time until a move is sent: the pointer
+/// is then within a point of a cell's left edge, and two more single-point
+/// steps stay inside that cell. They must send nothing.
+pub fn expectSameCellDeduped(alloc: std.mem.Allocator, g: *Gui, log: []const u8, x: f64, y: f64) !void {
+    _ = platform.moveTo(g.app_pid, x, y) orelse return error.MoveRefused;
+    gui_io.sleepNs(settle_ns);
+    const n0 = try sentMoves(alloc, log);
+    var dx: f64 = 1;
+    while (try sentMoves(alloc, log) == n0) : (dx += 1) {
+        if (dx > 40) return error.NoCellCrossing;
+        _ = platform.moveTo(g.app_pid, x + dx, y) orelse return error.MoveRefused;
+        gui_io.sleepNs(settle_ns);
+    }
+    const n1 = try sentMoves(alloc, log);
+    var i: u32 = 0;
+    while (i < 2) : (i += 1) {
+        _ = platform.moveTo(g.app_pid, x + dx + @as(f64, @floatFromInt(i)), y) orelse return error.MoveRefused;
+        gui_io.sleepNs(settle_ns);
+    }
+    const n2 = try sentMoves(alloc, log);
+    std.debug.print("[gui] crossing after {d:.0}pt: sent +{d}, then inside the cell: +{d}\n", .{ dx - 1, n1 - n0, n2 - n1 });
+    if (n1 != n0 + 1) return error.CrossingMoveCount;
+    if (n2 != n1) return error.SameCellMoveSent;
 }
 
 /// Move the pointer to (x, y) and wait for <MouseMove> to name `win`.

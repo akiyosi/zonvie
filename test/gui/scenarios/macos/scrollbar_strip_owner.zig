@@ -18,6 +18,7 @@ const capture = driver.capture;
 const Gui = driver.Gui;
 const gui_io = @import("../../gui_io.zig");
 const app_log = @import("../../app_log.zig");
+const mousemove_event = @import("mousemove_event.zig");
 
 const log_path = "tmp/gui_scrollbar_strip_owner.log";
 
@@ -169,17 +170,12 @@ fn hoverMode(alloc: std.mem.Allocator) !void {
     const base = try drawnPx(alloc, g, b);
     std.debug.print("[gui] hidden: strip pixels {d}\n", .{base});
 
-    // Regression: a wiggle inside one cell sends nothing, a crossing one move.
+    // Regression: motion inside one cell sends nothing, a crossing one move.
+    try mousemove_event.expectSameCellDeduped(alloc, g, log_path, gridX(b), yAt(b, 0.5));
     var s0 = try state(g);
-    _ = platform.moveTo(g.app_pid, gridX(b) + 1, yAt(b, 0.5));
+    _ = platform.moveTo(g.app_pid, gridX(b) + 80, yAt(b, 0.5));
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     var s1 = try state(g);
-    print("grid wiggle", s0, s1);
-    if (s1.moves != s0.moves) return error.WiggleSentMove;
-    _ = platform.moveTo(g.app_pid, gridX(b) + 40, yAt(b, 0.5));
-    gui_io.sleepNs(300 * std.time.ns_per_ms);
-    s0 = s1;
-    s1 = try state(g);
     print("grid cell crossing", s0, s1);
     if (s1.moves != s0.moves + 1) return error.CrossingMoveCount;
 
