@@ -453,6 +453,10 @@ typedef void (*zonvie_on_external_window_close_fn)(
 #define ZONVIE_GRID_ID_POPUPMENU   (-101)
 #define ZONVIE_GRID_ID_MESSAGE     (-102)
 #define ZONVIE_GRID_ID_MSG_HISTORY (-103)
+/* The separator line above a scrolled message grid (msg_set_pos `scrolled`):
+   not a window of its own but a one-row layer on grid 1, drawn like any other
+   layer. It carries ZONVIE_LAYER_MSG and takes no mouse input. */
+#define ZONVIE_GRID_ID_MSG_SEP     (-104)
 
 /* One grid placed on one surface. A surface is a single drawable: the main
    window, or one external window. Its surface_id is the id of its root grid
@@ -2368,12 +2372,14 @@ ZONVIE_API void zonvie_core_send_mouse_input(
    nvim_input_mouse("move", "", modifier, grid_id, row, col) only while
    'mousemoveevent' is on (tracked from option_set) and only when
    (grid_id, row, col) differs from the last cell it sent, so the caller
-   need not filter. Turning the option off forgets that cell.
+   need not filter. A motion while the option is off, and any button event
+   sent with zonvie_core_send_mouse_input, forgets that cell.
    grid_id / row / col: the cell a press at the pointer would name
    (zonvie_core_resolve_pointer_px, then the grid's cell as for a press).
    Do not call while a button is held (that motion is a "drag" via
    zonvie_core_send_mouse_input) nor over frontend chrome (tabline,
-   scrollbar, sidebar, the gaps between split cards).
+   scrollbar, sidebar). A gap between split cards is no chrome: it names the
+   separator or statusline cell of grid 1, as for a press.
    modifier: as for zonvie_core_send_mouse_input; NULL is "".
    Lock-free and allocation-free until a send; any thread. */
 ZONVIE_API void zonvie_core_send_mouse_move(

@@ -345,6 +345,7 @@ const constant_pairs = .{
     .{ c.ZONVIE_GRID_ID_POPUPMENU, c_api.grid_mod.POPUPMENU_GRID_ID },
     .{ c.ZONVIE_GRID_ID_MESSAGE, c_api.grid_mod.MESSAGE_GRID_ID },
     .{ c.ZONVIE_GRID_ID_MSG_HISTORY, c_api.grid_mod.MSG_HISTORY_GRID_ID },
+    .{ c.ZONVIE_GRID_ID_MSG_SEP, c_api.grid_mod.MSG_SEP_GRID_ID },
     .{ c.ZONVIE_MSG_VIEW_MINI, @intFromEnum(c_api.zonvie_msg_view_type.mini) },
     .{ c.ZONVIE_MSG_VIEW_EXT_FLOAT, @intFromEnum(c_api.zonvie_msg_view_type.ext_float) },
     .{ c.ZONVIE_MSG_VIEW_CONFIRM, @intFromEnum(c_api.zonvie_msg_view_type.confirm) },

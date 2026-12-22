@@ -691,8 +691,10 @@ pub const ShaderColors = struct {
 };
 
 /// Admits a "move" mouse event only when it names a different cell than the
-/// last one admitted, and none while 'mousemoveevent' is off. Off forgets the
-/// last cell, so the first motion after turning it on is always reported.
+/// last one admitted, and none while 'mousemoveevent' is off. A motion
+/// while it is off forgets the last cell, and so does a button event: Neovim
+/// compares a move with the last mouse event of any kind, so after a drag the
+/// cell last moved to is news again.
 /// The cell is packed into one atomic word (grid, row and col truncated to
 /// 32/16/16 bits): a collision only drops a duplicate-looking event.
 pub const MouseMoveFilter = struct {
@@ -701,13 +703,17 @@ pub const MouseMoveFilter = struct {
 
     pub fn admit(self: *MouseMoveFilter, enabled: bool, grid_id: i64, row: i32, col: i32) bool {
         if (!enabled) {
-            self.last.store(none, .monotonic);
+            self.forget();
             return false;
         }
         const key: u64 = (@as(u64, @as(u32, @truncate(@as(u64, @bitCast(grid_id))))) << 32) |
             (@as(u64, @as(u16, @truncate(@as(u32, @bitCast(row))))) << 16) |
             @as(u64, @as(u16, @truncate(@as(u32, @bitCast(col)))));
         return self.last.swap(key, .monotonic) != key;
+    }
+
+    pub fn forget(self: *MouseMoveFilter) void {
+        self.last.store(none, .monotonic);
     }
 };
 
@@ -720,9 +726,12 @@ test "MouseMoveFilter: off sends nothing, on sends once per cell" {
     try std.testing.expect(f.admit(true, 2, 4, 5)); // row changed
     try std.testing.expect(f.admit(true, 5, 4, 5)); // grid changed, same cell
     try std.testing.expect(f.admit(true, 2, 4, 5)); // and back
-    // Turning the option off forgets the cell: the first motion after it is
-    // turned on again is reported even on the same cell.
+    // A motion while the option is off forgets the cell: the next one with it
+    // on is reported even on the same cell.
     try std.testing.expect(!f.admit(false, 2, 4, 5));
+    try std.testing.expect(f.admit(true, 2, 4, 5));
+    // So does a button event.
+    f.forget();
     try std.testing.expect(f.admit(true, 2, 4, 5));
 }
 
@@ -4036,6 +4045,7 @@ pub const Core = struct {
         col: i32,
     ) void {
         if (!pointer_target.buttonReachesNeovim(grid_id)) return;
+        self.mouse_move_filter.forget();
         self.requestMouseInput(button, action, modifier, grid_id, row, col) catch |e| {
             self.log.write("sendMouseInput err: {any}\n", .{e});
         };

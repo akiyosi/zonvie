@@ -1820,7 +1820,7 @@ pub fn handleRedraw(
                 grid.markCellStampBulk();
                 try onDefaultColorsSet(hl, tuples, opt_ctx, default_colors_fn);
             },
-            .option_set => try onOptionSet(grid, arena, log, tuples,opt_ctx, guifont_fn, linespace_ctx, linespace_fn),
+            .option_set => try onOptionSet(grid, arena, log, tuples, opt_ctx, guifont_fn, linespace_ctx, linespace_fn),
             .mode_info_set => try onModeInfoSet(grid, log, tuples),
             .mode_change => try onModeChange(grid, log, tuples),
             .busy_start => {
