@@ -2479,3 +2479,13 @@ test "a layer row is reset before it is drawn, unless it composites over what is
     };
 }
 
+test "scrollbarTakesPointer: always mode always, otherwise only while drawn" {
+    const takes = helpers.scrollbarTakesPointer;
+    try std.testing.expect(takes(true, 0.0));
+    try std.testing.expect(takes(true, 1.0));
+    try std.testing.expect(!takes(false, 0.0));
+    try std.testing.expect(!takes(false, 0.001));
+    try std.testing.expect(takes(false, 0.15));
+    try std.testing.expect(takes(false, 1.0));
+}
+

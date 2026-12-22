@@ -394,9 +394,15 @@ pub fn drawOverlay(
     return app_mod.drawScrollbarOverlayOverUnderlay(g, vb, vb_bytes, verts[0..n], rect);
 }
 
+/// The part of the bar a press or a 'mousemoveevent' move at the point would
+/// land on; .none while a hover/scroll bar is hidden, so the grid gets it.
 pub fn hitTest(app: *App, sf: Surface, client_width: i32, client_height: i32, mouse_x: i32, mouse_y: i32) ScrollbarHit {
-    if (!app.config.scrollbar.enabled) return .none;
+    if (!takesPointer(app, sf)) return .none;
     return scrollbarHitFrom(geometry(app, sf, client_width, client_height), mouse_x, mouse_y);
+}
+
+fn takesPointer(app: *App, sf: Surface) bool {
+    return app.config.scrollbar.enabled and app_mod.scrollbarTakesPointer(app.config.scrollbar.isAlways(), sf.state.alpha);
 }
 
 /// Page the grid this scrollbar shows (-1 = up, 1 = down), so a float the
@@ -411,7 +417,7 @@ pub fn mouseDown(app: *App, sf: Surface, mouse_x: i32, mouse_y: i32) bool {
     _ = c.GetClientRect(sf.hwnd, &client);
 
     const geom = geometry(app, sf, client.right, client.bottom);
-    const hit: ScrollbarHit = if (app.config.scrollbar.enabled) scrollbarHitFrom(geom, mouse_x, mouse_y) else .none;
+    const hit: ScrollbarHit = if (takesPointer(app, sf)) scrollbarHitFrom(geom, mouse_x, mouse_y) else .none;
     if (applog.isEnabled()) applog.appLog("[scrollbar] mouseDown grid={d} x={d} y={d} hit={s}\n", .{ sf.root_grid, mouse_x, mouse_y, @tagName(hit) });
 
     if (app.corep == null) return false;
@@ -539,7 +545,8 @@ pub fn hover(app: *App, sf: Surface, mouse_x: i32, mouse_y: i32) bool {
     if (!app.config.scrollbar.enabled or !app.config.scrollbar.isHover()) return false;
     var client: c.RECT = undefined;
     _ = c.GetClientRect(sf.hwnd, &client);
-    const in_track = hitTest(app, sf, client.right, client.bottom, mouse_x, mouse_y) != .none;
+    // Geometry only: entering the strip has to show a hidden bar.
+    const in_track = scrollbarHitFrom(geometry(app, sf, client.right, client.bottom), mouse_x, mouse_y) != .none;
     if (in_track and !sf.state.hover) {
         sf.state.hover = true;
         show(app, sf);
