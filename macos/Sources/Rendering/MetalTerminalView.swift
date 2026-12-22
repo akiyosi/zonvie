@@ -39,14 +39,23 @@ func neovimModifierString(_ flags: NSEvent.ModifierFlags) -> String {
 /// grid. A knob drag runs in NSScroller's own tracking loop and is unaffected.
 final class SurfaceScroller: NSScroller {
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if !ZonvieConfig.shared.scrollbar.isAlways, drawnAlpha <= 0.001 { return nil }
+        if !ZonvieConfig.shared.scrollbar.isAlways, !isOnScreen { return nil }
         return super.hitTest(point)
     }
 
-    /// The alpha on screen: mid-fade the model value is already the target.
-    private var drawnAlpha: CGFloat {
-        if let presented = layer?.presentation() { return CGFloat(presented.opacity) }
-        return alphaValue
+    /// Whether a frame showing the bar has reached the screen. The
+    /// presentation opacity is computed in-process from the moment the fade
+    /// was committed, so it is above zero before the window server has shown
+    /// any frame of it; the first such frame lands one refresh after the
+    /// commit. An uncommitted fade has no begin time yet: nothing is shown.
+    private var isOnScreen: Bool {
+        guard let layer else { return alphaValue > 0.001 }
+        let presented = layer.presentation()?.opacity ?? Float(alphaValue)
+        if presented <= 0.001 { return false }
+        guard let fade = layer.animation(forKey: "opacity") else { return true }
+        if fade.beginTime <= 0 { return false }
+        let refresh = window?.screen?.minimumRefreshInterval ?? (1.0 / 60.0)
+        return layer.convertTime(CACurrentMediaTime(), from: nil) >= fade.beginTime + refresh
     }
 }
 
