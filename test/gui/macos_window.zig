@@ -590,8 +590,8 @@ pub fn clickAt(pid: i32, x: f64, y: f64) bool {
 }
 
 /// The pieces of a click, posted one at a time so a caller can hold the
-/// button or time the press against the move. Press and release are
-/// ownership-checked; drag events are not, since the button is down.
+/// button or time the press against the move. The press is ownership-checked;
+/// drags and the release are not, since the button is down and must come up.
 pub fn pressAt(pid: i32, x: f64, y: f64) bool {
     return postMouseChecked(pid, kCGEventLeftMouseDown, x, y);
 }

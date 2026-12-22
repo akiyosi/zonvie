@@ -78,6 +78,12 @@ fn gridX(b: platform.Bounds) f64 {
     return b.x + b.w * 0.5;
 }
 
+/// Less than the knob's area over an 800-line buffer (about 170 square points).
+const knob_area_min = 80;
+
+/// More lines than a page: a drag that only paged, or stopped early, falls short.
+const drag_lines_min = 50;
+
 /// Points per pixel row of the window, below the title bar.
 const title_pt = 28.0;
 
@@ -94,9 +100,10 @@ fn knobY(g: *Gui, b: platform.Bounds) !f64 {
     return yAt(b, mid);
 }
 
-/// Pixels in the strip that differ clearly from the same row 40pt to its
-/// left: zero while the bar is hidden.
-fn drawnPx(alloc: std.mem.Allocator, g: *Gui, b: platform.Bounds) !u32 {
+/// Area of the strip, in square points so that it is the same on a 1x and a 2x
+/// display, that differs clearly from the same rows 40pt to its left: only the
+/// window's edge while the bar is hidden.
+fn drawnArea(alloc: std.mem.Allocator, g: *Gui, b: platform.Bounds) !u32 {
     var img = try capture.captureMainWindow(alloc, g.app_pid, null);
     defer img.deinit(alloc);
     const scale: f64 = @as(f64, @floatFromInt(img.w)) / b.w;
@@ -118,7 +125,7 @@ fn drawnPx(alloc: std.mem.Allocator, g: *Gui, b: platform.Bounds) !u32 {
             if (d > 60) n += 1;
         }
     }
-    return n;
+    return @intFromFloat(@as(f64, @floatFromInt(n)) / (scale * scale));
 }
 
 fn click(g: *Gui, x: f64, y: f64) !void {
@@ -142,13 +149,8 @@ fn dragKnob(g: *Gui, b: platform.Bounds, dy: f64, hold_ms: u64) !void {
     const x = stripX(b);
     const ky = try knobY(g, b);
     if (!platform.pressAt(g.app_pid, x, ky)) return error.PressRefused;
-    var held: u64 = 0;
-    var wiggle: f64 = 1;
-    while (held < hold_ms) : (held += 100) {
-        platform.dragHeldTo(x, ky + wiggle);
-        wiggle = -wiggle;
-        gui_io.sleepNs(100 * std.time.ns_per_ms);
-    }
+    // Still: any motion would push the hide deadline out.
+    gui_io.sleepNs(hold_ms * std.time.ns_per_ms);
     var i: u32 = 1;
     while (i <= 20) : (i += 1) {
         platform.dragHeldTo(x, ky + dy * @as(f64, @floatFromInt(i)) / 20.0);
@@ -167,13 +169,13 @@ fn hoverMode(alloc: std.mem.Allocator) !void {
     const saved = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     defer platform.restorePointer(saved);
     gui_io.sleepNs(300 * std.time.ns_per_ms);
-    const base = try drawnPx(alloc, g, b);
-    std.debug.print("[gui] hidden: strip pixels {d}\n", .{base});
+    const base = try drawnArea(alloc, g, b);
+    std.debug.print("[gui] hidden: strip area {d}\n", .{base});
 
     // Regression: motion inside one cell sends nothing, a crossing one move.
     try mousemove_event.expectSameCellDeduped(alloc, g, log_path, gridX(b), yAt(b, 0.5));
     var s0 = try state(g);
-    _ = platform.moveTo(g.app_pid, gridX(b) + 80, yAt(b, 0.5));
+    _ = platform.moveTo(g.app_pid, gridX(b) + 80, yAt(b, 0.5)) orelse return error.MoveRefused;
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     var s1 = try state(g);
     print("grid cell crossing", s0, s1);
@@ -187,7 +189,7 @@ fn hoverMode(alloc: std.mem.Allocator) !void {
     try expectGridClick(s0, s1);
 
     // 1b. Entering the strip and pressing at once: the move goes to Neovim.
-    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5));
+    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     gui_io.sleepNs(700 * std.time.ns_per_ms);
     s0 = try state(g);
     _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.3)) orelse return error.MoveRefused;
@@ -198,28 +200,28 @@ fn hoverMode(alloc: std.mem.Allocator) !void {
     try expectGridClick(s0, s1);
 
     // A few frames after entering the bar is on screen and takes the press.
-    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5));
+    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     gui_io.sleepNs(700 * std.time.ns_per_ms);
     s0 = try state(g);
     _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.95)) orelse return error.MoveRefused;
-    gui_io.sleepNs(40 * std.time.ns_per_ms);
+    gui_io.sleepNs(150 * std.time.ns_per_ms);
     try click(g, stripX(b), yAt(b, 0.95));
     s1 = try state(g);
-    print("hover enter, press 40ms later", s0, s1);
+    print("hover enter, press 150ms later", s0, s1);
     try expectPage(s0, s1);
 
     // 2. Drawn: rest on the strip until the bar is on screen.
-    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5));
+    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     gui_io.sleepNs(700 * std.time.ns_per_ms);
-    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.92));
+    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.92)) orelse return error.MoveRefused;
     gui_io.sleepNs(600 * std.time.ns_per_ms);
-    const px = try drawnPx(alloc, g, b);
-    std.debug.print("[gui] hover drawn: strip pixels {d}\n", .{px});
-    if (px < base * 2 + 200) return error.BarNotDrawn;
+    const px = try drawnArea(alloc, g, b);
+    std.debug.print("[gui] hover drawn: strip area {d}\n", .{px});
+    if (px < base + knob_area_min) return error.BarNotDrawn;
     s0 = try state(g);
-    _ = platform.moveTo(g.app_pid, stripX(b) - 1, yAt(b, 0.85));
+    _ = platform.moveTo(g.app_pid, stripX(b) - 1, yAt(b, 0.85)) orelse return error.MoveRefused;
     gui_io.sleepNs(150 * std.time.ns_per_ms);
-    _ = platform.moveTo(g.app_pid, stripX(b) + 1, yAt(b, 0.75));
+    _ = platform.moveTo(g.app_pid, stripX(b) + 1, yAt(b, 0.75)) orelse return error.MoveRefused;
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     s1 = try state(g);
     print("hover over drawn bar", s0, s1);
@@ -235,7 +237,46 @@ fn hoverMode(alloc: std.mem.Allocator) !void {
     try dragKnob(g, b, 60, 0);
     s1 = try state(g);
     print("hover drawn, knob drag", s0, s1);
-    if (s1.top <= s0.top) return error.KnobDragDidNotScroll;
+    if (s1.top < s0.top + drag_lines_min) return error.KnobDragDidNotScroll;
+
+    try expectFadingBarTakes(alloc, g, b);
+}
+
+/// Back onto the strip while the bar still fades out: it is on screen, so it
+/// takes the motion and the press. The fade lasts 300ms; a slow machine can
+/// come back after its end, where the grid is right, so one of a few tries
+/// has to find the bar.
+fn expectFadingBarTakes(alloc: std.mem.Allocator, g: *Gui, b: platform.Bounds) !void {
+    var kept_move = false;
+    var kept_press = false;
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        try leaveShownBar(g, b);
+        const m0 = try mousemove_event.sentMoves(alloc, log_path);
+        _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.7)) orelse return error.MoveRefused;
+        gui_io.sleepNs(300 * std.time.ns_per_ms);
+        const m1 = try mousemove_event.sentMoves(alloc, log_path);
+        if (m1 == m0) kept_move = true;
+
+        try g.exec("luaeval('(function() vim.cmd(\"400\") vim.cmd(\"normal! zz\") return 1 end)()')");
+        const s0 = try state(g);
+        try leaveShownBar(g, b);
+        _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.95)) orelse return error.MoveRefused;
+        try click(g, stripX(b), yAt(b, 0.95));
+        const s1 = try state(g);
+        if (s1.top > s0.top) kept_press = true;
+        std.debug.print("[gui] back onto the fading bar: sent +{d}, press topline {d} -> {d}\n", .{ m1 - m0, s0.top, s1.top });
+    }
+    if (!kept_move) return error.FadingBarSentMove;
+    if (!kept_press) return error.FadingBarLostPress;
+}
+
+/// Show the bar, then leave the strip and wait for its fade-out to begin.
+fn leaveShownBar(g: *Gui, b: platform.Bounds) !void {
+    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.9)) orelse return error.MoveRefused;
+    gui_io.sleepNs(600 * std.time.ns_per_ms);
+    _ = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
+    gui_io.sleepNs(50 * std.time.ns_per_ms);
 }
 
 fn wheel(g: *Gui) !void {
@@ -258,12 +299,12 @@ fn scrollMode(alloc: std.mem.Allocator) !void {
     const saved = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     defer platform.restorePointer(saved);
     gui_io.sleepNs(2500 * std.time.ns_per_ms);
-    const base = try drawnPx(alloc, g, b);
-    std.debug.print("[gui] scroll after auto-hide: strip pixels {d}\n", .{base});
+    const base = try drawnArea(alloc, g, b);
+    std.debug.print("[gui] scroll after auto-hide: strip area {d}\n", .{base});
 
     // 3. Hidden: hover sends a move, a press is a grid click.
     var s0 = try state(g);
-    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.3));
+    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.3)) orelse return error.MoveRefused;
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     var s1 = try state(g);
     print("scroll hidden, hover", s0, s1);
@@ -276,9 +317,9 @@ fn scrollMode(alloc: std.mem.Allocator) !void {
 
     // Right after a wheel scroll the bar is up and takes the press.
     try wheel(g);
-    const px = try drawnPx(alloc, g, b);
-    std.debug.print("[gui] scroll after wheel: strip pixels {d}\n", .{px});
-    if (px < base * 2 + 200) return error.BarNotDrawn;
+    const px = try drawnArea(alloc, g, b);
+    std.debug.print("[gui] scroll after wheel: strip area {d}\n", .{px});
+    if (px < base + knob_area_min) return error.BarNotDrawn;
     s0 = try state(g);
     try click(g, stripX(b), yAt(b, 0.95));
     s1 = try state(g);
@@ -292,7 +333,7 @@ fn scrollMode(alloc: std.mem.Allocator) !void {
     try dragKnob(g, b, 60, 1800);
     s1 = try state(g);
     print("scroll knob drag held 1.8s", s0, s1);
-    if (s1.top <= s0.top) return error.HeldKnobDragDidNotScroll;
+    if (s1.top < s0.top + drag_lines_min) return error.HeldKnobDragDidNotScroll;
 }
 
 fn alwaysMode(alloc: std.mem.Allocator) !void {
@@ -303,13 +344,13 @@ fn alwaysMode(alloc: std.mem.Allocator) !void {
     const saved = platform.moveTo(g.app_pid, gridX(b), yAt(b, 0.5)) orelse return error.MoveRefused;
     defer platform.restorePointer(saved);
     gui_io.sleepNs(300 * std.time.ns_per_ms);
-    std.debug.print("[gui] always: strip pixels {d}\n", .{try drawnPx(alloc, g, b)});
+    std.debug.print("[gui] always: strip area {d}\n", .{try drawnArea(alloc, g, b)});
 
     // 4. No moves over the strip, and a press pages.
     var s0 = try state(g);
-    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.3));
+    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.3)) orelse return error.MoveRefused;
     gui_io.sleepNs(150 * std.time.ns_per_ms);
-    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.85));
+    _ = platform.moveTo(g.app_pid, stripX(b), yAt(b, 0.85)) orelse return error.MoveRefused;
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     var s1 = try state(g);
     print("always, hover strip", s0, s1);

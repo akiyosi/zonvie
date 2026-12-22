@@ -77,8 +77,8 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try g.exec("luaeval('(function() vim.o.mousemoveevent = false return 1 end)()')");
     gui_io.sleepNs(300 * std.time.ns_per_ms);
     const off0 = try sentMoves(alloc, log_path);
-    _ = platform.moveTo(g.app_pid, b.x + b.w * 0.75, b.y + b.h * 0.60);
-    _ = platform.moveTo(g.app_pid, b.x + b.w * 0.25, b.y + b.h * 0.85);
+    _ = platform.moveTo(g.app_pid, b.x + b.w * 0.75, b.y + b.h * 0.60) orelse return error.MoveRefused;
+    _ = platform.moveTo(g.app_pid, b.x + b.w * 0.25, b.y + b.h * 0.85) orelse return error.MoveRefused;
     gui_io.sleepNs(500 * std.time.ns_per_ms);
     const off = try sentMoves(alloc, log_path) - off0;
     std.debug.print("[gui] moves with mousemoveevent off: {d}\n", .{off});
@@ -90,7 +90,7 @@ const settle_ns = 100 * std.time.ns_per_ms;
 /// Moves the app has sent so far. Read from its log, since Neovim itself drops
 /// a move that repeats the last cell: a <MouseMove> count cannot tell whether
 /// one was sent.
-fn sentMoves(alloc: std.mem.Allocator, log: []const u8) !usize {
+pub fn sentMoves(alloc: std.mem.Allocator, log: []const u8) !usize {
     return app_log.countLinesSince(alloc, log, ") move mod=", 0);
 }
 
