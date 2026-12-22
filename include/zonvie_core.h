@@ -2363,6 +2363,27 @@ ZONVIE_API void zonvie_core_send_mouse_input(
     int32_t col
 );
 
+/* Pointer motion with no mouse button held, for Neovim's 'mousemoveevent'.
+   Call on every such motion over a grid cell; the core sends
+   nvim_input_mouse("move", "", modifier, grid_id, row, col) only while
+   'mousemoveevent' is on (tracked from option_set) and only when
+   (grid_id, row, col) differs from the last cell it sent, so the caller
+   need not filter. Turning the option off forgets that cell.
+   grid_id / row / col: the cell a press at the pointer would name
+   (zonvie_core_resolve_pointer_px, then the grid's cell as for a press).
+   Do not call while a button is held (that motion is a "drag" via
+   zonvie_core_send_mouse_input) nor over frontend chrome (tabline,
+   scrollbar, sidebar, the gaps between split cards).
+   modifier: as for zonvie_core_send_mouse_input; NULL is "".
+   Lock-free and allocation-free until a send; any thread. */
+ZONVIE_API void zonvie_core_send_mouse_move(
+    zonvie_core *core,
+    const char *modifier,
+    int64_t grid_id,
+    int32_t row,
+    int32_t col
+);
+
 // Notify view/cell pixel metrics to core.
 // Core computes rows/cols and sends nvim_ui_try_resize internally (with suppression).
 ZONVIE_API void zonvie_core_update_layout_px(

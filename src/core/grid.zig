@@ -195,6 +195,10 @@ pub const MESSAGE_GRID_ID: i64 = -102;
 /// Reserved grid ID for msg_history_show (displayed as external window).
 pub const MSG_HISTORY_GRID_ID: i64 = -103;
 
+/// Reserved grid ID for the msgsep line drawn above a scrolled message grid
+/// (msg_set_pos `scrolled`). A one-row layer on grid 1, never a mouse target.
+pub const MSG_SEP_GRID_ID: i64 = -104;
+
 // Neovim supplies grid dimensions over RPC. Bound them before multiplying or
 // allocating so a malformed/hostile peer cannot request multi-gigabyte grids.
 // The row/column caps match the frontend row-storage safety limit; the cell cap
@@ -1434,6 +1438,15 @@ pub const Grid = struct {
     /// on_grid_destroy. Best effort: on allocation failure the id is dropped
     /// and the frontend just keeps the buffers.
     destroyed_pending: std.ArrayListUnmanaged(i64) = .empty,
+
+    /// The message grid whose msgsep line MSG_SEP_GRID_ID currently shows,
+    /// or 0 when the separator is hidden.
+    msg_sep_owner: i64 = 0,
+
+    /// Neovim's 'mousemoveevent', from option_set. Written by the redraw
+    /// thread under grid_mu; read lock-free by the input path
+    /// (Core.sendMouseMove), which must not wait on a flush.
+    mouse_move_event: std.atomic.Value(bool) = .init(false),
 
     // O(1) aggregate allocation budget accounting for cells plus every
     // sub-grid. Updated only after a resize/destroy transaction commits.
@@ -3310,6 +3323,29 @@ pub const Grid = struct {
             self.cursor_rev +%= 1;
         }
         if (was_visible) self.glyph_working_set_rev +%= 1;
+    }
+
+    /// Show the msgsep line for message grid `owner` on grid 1's row
+    /// `row`, as Neovim's compositor does for a scrolled message grid
+    /// (ui_compositor.c: a full-width line of `sep_char` in MsgSeparator,
+    /// at the message grid's own z-order). Cells are rewritten only when
+    /// they differ, so a repeated msg_set_pos dirties nothing.
+    pub fn showMsgSeparator(self: *Grid, owner: i64, row: u32, cp: u32, hl: u32, zindex: i64, compindex: i64) !void {
+        const id = MSG_SEP_GRID_ID;
+        const cols = self.cols;
+        const fits = if (self.sub_grids.getPtr(id)) |sg| sg.rows == 1 and sg.cols == cols else false;
+        if (!fits) try self.resizeGrid(id, 1, cols);
+        var c: u32 = 0;
+        while (c < cols) : (c += 1) self.putCellGrid(id, 0, c, cp, hl);
+        try self.setWinFloatPos(id, 0, row, 0, zindex, compindex, 1, false);
+        self.msg_sep_owner = owner;
+    }
+
+    /// Hide the msgsep line, if shown. The one-row buffer is kept for reuse.
+    pub fn hideMsgSeparator(self: *Grid) !void {
+        if (self.msg_sep_owner == 0) return;
+        self.msg_sep_owner = 0;
+        try self.hideWin(MSG_SEP_GRID_ID);
     }
 
     /// Mark a grid as external (displayed in a separate top-level window).
