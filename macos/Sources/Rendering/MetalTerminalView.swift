@@ -33,6 +33,23 @@ func neovimModifierString(_ flags: NSEvent.ModifierFlags) -> String {
     return String(cString: buf)
 }
 
+/// The surface's scroller. A view at alpha 0 still takes hits, so outside
+/// "always" mode it declines them while not drawn: a press or a
+/// 'mousemoveevent' move over a hidden (or not yet faded-in) bar reaches the
+/// grid. A knob drag runs in NSScroller's own tracking loop and is unaffected.
+final class SurfaceScroller: NSScroller {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !ZonvieConfig.shared.scrollbar.isAlways, drawnAlpha <= 0.001 { return nil }
+        return super.hitTest(point)
+    }
+
+    /// The alpha on screen: mid-fade the model value is already the target.
+    private var drawnAlpha: CGFloat {
+        if let presented = layer?.presentation() { return CGFloat(presented.opacity) }
+        return alphaValue
+    }
+}
+
 /// One surface's scrollbar: which grid its knob shows, when the knob moves,
 /// shows and hides, and what a click or drag on it asks the core for.
 ///
@@ -2240,7 +2257,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
 
     lazy var verticalScroller: NSScroller = {
-        let scroller = NSScroller()
+        let scroller = SurfaceScroller()
         scroller.scrollerStyle = .legacy
         scroller.controlSize = .regular
         scroller.knobProportion = 0.2  // Initial value
