@@ -53,6 +53,9 @@ final class SurfaceScroller: NSScroller {
         let presented = layer.presentation()?.opacity ?? Float(alphaValue)
         if presented <= 0.001 { return false }
         guard let fade = layer.animation(forKey: "opacity") else { return true }
+        // A fade that starts from a visible bar (a fade-out, or a fade-in that
+        // reverses one) finds it on screen already.
+        if let from = (fade as? CABasicAnimation)?.fromValue as? NSNumber, from.floatValue > 0.001 { return true }
         if fade.beginTime <= 0 { return false }
         let refresh = window?.screen?.minimumRefreshInterval ?? (1.0 / 60.0)
         return layer.convertTime(CACurrentMediaTime(), from: nil) >= fade.beginTime + refresh
