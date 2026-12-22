@@ -907,13 +907,14 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
     }
     const cp = app.corep orelse return;
     const name = claimName(p.claim.owner) orelse {
-        // No button: a 'mousemoveevent' move on the cell a press would name.
+        // No press Neovim knows of: a 'mousemoveevent' move on the cell a press
+        // would name, unless the chrome, a panel or the bar holds a button.
         // The chrome and the panels took theirs above. The scrollbar takes no
         // hover motion of its own, so the cell under it is skipped here as a
         // press there would be. The core drops the move while the option is
         // off and for a cell already sent.
         const hc = updateHoverCursor(p, cp, x, y) orelse return;
-        if (p.bar_held or scrollbar.takesPress(p.app, p.surface_id, x, y)) return;
+        if (p.buttons_down != 0 or scrollbar.takesPress(p.app, p.surface_id, x, y)) return;
         var mods: [5]u8 = undefined;
         const m = keymap.mouseModString(zwl_mods(), &mods);
         core.zonvie_core_send_mouse_move(cp, m.ptr, hc.grid_id, hc.row, hc.col);
@@ -931,6 +932,7 @@ fn onPointerMotion(_: ?*anyopaque, sx: f64, sy: f64) callconv(.c) void {
 fn onPointerLeave(_: ?*anyopaque) callconv(.c) void {
     const app = window.app;
     const p = if (ext_window.pointer_target) |e| &e.pointer else &app.pointer;
+    p.buttons_down = 0;
     if (ext_window.pointer_target == null) chrome.leave(app);
     pointer_rules.panelLeft(p);
     scrollbar.leave(app, p.surface_id);
@@ -947,7 +949,7 @@ fn onPointerLeave(_: ?*anyopaque) callconv(.c) void {
 ///      would name it. A busy core (-1) keeps the last hand or text;
 ///   3. the text shape.
 /// Returns the cell a press there names when the press would reach Neovim
-/// (null over a panel or the scrollbar).
+/// (null over a panel, and over a divider the scrollbar covers).
 fn updateHoverCursor(p: *pointer_rules.Pointer, cp: *core.zonvie_core, x: f64, y: f64) ?pointer_rules.Cell {
     if (pointer_rules.panelAt(p, x, y) != null) {
         showEditorCursor(p, .text);
@@ -1074,6 +1076,10 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
     const p = if (ext) |e| &e.pointer else &app.pointer;
     const cp = app.corep orelse return;
     const left = code == 0x110;
+    if (code >= 0x110 and code < 0x118) {
+        const bit = @as(u8, 1) << @intCast(code - 0x110);
+        if (pressed != 0) p.buttons_down |= bit else p.buttons_down &= ~bit;
+    }
     if (pressed != 0) {
         // The frontend's own regions first, then the panels drawn over the
         // grids: neither press reaches Neovim.
