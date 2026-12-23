@@ -717,6 +717,21 @@ pub const MouseMoveFilter = struct {
     }
 };
 
+test "wantsMouseMove follows the option and forgets the cell while it is off" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try std.testing.expect(!core.wantsMouseMove());
+    core.grid.mouse_move_event.store(true, .release);
+    try std.testing.expect(core.wantsMouseMove());
+    try std.testing.expect(core.mouse_move_filter.admit(true, 2, 3, 4));
+    // On, asking leaves the cell alone; off, the motion forgets it.
+    try std.testing.expect(core.wantsMouseMove());
+    try std.testing.expect(!core.mouse_move_filter.admit(true, 2, 3, 4));
+    core.grid.mouse_move_event.store(false, .release);
+    try std.testing.expect(!core.wantsMouseMove());
+    try std.testing.expect(core.mouse_move_filter.admit(true, 2, 3, 4));
+}
+
 test "MouseMoveFilter: off sends nothing, on sends once per cell" {
     var f: MouseMoveFilter = .{};
     try std.testing.expect(!f.admit(false, 2, 3, 4));
@@ -4054,6 +4069,15 @@ pub const Core = struct {
         self.requestMouseInput(button, action, modifier, grid_id, row, col) catch |e| {
             self.log.write("sendMouseInput err: {any}\n", .{e});
         };
+    }
+
+    /// Whether sendMouseMove would consider a motion now, for a caller that
+    /// has to work out the cell first. Off, it forgets the last cell, as
+    /// sendMouseMove does for the motion the caller then skips.
+    pub fn wantsMouseMove(self: *Core) bool {
+        if (self.grid.mouse_move_event.load(.acquire)) return true;
+        self.mouse_move_filter.forget();
+        return false;
     }
 
     /// Pointer motion with no button held, at cell (row, col) of `grid_id`

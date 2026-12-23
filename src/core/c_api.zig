@@ -3261,6 +3261,12 @@ pub export fn zonvie_core_send_mouse_input(
     box.core.sendMouseInput(btn_str, act_str, mod_str, grid_id, row, col);
 }
 
+/// Whether pointer motion is wanted ('mousemoveevent'). See the header.
+pub export fn zonvie_core_wants_mouse_move(p: ?*zonvie_core) callconv(.c) i32 {
+    if (p == null) return 0;
+    return @intFromBool(asBox(p.?).core.wantsMouseMove());
+}
+
 /// Pointer motion with no button held ('mousemoveevent'). See the header.
 pub export fn zonvie_core_send_mouse_move(
     p: ?*zonvie_core,

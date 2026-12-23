@@ -6599,7 +6599,8 @@ pub export fn WndProc(
                     // would name, unless the chrome, a caption button or the
                     // scrollbar would take that press. Not while a scrollbar
                     // or tab drag holds the capture.
-                    if (c.GetCapture() != hwnd and
+                    if (input.wantsMouseMove(app, wParam) and
+                        c.GetCapture() != hwnd and
                         !input.pointInMainChrome(app, hwnd, @as(i32, x), @as(i32, y)) and
                         !mainUiTakesPress(hwnd, app, @as(i32, x), @as(i32, y)))
                     {

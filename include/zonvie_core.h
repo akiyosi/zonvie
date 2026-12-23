@@ -2368,19 +2368,27 @@ ZONVIE_API void zonvie_core_send_mouse_input(
     int32_t col
 );
 
+/* 1 while 'mousemoveevent' is on, else 0: lets a caller skip working out the
+   cell of a motion zonvie_core_send_mouse_move would drop. A 0 forgets the
+   last cell, as that call does while the option is off, so ask once per
+   motion and skip the call on 0. Lock-free; any thread. */
+ZONVIE_API int32_t zonvie_core_wants_mouse_move(zonvie_core *core);
+
 /* Pointer motion with no mouse button held, for Neovim's 'mousemoveevent'.
    Call on every such motion over a grid cell; the core sends
    nvim_input_mouse("move", "", modifier, grid_id, row, col) only while
    'mousemoveevent' is on (tracked from option_set) and only when
    (grid_id, row, col) differs from the last cell it sent, so the caller
-   need not filter. A motion while the option is off, and any button event
-   sent with zonvie_core_send_mouse_input, forgets that cell.
+   need not filter. A motion while the option is off, any button event sent
+   with zonvie_core_send_mouse_input, and a new Neovim session forget that
+   cell.
    grid_id / row / col: the cell a press at the pointer would name
    (zonvie_core_resolve_pointer_px, then the grid's cell as for a press).
    Do not call while any button is held, whoever took its press (motion under
    a press sent to Neovim is a "drag" via zonvie_core_send_mouse_input), nor
-   over frontend chrome (tabline, sidebar, a scrollbar while it takes presses). A gap between split cards is no chrome: it names the
-   separator or statusline cell of grid 1, as for a press.
+   over frontend chrome (tabline, sidebar, a scrollbar while it takes
+   presses). A gap between split cards is no chrome: it names the separator
+   or statusline cell of grid 1, as for a press.
    modifier: as for zonvie_core_send_mouse_input; NULL is "".
    Lock-free and allocation-free until a send; any thread. */
 ZONVIE_API void zonvie_core_send_mouse_move(
