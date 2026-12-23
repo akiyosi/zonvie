@@ -3,6 +3,7 @@
 //
 // The core drops a move that repeats the last cell, and the new server's grid
 // ids start over, so the same (grid, row, col) names a cell it has not seen.
+// Neither does a motion between the two sessions, which no server hears.
 
 const std = @import("std");
 const zc = @import("zonvie_core");
@@ -25,9 +26,11 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try h.command("set nomodified");
     const flush_before = h.flush_seq.load(.seq_cst);
     try h.command("restart");
-    try h.waitUntil(flush_before, struct {
-        fn check(before: u64, hh: *Harness) bool {
-            return hh.core.transport_kind == .socket and hh.flush_seq.load(.seq_cst) > before;
+    try h.waitUntil(@as(struct { u64, i64 }, .{ flush_before, grid }), struct {
+        fn check(ctx: struct { u64, i64 }, hh: *Harness) bool {
+            // The pointer keeps moving on the cell until the new server is there.
+            if (hh.core.transport_kind != .socket) hh.core.sendMouseMove("", ctx[1], 3, 4);
+            return hh.core.transport_kind == .socket and hh.flush_seq.load(.seq_cst) > ctx[0];
         }
     }.check, h.opts.timeout_ms);
     // The restarted server is not the harness's child.

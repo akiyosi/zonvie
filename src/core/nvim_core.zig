@@ -1892,7 +1892,9 @@ pub const Core = struct {
         self.preedit_setup_done.store(false, .monotonic);
         self.preedit_visible.store(false, .monotonic);
 
-        // The next server has seen no pointer position yet.
+        // The next server has seen no pointer position yet. Its attach sends
+        // the option again; until then a motion must not record a cell.
+        self.grid.mouse_move_event.store(false, .release);
         self.mouse_move_filter.forget();
 
         if (reset_transport) {
