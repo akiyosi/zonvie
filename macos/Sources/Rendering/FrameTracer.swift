@@ -80,6 +80,11 @@ enum FrameTraceTag: UInt32 {
     /// coreFlushEnd.a is 1 when the transaction was aborted, 0 when committed.
     case coreFlushBegin = 24
     case coreFlushEnd = 25
+    /// The main run loop between waking and sleeping again; t is the wake,
+    /// a = nanoseconds awake. A draw that starts late inside a long span
+    /// waited for the main thread; one that starts late right after a wake
+    /// was asked for late.
+    case mainAwake = 26
 }
 
 struct FrameTraceEvent {
@@ -146,6 +151,24 @@ enum FrameTracer {
             trace(.presented, a: presentedNs, b: submitNs, seq: seq)
         }
     }
+
+    /// Trace every wake-to-sleep span of the main run loop. Main thread only,
+    /// once: the observer lives as long as the app.
+    static func installMainRunLoopObserver() {
+        guard enabled, runLoopObserver == nil else { return }
+        let activities: CFRunLoopActivity = [.afterWaiting, .beforeWaiting]
+        let observer = CFRunLoopObserverCreateWithHandler(nil, activities.rawValue, true, 0) { _, activity in
+            if activity == .afterWaiting {
+                mainWokeNs = nowNs()
+            } else if mainWokeNs != 0 {
+                trace(.mainAwake, a: nowNs() - mainWokeNs, tNs: mainWokeNs)
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        runLoopObserver = observer
+    }
+    private static var runLoopObserver: CFRunLoopObserver?
+    private static var mainWokeNs: UInt64 = 0
 
     /// Install the SIGUSR1 dump handler. Called once during view setup.
     static func installDumpHandler() {

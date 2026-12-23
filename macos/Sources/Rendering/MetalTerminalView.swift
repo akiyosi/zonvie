@@ -501,6 +501,7 @@ final class MetalTerminalView: GridInputView {
 
     private func commonInit() {
         FrameTracer.installDumpHandler()
+        FrameTracer.installMainRunLoopObserver()
         installTestFullRedrawHandler()
         installTraceHoldHandler()
         guard self.device != nil else {

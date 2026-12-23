@@ -21,7 +21,7 @@ TAG = {
     19: "smoothScrollOffset",
     20: "gestureScrollInput", 21: "gestureScrollOffset",
     22: "gestureScrollClear", 23: "mainRowScrollPath",
-    24: "coreFlushBegin", 25: "coreFlushEnd",
+    24: "coreFlushBegin", 25: "coreFlushEnd", 26: "mainAwake",
 }
 VSYNC_NS = 16_666_667
 
