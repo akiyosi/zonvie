@@ -107,6 +107,9 @@ final class SessionKeyInput {
     /// Extra retain on self held while the display link may still fire;
     /// released in stopRepeatDisplayLink(). See startRepeatDisplayLink().
     private var repeatDisplayLinkContext: Unmanaged<SessionKeyInput>? = nil
+    /// The running repeat was started by beginTraceHold, so no key is down
+    /// and the safety disarm does not apply. Main thread only.
+    private var traceHold = false
 
     private static func uptimeNow() -> Double {
         return Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000.0
@@ -122,6 +125,7 @@ final class SessionKeyInput {
     func disarmKeyRepeatSynthesis(_ reason: String) {
         os_unfair_lock_lock(&keyRepeatLock)
         let wasActive = synthRepeatActive
+        traceHold = false
         synthRepeatActive = false
         keyRepeatGeneration &+= 1
         heldKeyCode = nil
@@ -144,7 +148,9 @@ final class SessionKeyInput {
         heldKeyOwner = owner
         // NSEvent.keyRepeatInterval mirrors the user's key-repeat setting.
         // Clamp defensively; 0 would spin and >1s is nonsense for repeats.
-        let interval = max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
+        // A traced hold repeats at one rate on every machine.
+        let interval = traceHold
+            ? 1.0 / 60.0 : max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
         os_unfair_lock_lock(&keyRepeatLock)
         synthInterval = interval
         synthRepeatActive = true
@@ -158,6 +164,16 @@ final class SessionKeyInput {
         // The owner's draw loop runs the safety tick; keep it running.
         (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop()
         startRepeatDisplayLink()
+    }
+
+    /// Hold `j` with no key event, for test/perf: the repeats go out from the
+    /// display-link thread exactly as a held key's do, and nothing is typed
+    /// into the rest of the system. Main thread only.
+    func beginTraceHold(owner: KeyRepeatOwner) {
+        disarmKeyRepeatSynthesis("trace hold")
+        traceHold = true
+        armHeldKey(owner: owner, code: 0x26, action: .text("j"))
+        takeOverKeyRepeat(owner: owner)
     }
 
     /// Whether `view` holds the running synthesized repeat. Its draw loop is
@@ -309,7 +325,7 @@ final class SessionKeyInput {
         os_unfair_lock_lock(&keyRepeatLock)
         let active = synthRepeatActive
         os_unfair_lock_unlock(&keyRepeatLock)
-        guard active else { return }
+        guard active, !traceHold else { return }
         // Safety net: lost keyUps (Cmd-Tab etc.) and IME activation must
         // never leave a key repeating forever. Asked of the view holding the
         // key, which is an external window's whenever one started the repeat.

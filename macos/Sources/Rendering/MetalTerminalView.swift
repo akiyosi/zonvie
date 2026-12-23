@@ -484,9 +484,25 @@ final class MetalTerminalView: GridInputView {
         testFullRedrawSource = src
     }
 
+    /// test/perf's `hold` scenario: with tracing on and ZONVIE_TRACE_HOLD=1,
+    /// SIGUSR2 holds `j` until the app exits.
+    private var traceHoldSource: DispatchSourceSignal?
+    private func installTraceHoldHandler() {
+        guard FrameTracer.enabled, ProcessInfo.processInfo.environment["ZONVIE_TRACE_HOLD"] == "1" else { return }
+        signal(SIGUSR2, SIG_IGN)
+        let src = DispatchSource.makeSignalSource(signal: SIGUSR2, queue: .main)
+        src.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.core?.keyInput.beginTraceHold(owner: self)
+        }
+        src.resume()
+        traceHoldSource = src
+    }
+
     private func commonInit() {
         FrameTracer.installDumpHandler()
         installTestFullRedrawHandler()
+        installTraceHoldHandler()
         guard self.device != nil else {
             ZonvieCore.appLog("[View] Failed to create MTLDevice - Metal not available")
             return
