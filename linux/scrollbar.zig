@@ -117,8 +117,10 @@ pub fn geometry(vp: Viewport, w_px: f32, h_px: f32, scale: f32) Geometry {
 
 pub const Hit = enum { none, knob, track_above, track_below };
 
-pub fn hitTest(g: Geometry, x: f32, y: f32) Hit {
-    if (!g.scrollable) return .none;
+/// With nothing to scroll, only an always-mode bar is there to hit. Its knob
+/// spans the track, so a press on it is a drag with no travel.
+pub fn hitTest(g: Geometry, is_always: bool, x: f32, y: f32) Hit {
+    if (!g.scrollable and !is_always) return .none;
     if (x < g.track_left or x > g.track_right or y < g.track_top or y > g.track_bottom) return .none;
     if (y >= g.knob_top and y <= g.knob_bottom) return .knob;
     return if (y < g.knob_top) .track_above else .track_below;
@@ -289,7 +291,7 @@ pub fn takesPress(app: *App, id: i64, x: f64, y: f64) bool {
     if (sf.st.alpha <= 0.001 and !app.scrollbar_cfg.isAlways()) return false;
     const g = surfaceGeometry(app, sf) orelse return false;
     const px = toPx(app, x, y);
-    return hitTest(g, px[0], px[1]) != .none;
+    return hitTest(g, app.scrollbar_cfg.isAlways(), px[0], px[1]) != .none;
 }
 
 /// A press at logical (x, y) on surface `id`. True when the bar took it.
@@ -299,7 +301,7 @@ pub fn press(app: *App, id: i64, x: f64, y: f64) bool {
     if (sf.st.alpha <= 0.001 and !app.scrollbar_cfg.isAlways()) return false;
     const g = surfaceGeometry(app, sf) orelse return false;
     const px = toPx(app, x, y);
-    const hit = hitTest(g, px[0], px[1]);
+    const hit = hitTest(g, app.scrollbar_cfg.isAlways(), px[0], px[1]);
     applog.appLog("[scrollbar] press surface={d} hit={s}\n", .{ id, @tagName(hit) });
     switch (hit) {
         .none => return false,
@@ -411,7 +413,7 @@ fn hover(app: *App, sf: Surface, px: [2]f32) void {
     const cfg = app.scrollbar_cfg;
     if (!cfg.isHover()) return;
     const g = surfaceGeometry(app, sf) orelse return;
-    const in_track = hitTest(g, px[0], px[1]) != .none;
+    const in_track = hitTest(g, cfg.isAlways(), px[0], px[1]) != .none;
     if (in_track and !sf.st.hover) {
         sf.st.hover = true;
         show(app, sf);
@@ -475,10 +477,21 @@ test "the knob's pixel is a function of the buffer's line count: a longer buffer
 
 test "a press finds the knob or the track either side of it" {
     const g = geometry(.{ .topline = 25, .botline = 50, .line_count = 100 }, 800, 604, 1);
-    try testing.expectEqual(Hit.knob, hitTest(g, 790, (g.knob_top + g.knob_bottom) / 2));
-    try testing.expectEqual(Hit.track_above, hitTest(g, 790, g.knob_top - 5));
-    try testing.expectEqual(Hit.track_below, hitTest(g, 790, g.knob_bottom + 5));
-    try testing.expectEqual(Hit.none, hitTest(g, 400, 300));
+    try testing.expectEqual(Hit.knob, hitTest(g, false, 790, (g.knob_top + g.knob_bottom) / 2));
+    try testing.expectEqual(Hit.track_above, hitTest(g, false, 790, g.knob_top - 5));
+    try testing.expectEqual(Hit.track_below, hitTest(g, false, 790, g.knob_bottom + 5));
+    try testing.expectEqual(Hit.none, hitTest(g, false, 400, 300));
+}
+
+test "with nothing to scroll, the strip is the bar's in always mode only" {
+    const g = geometry(.{ .topline = 0, .botline = 10, .line_count = 10 }, 800, 604, 1);
+    for ([_]f32{ g.track_top, 300, g.track_bottom }) |y| {
+        try testing.expectEqual(Hit.knob, hitTest(g, true, 790, y));
+        try testing.expectEqual(Hit.none, hitTest(g, false, 790, y));
+    }
+    try testing.expectEqual(Hit.none, hitTest(g, true, 400, 300));
+    // No travel: a drag from here moves nothing.
+    try testing.expectEqual(g.track_bottom - g.track_top, g.knob_bottom - g.knob_top);
 }
 
 test "the column layout takes the track's strip off the grid, the overlay nothing" {

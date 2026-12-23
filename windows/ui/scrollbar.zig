@@ -357,9 +357,12 @@ fn scrollbarVerticesFrom(
 /// Which part of an already-resolved scrollbar a point falls on.
 pub const ScrollbarHit = enum { none, knob, track_above, track_below };
 
-/// Both hit tests were this, verbatim, around their own geometry call.
-fn scrollbarHitFrom(geom: app_mod.ScrollbarGeometry, mouse_x: i32, mouse_y: i32) ScrollbarHit {
-    if (!geom.is_scrollable) return .none;
+/// With nothing to scroll, only an always-mode bar is there to hit. Its knob
+/// spans the track, so a press on it is a drag with no travel.
+fn scrollbarHitFrom(geom: app_mod.ScrollbarGeometry, is_always: bool, mouse_x: i32, mouse_y: i32) ScrollbarHit {
+    if (!geom.is_scrollable and !is_always) return .none;
+    // No viewport yet: there is no track.
+    if (geom.track_right <= geom.track_left) return .none;
 
     const mx: f32 = @floatFromInt(mouse_x);
     const my: f32 = @floatFromInt(mouse_y);
@@ -370,6 +373,23 @@ fn scrollbarHitFrom(geom: app_mod.ScrollbarGeometry, mouse_x: i32, mouse_y: i32)
     if (my >= geom.knob_top and my <= geom.knob_bottom) return .knob;
     if (my < geom.knob_top) return .track_above;
     return .track_below;
+}
+
+test "with nothing to scroll, the strip is the bar's in always mode only" {
+    var geom: app_mod.ScrollbarGeometry = .{
+        .track_left = 786,
+        .track_top = 2,
+        .track_right = 798,
+        .track_bottom = 602,
+        .knob_top = 2,
+        .knob_bottom = 602,
+        .is_scrollable = false,
+    };
+    try std.testing.expectEqual(ScrollbarHit.knob, scrollbarHitFrom(geom, true, 790, 300));
+    try std.testing.expectEqual(ScrollbarHit.none, scrollbarHitFrom(geom, true, 400, 300));
+    try std.testing.expectEqual(ScrollbarHit.none, scrollbarHitFrom(geom, false, 790, 300));
+    geom = std.mem.zeroes(app_mod.ScrollbarGeometry);
+    try std.testing.expectEqual(ScrollbarHit.none, scrollbarHitFrom(geom, true, 0, 0));
 }
 
 /// Draw the bar over the clean strip under it, saving that strip first so the
@@ -398,7 +418,7 @@ pub fn drawOverlay(
 /// land on; .none while a hover/scroll bar is hidden, so the grid gets it.
 pub fn hitTest(app: *App, sf: Surface, client_width: i32, client_height: i32, mouse_x: i32, mouse_y: i32) ScrollbarHit {
     if (!takesPointer(app, sf)) return .none;
-    return scrollbarHitFrom(geometry(app, sf, client_width, client_height), mouse_x, mouse_y);
+    return scrollbarHitFrom(geometry(app, sf, client_width, client_height), app.config.scrollbar.isAlways(), mouse_x, mouse_y);
 }
 
 fn takesPointer(app: *App, sf: Surface) bool {
@@ -417,7 +437,7 @@ pub fn mouseDown(app: *App, sf: Surface, mouse_x: i32, mouse_y: i32) bool {
     _ = c.GetClientRect(sf.hwnd, &client);
 
     const geom = geometry(app, sf, client.right, client.bottom);
-    const hit: ScrollbarHit = if (takesPointer(app, sf)) scrollbarHitFrom(geom, mouse_x, mouse_y) else .none;
+    const hit: ScrollbarHit = if (takesPointer(app, sf)) scrollbarHitFrom(geom, app.config.scrollbar.isAlways(), mouse_x, mouse_y) else .none;
     if (applog.isEnabled()) applog.appLog("[scrollbar] mouseDown grid={d} x={d} y={d} hit={s}\n", .{ sf.root_grid, mouse_x, mouse_y, @tagName(hit) });
 
     if (app.corep == null) return false;
@@ -546,7 +566,7 @@ pub fn hover(app: *App, sf: Surface, mouse_x: i32, mouse_y: i32) bool {
     var client: c.RECT = undefined;
     _ = c.GetClientRect(sf.hwnd, &client);
     // Geometry only: entering the strip has to show a hidden bar.
-    const in_track = scrollbarHitFrom(geometry(app, sf, client.right, client.bottom), mouse_x, mouse_y) != .none;
+    const in_track = scrollbarHitFrom(geometry(app, sf, client.right, client.bottom), app.config.scrollbar.isAlways(), mouse_x, mouse_y) != .none;
     if (in_track and !sf.state.hover) {
         sf.state.hover = true;
         show(app, sf);
