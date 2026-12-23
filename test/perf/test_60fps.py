@@ -9,6 +9,8 @@ then checks both the producer and consumer sides of the frame budget:
   * effective on-glass rate >= 60.00 fps (rounded to 0.01)
   * no on-glass slips
   * visually stalled frames <= 10%
+  * at most 5% of frames submitted with more than 2 waiting for the glass
+  * key send -> glass p50 <= 50 ms (the `hold` scenario)
 
 Usage:
     test/perf/test_60fps.py
@@ -24,6 +26,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from latency import queue_depths, send_to_glass, submit_to_glass
+
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_TRACE = REPO / "tmp" / "scrollperf" / "60fps.csv"
@@ -33,8 +37,15 @@ MIN_COMMITTED_FPS = 60.0
 MAX_SLIPS_PER_SECOND = 0.0
 MAX_VISUAL_STALL_RATIO = 0.10
 MIN_ACTIVE_SECONDS = 5.0
-# run_trace.py stress buffers: CJK ideographs, color emoji, dense text.
-SCENARIOS = ("atlas", "emoji", "dense")
+# One frame being composited and one behind it is what a windowed surface
+# needs. A queue that runs deeper keeps 60fps with no slip and adds a refresh
+# of latency per frame, so only these two limits see it.
+MAX_QUEUE_DEPTH = 2
+MAX_DEEP_FRAME_RATIO = 0.05
+MAX_SEND_TO_GLASS_P50_NS = 3 * FRAME_BUDGET_NS
+# run_trace.py stress buffers (CJK ideographs, color emoji, dense text), and
+# a key held through the app's own repeat path.
+SCENARIOS = ("atlas", "emoji", "dense", "hold")
 MIN_COMMITTED_FLUSHES = 100
 
 DRAW_BEGIN = 1
@@ -136,7 +147,7 @@ def visual_stall_ratio(events):
     return stalled / len(steps)
 
 
-def check_trace(path):
+def check_trace(path, needs_sends=False):
     events = read_trace(path)
     if not events:
         print(f"FAIL: empty trace: {path}", file=sys.stderr)
@@ -229,6 +240,26 @@ def check_trace(path):
             f"> {MAX_VISUAL_STALL_RATIO * 100:.1f}%"
         )
 
+    depths = queue_depths(active)
+    deep_ratio = (
+        sum(1 for depth in depths if depth > MAX_QUEUE_DEPTH) / len(depths)
+        if depths else 0.0
+    )
+    if deep_ratio > MAX_DEEP_FRAME_RATIO:
+        failures.append(
+            f"present queue deeper than {MAX_QUEUE_DEPTH} on "
+            f"{deep_ratio * 100:.1f}% of frames "
+            f"> {MAX_DEEP_FRAME_RATIO * 100:.1f}%"
+        )
+    latencies = send_to_glass(active)
+    if latencies and percentile(latencies, 50) > MAX_SEND_TO_GLASS_P50_NS:
+        failures.append(
+            f"key send -> glass p50 {percentile(latencies, 50) / 1e6:.1f}ms "
+            f"> {MAX_SEND_TO_GLASS_P50_NS / 1e6:.1f}ms"
+        )
+    if needs_sends and not latencies:
+        failures.append("no key send reached the glass")
+
     print(f"=== 60 fps scroll test: {path}")
     print(
         f"active={active_seconds:.2f}s  "
@@ -249,6 +280,21 @@ def check_trace(path):
     )
     if stall_ratio is not None:
         print(f"visually stalled frames: {stall_ratio * 100:.1f}%")
+    if depths:
+        glass = submit_to_glass(active)
+        print(
+            f"present queue: depth_p50={percentile(depths, 50)}  "
+            f"max={max(depths)}  deep={deep_ratio * 100:.1f}%  "
+            f"submit->glass p50={percentile(glass, 50) / 1e6:.1f}ms  "
+            f"p95={percentile(glass, 95) / 1e6:.1f}ms"
+        )
+    if latencies:
+        print(
+            f"key send -> glass: n={len(latencies)}  "
+            f"p50={percentile(latencies, 50) / 1e6:.1f}ms  "
+            f"p95={percentile(latencies, 95) / 1e6:.1f}ms  "
+            f"max={max(latencies) / 1e6:.1f}ms"
+        )
 
     if failures:
         sys.stdout.flush()
@@ -323,7 +369,8 @@ def main():
         trace = output.with_name(f"{output.stem}-{scenario}{output.suffix}")
         print(f"### scenario: {scenario}", flush=True)
         if (capture_trace(trace, args.seconds, args.floats, scenario) != 0
-                or not trace.exists() or check_trace(trace) != 0):
+                or not trace.exists()
+                or check_trace(trace, needs_sends=scenario == "hold") != 0):
             failed.append(scenario)
     if failed:
         print(f"FAIL: scenarios {', '.join(failed)}", file=sys.stderr)

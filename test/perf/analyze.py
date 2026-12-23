@@ -10,6 +10,8 @@ import sys
 import csv
 from collections import defaultdict
 
+from latency import queue_depths, send_to_glass, submit_to_glass
+
 TAG = {
     1: "drawBegin", 2: "drawEnd", 3: "drawableAcquireBegin", 4: "drawableAcquireEnd",
     5: "presentCall", 6: "presented", 7: "gpuComplete", 8: "drawSkipSemaphore",
@@ -98,6 +100,19 @@ def main(path):
             buckets[round(d / VSYNC_NS)] += 1
         print("  interval in vsync units: " +
               "  ".join(f"{k}x:{v}" for k, v in sorted(buckets.items())))
+
+    # --- present queue and key-to-glass latency ---------------------------
+    depths = queue_depths(rows)
+    if depths:
+        hist = defaultdict(int)
+        for d in depths:
+            hist[d] += 1
+        print("\npresent queue (frames waiting for the glass at submit):")
+        print("  depth: " + "  ".join(f"{k}:{v}" for k, v in sorted(hist.items())))
+        summarize("submit -> glass", submit_to_glass(rows))
+    latencies = send_to_glass(rows)
+    if latencies:
+        summarize("key send -> glass", latencies)
 
     # --- per-phase durations ---------------------------------------------
     print("\nmain-thread phases:")
