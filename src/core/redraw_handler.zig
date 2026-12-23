@@ -1810,7 +1810,7 @@ pub fn handleRedraw(
             .win_viewport_margins => try onWinViewportMargins(grid, log, tuples),
             .win_float_pos => try onWinFloatPos(grid, log, tuples),
             .win_external_pos => try onWinExternalPos(grid, log, tuples),
-            .msg_set_pos => try onMsgSetPos(grid, log, tuples),
+            .msg_set_pos => try onMsgSetPos(grid, hl, log, tuples),
             .grid_scroll => try onGridScroll(grid, log, tuples),
             .hl_attr_define => try onHlAttrDefine(hl, arena, tuples),
             .hl_group_set => try onHlGroupSet(hl, tuples),
@@ -1820,7 +1820,7 @@ pub fn handleRedraw(
                 grid.markCellStampBulk();
                 try onDefaultColorsSet(hl, tuples, opt_ctx, default_colors_fn);
             },
-            .option_set => try onOptionSet(arena, log, tuples, opt_ctx, guifont_fn, linespace_ctx, linespace_fn),
+            .option_set => try onOptionSet(grid, arena, log, tuples, opt_ctx, guifont_fn, linespace_ctx, linespace_fn),
             .mode_info_set => try onModeInfoSet(grid, log, tuples),
             .mode_change => try onModeChange(grid, log, tuples),
             .busy_start => {
@@ -1963,6 +1963,7 @@ fn onGridDestroy(
             log.write("grid_destroy: rejected attempt to destroy main grid (grid_id=1)\n", .{});
             continue;
         }
+        if (grid.msg_sep_owner == grid_id) try grid.hideMsgSeparator();
         // Not a keystroke edit: this grid's texture is stale. A float's
         // text was only drawn over the main window; whether the main
         // window's own text moved is told by win_pos, not by this.
@@ -2370,6 +2371,7 @@ fn onWinExternalPos(
 
 fn onMsgSetPos(
     grid: *Grid,
+    hl: *const Highlights,
     log: *Logger,
     tuples: []mp.Value,
 ) !void {
@@ -2409,6 +2411,25 @@ fn onMsgSetPos(
             },
             else => return err,
         };
+
+        // A message grid scrolled over other grids gets a separator on the
+        // row above it, as Neovim's compositor draws it (ui_comp_msg_set_pos:
+        // only when scrolled and row > 0): `sep_char` across the full width
+        // in hl-MsgSeparator, which hl_group_set names.
+        const scrolled = t[2] == .bool and t[2].bool;
+        if (scrolled and row > 0) {
+            const sep_cp: u32 = blk: {
+                if (t[3] != .str or t[3].str.len == 0) break :blk ' ';
+                const s = t[3].str;
+                const n = std.unicode.utf8ByteSequenceLength(s[0]) catch break :blk ' ';
+                if (n > s.len) break :blk ' ';
+                break :blk std.unicode.utf8Decode(s[0..n]) catch ' ';
+            };
+            const sep_hl: u32 = hl.groups.get("MsgSeparator") orelse 0;
+            try grid.showMsgSeparator(grid_id, row - 1, sep_cp, sep_hl, zindex, compindex);
+        } else if (grid.msg_sep_owner == grid_id) {
+            try grid.hideMsgSeparator();
+        }
     }
 }
 
@@ -2574,6 +2595,7 @@ fn onDefaultColorsSet(
 }
 
 fn onOptionSet(
+    grid: *Grid,
     arena: std.mem.Allocator,
     log: *Logger,
     tuples: []mp.Value,
@@ -2643,6 +2665,14 @@ fn onOptionSet(
             const combined = try resolveGuiFontList(arena, raw);
             if (log.cb != null) log.write("guifont resolved: '{s}'\n", .{combined});
             try guifont_fn(opt_ctx, combined);
+        }
+
+        if (std.mem.eql(u8, opt_name, "mousemoveevent")) {
+            // A UI option (options.lua redraw 'ui_option'), so every change
+            // reaches the UI here; a non-Boolean value is malformed.
+            if (t[1] != .bool) continue;
+            grid.mouse_move_event.store(t[1].bool, .release);
+            continue;
         }
 
         if (std.mem.eql(u8, opt_name, "linespace")) {
@@ -4961,6 +4991,101 @@ test "msg_set_pos in the four-field form still places the grid, at the spec's zi
     bad[5] = .{ .int = 0 };
     try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", bad));
     try std.testing.expectEqual(@as(u32, 5), grid.win_pos.get(3).?.row);
+}
+
+test "option_set mousemoveevent tracks the Boolean, ignores a malformed value" {
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try std.testing.expect(!grid.mouse_move_event.load(.acquire));
+
+    const t = try arena.alloc(mp.Value, 2);
+    t[0] = .{ .str = "mousemoveevent" };
+    t[1] = .{ .bool = true };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "option_set", t));
+    try std.testing.expect(grid.mouse_move_event.load(.acquire));
+
+    t[1] = .{ .int = 0 };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "option_set", t));
+    try std.testing.expect(grid.mouse_move_event.load(.acquire));
+
+    t[1] = .{ .bool = false };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "option_set", t));
+    try std.testing.expect(!grid.mouse_move_event.load(.acquire));
+}
+
+test "msg_set_pos scrolled draws a full-width sep_char line in MsgSeparator on the row above" {
+    // :help ui-events msg_set_pos: "`scrolled` indicates whether the message
+    // area has been scrolled to cover other grids ... The Builtin TUI draws a
+    // full line filled with `sep_char` and hl-MsgSeparator highlight."
+    // Neovim's compositor draws it on row-1 only when scrolled and row > 0.
+    var arena_inst = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    var grid = Grid.init(std.testing.allocator);
+    defer grid.deinit();
+    var hl = Highlights.init(std.testing.allocator);
+    defer hl.deinit();
+    try grid.resize(10, 6);
+    try grid.resizeGrid(3, 10, 6);
+    try hl.setGroup("MsgSeparator", 9);
+    const sep_id = grid_mod.MSG_SEP_GRID_ID;
+
+    const t = try arena.alloc(mp.Value, 6);
+    t[0] = .{ .int = 3 };
+    t[1] = .{ .int = 4 };
+    t[2] = .{ .bool = true };
+    t[3] = .{ .str = "\xe2\x94\x80" }; // U+2500
+    t[4] = .{ .int = 200 };
+    t[5] = .{ .int = 7 };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", t));
+
+    const pos = grid.win_pos.get(sep_id).?;
+    try std.testing.expectEqual(@as(u32, 3), pos.row);
+    try std.testing.expectEqual(@as(u32, 0), pos.col);
+    try std.testing.expectEqual(@as(i64, 1), pos.anchor_grid);
+    try std.testing.expect(!pos.mouse_enabled);
+    const layer = grid.win_layer.get(sep_id).?;
+    try std.testing.expectEqual(@as(i64, 200), layer.zindex);
+    try std.testing.expectEqual(@as(i64, 7), layer.compindex);
+    const sg = grid.sub_grids.getPtr(sep_id).?;
+    try std.testing.expectEqual(@as(u32, 1), sg.rows);
+    try std.testing.expectEqual(@as(u32, 6), sg.cols);
+    for (sg.cells[0..6]) |c| {
+        try std.testing.expectEqual(@as(u32, 0x2500), c.cp);
+        try std.testing.expectEqual(@as(u32, 9), c.hl);
+    }
+    try std.testing.expect(sg.isRowDirty(0));
+
+    // Resent unchanged: the row keeps its contents and is not dirtied again.
+    sg.clearDirty();
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", t));
+    try std.testing.expect(!grid.sub_grids.getPtr(sep_id).?.isRowDirty(0));
+
+    // No longer scrolled: the separator goes away.
+    t[2] = .{ .bool = false };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", t));
+    try std.testing.expect(!grid.win_pos.contains(sep_id));
+    try std.testing.expectEqual(@as(i64, 0), grid.msg_sep_owner);
+
+    // Scrolled at row 0 has no row above it: no separator.
+    t[1] = .{ .int = 0 };
+    t[2] = .{ .bool = true };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", t));
+    try std.testing.expect(!grid.win_pos.contains(sep_id));
+
+    // Destroying the message grid takes its separator with it.
+    t[1] = .{ .int = 5 };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "msg_set_pos", t));
+    try std.testing.expect(grid.win_pos.contains(sep_id));
+    const d = try arena.alloc(mp.Value, 1);
+    d[0] = .{ .int = 3 };
+    try runRedrawEvents(&grid, &hl, arena, try testEvent(arena, "grid_destroy", d));
+    try std.testing.expect(!grid.win_pos.contains(sep_id));
 }
 
 test "win_viewport_margins stores the four margins, clamped to the grid on read" {

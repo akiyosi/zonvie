@@ -1322,6 +1322,39 @@ pub fn sendMouseButton(
     );
 }
 
+/// Whether a WM_MOUSEMOVE that is no drag of the editor's may be a
+/// 'mousemoveevent' move: the option is on and no button is down, whoever took
+/// its press. Asked before the target is resolved, which takes locks.
+pub fn wantsMouseMove(app: *App, wParam: c.WPARAM) bool {
+    // A button can be down with neither a claim nor the capture: the tab strip
+    // gives the capture up once the pointer leaves the button it pressed.
+    const buttons = c.MK_LBUTTON | c.MK_RBUTTON | c.MK_MBUTTON | c.MK_XBUTTON1 | c.MK_XBUTTON2;
+    if ((wParam & buttons) != 0) return false;
+    return core.zonvie_core_wants_mouse_move(app.corep) != 0;
+}
+
+/// A WM_MOUSEMOVE that is no drag of the editor's, at `target` (resolved as for a press),
+/// for 'mousemoveevent'. The cell is the one a press there names; the core
+/// sends only while the option is on and only when the cell changes.
+/// Pre: wantsMouseMove.
+pub fn sendMouseMove(app: *App, target: MouseTarget, wParam: c.WPARAM) void {
+    app.mu.lockUncancelable(core.clock.io());
+    const gf = app.gridCellPx(target.grid_id);
+    const cell_w = app.cell_w_px;
+    const row_h = app.rowHeightPx();
+    app.mu.unlock(core.clock.io());
+
+    const cell = gridCellAt(app, target.grid_id, gf, target.x, target.y, cell_w, row_h, .hit);
+    const mod_buf = buildMouseModifiers(wParam);
+    core.zonvie_core_send_mouse_move(
+        app.corep,
+        @as([*:0]const u8, @ptrCast(&mod_buf)),
+        target.grid_id,
+        @max(0, cell.row),
+        @max(0, cell.col),
+    );
+}
+
 /// Shared WM_MOUSEWHEEL / WM_MOUSEHWHEEL handler for the main window and
 /// external windows. `grid_id` is the surface this hwnd draws — 1 for the main
 /// window — which the core resolves the target against; only a target in its

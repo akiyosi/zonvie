@@ -453,6 +453,10 @@ typedef void (*zonvie_on_external_window_close_fn)(
 #define ZONVIE_GRID_ID_POPUPMENU   (-101)
 #define ZONVIE_GRID_ID_MESSAGE     (-102)
 #define ZONVIE_GRID_ID_MSG_HISTORY (-103)
+/* The separator line above a scrolled message grid (msg_set_pos `scrolled`):
+   not a window of its own but a one-row layer on grid 1, drawn like any other
+   layer. It carries ZONVIE_LAYER_MSG and takes no mouse input. */
+#define ZONVIE_GRID_ID_MSG_SEP     (-104)
 
 /* One grid placed on one surface. A surface is a single drawable: the main
    window, or one external window. Its surface_id is the id of its root grid
@@ -468,7 +472,8 @@ typedef void (*zonvie_on_external_window_close_fn)(
    the paint rank and is >= 1 for every hosted layer, so it cannot tell them
    apart; a fixed-float mask over scrolled content wants only these. */
 #define ZONVIE_LAYER_FLOAT (1u << 2)
-/* This layer is Neovim's message grid (msg_set_pos). It carries FLOAT as
+/* This layer is Neovim's message grid (msg_set_pos) or its separator line
+   (ZONVIE_GRID_ID_MSG_SEP). It carries FLOAT as
    well, since Neovim places it with a zindex, but it is not a win_float_pos
    float: iBelowFloats keeps it and the shader layer table does not mark it
    ZONVIE_SHADER_LAYER_FLOAT (zonvie_shader_layer_flags). */
@@ -2357,6 +2362,37 @@ ZONVIE_API void zonvie_core_send_mouse_input(
     zonvie_core *core,
     const char *button,
     const char *action,
+    const char *modifier,
+    int64_t grid_id,
+    int32_t row,
+    int32_t col
+);
+
+/* 1 while 'mousemoveevent' is on, else 0: lets a caller skip working out the
+   cell of a motion zonvie_core_send_mouse_move would drop. A 0 forgets the
+   last cell, as that call does while the option is off, so ask once per
+   motion and skip the call on 0. Lock-free; any thread. */
+ZONVIE_API int32_t zonvie_core_wants_mouse_move(zonvie_core *core);
+
+/* Pointer motion with no mouse button held, for Neovim's 'mousemoveevent'.
+   Call on every such motion over a grid cell; the core sends
+   nvim_input_mouse("move", "", modifier, grid_id, row, col) only while
+   'mousemoveevent' is on (tracked from option_set) and only when
+   (grid_id, row, col) differs from the last cell it sent, so the caller
+   need not filter. A motion while the option is off, any button event sent
+   with zonvie_core_send_mouse_input, and a new Neovim session forget that
+   cell.
+   grid_id / row / col: the cell a press at the pointer would name
+   (zonvie_core_resolve_pointer_px, then the grid's cell as for a press).
+   Do not call while any button is held, whoever took its press (motion under
+   a press sent to Neovim is a "drag" via zonvie_core_send_mouse_input), nor
+   over frontend chrome (tabline, sidebar, a scrollbar while it takes
+   presses). A gap between split cards is no chrome: it names the separator
+   or statusline cell of grid 1, as for a press.
+   modifier: as for zonvie_core_send_mouse_input; NULL is "".
+   Lock-free and allocation-free until a send; any thread. */
+ZONVIE_API void zonvie_core_send_mouse_move(
+    zonvie_core *core,
     const char *modifier,
     int64_t grid_id,
     int32_t row,

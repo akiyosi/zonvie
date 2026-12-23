@@ -129,6 +129,7 @@ pub const zonvie_msg_event = core.zonvie_msg_event;
 
 pub const utf8TruncLen = render_pipeline_helpers.utf8TruncLen;
 pub const utf8ValidPrefix = render_pipeline_helpers.utf8ValidPrefix;
+pub const scrollbarTakesPointer = render_pipeline_helpers.scrollbarTakesPointer;
 
 pub const baseName = core.tab_label.baseName;
 pub const tabNameForStorage = core.tab_label.tabNameForStorage;

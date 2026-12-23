@@ -3222,6 +3222,18 @@ pub export fn ExternalWndProc(
                         if (input.heldMouseButtonName(app.press_claim.owner)) |button| {
                             const drag_target = input.rebaseSurfaceTarget(app, &ext_win.surf.tbs, grid_id.?, false, app.mouse_press_grid_id, x, y);
                             input.sendMouseButton(app, drag_target.grid_id, button, .drag, drag_target.x, drag_target.y, wParam);
+                        } else if (input.wantsMouseMove(app, wParam) and
+                            c.GetCapture() != hwnd and !copy_hover and
+                            !(captionlessGrid(app, grid_id.?) and ext_win.caption.hovered_btn != null))
+                        {
+                            // No button: a 'mousemoveevent' move on the cell a
+                            // press would name, unless a window button or the
+                            // scrollbar would take that press.
+                            var client: c.RECT = undefined;
+                            _ = c.GetClientRect(hwnd, &client);
+                            if (scrollbar.hitTest(app, scrollbar.externalSurface(app, ext_win, grid_id.?), client.right, client.bottom, x, y) == .none) {
+                                input.sendMouseMove(app, input.resolveSurfaceTarget(app, &ext_win.surf.tbs, grid_id.?, false, x, y), wParam);
+                            }
                         }
                     }
                 }

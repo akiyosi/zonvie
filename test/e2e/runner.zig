@@ -230,6 +230,11 @@ test "e2e:restart_preedit_cleanup" {
     try @import("scenarios/restart_preedit_cleanup.zig").run(testing.allocator);
 }
 
+test "e2e:restart_mouse_move" {
+    try requireNvim();
+    try @import("scenarios/restart_mouse_move.zig").run(testing.allocator);
+}
+
 test "e2e:restart_chan_detach" {
     try requireNvim();
     try @import("scenarios/restart_chan_detach.zig").run(testing.allocator);

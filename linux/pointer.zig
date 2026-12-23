@@ -35,6 +35,10 @@ pub const Pointer = struct {
     drag_col: i32 = -1,
     /// The scrollbar took the held press; Neovim never saw it.
     bar_held: bool = false,
+    /// The buttons down on this surface, whoever took the press: bit n is
+    /// evdev code BTN_LEFT + n. A leave empties it, since a press that hands
+    /// the pointer to the compositor (a window move) gets no release.
+    buttons_down: u8 = 0,
     /// The shape the pointer shows over the editor: the hand where the cell
     /// under it holds a URL, a resize arrow over a split islands divider.
     cursor: EditorCursor = .text,

@@ -690,6 +690,66 @@ pub const ShaderColors = struct {
     }
 };
 
+/// Admits a "move" mouse event only when it names a different cell than the
+/// last one admitted, and none while 'mousemoveevent' is off. A motion
+/// while it is off forgets the last cell, and so does a button event: Neovim
+/// compares a move with the last button event or move (not the wheel), so after
+/// a drag the cell last moved to is news again.
+/// The cell is packed into one atomic word (grid, row and col truncated to
+/// 32/16/16 bits): a collision only drops a duplicate-looking event.
+pub const MouseMoveFilter = struct {
+    const none: u64 = std.math.maxInt(u64);
+    last: std.atomic.Value(u64) = .init(none),
+
+    pub fn admit(self: *MouseMoveFilter, enabled: bool, grid_id: i64, row: i32, col: i32) bool {
+        if (!enabled) {
+            self.forget();
+            return false;
+        }
+        const key: u64 = (@as(u64, @as(u32, @truncate(@as(u64, @bitCast(grid_id))))) << 32) |
+            (@as(u64, @as(u16, @truncate(@as(u32, @bitCast(row))))) << 16) |
+            @as(u64, @as(u16, @truncate(@as(u32, @bitCast(col)))));
+        return self.last.swap(key, .monotonic) != key;
+    }
+
+    pub fn forget(self: *MouseMoveFilter) void {
+        self.last.store(none, .monotonic);
+    }
+};
+
+test "wantsMouseMove follows the option and forgets the cell while it is off" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try std.testing.expect(!core.wantsMouseMove());
+    core.grid.mouse_move_event.store(true, .release);
+    try std.testing.expect(core.wantsMouseMove());
+    try std.testing.expect(core.mouse_move_filter.admit(true, 2, 3, 4));
+    // On, asking leaves the cell alone; off, the motion forgets it.
+    try std.testing.expect(core.wantsMouseMove());
+    try std.testing.expect(!core.mouse_move_filter.admit(true, 2, 3, 4));
+    core.grid.mouse_move_event.store(false, .release);
+    try std.testing.expect(!core.wantsMouseMove());
+    try std.testing.expect(core.mouse_move_filter.admit(true, 2, 3, 4));
+}
+
+test "MouseMoveFilter: off sends nothing, on sends once per cell" {
+    var f: MouseMoveFilter = .{};
+    try std.testing.expect(!f.admit(false, 2, 3, 4));
+    try std.testing.expect(f.admit(true, 2, 3, 4));
+    try std.testing.expect(!f.admit(true, 2, 3, 4)); // same cell: deduped
+    try std.testing.expect(f.admit(true, 2, 3, 5)); // column changed
+    try std.testing.expect(f.admit(true, 2, 4, 5)); // row changed
+    try std.testing.expect(f.admit(true, 5, 4, 5)); // grid changed, same cell
+    try std.testing.expect(f.admit(true, 2, 4, 5)); // and back
+    // A motion while the option is off forgets the cell: the next one with it
+    // on is reported even on the same cell.
+    try std.testing.expect(!f.admit(false, 2, 4, 5));
+    try std.testing.expect(f.admit(true, 2, 4, 5));
+    // So does a button event.
+    f.forget();
+    try std.testing.expect(f.admit(true, 2, 4, 5));
+}
+
 pub const Core = struct {
     pub const MAX_WRITE_QUEUE_SIZE: usize = 4 * 1024 * 1024; // 4MB cap for write queue
     const UI_STATE_WRITE_RESERVE_SIZE: usize = 64 * 1024;
@@ -1191,6 +1251,8 @@ pub const Core = struct {
     msg_total_lines: u32 = 0, // Total line count in current message content
     msg_cached_max_width: u32 = 0, // Cached max line width for grid sizing
     msg_scroll_pending: bool = false, // Pending scroll update (for throttling)
+    // The cell the last "move" mouse event named (sendMouseMove).
+    mouse_move_filter: MouseMoveFilter = .{},
     // The msg panel does not hold msg_scroll_offset's content whole; every
     // flush renders it before committing, and aborts if that fails.
     msg_scroll_render_owed: bool = false,
@@ -1844,6 +1906,11 @@ pub const Core = struct {
         // re-define them and re-place the extmark on the next composition.
         self.preedit_setup_done.store(false, .monotonic);
         self.preedit_visible.store(false, .monotonic);
+
+        // The next server has seen no pointer position yet. Its attach sends
+        // the option again; until then a motion must not record a cell.
+        self.grid.mouse_move_event.store(false, .release);
+        self.mouse_move_filter.forget();
 
         if (reset_transport) {
             // Channel-bound state.
@@ -3998,8 +4065,32 @@ pub const Core = struct {
         col: i32,
     ) void {
         if (!pointer_target.buttonReachesNeovim(grid_id)) return;
+        self.mouse_move_filter.forget();
         self.requestMouseInput(button, action, modifier, grid_id, row, col) catch |e| {
             self.log.write("sendMouseInput err: {any}\n", .{e});
+        };
+    }
+
+    /// Whether sendMouseMove would consider a motion now, for a caller that
+    /// has to work out the cell first. Off, it forgets the last cell, as
+    /// sendMouseMove does for the motion the caller then skips.
+    pub fn wantsMouseMove(self: *Core) bool {
+        if (self.grid.mouse_move_event.load(.acquire)) return true;
+        self.mouse_move_filter.forget();
+        return false;
+    }
+
+    /// Pointer motion with no button held, at cell (row, col) of `grid_id`
+    /// (resolved as for a press). Sends nvim_input_mouse("move", ...) when
+    /// 'mousemoveevent' is on and the cell differs from the last one sent,
+    /// as the TUI reports motion per cell. Lock-free: the option is an
+    /// atomic the redraw thread stores, the filter a single atomic word.
+    pub fn sendMouseMove(self: *Core, modifier: []const u8, grid_id: i64, row: i32, col: i32) void {
+        const enabled = self.grid.mouse_move_event.load(.acquire);
+        if (!self.mouse_move_filter.admit(enabled, grid_id, row, col)) return;
+        if (!pointer_target.buttonReachesNeovim(grid_id)) return;
+        self.requestMouseMove(modifier, grid_id, row, col) catch |e| {
+            self.log.write("sendMouseMove err: {any}\n", .{e});
         };
     }
 
@@ -7854,6 +7945,27 @@ pub const Core = struct {
         // The modifier is quoted so an empty one is visible; the scroll path
         // logged it that way and folding into here must not lose it.
         self.log.write("rpc send: nvim_input_mouse (id={d}) {s} {s} mod=\"{s}\" grid={d} row={d} col={d}\n", .{ id, button, action, modifier, grid_id, row, col });
+    }
+
+    /// requestMouseInput for button "move", packed on the stack: motion is
+    /// the most frequent mouse event, so its encoding allocates nothing.
+    fn requestMouseMove(self: *Core, modifier: []const u8, grid_id: i64, row: i32, col: i32) !void {
+        const id = self.nextMsgId();
+        var storage: [256]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&storage);
+        const a = fba.allocator();
+        var buf: rpc.Buf = .empty;
+        try buf.ensureTotalCapacityPrecise(a, storage.len);
+        try packRequestHeader(&buf, a, id, "nvim_input_mouse");
+        try rpc.packArray(&buf, a, 6);
+        try rpc.packStr(&buf, a, "move");
+        try rpc.packStr(&buf, a, ""); // action: ignored for "move"
+        try rpc.packStr(&buf, a, modifier);
+        try rpc.packInt(&buf, a, grid_id);
+        try rpc.packInt(&buf, a, @as(i64, row));
+        try rpc.packInt(&buf, a, @as(i64, col));
+        try self.sendRaw(buf.items);
+        if (self.log.cb != null) self.log.write("rpc send: nvim_input_mouse (id={d}) move mod=\"{s}\" grid={d} row={d} col={d}\n", .{ id, modifier, grid_id, row, col });
     }
 
     const FlushCtx = flush.FlushCtx;

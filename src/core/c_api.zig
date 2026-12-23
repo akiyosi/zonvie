@@ -3261,6 +3261,26 @@ pub export fn zonvie_core_send_mouse_input(
     box.core.sendMouseInput(btn_str, act_str, mod_str, grid_id, row, col);
 }
 
+/// Whether pointer motion is wanted ('mousemoveevent'). See the header.
+pub export fn zonvie_core_wants_mouse_move(p: ?*zonvie_core) callconv(.c) i32 {
+    if (p == null) return 0;
+    return @intFromBool(asBox(p.?).core.wantsMouseMove());
+}
+
+/// Pointer motion with no button held ('mousemoveevent'). See the header.
+pub export fn zonvie_core_send_mouse_move(
+    p: ?*zonvie_core,
+    modifier: ?[*:0]const u8,
+    grid_id: i64,
+    row: i32,
+    col: i32,
+) callconv(.c) void {
+    if (p == null) return;
+    const box = asBox(p.?);
+    const mod_str = if (modifier) |m| std.mem.span(m) else "";
+    box.core.sendMouseMove(mod_str, grid_id, row, col);
+}
+
 /// Get highlight colors by group name (e.g., "Search", "Normal").
 /// Returns 1 if found, 0 if not found.
 pub export fn zonvie_core_get_hl_by_name(

@@ -3860,6 +3860,13 @@ final class ZonvieCore {
         }
     }
 
+    /// Pointer motion with no button held ('mousemoveevent'); the core
+    /// filters by the option and by cell.
+    func sendMouseMove(modifier: String, gridId: Int64, row: Int32, col: Int32) {
+        guard let core else { return }
+        modifier.withCString { zonvie_core_send_mouse_move(core, $0, gridId, row, col) }
+    }
+
     struct CursorPosition {
         var gridId: Int64
         var row: Int32

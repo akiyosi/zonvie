@@ -6690,8 +6690,11 @@ pub fn placedGridOriginPx(g: *const grid_mod.Grid, grid_id: i64, pos: grid_mod.G
         // relative to its anchor as without split islands: mapping its own
         // top-left cell through the map would add a boundary step whenever
         // it sits past the anchor window's edge (a popup below the last line).
-        if (pos.anchor_grid != 1 and pos.anchor_grid != grid_id) {
-            if (splitAnchorOriginPx(g, l, pos.anchor_grid, cell_w_px, cell_h_px, 8)) |a|
+        // The msgsep line belongs to its message grid the same way: its row
+        // can be a boundary row, a gap away from the grid below it.
+        const anchor = if (grid_id == grid_mod.MSG_SEP_GRID_ID) g.msg_sep_owner else pos.anchor_grid;
+        if (anchor != 1 and anchor != grid_id) {
+            if (splitAnchorOriginPx(g, l, anchor, cell_w_px, cell_h_px, 8)) |a|
                 return .{ a.x_px + (placed.col - a.col) * cell_w_px, a.y_px + (placed.row - a.row) * cell_h_px };
         }
         const row = std.math.lossyCast(u32, placed.row);
@@ -20334,6 +20337,35 @@ test "under split islands a float keeps its place relative to the window it is a
     const f8: grid_mod.GridPos = .{ .row = 2, .col = 45, .anchor_grid = 1 };
     const o8 = placedGridOriginPx(g, 8, f8, .{ .surface = 1, .row = 2, .col = 45 }, 10, 10, 20, &l);
     try std.testing.expectEqual([2]i64{ l.x.edgePx(45), l.y.edgePx(2) }, o8);
+}
+
+test "under split islands the msgsep line touches its message grid at every scroll height" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    const g = &core.grid;
+    // laststatus=3, cmdheight=1 on 81 x 30: windows on rows 0-27, the global
+    // statusline on row 28.
+    const m: split_islands.Metrics = .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = false },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = false },
+    };
+    const l = try split_islands.layout(&splits, 30, 81, m, .{});
+    try g.resize(30, 81);
+    try g.resizeGrid(5, 30, 81);
+    var stepped = false;
+    var row: u32 = 29;
+    while (row > 20) : (row -= 1) {
+        try g.setWinFloatPos(5, 0, row, 0, 200, 0, 1, true);
+        try g.showMsgSeparator(5, row - 1, ' ', 0, 200, 0);
+        const sep_id = grid_mod.MSG_SEP_GRID_ID;
+        const msg = placedGridOriginPx(g, 5, g.win_pos.get(5).?, .{ .surface = 1, .row = row, .col = 0 }, 81, 10, 20, &l);
+        const sep = placedGridOriginPx(g, sep_id, g.win_pos.get(sep_id).?, .{ .surface = 1, .row = row - 1, .col = 0 }, 81, 10, 20, &l);
+        try std.testing.expectEqual([2]i64{ msg[0], msg[1] - 20 }, sep);
+        if (l.y.edgePx(row) - l.y.edgePx(row - 1) != 20) stepped = true;
+    }
+    // One of the rows was across a gap, or the test shows nothing.
+    try std.testing.expect(stepped);
 }
 
 test "under split islands a popupmenu's anchor pixel follows the anchor's layer, window or float" {

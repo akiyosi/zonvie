@@ -577,6 +577,16 @@ test "gui:extwin_font_grid_click" {
     try gated(is_macos, @import("scenarios/macos/extwin_font_grid_click.zig"));
 }
 
+test "gui:mousemove_event" {
+    // macOS only: the pointer is driven through macos_window.zig.
+    try gated(is_macos, @import("scenarios/macos/mousemove_event.zig"));
+}
+
+test "gui:scrollbar_strip_owner" {
+    // macOS only: the pointer is driven through macos_window.zig.
+    try gated(is_macos, @import("scenarios/macos/scrollbar_strip_owner.zig"));
+}
+
 test "gui:extwin_hosted_float_phantom_hit" {
     // macOS only: the main window's hit test and ExternalGridView are macOS
     // frontend code.

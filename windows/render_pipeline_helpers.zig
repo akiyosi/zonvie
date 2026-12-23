@@ -2272,3 +2272,10 @@ pub fn layerRowClearsFirst(t: LayerRowClearTerms) bool {
     if (t.easing or t.layer_is_translucent) return false;
     return t.opacity < 1.0 or t.blur_enabled or t.row_is_empty;
 }
+
+/// Whether the scrollbar strip takes a press or a 'mousemoveevent' move. In
+/// always mode it always does; otherwise only while the bar is drawn, so a
+/// hidden or not-yet-drawn bar lets the pointer through to the grid.
+pub fn scrollbarTakesPointer(is_always: bool, alpha: f32) bool {
+    return is_always or alpha > 0.001;
+}

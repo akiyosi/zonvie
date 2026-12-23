@@ -6594,8 +6594,20 @@ pub export fn WndProc(
                 }
 
                 // Only send drag events if a button is held
-                const button = input.heldMouseButtonName(app.press_claim.owner) orelse
+                const button = input.heldMouseButtonName(app.press_claim.owner) orelse {
+                    // No button: a 'mousemoveevent' move on the cell a press
+                    // would name, unless the chrome, a caption button or the
+                    // scrollbar would take that press. Not while a scrollbar
+                    // or tab drag holds the capture.
+                    if (input.wantsMouseMove(app, wParam) and
+                        c.GetCapture() != hwnd and
+                        !input.pointInMainChrome(app, hwnd, @as(i32, x), @as(i32, y)) and
+                        !mainUiTakesPress(hwnd, app, @as(i32, x), @as(i32, y)))
+                    {
+                        input.sendMouseMove(app, input.resolveMainWindowTarget(app, @as(i32, x), @as(i32, y)), wParam);
+                    }
                     return c.DefWindowProcW(hwnd, msg, wParam, lParam);
+                };
 
                 const drag_target = input.rebaseMainWindowTarget(app, app.mouse_press_grid_id, @as(i32, x), @as(i32, y));
                 input.sendMouseButton(app, drag_target.grid_id, button, .drag, drag_target.x, drag_target.y, wParam);

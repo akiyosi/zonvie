@@ -589,6 +589,27 @@ pub fn clickAt(pid: i32, x: f64, y: f64) bool {
     return true;
 }
 
+/// The pieces of a click, posted one at a time so a caller can hold the
+/// button or time the press against the move. The press is ownership-checked;
+/// drags and the release are not, since the button is down and must come up.
+pub fn pressAt(pid: i32, x: f64, y: f64) bool {
+    return postMouseChecked(pid, kCGEventLeftMouseDown, x, y);
+}
+
+pub fn dragHeldTo(x: f64, y: f64) void {
+    const e = CGEventCreateMouseEvent(null, kCGEventLeftMouseDragged, .{ .x = x, .y = y }, kCGMouseButtonLeft) orelse return;
+    defer CFRelease(e);
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, e);
+}
+
+pub fn releaseAt(x: f64, y: f64) void {
+    const e = CGEventCreateMouseEvent(null, kCGEventLeftMouseUp, .{ .x = x, .y = y }, kCGMouseButtonLeft) orelse return;
+    defer CFRelease(e);
+    CGEventSetIntegerValueField(e, kCGMouseEventClickState, 1);
+    CGEventPost(kCGHIDEventTap, e);
+}
+
 /// Trackpad-style pixel-precise scrolling, split so a caller can observe
 /// the surface WHILE the gesture is open.
 ///
