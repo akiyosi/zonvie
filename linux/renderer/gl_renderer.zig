@@ -24,6 +24,7 @@ const frame_damage = @import("../frame_damage.zig");
 const Band = frame_damage.Band;
 const split_plan = core.split_plan;
 const main_view = @import("../main_view.zig");
+const frame_trace = @import("../frame_trace.zig");
 
 const shader_src = @embedFile("../shaders/main.glsl");
 const initial_vbo_bytes: usize = 64 * 1024;
@@ -995,6 +996,7 @@ const Plan = union(enum) {
 fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
+    frame_trace.frameContent();
     var owed = app.surface.damage.take();
     const cur = cursorBand(app, t);
     if (app.surface.cursor_changed or !std.meta.eql(cur, t.last_cursor)) {

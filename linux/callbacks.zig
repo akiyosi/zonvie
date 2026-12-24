@@ -31,6 +31,7 @@ const session = @import("ui.zig").session;
 const shader_inputs = @import("shader_inputs.zig");
 const split_plan = core.split_plan;
 const main_view = @import("main_view.zig");
+const frame_trace = @import("frame_trace.zig");
 
 pub fn makeCallbacks() core.Callbacks {
     return .{
@@ -575,6 +576,7 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
                 if (surfaceShowing(app, gid)) |s| app.activate_surface = s;
             }
             committed = true;
+            frame_trace.commitFlush();
             app.flush_outcome.store(.committed, .release);
             if (app.panel_colors_stale) {
                 app.panel_colors_stale = false;

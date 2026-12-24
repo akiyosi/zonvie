@@ -39,6 +39,7 @@ const ext_window = @import("ext_window.zig");
 const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
 const main_view = @import("main_view.zig");
+const frame_trace = @import("frame_trace.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -79,6 +80,9 @@ extern "c" fn zwl_blur() void;
 extern "c" fn zwl_set_buffer_scale(scale: i32) void;
 extern "c" fn zwl_request_frame() void;
 extern "c" fn zwl_frame_pending() c_int;
+extern "c" fn zwl_presentation_clock() c_int;
+extern "c" fn zwl_presentation_listen(f: *const fn (u64, u64, u32, u64, u32) callconv(.c) void) void;
+extern "c" fn zwl_presentation_feedback(submit_ns: u64) c_int;
 extern "c" fn zwl_hide() void;
 extern "c" fn zwl_show(app_id: [*:0]const u8, title: [*:0]const u8) void;
 extern "c" fn zwl_repeat_info(rate: *i32, delay: *i32) void;
@@ -178,6 +182,7 @@ pub fn queueRender(app: *App) void {
     if (!window.configured or window.hidden) return;
     if (!window.shown and !firstFrameReady(app)) return;
     if (zwl_frame_pending() != 0) {
+        if (frame_trace.enabled) frame_trace.trace(.renderDeferred, 0, 0);
         window.dirty = true;
         return;
     }
@@ -219,12 +224,16 @@ fn draw() void {
     window.dirty = false;
     window.shown = true;
     if (applog.isEnabled()) applog.appLog("[wl] draw\n", .{});
+    if (frame_trace.enabled) frame_trace.trace(.drawBegin, 0, 0);
     var age = zwl_buffer_age();
+    if (frame_trace.enabled) frame_trace.trace(.bufferAge, @intCast(@max(0, age)), 0);
     if (zwl_buffer_stale() != 0) {
         // Taken before the window was resized: a frame drawn into it would
         // be scaled to the window, and stay so while nothing changes. Given
         // back undrawn; the frame goes whole into a buffer of the new size.
+        if (frame_trace.enabled) tracePresentCall(1);
         _ = zwl_swap();
+        if (frame_trace.enabled) frame_trace.trace(.swapEnd, 1, 0);
         gl_renderer.drawWholeNext(&window.app.gl);
         age = zwl_buffer_age();
     }
@@ -238,15 +247,74 @@ fn draw() void {
     }
     const swap = gl_renderer.render(window.app, @intCast(@max(0, age)));
     // Nothing changed: the frame on screen stays, and no buffer is spent.
-    if (swap.skip) return pump();
+    if (swap.skip) {
+        if (frame_trace.enabled) frame_trace.trace(.drawEnd, 0, 0);
+        return pump();
+    }
     zwl_request_frame();
+    if (frame_trace.enabled) tracePresentCall(0);
     if (zwl_swap_damage(swap.rects.ptr, @intCast(swap.rects.len)) != 0) {
         // The frame never left: the damage history counts one no buffer
         // holds, so the next frame owes the whole window.
         gl_renderer.drawWholeNext(&window.app.gl);
         applog.appLog("[wl] swap failed\n", .{});
     }
+    if (frame_trace.enabled) {
+        frame_trace.trace(.swapEnd, 0, 0);
+        frame_trace.trace(.drawEnd, 0, 0);
+    }
     pump();
+}
+
+/// Asks when the buffer the next swap commits reaches the screen. Before
+/// that swap: the feedback belongs to the commit after the request. A swap
+/// that fails commits nothing, and its feedback goes with the next commit.
+fn tracePresentCall(stale: u64) void {
+    const t = frame_trace.nowNs();
+    _ = zwl_presentation_feedback(t);
+    frame_trace.record(.presentCall, stale, 0, 0, t);
+}
+
+fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, flags: u32) callconv(.c) void {
+    const t = frame_trace.nowNs();
+    frame_trace.record(.presented, presented_ns, submit_ns, 0, t);
+    frame_trace.record(.presentedDetail, msc, refresh_ns, flags, t);
+}
+
+fn onTraceDump(_: ?*anyopaque) callconv(.c) c_int {
+    frame_trace.dump();
+    return 1;
+}
+
+/// Test only: ZONVIE_TRACE_KEYS=<char>:<interval_ms>:<count>[:<delay_ms>]
+/// sends <char> through the key path every <interval_ms>, <count> times,
+/// starting <delay_ms> (default 3000) after startup: a held key or typing
+/// with no key injected into the system.
+const TraceKeys = struct { utf32: u32 = 0, interval_ms: c_uint = 0, left: u32 = 0 };
+var trace_keys: TraceKeys = .{};
+
+fn startTraceKeys(spec: []const u8) void {
+    var it = std.mem.splitScalar(u8, spec, ':');
+    const ch = it.next() orelse return;
+    const cp = (std.unicode.utf8Decode(ch) catch return);
+    const interval = std.fmt.parseInt(c_uint, it.next() orelse return, 10) catch return;
+    const count = std.fmt.parseInt(u32, it.next() orelse return, 10) catch return;
+    const delay = if (it.next()) |d| std.fmt.parseInt(c_uint, d, 10) catch return else 3000;
+    if (interval == 0 or count == 0) return;
+    trace_keys = .{ .utf32 = cp, .interval_ms = interval, .left = count };
+    _ = g_timeout_add(delay, &onTraceKeysStart, null);
+}
+
+fn onTraceKeysStart(_: ?*anyopaque) callconv(.c) c_int {
+    _ = g_timeout_add(trace_keys.interval_ms, &onTraceKey, null);
+    return 0;
+}
+
+fn onTraceKey(_: ?*anyopaque) callconv(.c) c_int {
+    const c = trace_keys.utf32;
+    sendKey(.{ .sym = c, .base_sym = c, .utf32 = c, .base_utf32 = c, .mods = 0 });
+    trace_keys.left -= 1;
+    return @intFromBool(trace_keys.left != 0);
 }
 
 /// Test only: SIGUSR2 to an app run with ZONVIE_TEST_FULL_REDRAW=1 draws the
@@ -274,6 +342,7 @@ pub fn keepFrames(app: *App) void {
 }
 
 fn onFrame(_: ?*anyopaque) callconv(.c) void {
+    if (frame_trace.enabled) frame_trace.trace(.frameCallback, @intFromBool(window.dirty), 0);
     if (window.dirty) draw();
 }
 
@@ -572,6 +641,7 @@ fn sendKey(k: Key) void {
     if (mods & (core.MOD_CTRL | core.MOD_ALT | core.MOD_SUPER) != 0 and k.base_utf32 != 0) {
         ign_n = std.unicode.utf8Encode(@intCast(k.base_utf32), &ign) catch ign_n;
     }
+    if (frame_trace.enabled) frame_trace.trace(.inputSend, if (code != 0) code else cp_u, 0);
     core.zonvie_core_send_key_event(cp, code, mods, &buf, @intCast(n), &ign, @intCast(ign_n));
 }
 
@@ -1917,6 +1987,17 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = g_unix_fd_add(zwl_fd(), G_IO_IN, &onWayland, null);
     if (std.c.getenv("ZONVIE_TEST_FULL_REDRAW")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "1")) _ = g_unix_signal_add(@intFromEnum(std.posix.SIG.USR2), &onTestFullRedraw, app);
+    }
+    frame_trace.init();
+    if (frame_trace.enabled) {
+        const clk = zwl_presentation_clock();
+        if (clk >= 0) {
+            frame_trace.setClock(clk);
+            zwl_presentation_listen(&onPresented);
+        }
+        _ = g_unix_signal_add(@intFromEnum(std.posix.SIG.USR1), &onTraceDump, null);
+        if (std.c.getenv("ZONVIE_TRACE_KEYS")) |v| startTraceKeys(std.mem.span(v));
+        std.debug.print("[frametrace] enabled (presentation clock {d}): kill -USR1 {d} to dump\n", .{ clk, std.c.getpid() });
     }
     pump();
     g_main_loop_run(loop);

@@ -32,4 +32,5 @@ test {
     _ = @import("frame_damage.zig");
     _ = @import("ui_layer.zig");
     _ = @import("ext_window.zig");
+    _ = @import("frame_trace.zig");
 }
