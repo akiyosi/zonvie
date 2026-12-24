@@ -507,6 +507,10 @@ struct PresentQueueDrain {
     /// Left-out presents without effect before the depth is accepted. One can
     /// miss by chance and the next one work.
     static let attempts = 4
+    /// Shallow frames in a row that make a drain count as having worked. Where
+    /// the window server holds the queue deep, one left out can shorten it for
+    /// a few frames, and taking that for success would leave out more for ever.
+    static let lastingRun = 60
 
     /// When the latest shown frames reached the glass, a ring.
     private var glassNs: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
@@ -514,6 +518,7 @@ struct PresentQueueDrain {
     private var glassNext = 0
 
     private var streak = 0
+    private var shallowRun = 0
     private var skipOwed = false
     private var failures = 0
     /// Attempts for this run: one once a run used them all in vain, so a
@@ -535,6 +540,7 @@ struct PresentQueueDrain {
     /// The loop started. What an earlier run accepted may no longer hold.
     mutating func loopStarted(nowNs: UInt64) {
         streak = 0
+        shallowRun = 0
         skipOwed = false
         failures = 0
         drainedFrom = 0
@@ -563,11 +569,15 @@ struct PresentQueueDrain {
         }
         guard depth > acceptedDepth else {
             streak = 0
-            if drainedFrom != 0 { attemptsAllowed = Self.attempts }
-            drainedFrom = 0
-            failures = 0
+            shallowRun += 1
+            if shallowRun >= Self.lastingRun, drainedFrom != 0 {
+                attemptsAllowed = Self.attempts
+                drainedFrom = 0
+                failures = 0
+            }
             return
         }
+        shallowRun = 0
         streak += 1
         guard streak >= Self.streakLength else { return }
         streak = 0
@@ -593,4 +603,26 @@ struct PresentQueueDrain {
         judgeFromNs = nowNs
         return true
     }
+}
+
+/// How long before the next refresh a frame starts drawing.
+///
+/// A frame started any time in a refresh reaches the glass at the same one, as
+/// long as it makes the window server's deadline, so starting late costs
+/// nothing and shows newer content: a held key's reply lands about 10ms into
+/// the refresh. The lead covers the time the latest frames took, up to the end
+/// of their GPU work, plus the server's own.
+struct FrameLead {
+    static let shortest = 0.006
+    /// Before the refresh the window server no longer takes a frame.
+    static let serverMargin = 0.0025
+
+    /// The latest frames' longest time, forgotten within some ten frames.
+    private var recentWork = 0.0
+
+    mutating func frameFinished(work: Double) {
+        recentWork = max(work, recentWork * 0.8)
+    }
+
+    var seconds: Double { max(Self.shortest, recentWork + Self.serverMargin) }
 }

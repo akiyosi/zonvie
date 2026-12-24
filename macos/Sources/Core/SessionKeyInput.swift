@@ -103,6 +103,14 @@ final class SessionKeyInput {
     private var keyRepeatCapturedText: String? = nil
     private var keyRepeatCapturedCount = 0
 
+    /// The latest refresh the draw loop ticked on and the refresh period,
+    /// CACurrentMediaTime seconds. Protected by keyRepeatLock.
+    private var refreshAt: Double = 0
+    private var refreshPeriod: Double = 0
+    /// Sends the repeat its display-link callback found due. Main thread
+    /// creates it, the callback schedules it.
+    private var repeatSendTimer: DispatchSourceTimer?
+
     private var repeatDisplayLink: CVDisplayLink? = nil
     /// Extra retain on self held while the display link may still fire;
     /// released in stopRepeatDisplayLink(). See startRepeatDisplayLink().
@@ -297,8 +305,45 @@ final class SessionKeyInput {
         replayHeldKeyOffMain(code: code, action: action, generation: generation)
     }
 
+    /// How long before the next refresh a repeat is sent: the frame's own lead
+    /// and the time a reply takes, 1.8ms at p95.
+    private static let sendLead = FrameLead.shortest + 0.0027
+
+    /// The draw loop ticked. Main thread.
+    func noteRefresh(at refresh: Double, period: Double) {
+        os_unfair_lock_lock(&keyRepeatLock)
+        refreshAt = refresh
+        refreshPeriod = period
+        os_unfair_lock_unlock(&keyRepeatLock)
+    }
+
+    /// Send at a set point of the refresh, so the reply is in before the frame
+    /// that is drawn late in it. The display link calls back at a phase of its
+    /// own. Never waits here: stopping the link would wait for the callback.
+    private func scheduleRepeatSend() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        let refresh = refreshAt
+        let period = refreshPeriod
+        os_unfair_lock_unlock(&keyRepeatLock)
+        let now = CACurrentMediaTime()
+        guard period > 0, now - refresh < 0.1, let timer = repeatSendTimer else {
+            tickKeyRepeatSynthesisOffMain()
+            return
+        }
+        let sinceDue = (now - refresh + Self.sendLead).truncatingRemainder(dividingBy: period)
+        let wait = sinceDue <= 0 ? -sinceDue : period - sinceDue
+        timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
+    }
+
     private func startRepeatDisplayLink() {
         guard repeatDisplayLink == nil else { return }
+        if repeatSendTimer == nil {
+            let timer = DispatchSource.makeTimerSource(
+                flags: .strict, queue: DispatchQueue(label: "zonvie.key-repeat", qos: .userInteractive))
+            timer.setEventHandler { [weak self] in self?.tickKeyRepeatSynthesisOffMain() }
+            timer.activate()
+            repeatSendTimer = timer
+        }
         var link: CVDisplayLink?
         let status = CVDisplayLinkCreateWithActiveCGDisplays(&link)
         guard status == kCVReturnSuccess, let link else {
@@ -317,7 +362,7 @@ final class SessionKeyInput {
         CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx in
             guard let ctx else { return kCVReturnSuccess }
             let input = Unmanaged<SessionKeyInput>.fromOpaque(ctx).takeUnretainedValue()
-            input.tickKeyRepeatSynthesisOffMain()
+            input.scheduleRepeatSend()
             return kCVReturnSuccess
         }, retained.toOpaque())
         CVDisplayLinkStart(link)

@@ -6843,7 +6843,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 }
             }
         }
-        (view as? GridInputView)?.drawLoopClock.notePresent(drawable)
+        (view as? GridInputView)?.drawLoopClock.notePresent(drawable, on: cmd)
         FrameTracer.trace(.presentCall)
         cmd.present(drawable)
         FrameTracer.trace(.gpuSubmit)

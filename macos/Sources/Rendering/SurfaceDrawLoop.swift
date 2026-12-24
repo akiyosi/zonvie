@@ -70,11 +70,11 @@ extension SurfaceDrawLoopHost {
 }
 
 /// The continuous draw loop's clock: a CADisplayLink on the main run loop that
-/// calls the view's `draw()` once per tick. The view itself stays paused.
+/// has the view `draw()` once per tick. The view itself stays paused.
 ///
-/// It ticks right after the refresh, where MTKView's own loop draws about 9ms
-/// into it, and a stream started on a tick queues deep at the display less
-/// often. A queue that is deep anyway gets a tick left out: PresentQueueDrain.
+/// It ticks right after the refresh and draws late in it, as late as still
+/// makes the next one: FrameLead. When the present queue stays deep at the
+/// display a tick is left out: PresentQueueDrain.
 ///
 /// AppKit stops the ticks while the view is on no display, so nothing that
 /// must run for a hidden window may depend on them. Main thread only.
@@ -84,15 +84,40 @@ final class SurfaceDrawLoopClock: NSObject {
     private final class Target: NSObject {
         weak var view: MTKView?
         var ticked = false
-        let drain = PresentQueueDrainState()
+        var running = false
+        let pace = FramePaceState()
+        /// Starts the frame late in the refresh its tick opened.
+        private var timer: DispatchSourceTimer?
+        private(set) var drawBegan: CFTimeInterval = 0
+
+        func draw() {
+            drawBegan = CACurrentMediaTime()
+            view?.draw()
+            drawBegan = 0
+        }
 
         @objc func tick(_ link: CADisplayLink) {
             ticked = true
-            if drain.takeSkip() {
+            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: link.timestamp, period: link.duration)
+            if pace.takeSkip() {
                 FrameTracer.trace(.presentQueueDrain)
                 return
             }
-            view?.draw()
+            let wait = link.timestamp + link.duration - pace.lead() - CACurrentMediaTime()
+            guard wait > 0.0002 else {
+                draw()
+                return
+            }
+            if timer == nil {
+                let created = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+                created.setEventHandler { [weak self] in
+                    guard let self, self.running else { return }
+                    self.draw()
+                }
+                created.activate()
+                timer = created
+            }
+            timer?.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
         }
     }
 
@@ -116,27 +141,35 @@ final class SurfaceDrawLoopClock: NSObject {
             link?.preferredFrameRateRange = .default
         }
         target.ticked = false
-        target.drain.loopStarted()
+        target.running = true
+        target.pace.loopStarted()
         link?.isPaused = false
         if firstFrameOnTick { return }
         // Not in place: a draw can start the loop.
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isRunning, !self.target.ticked else { return }
-            self.target.view?.draw()
+            self.target.draw()
         }
     }
 
-    /// Every present of the view, before `present` is called on `drawable`.
-    func notePresent(_ drawable: MTLDrawable) {
+    /// Every present of the view, before `cmd` is committed.
+    func notePresent(_ drawable: MTLDrawable, on cmd: MTLCommandBuffer) {
         guard isRunning else { return }
         let submitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        drawable.addPresentedHandler { [drain = target.drain] shown in
-            drain.framePresented(submitNs: submitNs, shownNs: UInt64(max(0, shown.presentedTime) * 1e9))
+        drawable.addPresentedHandler { [pace = target.pace] shown in
+            pace.framePresented(submitNs: submitNs, shownNs: UInt64(max(0, shown.presentedTime) * 1e9))
+        }
+        // 0 for a frame AppKit asked for: the clock did not see it begin.
+        let began = target.drawBegan
+        guard began != 0 else { return }
+        cmd.addCompletedHandler { [pace = target.pace] done in
+            pace.frameFinished(work: done.gpuEndTime - began)
         }
     }
 
     func stop() {
         isRunning = false
+        target.running = false
         link?.isPaused = true
     }
 
@@ -150,11 +183,12 @@ final class SurfaceDrawLoopClock: NSObject {
     deinit { link?.invalidate() }
 }
 
-/// PresentQueueDrain behind a lock: frames report from Metal's own thread,
+/// PresentQueueDrain and FrameLead behind a lock: frames report from Metal's own thread,
 /// the ticks ask on the main one.
-final class PresentQueueDrainState: @unchecked Sendable {
+final class FramePaceState: @unchecked Sendable {
     private let lock = NSLock()
     private var drain = PresentQueueDrain()
+    private var frameLead = FrameLead()
 
     func loopStarted() {
         lock.withLock { drain.loopStarted(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
@@ -163,6 +197,12 @@ final class PresentQueueDrainState: @unchecked Sendable {
     func framePresented(submitNs: UInt64, shownNs: UInt64) {
         lock.withLock { drain.framePresented(submitNs: submitNs, shownNs: shownNs) }
     }
+
+    func frameFinished(work: Double) {
+        lock.withLock { frameLead.frameFinished(work: work) }
+    }
+
+    func lead() -> Double { lock.withLock { frameLead.seconds } }
 
     func takeSkip() -> Bool {
         lock.withLock { drain.takeSkip(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }

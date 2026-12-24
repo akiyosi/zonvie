@@ -606,7 +606,7 @@ private enum SurfaceDrawGateTests {
     /// it holds the queue back. Returns the ticks left out and the last
     /// frame's refreshes from submit to glass.
     private static func runQueue(
-        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0
+        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0
     ) -> (skips: [Int], lastDepth: Int) {
         let period: UInt64 = 16_666_667
         var drain = PresentQueueDrain()
@@ -614,6 +614,7 @@ private enum SurfaceDrawGateTests {
         var queued: [(submit: UInt64, tick: Int, shown: Int)] = []
         var lastShown = 0
         var skips: [Int] = []
+        var relapseTick = 0
         var lastDepth = 0
         for tick in 1...ticks {
             while let first = queued.first, first.shown < tick {
@@ -622,9 +623,11 @@ private enum SurfaceDrawGateTests {
             }
             if tick == restartAt { drain.loopStarted(nowNs: UInt64(tick) * period) }
             lastShown += hiccups[tick] ?? 0
+            if relapseAfter > 0, tick == relapseTick { lastShown += 1 }
             let now = UInt64(tick) * period + 500_000
             if drain.takeSkip(nowNs: now) {
                 skips.append(tick)
+                relapseTick = tick + relapseAfter
                 continue
             }
             lastShown = max(lastShown + 1, tick + floor)
@@ -646,9 +649,30 @@ private enum SurfaceDrawGateTests {
         expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 4]), skips: 2, depth: 2, "two deep from the start")
         expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3, 300: 1]), skips: 2, depth: 2, "deep again mid-run")
         expect(runQueue(ticks: 600, floor: 3, hiccups: [:], restartAt: 300), skips: 5, depth: 3, "one try in a later run")
+        // Shallower for a few frames after each, then deep again.
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], relapseAfter: 12), skips: 4, depth: 3, "each drain relapses")
         // A window server that holds a third frame: a few tries, then no more.
         expect(runQueue(ticks: 600, floor: 3, hiccups: [:]), skips: 4, depth: 3, "never shallower than three")
         expect(runQueue(ticks: 600, floor: 3, hiccups: [300: 1]), skips: 5, depth: 3, "above a floor of three")
+    }
+
+    private static func verifyFrameLead() {
+        func expect(_ lead: FrameLead, _ seconds: Double, _ what: String) {
+            if abs(lead.seconds - seconds) > 0.0002 {
+                failures += 1
+                print("FAIL frame lead, \(what): \(lead.seconds)")
+            }
+        }
+        var lead = FrameLead()
+        expect(lead, FrameLead.shortest, "before any frame")
+        for _ in 0..<30 { lead.frameFinished(work: 0.002) }
+        expect(lead, FrameLead.shortest, "light frames")
+        lead.frameFinished(work: 0.010)
+        expect(lead, 0.010 + FrameLead.serverMargin, "one slow frame")
+        for _ in 0..<30 { lead.frameFinished(work: 0.002) }
+        expect(lead, FrameLead.shortest, "light again")
+        lead.frameFinished(work: -1)
+        expect(lead, FrameLead.shortest, "a frame the GPU never ran")
     }
 
     static func main() {
@@ -663,6 +687,7 @@ private enum SurfaceDrawGateTests {
         verifyFastScrollThreshold()
         verifySettleAgainstOwnCommit()
         verifyPresentQueueDrain()
+        verifyFrameLead()
 
         // A term a surface does not have must never block its skip. The main
         // surface has no staged scroll, no scroll-offset latch and no cursor
