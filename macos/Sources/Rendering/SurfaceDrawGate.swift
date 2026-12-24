@@ -487,3 +487,110 @@ struct SurfaceBlinkState {
         lock.unlock()
     }
 }
+
+/// Decides when the continuous draw loop leaves out a present so the queue in
+/// front of the display gets shorter.
+///
+/// The loop presents once per refresh and the display takes one per refresh,
+/// so a queue that got deep stays deep, and every frame is shown a refresh
+/// later per extra step. Leaving out one present shortens it by one while the
+/// display goes on showing what was queued.
+///
+/// A frame's depth is the number of presented frames not yet on the glass when
+/// it was submitted, itself included. Two is the least a steady loop reaches.
+struct PresentQueueDrain {
+    static let targetDepth = 2
+    /// Deep frames in a row before a present is left out. One left out while
+    /// the window server is still taking up a new stream of frames leaves a
+    /// hole on the glass and shortens nothing, so this outlasts that.
+    static let streakLength = 8
+    /// Left-out presents without effect before the depth is accepted. One can
+    /// miss by chance and the next one work.
+    static let attempts = 4
+
+    /// When the latest shown frames reached the glass, a ring.
+    private var glassNs: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+        (0, 0, 0, 0, 0, 0, 0, 0)
+    private var glassNext = 0
+
+    private var streak = 0
+    private var skipOwed = false
+    private var failures = 0
+    /// Attempts for this run: one once a run used them all in vain, so a
+    /// display that is never shallower costs a frame per run, not four.
+    private var attemptsAllowed = attempts
+    /// Frames submitted before this were queued ahead of the last left-out
+    /// present and say nothing about its effect.
+    private var judgeFromNs: UInt64 = 0
+    /// Frames after a left-out present still to pass over: until the queue has
+    /// filled again behind the gap, a frame counts fewer ahead of it than it
+    /// waits for.
+    private var framesToSettle = 0
+    /// The depth the last drain started from, 0 before any.
+    private var drainedFrom = 0
+    /// A depth draining did not improve: the window server or the GPU holds
+    /// the queue there, and leaving out more presents would only drop frames.
+    private var acceptedDepth = targetDepth
+
+    /// The loop started. What an earlier run accepted may no longer hold.
+    mutating func loopStarted(nowNs: UInt64) {
+        streak = 0
+        skipOwed = false
+        failures = 0
+        drainedFrom = 0
+        framesToSettle = 0
+        acceptedDepth = Self.targetDepth
+        judgeFromNs = nowNs
+    }
+
+    /// A frame reached the glass, or never did (`shownNs` 0). Frames report in
+    /// the order they were submitted.
+    mutating func framePresented(submitNs: UInt64, shownNs: UInt64) {
+        guard shownNs != 0 else { return }
+        var depth = 1
+        withUnsafeBytes(of: glassNs) { raw in
+            for earlier in raw.bindMemory(to: UInt64.self) where earlier > submitNs { depth += 1 }
+        }
+        withUnsafeMutableBytes(of: &glassNs) { raw in
+            raw.bindMemory(to: UInt64.self)[glassNext] = shownNs
+        }
+        glassNext = (glassNext + 1) % 8
+
+        guard submitNs >= judgeFromNs, !skipOwed else { return }
+        guard framesToSettle == 0 else {
+            framesToSettle -= 1
+            return
+        }
+        guard depth > acceptedDepth else {
+            streak = 0
+            if drainedFrom != 0 { attemptsAllowed = Self.attempts }
+            drainedFrom = 0
+            failures = 0
+            return
+        }
+        streak += 1
+        guard streak >= Self.streakLength else { return }
+        streak = 0
+        if drainedFrom != 0 {
+            failures = depth < drainedFrom ? 0 : failures + 1
+            if failures >= attemptsAllowed {
+                attemptsAllowed = 1
+                acceptedDepth = depth
+                drainedFrom = 0
+                failures = 0
+                return
+            }
+        }
+        drainedFrom = depth
+        skipOwed = true
+        framesToSettle = depth
+    }
+
+    /// Called once per tick. True: draw nothing this tick.
+    mutating func takeSkip(nowNs: UInt64) -> Bool {
+        guard skipOwed else { return false }
+        skipOwed = false
+        judgeFromNs = nowNs
+        return true
+    }
+}

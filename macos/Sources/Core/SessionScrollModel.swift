@@ -25,7 +25,7 @@ final class SessionScrollModel {
     private func wakeDrawLoop(showing gridId: Int64) {
         guard let core else { return }
         let view: GridInputView? = core.externalViewShowing(gridId: gridId) ?? core.terminalView
-        guard let view, view.isPaused else { return }
+        guard let view, !view.drawLoopClock.isRunning else { return }
         view.activateSurfaceDrawLoop()
     }
     // --- Scroll state for smooth scrolling ---

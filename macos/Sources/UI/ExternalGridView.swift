@@ -4023,6 +4023,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             }
         }
         FrameTracer.tracePresented(drawable, seq: UInt32(truncatingIfNeeded: gridId))
+        drawLoopClock.notePresent(drawable)
         FrameTracer.trace(.presentCall, seq: UInt32(truncatingIfNeeded: gridId))
         cmd.present(drawable)
         // The same semaphore and lock draw captured for its

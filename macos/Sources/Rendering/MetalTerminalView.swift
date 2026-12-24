@@ -570,7 +570,7 @@ final class MetalTerminalView: GridInputView {
             self?.scrollModel?.serviceFrame()
             // Keep the draw loop alive while an edge bounce is held/animating,
             // so the bounce-back keeps ticking after input events stop.
-            if let self, self.isPaused, self.scrollModel?.isScrollEdgeBounceActive() == true {
+            if let self, !self.drawLoopClock.isRunning, self.scrollModel?.isScrollEdgeBounceActive() == true {
                 self.activateSurfaceDrawLoop()
             }
             // Update shader with current scroll offsets (safe to call here on main thread).
@@ -1640,6 +1640,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     /// DrawLoopIdleCounter counts idle frames, SurfaceDrawLoopHost switches
     /// the mode; each surface decides when a frame was idle.
     var drawLoopIdleCounter = DrawLoopIdleCounter()
+    let drawLoopClock = SurfaceDrawLoopClock()
     var drawLoopTraceName: String { "main" }
 
     /// Whether this surface committed content within `withinNs`.
@@ -1752,6 +1753,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         applyAlwaysScrollbarVisibility()
         guard window == nil else { return }
         deactivateSurfaceDrawLoop()
+        drawLoopClock.invalidate()
         core?.keyInput.disarmIfHeld(by: self, reason: "view detached from window")
     }
 

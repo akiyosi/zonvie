@@ -601,6 +601,56 @@ private enum SurfaceDrawGateTests {
         expect(run([1], maxAttempts: 1), settled: false, services: 1, "one attempt, raced")
     }
 
+    /// A display that shows one frame per refresh, in order, `floor` refreshes
+    /// after its submit at the earliest. `hiccups` maps a tick to the refreshes
+    /// it holds the queue back. Returns the ticks left out and the last
+    /// frame's refreshes from submit to glass.
+    private static func runQueue(
+        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0
+    ) -> (skips: [Int], lastDepth: Int) {
+        let period: UInt64 = 16_666_667
+        var drain = PresentQueueDrain()
+        drain.loopStarted(nowNs: 1)
+        var queued: [(submit: UInt64, tick: Int, shown: Int)] = []
+        var lastShown = 0
+        var skips: [Int] = []
+        var lastDepth = 0
+        for tick in 1...ticks {
+            while let first = queued.first, first.shown < tick {
+                drain.framePresented(submitNs: first.submit, shownNs: UInt64(first.shown) * period)
+                queued.removeFirst()
+            }
+            if tick == restartAt { drain.loopStarted(nowNs: UInt64(tick) * period) }
+            lastShown += hiccups[tick] ?? 0
+            let now = UInt64(tick) * period + 500_000
+            if drain.takeSkip(nowNs: now) {
+                skips.append(tick)
+                continue
+            }
+            lastShown = max(lastShown + 1, tick + floor)
+            queued.append((now, tick, lastShown))
+            lastDepth = lastShown - tick
+        }
+        return (skips, lastDepth)
+    }
+
+    private static func verifyPresentQueueDrain() {
+        func expect(_ got: (skips: [Int], lastDepth: Int), skips: Int, depth: Int, _ what: String) {
+            if got.skips.count != skips || got.lastDepth != depth {
+                failures += 1
+                print("FAIL present queue, \(what): left out \(got.skips), ended \(got.lastDepth) deep")
+            }
+        }
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [:]), skips: 0, depth: 2, "steady at two")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3]), skips: 1, depth: 2, "one deep from the start")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 4]), skips: 2, depth: 2, "two deep from the start")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3, 300: 1]), skips: 2, depth: 2, "deep again mid-run")
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [:], restartAt: 300), skips: 5, depth: 3, "one try in a later run")
+        // A window server that holds a third frame: a few tries, then no more.
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [:]), skips: 4, depth: 3, "never shallower than three")
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [300: 1]), skips: 5, depth: 3, "above a floor of three")
+    }
+
     static func main() {
         verifyScrollBlitGate()
         verifyMainSurface()
@@ -612,6 +662,7 @@ private enum SurfaceDrawGateTests {
         verifyIdleCounter()
         verifyFastScrollThreshold()
         verifySettleAgainstOwnCommit()
+        verifyPresentQueueDrain()
 
         // A term a surface does not have must never block its skip. The main
         // surface has no staged scroll, no scroll-offset latch and no cursor

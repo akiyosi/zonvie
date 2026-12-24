@@ -85,6 +85,9 @@ enum FrameTraceTag: UInt32 {
     /// waited for the main thread; one that starts late right after a wake
     /// was asked for late.
     case mainAwake = 26
+    /// The draw loop left out this tick to shorten the present queue. 27 to 31
+    /// are the Linux frontend's.
+    case presentQueueDrain = 32
 }
 
 struct FrameTraceEvent {

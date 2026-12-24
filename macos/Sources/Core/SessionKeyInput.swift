@@ -110,6 +110,9 @@ final class SessionKeyInput {
     /// The running repeat was started by beginTraceHold, so no key is down
     /// and the safety disarm does not apply. Main thread only.
     private var traceHold = false
+    /// Runs the safety disarm when a window loses the keyboard, while a repeat
+    /// is synthesized. Main thread only.
+    private var resignKeyObserver: NSObjectProtocol?
 
     private static func uptimeNow() -> Double {
         return Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000.0
@@ -135,6 +138,10 @@ final class SessionKeyInput {
         if wasActive {
             ZonvieCore.appLogScrollMode("[keyRepeat] disarm (\(reason))")
         }
+        if let observer = resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignKeyObserver = nil
+        }
         stopRepeatDisplayLink()
     }
 
@@ -158,11 +165,18 @@ final class SessionKeyInput {
         let code = heldKeyCode ?? 0
         os_unfair_lock_unlock(&keyRepeatLock)
         ZonvieCore.appLogScrollMode("[keyRepeat] takeover keyCode=0x\(String(code, radix: 16)) interval_ms=\(String(format: "%.2f", interval * 1000.0))")
+        // A window minimized or hidden with the key down gets no draw ticks to
+        // run the safety check from.
+        if resignKeyObserver == nil {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.tickKeyRepeatSynthesis() }
+        }
         // This OS repeat is replaced by an immediate synthesized one, then
         // the display link paces the rest.
         replayHeldKey()
         // The owner's draw loop runs the safety tick; keep it running.
-        (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop()
+        (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop(firstFrameOnTick: true)
         startRepeatDisplayLink()
     }
 
