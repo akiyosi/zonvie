@@ -40,6 +40,7 @@ const panel_popup = @import("panel_popup.zig");
 const overlay_layout = @import("overlay_layout.zig");
 const main_view = @import("main_view.zig");
 const frame_trace = @import("frame_trace.zig");
+const present_pacing = @import("present_pacing.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -142,8 +143,33 @@ const Window = struct {
     desired_h_px: u32 = 0,
     /// A configure arrived, so a buffer may be attached.
     configured: bool = false,
-    /// A change waits for the frame callback of the frame before it.
+    /// A change waits for the frame callback of the frame before it, or
+    /// under presentation pacing for that frame's feedback.
     dirty: bool = false,
+    /// ZONVIE_PRESENT_PACING=presented with a compositor that has
+    /// wp_presentation: a draw waits for the frame before it to be shown
+    /// or discarded instead of for a frame callback.
+    present_paced: bool = false,
+    /// ZONVIE_PRESENT_PACING=adaptive: present_paced follows `pacing`,
+    /// which leaves it for the frame callback while frames keep missing
+    /// their vblank.
+    adaptive: bool = false,
+    pacing: present_pacing.Governor = .{},
+    /// The next frame is drawn right after the one before was shown, and
+    /// the frame in flight was: only such a frame's interval counts.
+    next_back_to_back: bool = false,
+    flight_back_to_back: bool = false,
+    /// The last on-screen time of the latest frame (adaptive).
+    last_presented_ns: u64 = 0,
+    /// The last frame's feedback is not yet answered (present_paced). Only
+    /// that frame's answer counts: one for an older frame, late after the
+    /// watchdog, must not let a second frame fly.
+    feedback_pending: bool = false,
+    /// When the last feedback was asked for, trace clock: it names the
+    /// frame, as the feedback's submit time (present_paced).
+    feedback_asked_ns: u64 = 0,
+    /// Draws anyway when a feedback never comes (present_paced).
+    feedback_watchdog: c_uint = 0,
     /// The first buffer was attached: the window is on screen.
     shown: bool = false,
     /// Unmapped to the tray: nothing is drawn until showWindow's configure.
@@ -181,12 +207,43 @@ pub fn queueRender(app: *App) void {
     panel_popup.queueRender(app);
     if (!window.configured or window.hidden) return;
     if (!window.shown and !firstFrameReady(app)) return;
-    if (zwl_frame_pending() != 0) {
+    // Under pacing a frame callback is asked for only after a discard.
+    if (zwl_frame_pending() != 0 or (window.present_paced and window.feedback_pending)) {
         if (frame_trace.enabled) frame_trace.trace(.renderDeferred, 0, 0);
         window.dirty = true;
+        if (window.present_paced and window.feedback_watchdog == 0)
+            window.feedback_watchdog = g_timeout_add(feedback_watchdog_ms, &onFeedbackWatchdog, null);
         return;
     }
     draw();
+}
+
+/// A feedback that has not come by then is not waited for: a surface on
+/// no output or one the compositor stopped showing may hold it with no
+/// end, and a failed swap leaves its request for a commit that only a
+/// draw makes.
+const feedback_watchdog_ms = 100;
+
+/// Armed by a deferred draw and left to run out rather than removed per
+/// frame, so steady drawing makes at most one source per period of it.
+fn onFeedbackWatchdog(_: ?*anyopaque) callconv(.c) c_int {
+    window.feedback_watchdog = 0;
+    if (!window.feedback_pending) return 0;
+    if (frame_trace.nowNs() -| window.feedback_asked_ns < feedback_watchdog_ms * std.time.ns_per_ms) {
+        // A feedback asked for since the timer started: not yet overdue.
+        window.feedback_watchdog = g_timeout_add(feedback_watchdog_ms, &onFeedbackWatchdog, null);
+        return 0;
+    }
+    window.feedback_pending = false;
+    if (window.adaptive and window.present_paced and window.dirty) {
+        // The frame drawn with more to draw was not answered in time: a
+        // miss for the pacing, and the frame drawn now follows it back to
+        // back. Its late answer finds no feedback pending and is not
+        // counted again.
+        if (window.pacing.overdue(frame_trace.nowNs())) |m| setPacing(m) else window.next_back_to_back = true;
+    }
+    if (window.dirty and zwl_frame_pending() == 0) draw();
+    return 0;
 }
 
 /// How long the window stays unmapped for Neovim's first screen.
@@ -231,7 +288,7 @@ fn draw() void {
         // Taken before the window was resized: a frame drawn into it would
         // be scaled to the window, and stay so while nothing changes. Given
         // back undrawn; the frame goes whole into a buffer of the new size.
-        if (frame_trace.enabled) tracePresentCall(1);
+        presentCall(1);
         _ = zwl_swap();
         if (frame_trace.enabled) frame_trace.trace(.swapEnd, 1, 0);
         gl_renderer.drawWholeNext(&window.app.gl);
@@ -251,13 +308,16 @@ fn draw() void {
         if (frame_trace.enabled) frame_trace.trace(.drawEnd, 0, 0);
         return pump();
     }
-    zwl_request_frame();
-    if (frame_trace.enabled) tracePresentCall(0);
+    if (!window.present_paced) zwl_request_frame();
+    presentCall(0);
     if (zwl_swap_damage(swap.rects.ptr, @intCast(swap.rects.len)) != 0) {
         // The frame never left: the damage history counts one no buffer
         // holds, so the next frame owes the whole window.
         gl_renderer.drawWholeNext(&window.app.gl);
         applog.appLog("[wl] swap failed\n", .{});
+        // Its feedback waits for the next commit, which is not to wait
+        // for it.
+        if (window.present_paced) window.feedback_pending = false;
     }
     if (frame_trace.enabled) {
         frame_trace.trace(.swapEnd, 0, 0);
@@ -266,19 +326,68 @@ fn draw() void {
     pump();
 }
 
-/// Asks when the buffer the next swap commits reaches the screen. Before
-/// that swap: the feedback belongs to the commit after the request. A swap
-/// that fails commits nothing, and its feedback goes with the next commit.
-fn tracePresentCall(stale: u64) void {
+/// Asks when the buffer the next swap commits reaches the screen, for the
+/// trace or the pacing. Before that swap: the feedback belongs to the
+/// commit after the request. A swap that fails commits nothing, and its
+/// feedback goes with the next commit.
+fn presentCall(stale: u64) void {
+    if (!frame_trace.enabled and !window.present_paced) return;
     const t = frame_trace.nowNs();
-    _ = zwl_presentation_feedback(t);
-    frame_trace.record(.presentCall, stale, 0, 0, t);
+    if (zwl_presentation_feedback(t) == 0 and window.present_paced) {
+        window.feedback_pending = true;
+        window.feedback_asked_ns = t;
+        window.flight_back_to_back = window.next_back_to_back;
+    }
+    window.next_back_to_back = false;
+    if (frame_trace.enabled) frame_trace.record(.presentCall, stale, 0, 0, t);
 }
 
 fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, flags: u32) callconv(.c) void {
-    const t = frame_trace.nowNs();
-    frame_trace.record(.presented, presented_ns, submit_ns, 0, t);
-    frame_trace.record(.presentedDetail, msc, refresh_ns, flags, t);
+    if (frame_trace.enabled) {
+        const t = frame_trace.nowNs();
+        frame_trace.record(.presented, presented_ns, submit_ns, 0, t);
+        frame_trace.record(.presentedDetail, msc, refresh_ns, flags, t);
+    }
+    if (!window.present_paced or !window.feedback_pending or submit_ns != window.feedback_asked_ns) {
+        // A late answer for an older frame counts for nothing, but it is
+        // the newest on-screen time the next interval is taken from.
+        if (window.adaptive and window.present_paced and presented_ns > window.last_presented_ns and window.last_presented_ns != 0)
+            window.last_presented_ns = presented_ns;
+        return;
+    }
+    window.feedback_pending = false;
+    if (window.adaptive and presented_ns != 0) {
+        const was = window.last_presented_ns;
+        window.last_presented_ns = presented_ns;
+        if (window.flight_back_to_back and was != 0) {
+            if (window.pacing.frame(frame_trace.nowNs(), presented_ns -| was, refresh_ns)) |m| {
+                setPacing(m);
+                // Under the frame callback from here: a change owed goes
+                // with the next callback, or now when none is asked for.
+                if (window.dirty and zwl_frame_pending() == 0) draw();
+                return;
+            }
+        }
+    }
+    if (!window.dirty) return;
+    if (presented_ns == 0) {
+        // Discarded with nothing newer committed: the compositor is not
+        // showing frames now, and drawing at once would only be discarded
+        // again. The frame callback says when it shows them.
+        zwl_request_frame();
+        return;
+    }
+    // The frame before is on screen: what changed since goes now, at most
+    // one frame ahead of the screen.
+    window.next_back_to_back = true;
+    draw();
+}
+
+fn setPacing(m: present_pacing.Mode) void {
+    window.present_paced = m == .presented;
+    window.feedback_pending = false;
+    window.last_presented_ns = 0;
+    if (frame_trace.enabled) frame_trace.trace(.pacingSwitch, @intFromBool(m == .callback), window.pacing.switches);
 }
 
 fn onTraceDump(_: ?*anyopaque) callconv(.c) c_int {
@@ -343,6 +452,10 @@ pub fn keepFrames(app: *App) void {
 
 fn onFrame(_: ?*anyopaque) callconv(.c) void {
     if (frame_trace.enabled) frame_trace.trace(.frameCallback, @intFromBool(window.dirty), 0);
+    if (window.adaptive and !window.present_paced) {
+        if (window.pacing.tick(frame_trace.nowNs())) |m| setPacing(m);
+    }
+    if (window.present_paced and window.feedback_pending) return;
     if (window.dirty) draw();
 }
 
@@ -603,6 +716,9 @@ fn onClose(_: ?*anyopaque) callconv(.c) void {
         // A popup dies with its parent's mapping.
         panel_popup.hideAll(app);
         zwl_hide();
+        // No feedback comes for an unmapped surface: the first frame once
+        // shown again goes at once.
+        window.feedback_pending = false;
         return;
     }
     const cp = app.corep orelse return g_main_loop_quit(window.loop);
@@ -1989,12 +2105,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (std.mem.eql(u8, std.mem.span(v), "1")) _ = g_unix_signal_add(@intFromEnum(std.posix.SIG.USR2), &onTestFullRedraw, app);
     }
     frame_trace.init();
+    const clk = zwl_presentation_clock();
+    if (std.c.getenv("ZONVIE_PRESENT_PACING")) |v| {
+        // Without wp_presentation the frame callback paces, as by default.
+        const name = std.mem.span(v);
+        window.adaptive = clk >= 0 and std.mem.eql(u8, name, "adaptive");
+        window.present_paced = window.adaptive or (clk >= 0 and std.mem.eql(u8, name, "presented"));
+    }
+    if (clk >= 0 and (frame_trace.enabled or window.present_paced)) {
+        frame_trace.setClock(clk);
+        zwl_presentation_listen(&onPresented);
+    }
     if (frame_trace.enabled) {
-        const clk = zwl_presentation_clock();
-        if (clk >= 0) {
-            frame_trace.setClock(clk);
-            zwl_presentation_listen(&onPresented);
-        }
         _ = g_unix_signal_add(@intFromEnum(std.posix.SIG.USR1), &onTraceDump, null);
         if (std.c.getenv("ZONVIE_TRACE_KEYS")) |v| startTraceKeys(std.mem.span(v));
         std.debug.print("[frametrace] enabled (presentation clock {d}): kill -USR1 {d} to dump\n", .{ clk, std.c.getpid() });
