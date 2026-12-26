@@ -344,6 +344,23 @@ pub const Config = struct {
         hl_cache_size: u32 = 2048, // NOTE: default must match nvim_core.zig hl_cache_size
         shape_cache_size: u32 = 4096,
         atlas_size: u32 = atlas_size_default,
+        /// Linux only: what paces the main window's frames.
+        frame_pacing: FramePacing = .callback,
+    };
+
+    /// Linux only. `callback`: the compositor's frame callback paces each
+    /// frame. `adaptive` (experimental): a frame is drawn as soon as the
+    /// one before is shown (wp_presentation), and the frame callback takes
+    /// over while frames keep missing their vblank.
+    pub const FramePacing = enum(u8) {
+        callback = 0,
+        adaptive = 1,
+
+        pub fn fromString(s: []const u8) ?FramePacing {
+            if (std.mem.eql(u8, s, "callback")) return .callback;
+            if (std.mem.eql(u8, s, "adaptive")) return .adaptive;
+            return null;
+        }
     };
 
     /// 0=both, 1=none, 2=only_left, 3=only_right
@@ -694,6 +711,9 @@ pub const Config = struct {
             if (p.hl_cache_size) |s| self.performance.hl_cache_size = @max(64, @min(2048, s));
             if (p.shape_cache_size) |s| self.performance.shape_cache_size = @max(512, @min(65536, s));
             if (p.atlas_size) |s| self.performance.atlas_size = @max(atlas_size_min, @min(atlas_size_max, s));
+            if (p.frame_pacing) |v| if (Config.FramePacing.fromString(v)) |fp| {
+                self.performance.frame_pacing = fp;
+            };
         }
 
         if (cfg.shaders) |s| {
@@ -1087,6 +1107,7 @@ const TomlPerformance = struct {
     hl_cache_size: ?u32 = null,
     shape_cache_size: ?u32 = null,
     atlas_size: ?u32 = null,
+    frame_pacing: ?[]const u8 = null,
 };
 
 const TomlShaders = struct {
@@ -1223,6 +1244,7 @@ else "") ++
     \\        hl_cache_size               Highlight cache size (64-2048, default: {d})
     \\        shape_cache_size            Shape cache size (512-65536, default: {d})
     \\        atlas_size                  Glyph atlas size ({d}-{d}, default: {d})
+    \\        frame_pacing                Linux only: "callback" or "adaptive" (experimental) (default: "callback")
     \\
 , .{
     defaults.font.family,                          defaults.font.size,
@@ -1611,4 +1633,31 @@ test "a glyph cache size below the floor is raised, and a sane one is kept" {
 
     try std.testing.expectEqual(glyph_cache_ascii_min, cfg.performance.glyph_cache_ascii_size);
     try std.testing.expectEqual(@as(u32, 32768), cfg.performance.glyph_cache_non_ascii_size);
+}
+
+test "performance.frame_pacing: callback by default, adaptive when asked, unknown values ignored" {
+    const none = Config{};
+    try std.testing.expectEqual(Config.FramePacing.callback, none.performance.frame_pacing);
+
+    var adaptive = try parseForTest(std.testing.allocator,
+        \\[performance]
+        \\frame_pacing = "adaptive"
+    );
+    defer adaptive.deinit();
+    try std.testing.expectEqual(Config.FramePacing.adaptive, adaptive.performance.frame_pacing);
+
+    var callback = try parseForTest(std.testing.allocator,
+        \\[performance]
+        \\frame_pacing = "callback"
+    );
+    defer callback.deinit();
+    try std.testing.expectEqual(Config.FramePacing.callback, callback.performance.frame_pacing);
+
+    // The measurement-only mode is not a config value.
+    var unknown = try parseForTest(std.testing.allocator,
+        \\[performance]
+        \\frame_pacing = "presented"
+    );
+    defer unknown.deinit();
+    try std.testing.expectEqual(Config.FramePacing.callback, unknown.performance.frame_pacing);
 }

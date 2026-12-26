@@ -15,6 +15,22 @@ const std = @import("std");
 
 pub const Mode = enum { presented, callback };
 
+/// What paces the main window: the frame callback, presentation pacing
+/// always (measurement only), or presentation pacing with the fallback.
+pub const Choice = enum { callback, presented, adaptive };
+
+/// ZONVIE_PRESENT_PACING (`env`), for measurement, comes before the
+/// config's [performance] frame_pacing; a value it does not know is
+/// ignored, as the config ignores one. "presented" exists only here.
+pub fn choose(env: ?[]const u8, config_adaptive: bool) Choice {
+    if (env) |v| {
+        if (std.mem.eql(u8, v, "callback")) return .callback;
+        if (std.mem.eql(u8, v, "presented")) return .presented;
+        if (std.mem.eql(u8, v, "adaptive")) return .adaptive;
+    }
+    return if (config_adaptive) .adaptive else .callback;
+}
+
 /// A counted interval longer than this many refresh periods, in halves, is
 /// a miss: 1.5 periods, between the one period of a frame that made its
 /// vblank and the two of one that missed it.
@@ -369,4 +385,14 @@ test "a refresh change part way does not fall back" {
     _ = runAt(&g, &now, 200, periodOf(240_000), periodOf(240_000));
     try testing.expectEqual(Mode.presented, g.mode);
     try testing.expectEqual(@as(u32, 0), g.switches);
+}
+
+test "the config chooses, the environment comes first, and unknown values are ignored" {
+    try testing.expectEqual(Choice.callback, choose(null, false));
+    try testing.expectEqual(Choice.adaptive, choose(null, true));
+    try testing.expectEqual(Choice.callback, choose("callback", true));
+    try testing.expectEqual(Choice.adaptive, choose("adaptive", false));
+    try testing.expectEqual(Choice.presented, choose("presented", true));
+    try testing.expectEqual(Choice.adaptive, choose("bogus", true));
+    try testing.expectEqual(Choice.callback, choose("", false));
 }

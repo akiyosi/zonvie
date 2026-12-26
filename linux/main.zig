@@ -148,13 +148,12 @@ const Window = struct {
     /// A change waits for the frame callback of the frame before it, or
     /// under presentation pacing for that frame's feedback.
     dirty: bool = false,
-    /// ZONVIE_PRESENT_PACING=presented with a compositor that has
-    /// wp_presentation: a draw waits for the frame before it to be shown
-    /// or discarded instead of for a frame callback.
+    /// Presentation pacing (present_pacing.choose) with a compositor that
+    /// has wp_presentation: a draw waits for the frame before it to be
+    /// shown or discarded instead of for a frame callback.
     present_paced: bool = false,
-    /// ZONVIE_PRESENT_PACING=adaptive: present_paced follows `pacing`,
-    /// which leaves it for the frame callback while frames keep missing
-    /// their vblank.
+    /// Adaptive pacing: present_paced follows `pacing`, which leaves it for
+    /// the frame callback while frames keep missing their vblank.
     adaptive: bool = false,
     pacing: present_pacing.Governor = .{},
     /// The next frame is drawn right after the one before was shown, and
@@ -2123,11 +2122,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     frame_trace.init();
     const clk = zwl_presentation_clock();
-    if (std.c.getenv("ZONVIE_PRESENT_PACING")) |v| {
-        // Without wp_presentation the frame callback paces, as by default.
-        const name = std.mem.span(v);
-        window.adaptive = clk >= 0 and std.mem.eql(u8, name, "adaptive");
-        window.present_paced = window.adaptive or (clk >= 0 and std.mem.eql(u8, name, "presented"));
+    // Without wp_presentation the frame callback paces, whatever is chosen.
+    if (clk >= 0) {
+        const env: ?[]const u8 = if (std.c.getenv("ZONVIE_PRESENT_PACING")) |v| std.mem.span(v) else null;
+        const choice = present_pacing.choose(env, config.performance.frame_pacing == .adaptive);
+        window.adaptive = choice == .adaptive;
+        window.present_paced = choice != .callback;
+        if (applog.isEnabled()) applog.appLog("[wl] frame pacing: {s}\n", .{@tagName(choice)});
     }
     if (clk >= 0 and (frame_trace.enabled or window.present_paced)) {
         frame_trace.setClock(clk);
