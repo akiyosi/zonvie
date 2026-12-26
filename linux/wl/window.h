@@ -76,6 +76,9 @@ int zwl_frame_pending(void);
 // wp_presentation on the main surface. The clock its times are on (a
 // clockid_t), or -1 when the compositor has no wp_presentation.
 int zwl_presentation_clock(void);
+// The current mode's refresh in mHz of the outputs the main surface is on
+// (the fastest when on several), 0 when unknown or on none.
+int32_t zwl_output_refresh_mhz(void);
 // The main surface's next commit reports when it reached the screen, to the
 // function given to zwl_presentation_listen: `presented_ns` 0 when it was
 // discarded, `refresh_ns` 0 when unknown, `flags` the feedback's kind flags.

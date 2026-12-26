@@ -20,14 +20,18 @@ pub const Mode = enum { presented, callback };
 /// vblank and the two of one that missed it.
 const miss_halves = 3;
 /// The last `window_frames` counted intervals; `fall_back_misses` misses
-/// among them give up. Good pacing misses close to none, bad over half: 8
-/// of 16 is far from both, and 16 frames is a quarter of a second at 60 Hz.
+/// among them give up. Each interval is one trial of whether a frame made
+/// its vblank, so this is a sample size and counts frames, at any refresh:
+/// good pacing misses close to none, bad over half, and 8 of 16 is far
+/// from both. It takes 16 periods, a quarter second at 60 Hz and less at
+/// higher rates, where a miss costs less too.
 const window_frames = 16;
 const fall_back_misses = 8;
-/// A retry succeeds after this many counted frames without giving up:
-/// a second at 60 Hz, so a state that is good for a moment and then bad
-/// again is not taken for good.
-const success_frames = 60;
+/// A retry succeeds after this long without giving up, and no fewer than
+/// a window of counted frames. The point is to outlast a state that is
+/// good for a moment and then bad again, which is a matter of time, not of
+/// frames: at 240 Hz sixty frames would be a quarter second.
+const success_ns: u64 = std.time.ns_per_s;
 /// The wait before a retry doubles with each failed one, up to the cap, and
 /// a success takes one doubling back: alternating good and bad states retry
 /// less and less often.
@@ -44,9 +48,11 @@ pub const Governor = struct {
     /// Bit i: the i-th latest counted interval missed.
     misses: u16 = 0,
     counted: u8 = 0,
-    /// A retry is under way, `good_frames` counted into it.
+    /// A retry is under way since `retry_started_ns`, `good_frames`
+    /// counted into it.
     retrying: bool = false,
     good_frames: u32 = 0,
+    retry_started_ns: u64 = 0,
     /// Doublings of the backoff owed to failed retries.
     failures: u6 = 0,
     retry_at_ns: u64 = 0,
@@ -56,15 +62,16 @@ pub const Governor = struct {
     switches: u32 = 0,
 
     /// A frame drawn right after the one before was shown, shown
-    /// `interval_ns` after it. Returns the new mode on a switch.
-    pub fn frame(self: *Governor, now_ns: u64, interval_ns: u64, refresh_ns: u64) ?Mode {
-        if (self.mode != .presented or refresh_ns == 0) return null;
+    /// `interval_ns` after it, on a display whose refresh period is
+    /// `period_ns` now (refresh.periodNs). Returns the new mode on a switch.
+    pub fn frame(self: *Governor, now_ns: u64, interval_ns: u64, period_ns: u64) ?Mode {
+        if (self.mode != .presented or period_ns == 0) return null;
         self.overdue_run = 0;
-        const miss = interval_ns * 2 > refresh_ns * miss_halves;
+        const miss = interval_ns * 2 > period_ns * miss_halves;
         if (self.count(miss)) return self.fallBack(now_ns);
         if (self.retrying) {
             self.good_frames += 1;
-            if (self.good_frames >= success_frames) {
+            if (self.good_frames >= window_frames and now_ns -| self.retry_started_ns >= success_ns) {
                 self.retrying = false;
                 self.failures -|= 1;
             }
@@ -110,6 +117,7 @@ pub const Governor = struct {
         self.overdue_run = 0;
         self.retrying = true;
         self.good_frames = 0;
+        self.retry_started_ns = now_ns;
         self.switches += 1;
         return .presented;
     }
@@ -204,7 +212,7 @@ test "alternating good and bad does not retry without end" {
             if (g.tick(now) != null) retries += 1;
             continue;
         }
-        _ = run(&g, &now, success_frames / 2, T);
+        _ = run(&g, &now, 30, T);
         _ = run(&g, &now, window_frames, 2 * T);
     }
     // 2+4+8+16+32 s, then one per 64 s: about 13 in ten minutes.
@@ -221,7 +229,7 @@ test "a retry that holds long enough succeeds and takes a doubling back" {
     try testing.expectEqual(@as(u6, 1), g.failures);
     now = g.retry_at_ns;
     _ = g.tick(now);
-    _ = run(&g, &now, success_frames, T);
+    _ = run(&g, &now, 60, T);
     try testing.expect(!g.retrying);
     try testing.expectEqual(@as(u6, 0), g.failures);
     try testing.expectEqual(Mode.presented, g.mode);
@@ -294,4 +302,71 @@ test "answers stopping right after a retry fail it and lengthen the wait" {
     try testing.expectEqual(Mode.callback, g.mode);
     try testing.expectEqual(@as(u6, 1), g.failures);
     try testing.expectEqual(2 * first_backoff_ns, g.retry_at_ns - now);
+}
+
+const rates_mhz = [_]u64{ 30_000, 60_000, 120_000, 144_000, 240_000 };
+
+fn periodOf(mhz: u64) u64 {
+    return std.time.ns_per_s * 1000 / mhz;
+}
+
+fn runAt(g: *Governor, now: *u64, n: usize, interval: u64, period: u64) ?Mode {
+    var last: ?Mode = null;
+    for (0..n) |_| {
+        now.* += interval;
+        if (g.frame(now.*, interval, period)) |m| last = m;
+        if (g.tick(now.*)) |m| last = m;
+    }
+    return last;
+}
+
+test "at every refresh, frames that make their vblank stay on presentation pacing" {
+    for (rates_mhz) |mhz| {
+        const p = periodOf(mhz);
+        var g: Governor = .{};
+        var now: u64 = 0;
+        try testing.expectEqual(@as(?Mode, null), runAt(&g, &now, 5000, p, p));
+        try testing.expectEqual(@as(u32, 0), g.switches);
+    }
+}
+
+test "at every refresh, frames that miss fall back within one window of frames" {
+    for (rates_mhz) |mhz| {
+        const p = periodOf(mhz);
+        var g: Governor = .{};
+        var now: u64 = 0;
+        try testing.expectEqual(@as(?Mode, null), runAt(&g, &now, window_frames - 1, 2 * p, p));
+        try testing.expectEqual(@as(?Mode, .callback), runAt(&g, &now, 1, 2 * p, p));
+    }
+}
+
+test "at every refresh, a retry succeeds after a second, not after a count of frames" {
+    for (rates_mhz) |mhz| {
+        const p = periodOf(mhz);
+        var g: Governor = .{};
+        var now: u64 = 0;
+        _ = runAt(&g, &now, window_frames, 2 * p, p);
+        now = g.retry_at_ns;
+        _ = g.tick(now);
+        const started = now;
+        while (g.retrying) _ = runAt(&g, &now, 1, p, p);
+        const took = now - started;
+        try testing.expect(took >= success_ns);
+        try testing.expect(took < success_ns + @max(p, window_frames * p));
+    }
+}
+
+test "a refresh change part way does not fall back" {
+    var g: Governor = .{};
+    var now: u64 = 0;
+    // 144 Hz, then 60 Hz with the period passed one frame late (the first
+    // interval at the new rate is judged by the old period), then 240 Hz.
+    const fast = periodOf(144_000);
+    const slow = periodOf(60_000);
+    _ = runAt(&g, &now, 200, fast, fast);
+    _ = runAt(&g, &now, 1, slow, fast);
+    _ = runAt(&g, &now, 200, slow, slow);
+    _ = runAt(&g, &now, 200, periodOf(240_000), periodOf(240_000));
+    try testing.expectEqual(Mode.presented, g.mode);
+    try testing.expectEqual(@as(u32, 0), g.switches);
 }

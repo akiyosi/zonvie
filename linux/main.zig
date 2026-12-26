@@ -41,6 +41,7 @@ const overlay_layout = @import("overlay_layout.zig");
 const main_view = @import("main_view.zig");
 const frame_trace = @import("frame_trace.zig");
 const present_pacing = @import("present_pacing.zig");
+const refresh = @import("refresh.zig");
 
 /// A panic's report goes to the log and, without a terminal, a crash file.
 pub const panic = std.debug.FullPanic(crash.onPanic);
@@ -84,6 +85,7 @@ extern "c" fn zwl_frame_pending() c_int;
 extern "c" fn zwl_presentation_clock() c_int;
 extern "c" fn zwl_presentation_listen(f: *const fn (u64, u64, u32, u64, u32) callconv(.c) void) void;
 extern "c" fn zwl_presentation_feedback(submit_ns: u64) c_int;
+extern "c" fn zwl_output_refresh_mhz() i32;
 extern "c" fn zwl_hide() void;
 extern "c" fn zwl_show(app_id: [*:0]const u8, title: [*:0]const u8) void;
 extern "c" fn zwl_repeat_info(rate: *i32, delay: *i32) void;
@@ -161,6 +163,9 @@ const Window = struct {
     flight_back_to_back: bool = false,
     /// The last on-screen time of the latest frame (adaptive).
     last_presented_ns: u64 = 0,
+    /// The refresh the last presentation reported, 0 when it gave none
+    /// (variable refresh, or no presentation yet): framePeriodNs.
+    presented_refresh_ns: u64 = 0,
     /// The last frame's feedback is not yet answered (present_paced). Only
     /// that frame's answer counts: one for an older frame, late after the
     /// watchdog, must not let a second frame fly.
@@ -212,26 +217,36 @@ pub fn queueRender(app: *App) void {
         if (frame_trace.enabled) frame_trace.trace(.renderDeferred, 0, 0);
         window.dirty = true;
         if (window.present_paced and window.feedback_watchdog == 0)
-            window.feedback_watchdog = g_timeout_add(feedback_watchdog_ms, &onFeedbackWatchdog, null);
+            window.feedback_watchdog = g_timeout_add(refresh.periodsMs(framePeriodNs(), feedback_watchdog_periods), &onFeedbackWatchdog, null);
         return;
     }
     draw();
 }
 
-/// A feedback that has not come by then is not waited for: a surface on
-/// no output or one the compositor stopped showing may hold it with no
-/// end, and a failed swap leaves its request for a commit that only a
-/// draw makes.
-const feedback_watchdog_ms = 100;
+/// One display refresh now: the last presentation's, else the current
+/// mode of the outputs the window is on, else 60 Hz. ui.zig's
+/// framePeriodNs.
+pub fn framePeriodNs() u64 {
+    return refresh.periodNs(window.presented_refresh_ns, zwl_output_refresh_mhz());
+}
+
+/// A feedback that has not come within this many display periods is not
+/// waited for: a surface on no output or one the compositor stopped showing
+/// may hold it with no end, and a failed swap leaves its request for a
+/// commit that only a draw makes. Periods, not ms: an answer is normally
+/// one or two periods away at any refresh, and six (100 ms at 60 Hz) is
+/// late at any refresh.
+const feedback_watchdog_periods = 6;
 
 /// Armed by a deferred draw and left to run out rather than removed per
 /// frame, so steady drawing makes at most one source per period of it.
 fn onFeedbackWatchdog(_: ?*anyopaque) callconv(.c) c_int {
     window.feedback_watchdog = 0;
     if (!window.feedback_pending) return 0;
-    if (frame_trace.nowNs() -| window.feedback_asked_ns < feedback_watchdog_ms * std.time.ns_per_ms) {
+    const period_ns = framePeriodNs();
+    if (frame_trace.nowNs() -| window.feedback_asked_ns < period_ns * feedback_watchdog_periods) {
         // A feedback asked for since the timer started: not yet overdue.
-        window.feedback_watchdog = g_timeout_add(feedback_watchdog_ms, &onFeedbackWatchdog, null);
+        window.feedback_watchdog = g_timeout_add(refresh.periodsMs(period_ns, feedback_watchdog_periods), &onFeedbackWatchdog, null);
         return 0;
     }
     window.feedback_pending = false;
@@ -348,6 +363,8 @@ fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, fla
         frame_trace.record(.presented, presented_ns, submit_ns, 0, t);
         frame_trace.record(.presentedDetail, msc, refresh_ns, flags, t);
     }
+    // Follows the output the window is on and its mode, frame by frame.
+    if (presented_ns != 0) window.presented_refresh_ns = refresh_ns;
     if (!window.present_paced or !window.feedback_pending or submit_ns != window.feedback_asked_ns) {
         // A late answer for an older frame counts for nothing, but it is
         // the newest on-screen time the next interval is taken from.
@@ -360,7 +377,7 @@ fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, fla
         const was = window.last_presented_ns;
         window.last_presented_ns = presented_ns;
         if (window.flight_back_to_back and was != 0) {
-            if (window.pacing.frame(frame_trace.nowNs(), presented_ns -| was, refresh_ns)) |m| {
+            if (window.pacing.frame(frame_trace.nowNs(), presented_ns -| was, framePeriodNs())) |m| {
                 setPacing(m);
                 // Under the frame callback from here: a change owed goes
                 // with the next callback, or now when none is asked for.

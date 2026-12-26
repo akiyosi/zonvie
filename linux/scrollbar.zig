@@ -11,13 +11,16 @@ const clock = core.clock;
 const App = @import("app.zig").App;
 const glib = @import("glib.zig");
 const applog = @import("app_log.zig");
+const ui = @import("ui.zig");
+const refresh = @import("refresh.zig");
 
 /// Logical px, as windows/app.zig's SCROLLBAR_*.
 const width_pt: f32 = 12;
 const margin_pt: f32 = 2;
 const min_knob_pt: f32 = 20;
-const fade_interval_ms = 16;
-const fade_step: f32 = 0.15;
+/// The fade moves alpha by this much per second, whatever the refresh: a
+/// full fade takes about 0.1 s. It steps once a display period.
+const fade_per_s: f32 = 0.15 * 1000.0 / 16.0;
 const repeat_delay_ms = 400;
 const repeat_interval_ms = 100;
 const drag_throttle_ns = 32 * std.time.ns_per_ms;
@@ -73,6 +76,8 @@ pub const State = struct {
     last_send_ns: i128 = 0,
     repeat_dir: i8 = 0,
     fade_timer: c_uint = 0,
+    /// When the fade last stepped, clock.nowNs.
+    fade_last_ns: i128 = 0,
     hide_timer: c_uint = 0,
     repeat_timer: c_uint = 0,
     drag_timer: c_uint = 0,
@@ -250,7 +255,12 @@ fn surfaceTag(app: *App, id: i64) *Tag {
 
 fn armFade(app: *App, sf: Surface) void {
     if (sf.st.fade_timer != 0 or sf.st.alpha == sf.st.target_alpha) return;
-    sf.st.fade_timer = glib.g_timeout_add(fade_interval_ms, &onFade, surfaceTag(app, sf.id));
+    sf.st.fade_last_ns = clock.nowNs();
+    sf.st.fade_timer = glib.g_timeout_add(fadeIntervalMs(), &onFade, surfaceTag(app, sf.id));
+}
+
+fn fadeIntervalMs() c_uint {
+    return refresh.periodsMs(ui.window.framePeriodNs(), 1);
 }
 
 fn onFade(data: ?*anyopaque) callconv(.c) c_int {
@@ -258,6 +268,9 @@ fn onFade(data: ?*anyopaque) callconv(.c) c_int {
     const app = tag.app;
     const sf = surface(app, tag.id) orelse return 0;
     const st = sf.st;
+    const now = clock.nowNs();
+    const fade_step: f32 = fade_per_s * @as(f32, @floatFromInt(now - st.fade_last_ns)) / std.time.ns_per_s;
+    st.fade_last_ns = now;
     app.mu.lockUncancelable(clock.io());
     if (st.alpha < st.target_alpha) st.alpha = @min(st.target_alpha, st.alpha + fade_step) else st.alpha = @max(st.target_alpha, st.alpha - fade_step);
     const done = @abs(st.alpha - st.target_alpha) < 0.01;
@@ -265,7 +278,7 @@ fn onFade(data: ?*anyopaque) callconv(.c) c_int {
     app.mu.unlock(clock.io());
     app.queueRenderAll();
     if (!done) {
-        st.fade_timer = glib.g_timeout_add(fade_interval_ms, &onFade, surfaceTag(app, sf.id));
+        st.fade_timer = glib.g_timeout_add(fadeIntervalMs(), &onFade, surfaceTag(app, sf.id));
     } else st.fade_timer = 0;
     return 0;
 }

@@ -219,6 +219,8 @@ static struct {
     struct wl_output* outputs[MAX_OUTPUTS];
     uint32_t output_name[MAX_OUTPUTS];
     int32_t output_scale[MAX_OUTPUTS];
+    // The current mode's refresh, mHz; 0 when the output gave none.
+    int32_t output_refresh_mhz[MAX_OUTPUTS];
     int n_outputs;
     // The outputs the main surface is on, a bit per slot.
     uint32_t entered;
@@ -309,7 +311,21 @@ static void output_geometry(void* d, struct wl_output* o, int32_t x, int32_t y, 
     (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)make; (void)model; (void)tr;
 }
 static void output_mode(void* d, struct wl_output* o, uint32_t f, int32_t wd, int32_t h, int32_t r) {
-    (void)d; (void)o; (void)f; (void)wd; (void)h; (void)r;
+    (void)d; (void)wd; (void)h;
+    // WL_OUTPUT_MODE_CURRENT: the mode the output runs at now, sent again
+    // when it changes.
+    if (!(f & WL_OUTPUT_MODE_CURRENT)) return;
+    for (int i = 0; i < w.n_outputs; i++) {
+        if (w.outputs[i] == o) w.output_refresh_mhz[i] = r > 0 ? r : 0;
+    }
+}
+
+int32_t zwl_output_refresh_mhz(void) {
+    int32_t r = 0;
+    for (int i = 0; i < w.n_outputs; i++) {
+        if (w.outputs[i] && (w.entered & (1u << i)) && w.output_refresh_mhz[i] > r) r = w.output_refresh_mhz[i];
+    }
+    return r;
 }
 int zwl_scale(void) {
     int32_t s = 1;
@@ -1316,6 +1332,7 @@ static void on_global(void* d, struct wl_registry* reg, uint32_t name, const cha
         w.outputs[i] = wl_registry_bind(reg, name, &wl_output_interface, 2);
         w.output_name[i] = name;
         w.output_scale[i] = 1;
+        w.output_refresh_mhz[i] = 0;
         wl_output_add_listener(w.outputs[i], &output_listener, NULL);
     }
 }

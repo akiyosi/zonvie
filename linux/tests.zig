@@ -34,4 +34,5 @@ test {
     _ = @import("ext_window.zig");
     _ = @import("frame_trace.zig");
     _ = @import("present_pacing.zig");
+    _ = @import("refresh.zig");
 }
