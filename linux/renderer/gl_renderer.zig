@@ -98,6 +98,10 @@ pub const Target = struct {
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
+    /// The root layer's rows its windows hide whole this frame
+    /// (rootCovered); drawn by them, so not drawn under them. Fixed size:
+    /// set every frame, never allocated.
+    root_covered: [max_covered_rows]bool = undefined,
     /// Set while a partial frame repaints one band: every scissor is cut to
     /// `clip` (framebuffer px, top-down: x0, y0, x1, y1), and each layer
     /// draws only its rows that meet `band` (view px).
@@ -378,13 +382,45 @@ fn bandRows(app: *const App, t: *const Target, layer: core.Layer, len: usize) [2
     return .{ r[0], r[1] + 1 };
 }
 
-/// Appends rows [start, end) to the target's scratch buffer; none when the
-/// range is empty.
-fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize) void {
+/// Appends rows [start, end) to the target's scratch buffer, but those
+/// `skip` marks; none when the range is empty.
+fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize, skip: []const bool) void {
     if (start >= end) return;
-    for (rows[start..end]) |row| {
+    for (rows[start..end], start..) |row, i| {
+        if (i < skip.len and skip[i]) continue;
         t.scratch.appendSlice(app.alloc, row.verts.items) catch break;
     }
+}
+
+/// Rows past this many on the root are drawn whatever covers them.
+const max_covered_rows = 512;
+
+/// Marks in `t.root_covered` the rows of the root layer `layers[0]` that
+/// the root's windows hide whole, and returns the marks; none when a window
+/// may let the root show through: a translucent window (the root's cells
+/// would show under its alpha), blur (the core drops default-background
+/// cells, so a window paints no opaque ground), and the passes that draw a
+/// subset of the layers. Floats and the message grid never count as covers:
+/// a float may be blended, and either may not fill its rect. The pixels do
+/// not change: every marked row is painted over whole by the windows drawn
+/// after it, so a partial frame stays right too. Caller holds App.mu.
+fn rootCovered(app: *const App, t: *Target, layers: []const core.Layer) []const bool {
+    if (layers.len < 2 or layers[0].z != 0 or t.only_grid != null or t.below_z != null or t.skip_floats) return &.{};
+    if (app.window_cfg.opacity < 1.0 or app.cellBlur()) return &.{};
+    const root = layers[0];
+    const g = layerGeom(app, root);
+    var covers: [64]layer_geom.Rect = undefined;
+    var n: usize = 0;
+    for (layers[1..]) |l| {
+        if (l.flags & (core.LAYER_FLOAT | core.LAYER_MSG) != 0) continue;
+        if (n == covers.len) return &.{};
+        covers[n] = layer_geom.cellsRect(l, layerGeom(app, l));
+        n += 1;
+    }
+    if (n == 0) return &.{};
+    const rows = t.root_covered[0..@min(root.rows, max_covered_rows)];
+    layer_geom.coveredRows(layer_geom.cellsRect(root, g), g.row_h_px, covers[0..n], rows);
+    return rows;
 }
 
 /// Draws one layer's committed rows. An eased grid's scroll region is drawn
@@ -395,7 +431,7 @@ fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize
 /// caller set, so the ext UI overlays, whose grids are no Neovim windows and
 /// never get a font, are the only callers that set one. Returns the vertex
 /// count drawn.
-fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, region: [2]u32, offset_px: f32) usize {
+fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, region: [2]u32, offset_px: f32, skip: []const bool) usize {
     const rows = grid.committedRows();
     const r0: usize = @min(region[0], rows.len);
     const r1: usize = @min(region[1], rows.len);
@@ -409,14 +445,14 @@ fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, re
     defer if (boxed) endScissor(t);
 
     t.scratch.clearRetainingCapacity();
-    gatherRows(app, t, rows, span[0], @min(r0, span[1]));
-    gatherRows(app, t, rows, @max(r1, span[0]), span[1]);
+    gatherRows(app, t, rows, span[0], @min(r0, span[1]), skip);
+    gatherRows(app, t, rows, @max(r1, span[0]), span[1], skip);
     total += t.scratch.items.len;
     drawVerts(app, t, t.scratch.items, layer, 0);
     if (r0 == r1) return total;
 
     t.scratch.clearRetainingCapacity();
-    gatherRows(app, t, rows, @max(r0, span[0]), @min(r1, span[1]));
+    gatherRows(app, t, rows, @max(r0, span[0]), @min(r1, span[1]), skip);
     for (grid.retainedRows()) |r| {
         if (!r.live) continue;
         t.scratch.appendSlice(app.alloc, r.verts.items) catch break;
@@ -692,6 +728,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     }
     if (split) drawSplitCards(app, t);
     const root_bottom = if (split) app.split_draw.root_bottom else 0;
+    const covered = if (split) &[_]bool{} else rootCovered(app, t, layers);
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
@@ -727,7 +764,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
             gl.glEnable(gl.GL_SCISSOR_TEST);
             scissor(t, -t.origin_px[0], -t.origin_px[1], @intCast(t.w_px), root_bottom);
         }
-        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
+        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px, if (layer.z == 0) covered else &.{});
         if (cut) endScissor(t);
     }
     const cur = app.surface.committedCursor();
@@ -846,7 +883,7 @@ pub fn drawGlowExtract(app: *App, t: *Target, scale: f32, surface_id: i64) void 
             continue;
         }
         const ease = app.surface.gridEase(layer.grid_id).?;
-        _ = drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px);
+        _ = drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px, &.{});
     }
     gl.glUniform1i(t.u_mode, 0);
 }
@@ -1623,7 +1660,7 @@ fn drawPanel(app: *App, t: *Target, kind: overlay_layout.Kind, r: overlay_layout
             var placed = layer;
             placed.x_px += r.x + origin[0];
             placed.y_px += r.y + origin[1];
-            if (app.surface.committedGrid(layer.grid_id)) |grid| total += drawLayer(app, t, placed, grid, .{ 0, 0 }, 0);
+            if (app.surface.committedGrid(layer.grid_id)) |grid| total += drawLayer(app, t, placed, grid, .{ 0, 0 }, 0, &.{});
             if (cur.verts.len != 0 and cur.grid_id == layer.grid_id and app.cursor_blink.visible and !t.skip_cursor and
                 overlay_layout.panelCursorShown(kind, app.ime_composing.load(.acquire)))
             {

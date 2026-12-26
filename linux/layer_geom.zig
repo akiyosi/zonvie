@@ -75,6 +75,52 @@ pub fn scrollAnchor(layer: core.Layer, scrolled_in_own_right: bool, layers: []co
 
 const testing = std.testing;
 
+/// A rect, surface px, top-left origin.
+pub const Rect = struct { x: i32, y: i32, w: i32, h: i32 };
+
+/// The painted cells of a window `g` placed at `layer`: rows x cells,
+/// which a grid in its own font may leave short of its extent.
+pub fn cellsRect(layer: core.Layer, g: Geom) Rect {
+    var w = g.cols * g.cell_w_px;
+    var h = g.rows * g.row_h_px;
+    if (g.extent) |e| {
+        w = @min(w, e[0]);
+        h = @min(h, e[1]);
+    }
+    return .{ .x = layer.x_px, .y = layer.y_px, .w = @intCast(w), .h = @intCast(h) };
+}
+
+/// Marks `covered[r]` for each of the root's rows that `covers` hide whole:
+/// rows [0, covered.len) of height `row_h_px` from `root.y`, `root.w` wide.
+/// A row counts only when the covers that span its full height leave none
+/// of its width open; a rect may be any of the root's windows, each painting
+/// every cell of its rect opaque. `covers` holds at most 64 rects; past that
+/// nothing is marked.
+pub fn coveredRows(root: Rect, row_h_px: u32, covers: []const Rect, covered: []bool) void {
+    @memset(covered, false);
+    if (row_h_px == 0 or covers.len == 0 or covers.len > 64) return;
+    var spans: [64][2]i32 = undefined;
+    for (covered, 0..) |*c, r| {
+        const top = root.y + @as(i32, @intCast(r * row_h_px));
+        const bottom = top + @as(i32, @intCast(row_h_px));
+        var n: usize = 0;
+        for (covers) |cv| {
+            if (cv.w <= 0 or cv.h <= 0 or cv.y > top or cv.y + cv.h < bottom) continue;
+            // Insertion by left edge: a handful of windows per row.
+            var i = n;
+            while (i > 0 and spans[i - 1][0] > cv.x) : (i -= 1) spans[i] = spans[i - 1];
+            spans[i] = .{ cv.x, cv.x + cv.w };
+            n += 1;
+        }
+        var reach = root.x;
+        for (spans[0..n]) |sp| {
+            if (sp[0] > reach) break;
+            reach = @max(reach, sp[1]);
+        }
+        c.* = reach >= root.x + root.w;
+    }
+}
+
 /// Height, in px of the root grid at integer-or-not `scale`, across which
 /// window separators fade in: a captionless window's top band (`band_pt`),
 /// which lies over the grid since its editor reaches the window top, as
@@ -133,4 +179,52 @@ test "a band below a shrunk extent is empty, never inverted" {
     const f: GridFont = .{ .font_id = 1, .cell_w_px = 12, .cell_h_px = 20, .extent_w_px = 50, .extent_h_px = 30 };
     const g = Geom.of(testLayer(5, 4), f, 8, 16);
     try testing.expectEqual([2]u32{ 30, 30 }, g.rowsBandPx(2, 4));
+}
+
+test "rows a single window hides whole are covered; the rows past it are not" {
+    var covered: [6]bool = undefined;
+    // Root 100 px wide, rows 10 px; the window covers rows 0..3, then a
+    // statusline and the cmdline row on the root.
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 60 }, 10, &.{.{ .x = 0, .y = 0, .w = 100, .h = 40 }}, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, false, false }, &covered);
+}
+
+test "a vertical split's separator column leaves its rows uncovered" {
+    var covered: [3]bool = undefined;
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 30 }, 10, &.{
+        .{ .x = 0, .y = 0, .w = 49, .h = 30 },
+        .{ .x = 50, .y = 0, .w = 50, .h = 30 },
+    }, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false }, &covered);
+}
+
+test "windows side by side with no gap cover their rows together" {
+    var covered: [3]bool = undefined;
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 30 }, 10, &.{
+        .{ .x = 50, .y = 0, .w = 50, .h = 30 },
+        .{ .x = 0, .y = 10, .w = 50, .h = 20 },
+    }, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, true }, &covered);
+}
+
+test "a window covering only part of a row's height leaves it uncovered" {
+    var covered: [2]bool = undefined;
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 20 }, 10, &.{.{ .x = 0, .y = 0, .w = 100, .h = 15 }}, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ true, false }, &covered);
+}
+
+test "no covers, a zero row height or empty rects cover nothing" {
+    var covered: [2]bool = .{ true, true };
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 20 }, 10, &.{}, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, &covered);
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 20 }, 0, &.{.{ .x = 0, .y = 0, .w = 100, .h = 20 }}, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, &covered);
+    coveredRows(.{ .x = 0, .y = 0, .w = 100, .h = 20 }, 10, &.{.{ .x = 0, .y = 0, .w = 0, .h = 20 }}, &covered);
+    try std.testing.expectEqualSlices(bool, &.{ false, false }, &covered);
+}
+
+test "a grid in its own font covers its cells, not its extent's margin" {
+    const g = Geom.of(.{ .grid_id = 2, .anchor_grid = 1, .x_px = 5, .y_px = 7, .rows = 2, .cols = 3, .z = 1, .flags = 0 }, .{ .font_id = 1, .cell_w_px = 10, .cell_h_px = 20, .extent_w_px = 40, .extent_h_px = 45 }, 8, 16);
+    const r = cellsRect(.{ .grid_id = 2, .anchor_grid = 1, .x_px = 5, .y_px = 7, .rows = 2, .cols = 3, .z = 1, .flags = 0 }, g);
+    try std.testing.expectEqual(Rect{ .x = 5, .y = 7, .w = 30, .h = 40 }, r);
 }
