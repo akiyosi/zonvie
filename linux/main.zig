@@ -152,16 +152,27 @@ const Window = struct {
     /// has wp_presentation: a draw waits for the frame before it to be
     /// shown or discarded instead of for a frame callback.
     present_paced: bool = false,
-    /// Adaptive pacing: present_paced follows `pacing`, which leaves it for
-    /// the frame callback while frames keep missing their vblank.
+    /// Adaptive pacing: present_paced follows `pacing`, which starts under
+    /// the frame callback, tries presentation pacing once the callback's
+    /// frames keep to their vblanks, and leaves it while frames keep
+    /// missing them.
     adaptive: bool = false,
     pacing: present_pacing.Governor = .{},
     /// The next frame is drawn right after the one before was shown, and
-    /// the frame in flight was: only such a frame's interval counts.
+    /// the frame in flight was: only such a frame's interval counts. The
+    /// first is for the draw that follows at once: a draw that commits
+    /// nothing clears it.
     next_back_to_back: bool = false,
     flight_back_to_back: bool = false,
     /// The last on-screen time of the latest frame (adaptive).
     last_presented_ns: u64 = 0,
+    /// Adaptive pacing under the frame callback, which may have more than
+    /// one frame in flight: those frames, by the time their feedback was
+    /// asked for (0: free), each drawn back to back or not, and the last
+    /// on-screen time answered (0 after a discard).
+    cb_flight: [4]CallbackFlight = @splat(.{}),
+    cb_flight_next: u2 = 0,
+    cb_last_presented_ns: u64 = 0,
     /// The refresh the last presentation reported, 0 when it gave none
     /// (variable refresh, or no presentation yet): framePeriodNs.
     presented_refresh_ns: u64 = 0,
@@ -256,7 +267,7 @@ fn onFeedbackWatchdog(_: ?*anyopaque) callconv(.c) c_int {
         // counted again.
         if (window.pacing.overdue(frame_trace.nowNs())) |m| setPacing(m) else window.next_back_to_back = true;
     }
-    if (window.dirty and zwl_frame_pending() == 0) draw();
+    if (window.dirty and zwl_frame_pending() == 0) draw() else window.next_back_to_back = false;
     return 0;
 }
 
@@ -291,7 +302,10 @@ fn onFirstFrameTimeout(_: ?*anyopaque) callconv(.c) c_int {
 fn draw() void {
     // An unmapped surface gets no buffer back from the compositor: a swap
     // would wait for one forever.
-    if (window.hidden) return;
+    if (window.hidden) {
+        window.next_back_to_back = false;
+        return;
+    }
     window.dirty = false;
     window.shown = true;
     if (applog.isEnabled()) applog.appLog("[wl] draw\n", .{});
@@ -319,6 +333,7 @@ fn draw() void {
     const swap = gl_renderer.render(window.app, @intCast(@max(0, age)));
     // Nothing changed: the frame on screen stays, and no buffer is spent.
     if (swap.skip) {
+        window.next_back_to_back = false;
         if (frame_trace.enabled) frame_trace.trace(.drawEnd, 0, 0);
         return pump();
     }
@@ -330,8 +345,10 @@ fn draw() void {
         gl_renderer.drawWholeNext(&window.app.gl);
         applog.appLog("[wl] swap failed\n", .{});
         // Its feedback waits for the next commit, which is not to wait
-        // for it.
+        // for it, nor to be taken for this frame's.
         if (window.present_paced) window.feedback_pending = false;
+        window.cb_flight = @splat(.{});
+        window.cb_last_presented_ns = 0;
     }
     if (frame_trace.enabled) {
         frame_trace.trace(.swapEnd, 0, 0);
@@ -345,12 +362,20 @@ fn draw() void {
 /// commit after the request. A swap that fails commits nothing, and its
 /// feedback goes with the next commit.
 fn presentCall(stale: u64) void {
-    if (!frame_trace.enabled and !window.present_paced) return;
     const t = frame_trace.nowNs();
-    if (zwl_presentation_feedback(t) == 0 and window.present_paced) {
-        window.feedback_pending = true;
-        window.feedback_asked_ns = t;
-        window.flight_back_to_back = window.next_back_to_back;
+    // Under the frame callback the answers are asked for only while the
+    // governor wants them: not through its backoff.
+    const watch = window.adaptive and !window.present_paced and window.pacing.watching(t);
+    if (!frame_trace.enabled and !window.present_paced and !watch) return;
+    if (zwl_presentation_feedback(t) == 0) {
+        if (window.present_paced) {
+            window.feedback_pending = true;
+            window.feedback_asked_ns = t;
+            window.flight_back_to_back = window.next_back_to_back;
+        } else if (watch) {
+            window.cb_flight[window.cb_flight_next] = .{ .asked_ns = t, .back_to_back = window.next_back_to_back };
+            window.cb_flight_next +%= 1;
+        }
     }
     window.next_back_to_back = false;
     if (frame_trace.enabled) frame_trace.record(.presentCall, stale, 0, 0, t);
@@ -364,6 +389,7 @@ fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, fla
     }
     // Follows the output the window is on and its mode, frame by frame.
     if (presented_ns != 0) window.presented_refresh_ns = refresh_ns;
+    if (window.adaptive and !window.present_paced) return callbackPresented(submit_ns, presented_ns);
     if (!window.present_paced or !window.feedback_pending or submit_ns != window.feedback_asked_ns) {
         // A late answer for an older frame counts for nothing, but it is
         // the newest on-screen time the next interval is taken from.
@@ -399,10 +425,28 @@ fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, fla
     draw();
 }
 
+const CallbackFlight = struct { asked_ns: u64 = 0, back_to_back: bool = false };
+
+/// Adaptive pacing under the frame callback: a frame's answer. A frame drawn
+/// back to back, shown right after the frame before it, gives the governor
+/// the callback's cadence.
+fn callbackPresented(submit_ns: u64, presented_ns: u64) void {
+    const was = window.cb_last_presented_ns;
+    window.cb_last_presented_ns = presented_ns;
+    for (&window.cb_flight) |*f| {
+        if (f.asked_ns == 0 or f.asked_ns != submit_ns) continue;
+        f.asked_ns = 0;
+        if (f.back_to_back and was != 0 and presented_ns != 0) window.pacing.callbackFrame(frame_trace.nowNs(), presented_ns -| was, framePeriodNs());
+        return;
+    }
+}
+
 fn setPacing(m: present_pacing.Mode) void {
     window.present_paced = m == .presented;
     window.feedback_pending = false;
     window.last_presented_ns = 0;
+    window.cb_flight = @splat(.{});
+    window.cb_last_presented_ns = 0;
     if (frame_trace.enabled) frame_trace.trace(.pacingSwitch, @intFromBool(m == .callback), window.pacing.switches);
 }
 
@@ -472,7 +516,11 @@ fn onFrame(_: ?*anyopaque) callconv(.c) void {
         if (window.pacing.tick(frame_trace.nowNs())) |m| setPacing(m);
     }
     if (window.present_paced and window.feedback_pending) return;
-    if (window.dirty) draw();
+    if (!window.dirty) return;
+    // A change waited for this callback: the frame follows the one before
+    // back to back, and its interval is the callback's cadence.
+    if (window.adaptive and !window.present_paced) window.next_back_to_back = true;
+    draw();
 }
 
 // =========================================================================
@@ -2125,12 +2173,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // Without wp_presentation the frame callback paces, whatever is chosen.
     if (clk >= 0) {
         const env: ?[]const u8 = if (std.c.getenv("ZONVIE_PRESENT_PACING")) |v| std.mem.span(v) else null;
-        const choice = present_pacing.choose(env, config.performance.frame_pacing == .adaptive);
+        const choice = present_pacing.choose(env);
         window.adaptive = choice == .adaptive;
-        window.present_paced = choice != .callback;
+        // Adaptive starts under the frame callback (present_pacing.Governor).
+        window.present_paced = choice == .presented;
         if (applog.isEnabled()) applog.appLog("[wl] frame pacing: {s}\n", .{@tagName(choice)});
     }
-    if (clk >= 0 and (frame_trace.enabled or window.present_paced)) {
+    if (clk >= 0 and (frame_trace.enabled or window.present_paced or window.adaptive)) {
         frame_trace.setClock(clk);
         zwl_presentation_listen(&onPresented);
     }

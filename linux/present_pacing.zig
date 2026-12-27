@@ -5,7 +5,9 @@
 //! to its vblanks, and the slower when it does not: a frame drawn only after
 //! the one before is shown then misses the next vblank too. So it is used
 //! while frames keep landing one period apart, and left for the frame
-//! callback when they keep missing.
+//! callback when they keep missing. It is tried, at the start too, only
+//! once frames under the frame callback land one period apart: when even
+//! they miss, the compositor is not keeping to its vblanks.
 //!
 //! Only intervals between frames drawn back to back count: a gap with
 //! nothing to draw, or the first frame after one, says nothing about the
@@ -16,19 +18,18 @@ const std = @import("std");
 pub const Mode = enum { presented, callback };
 
 /// What paces the main window: the frame callback, presentation pacing
-/// always (measurement only), or presentation pacing with the fallback.
+/// always, or presentation pacing with the fallback.
 pub const Choice = enum { callback, presented, adaptive };
 
-/// ZONVIE_PRESENT_PACING (`env`), for measurement, comes before the
-/// config's [performance] frame_pacing; a value it does not know is
-/// ignored, as the config ignores one. "presented" exists only here.
-pub fn choose(env: ?[]const u8, config_adaptive: bool) Choice {
+/// Presentation pacing with the fallback, unless ZONVIE_PRESENT_PACING
+/// (`env`), for measurement and for telling a pacing fault apart, forces
+/// another; a value it does not know is ignored.
+pub fn choose(env: ?[]const u8) Choice {
     if (env) |v| {
         if (std.mem.eql(u8, v, "callback")) return .callback;
         if (std.mem.eql(u8, v, "presented")) return .presented;
-        if (std.mem.eql(u8, v, "adaptive")) return .adaptive;
     }
-    return if (config_adaptive) .adaptive else .callback;
+    return .adaptive;
 }
 
 /// A counted interval longer than this many refresh periods, in halves, is
@@ -58,15 +59,30 @@ const first_backoff_ns: u64 = 2 * std.time.ns_per_s;
 /// host; three running, over 300 ms, are not.
 const overdue_fall_back = 3;
 const max_backoff_ns: u64 = 64 * std.time.ns_per_s;
+/// Misses among a window of frames under the frame callback that still let
+/// presentation pacing be tried: a quarter of the window, half of what
+/// gives presentation pacing up. A compositor showing every other vblank
+/// misses them all; stalls and jitter miss a few, under either pacing.
+const retry_misses = 4;
+/// An interval under the frame callback longer than this many periods is a
+/// pause (the surface was hidden, or a frame was held back), not the
+/// callback's cadence, and is not counted: the watchdog's six.
+const pause_periods = 6;
+/// Frames under the frame callback further apart than this are not one
+/// run: the window starts again, so it speaks for the last moments only.
+const window_gap_ns: u64 = std.time.ns_per_s;
 
 pub const Governor = struct {
-    mode: Mode = .presented,
+    mode: Mode = .callback,
     /// Bit i: the i-th latest counted interval missed.
     misses: u16 = 0,
     counted: u8 = 0,
-    /// A retry is under way since `retry_started_ns`, `good_frames`
-    /// counted into it.
+    /// A retry (a try after a fall back) is under way since
+    /// `retry_started_ns`, `good_frames` frames counted into it, missed or
+    /// not.
     retrying: bool = false,
+    /// Presentation pacing has given way once: the next try is a retry.
+    fell_back: bool = false,
     good_frames: u32 = 0,
     retry_started_ns: u64 = 0,
     /// Doublings of the backoff owed to failed retries.
@@ -76,6 +92,11 @@ pub const Governor = struct {
     overdue_run: u8 = 0,
     /// Switches either way, for the trace.
     switches: u32 = 0,
+    /// Under the frame callback, as `misses` and `counted`: intervals of
+    /// frames drawn as soon as the callback let them.
+    cb_misses: u16 = 0,
+    cb_counted: u8 = 0,
+    cb_last_ns: u64 = 0,
 
     /// A frame drawn right after the one before was shown, shown
     /// `interval_ns` after it, on a display whose refresh period is
@@ -116,6 +137,7 @@ pub const Governor = struct {
     fn fallBack(self: *Governor, now_ns: u64) Mode {
         if (self.retrying) self.failures = @min(self.failures + 1, maxFailures());
         self.retrying = false;
+        self.fell_back = true;
         self.overdue_run = 0;
         self.mode = .callback;
         self.retry_at_ns = now_ns + backoff(self.failures);
@@ -123,15 +145,40 @@ pub const Governor = struct {
         return .callback;
     }
 
+    /// Under the frame callback: a frame drawn when the callback found a
+    /// change waiting, shown `interval_ns` after the frame before it.
+    pub fn callbackFrame(self: *Governor, now_ns: u64, interval_ns: u64, period_ns: u64) void {
+        if (self.mode != .callback or period_ns == 0) return;
+        if (interval_ns > period_ns * pause_periods) return;
+        if (now_ns -| self.cb_last_ns > window_gap_ns) {
+            self.cb_misses = 0;
+            self.cb_counted = 0;
+        }
+        self.cb_last_ns = now_ns;
+        self.cb_misses = (self.cb_misses << 1) | @intFromBool(interval_ns * 2 > period_ns * miss_halves);
+        if (self.cb_counted < window_frames) self.cb_counted += 1;
+    }
+
+    /// Under the frame callback: whether its frames' intervals are wanted
+    /// now, which they are not while the backoff runs.
+    pub fn watching(self: *const Governor, now_ns: u64) bool {
+        return self.mode == .callback and now_ns >= self.retry_at_ns;
+    }
+
     /// Under the frame callback: whether presentation pacing is due to be
-    /// tried again. Returns the new mode on a switch.
+    /// tried again, which waits for the backoff and for a window of frames
+    /// under the callback that kept to their vblanks. Returns the new mode
+    /// on a switch.
     pub fn tick(self: *Governor, now_ns: u64) ?Mode {
         if (self.mode != .callback or now_ns < self.retry_at_ns) return null;
+        if (self.cb_counted < window_frames or @popCount(self.cb_misses) > retry_misses) return null;
+        self.cb_misses = 0;
+        self.cb_counted = 0;
         self.mode = .presented;
         self.misses = 0;
         self.counted = 0;
         self.overdue_run = 0;
-        self.retrying = true;
+        self.retrying = self.fell_back;
         self.good_frames = 0;
         self.retry_started_ns = now_ns;
         self.switches += 1;
@@ -151,6 +198,11 @@ const testing = std.testing;
 const T: u64 = 16_678_000;
 const ms = std.time.ns_per_ms;
 
+/// A window of frames under the frame callback that make their vblanks.
+fn keepUp(g: *Governor, period: u64) void {
+    for (0..window_frames) |_| g.callbackFrame(g.cb_last_ns + period, period, period);
+}
+
 fn run(g: *Governor, now: *u64, n: usize, interval: u64) ?Mode {
     var last: ?Mode = null;
     for (0..n) |_| {
@@ -162,7 +214,7 @@ fn run(g: *Governor, now: *u64, n: usize, interval: u64) ?Mode {
 }
 
 test "stays on presentation pacing while frames make their vblanks" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     try testing.expectEqual(@as(?Mode, null), run(&g, &now, 10_000, T));
     try testing.expectEqual(Mode.presented, g.mode);
@@ -170,7 +222,7 @@ test "stays on presentation pacing while frames make their vblanks" {
 }
 
 test "an occasional miss does not give up" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     for (0..2000) |i| {
         const iv: u64 = if (i % 5 == 0) 2 * T else T;
@@ -181,17 +233,18 @@ test "an occasional miss does not give up" {
 }
 
 test "bad from the start falls back within the window and retries later" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     try testing.expectEqual(@as(?Mode, .callback), run(&g, &now, window_frames, 2 * T));
     try testing.expectEqual(Mode.callback, g.mode);
     // Nothing before the backoff.
+    keepUp(&g, T);
     try testing.expectEqual(@as(?Mode, null), g.tick(now + first_backoff_ns - 1));
     try testing.expectEqual(@as(?Mode, .presented), g.tick(now + first_backoff_ns));
 }
 
 test "worsening part way falls back" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     _ = run(&g, &now, 500, T);
     try testing.expectEqual(Mode.presented, g.mode);
@@ -199,7 +252,7 @@ test "worsening part way falls back" {
 }
 
 test "a state that stays bad retries less and less often, up to the cap" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     var waits: [10]u64 = undefined;
     for (&waits) |*w| {
@@ -207,6 +260,7 @@ test "a state that stays bad retries less and less often, up to the cap" {
         try testing.expectEqual(Mode.callback, g.mode);
         w.* = g.retry_at_ns - now;
         now = g.retry_at_ns;
+        keepUp(&g, T);
         try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
     }
     try testing.expectEqual(first_backoff_ns, waits[0]);
@@ -217,7 +271,7 @@ test "a state that stays bad retries less and less often, up to the cap" {
 test "alternating good and bad does not retry without end" {
     // Good for less than the success run, then bad: every retry fails, so
     // the backoff keeps growing however often the state improves.
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T);
     var retries: u32 = 0;
@@ -225,6 +279,7 @@ test "alternating good and bad does not retry without end" {
     while (now < end) {
         if (g.mode == .callback) {
             now = @max(now + 100 * ms, g.retry_at_ns);
+            keepUp(&g, T);
             if (g.tick(now) != null) retries += 1;
             continue;
         }
@@ -236,14 +291,16 @@ test "alternating good and bad does not retry without end" {
 }
 
 test "a retry that holds long enough succeeds and takes a doubling back" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T); // fall back, failures 0
     now = g.retry_at_ns;
+    keepUp(&g, T);
     _ = g.tick(now);
     _ = run(&g, &now, window_frames, 2 * T); // retry fails, failures 1
     try testing.expectEqual(@as(u6, 1), g.failures);
     now = g.retry_at_ns;
+    keepUp(&g, T);
     _ = g.tick(now);
     _ = run(&g, &now, 60, T);
     try testing.expect(!g.retrying);
@@ -252,14 +309,14 @@ test "a retry that holds long enough succeeds and takes a doubling back" {
 }
 
 test "ignored without a refresh, and under the frame callback" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     try testing.expectEqual(@as(?Mode, null), g.frame(1, 10 * T, 0));
     g.mode = .callback;
     try testing.expectEqual(@as(?Mode, null), g.frame(1, 10 * T, T));
 }
 
 test "answers that stop coming give up after three overdue, before the window fills" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     _ = run(&g, &now, 100, T);
     now += 100 * ms;
@@ -272,7 +329,7 @@ test "answers that stop coming give up after three overdue, before the window fi
 }
 
 test "every answer 200 ms late gives up on the third frame" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     var switched_at: usize = 0;
     for (1..10) |i| {
@@ -288,7 +345,7 @@ test "every answer 200 ms late gives up on the third frame" {
 test "an answer in time between overdue ones restarts the run, and each frame counts once" {
     // Late answers arriving in a batch are not passed in: only the frames
     // drawn after them, back to back, are.
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     for (0..20) |_| {
         now += 100 * ms;
@@ -306,10 +363,11 @@ test "an answer in time between overdue ones restarts the run, and each frame co
 }
 
 test "answers stopping right after a retry fail it and lengthen the wait" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T);
     now = g.retry_at_ns;
+    keepUp(&g, T);
     try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
     for (0..overdue_fall_back) |_| {
         now += 100 * ms;
@@ -339,7 +397,7 @@ fn runAt(g: *Governor, now: *u64, n: usize, interval: u64, period: u64) ?Mode {
 test "at every refresh, frames that make their vblank stay on presentation pacing" {
     for (rates_mhz) |mhz| {
         const p = periodOf(mhz);
-        var g: Governor = .{};
+        var g: Governor = .{ .mode = .presented };
         var now: u64 = 0;
         try testing.expectEqual(@as(?Mode, null), runAt(&g, &now, 5000, p, p));
         try testing.expectEqual(@as(u32, 0), g.switches);
@@ -349,7 +407,7 @@ test "at every refresh, frames that make their vblank stay on presentation pacin
 test "at every refresh, frames that miss fall back within one window of frames" {
     for (rates_mhz) |mhz| {
         const p = periodOf(mhz);
-        var g: Governor = .{};
+        var g: Governor = .{ .mode = .presented };
         var now: u64 = 0;
         try testing.expectEqual(@as(?Mode, null), runAt(&g, &now, window_frames - 1, 2 * p, p));
         try testing.expectEqual(@as(?Mode, .callback), runAt(&g, &now, 1, 2 * p, p));
@@ -359,10 +417,11 @@ test "at every refresh, frames that miss fall back within one window of frames" 
 test "at every refresh, a retry succeeds after a second, not after a count of frames" {
     for (rates_mhz) |mhz| {
         const p = periodOf(mhz);
-        var g: Governor = .{};
+        var g: Governor = .{ .mode = .presented };
         var now: u64 = 0;
         _ = runAt(&g, &now, window_frames, 2 * p, p);
         now = g.retry_at_ns;
+        keepUp(&g, p);
         _ = g.tick(now);
         const started = now;
         while (g.retrying) _ = runAt(&g, &now, 1, p, p);
@@ -373,7 +432,7 @@ test "at every refresh, a retry succeeds after a second, not after a count of fr
 }
 
 test "a refresh change part way does not fall back" {
-    var g: Governor = .{};
+    var g: Governor = .{ .mode = .presented };
     var now: u64 = 0;
     // 144 Hz, then 60 Hz with the period passed one frame late (the first
     // interval at the new rate is judged by the old period), then 240 Hz.
@@ -387,12 +446,115 @@ test "a refresh change part way does not fall back" {
     try testing.expectEqual(@as(u32, 0), g.switches);
 }
 
-test "the config chooses, the environment comes first, and unknown values are ignored" {
-    try testing.expectEqual(Choice.callback, choose(null, false));
-    try testing.expectEqual(Choice.adaptive, choose(null, true));
-    try testing.expectEqual(Choice.callback, choose("callback", true));
-    try testing.expectEqual(Choice.adaptive, choose("adaptive", false));
-    try testing.expectEqual(Choice.presented, choose("presented", true));
-    try testing.expectEqual(Choice.adaptive, choose("bogus", true));
-    try testing.expectEqual(Choice.callback, choose("", false));
+test "starts under the frame callback and tries presentation pacing once its frames keep up" {
+    var g: Governor = .{};
+    try testing.expectEqual(Mode.callback, g.mode);
+    try testing.expectEqual(@as(?Mode, null), g.tick(0));
+    var now: u64 = 0;
+    for (0..window_frames - 1) |_| {
+        now += T;
+        g.callbackFrame(now, T, T);
+    }
+    try testing.expectEqual(@as(?Mode, null), g.tick(now));
+    now += T;
+    g.callbackFrame(now, T, T);
+    try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
+    // The first try is no retry: failing it waits the first backoff.
+    try testing.expect(!g.retrying);
+    _ = run(&g, &now, window_frames, 2 * T);
+    try testing.expectEqual(Mode.callback, g.mode);
+    try testing.expectEqual(@as(u6, 0), g.failures);
+    try testing.expectEqual(first_backoff_ns, g.retry_at_ns - now);
+    // The next one is, and failing it doubles the wait.
+    now = g.retry_at_ns;
+    keepUp(&g, T);
+    try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
+    try testing.expect(g.retrying);
+    _ = run(&g, &now, window_frames, 2 * T);
+    try testing.expectEqual(@as(u6, 1), g.failures);
+    try testing.expectEqual(2 * first_backoff_ns, g.retry_at_ns - now);
+}
+
+test "frames under the frame callback that miss keep it, past any backoff" {
+    // The compositor composes every other vblank: presentation pacing
+    // would miss one more.
+    var g: Governor = .{};
+    var now: u64 = 0;
+    for (0..1000) |_| {
+        now += 2 * T;
+        g.callbackFrame(now, 2 * T, T);
+        try testing.expectEqual(@as(?Mode, null), g.tick(now));
+    }
+}
+
+test "a few misses under the frame callback still try presentation pacing, more do not" {
+    for ([_]usize{ retry_misses, retry_misses + 1 }) |misses| {
+        var g: Governor = .{};
+        var now: u64 = 0;
+        for (0..window_frames) |i| {
+            const iv = if (i < misses) 2 * T else T;
+            now += iv;
+            g.callbackFrame(now, iv, T);
+        }
+        try testing.expectEqual(misses <= retry_misses, g.tick(now) != null);
+    }
+}
+
+test "a pause under the frame callback is not counted, and a long gap starts the window again" {
+    var g: Governor = .{};
+    var now: u64 = 0;
+    for (0..window_frames - 1) |_| {
+        now += T;
+        g.callbackFrame(now, T, T);
+    }
+    // The surface was hidden for a while: no sample.
+    now += 300 * ms;
+    g.callbackFrame(now, 300 * ms, T);
+    try testing.expectEqual(@as(u8, window_frames - 1), g.cb_counted);
+    try testing.expectEqual(@as(u5, 0), @popCount(g.cb_misses));
+    // Minutes later one more frame does not complete that window.
+    now += 120 * std.time.ns_per_s;
+    g.callbackFrame(now, T, T);
+    try testing.expectEqual(@as(u8, 1), g.cb_counted);
+    try testing.expectEqual(@as(?Mode, null), g.tick(now));
+}
+
+test "frames under the frame callback are wanted only once the backoff has run" {
+    var g: Governor = .{};
+    try testing.expect(g.watching(0));
+    keepUp(&g, T);
+    var now: u64 = g.cb_last_ns;
+    _ = g.tick(now);
+    try testing.expect(!g.watching(now));
+    _ = run(&g, &now, window_frames, 2 * T);
+    try testing.expect(!g.watching(now));
+    try testing.expect(!g.watching(g.retry_at_ns - 1));
+    try testing.expect(g.watching(g.retry_at_ns));
+}
+
+test "falling back needs a fresh window of frames under the frame callback" {
+    var g: Governor = .{};
+    keepUp(&g, T);
+    try testing.expectEqual(@as(?Mode, .presented), g.tick(0));
+    var now: u64 = 0;
+    _ = run(&g, &now, window_frames, 2 * T);
+    try testing.expectEqual(Mode.callback, g.mode);
+    try testing.expectEqual(@as(?Mode, null), g.tick(g.retry_at_ns));
+    keepUp(&g, T);
+    try testing.expectEqual(@as(?Mode, .presented), g.tick(g.retry_at_ns));
+}
+
+test "frames under presentation pacing do not count as the frame callback's" {
+    var g: Governor = .{ .mode = .presented };
+    g.callbackFrame(T, T, T);
+    try testing.expectEqual(@as(u8, 0), g.cb_counted);
+}
+
+test "adaptive unless the environment forces another, unknown values ignored" {
+    try testing.expectEqual(Choice.adaptive, choose(null));
+    try testing.expectEqual(Choice.adaptive, choose("adaptive"));
+    try testing.expectEqual(Choice.callback, choose("callback"));
+    try testing.expectEqual(Choice.presented, choose("presented"));
+    try testing.expectEqual(Choice.adaptive, choose("bogus"));
+    try testing.expectEqual(Choice.adaptive, choose(""));
 }

@@ -394,7 +394,6 @@ The `"titlebar"` style draws the same multi-line label in each tab, up to 4 line
 | `hl_cache_size` | Highlight attribute cache size for vertex generation (range: 64-2048, default: 2048) |
 | `shape_cache_size` | Text shaping result cache size (range: 512-65536, default: 4096) |
 | `atlas_size` | Glyph atlas texture size in pixels (range: 1024-4096, default: 2048) |
-| `frame_pacing` | **Linux only; experimental, not yet tried on real hardware.** What paces the main window's frames: `"callback"` (default) draws at the compositor's frame callback; `"adaptive"` draws as soon as the frame before reaches the screen (wp_presentation), which keeps one frame queued instead of two and cut key-to-screen latency by about 15 ms at the same frame rate where measured, and falls back to `"callback"` on its own while frames keep missing their vblank, retrying later. Follows the display's refresh rate. Compositors without wp_presentation always use `"callback"`. No effect on macOS or Windows. Unknown values are ignored. |
 
 #### [input]
 | Key | Description |
@@ -764,6 +763,12 @@ bare `xdg_toplevel` through EGL. It does not run under an X11 session.
   place its windows.
 - **Devcontainer**: Docker must already be running; zonvie does not start
   it. The window shows the progress while `devcontainer up` runs.
+- **Frame pacing**: where the compositor has `wp_presentation`, zonvie
+  draws a frame as soon as the one before reaches the screen, once frames
+  paced by the frame callback keep to the display's refresh, and goes back
+  to the frame callback while frames keep missing it. Should that choice
+  misbehave on a compositor, `ZONVIE_PRESENT_PACING=callback` in the
+  environment keeps the frame callback (`presented` forces the other).
 - **`--renderer=`** is accepted and ignored, so that a command line written
   for an earlier version still starts: there is one renderer, which
   presents the window's own surface.

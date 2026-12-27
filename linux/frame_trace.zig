@@ -44,8 +44,8 @@ pub const Tag = enum(u32) {
     swapEnd = 30,
     /// The buffer age query returned, at the start of a draw. a = the age.
     bufferAge = 31,
-    /// The pacing switched (ZONVIE_PRESENT_PACING=adaptive). a = 0 to
-    /// presentation pacing, 1 to the frame callback.
+    /// The pacing switched (adaptive pacing). a = 0 to presentation
+    /// pacing, 1 to the frame callback.
     pacingSwitch = 32,
 };
 
