@@ -17,6 +17,7 @@ test {
     _ = @import("window_size.zig");
     _ = @import("ime_off.zig");
     _ = @import("layer_geom.zig");
+    _ = @import("occlusion.zig");
     _ = @import("font_spec.zig");
     _ = @import("pixel_scroll.zig");
     _ = @import("lifecycle.zig");
