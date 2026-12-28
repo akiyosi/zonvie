@@ -160,6 +160,10 @@ struct DrawLoopIdleCounter {
 
     static let surfaceThreshold = 15
 
+    /// The refresh the threshold is meant for. A faster display allows more
+    /// frames, so the loop outlasts the same pause between commits.
+    static let referencePeriod = 1.0 / 60.0
+
     init(threshold: Int = DrawLoopIdleCounter.surfaceThreshold) {
         self.threshold = threshold
     }
@@ -180,13 +184,22 @@ struct DrawLoopIdleCounter {
     /// - Parameter heldActive: something outside this frame needs the loop as
     ///   its clock, such as a synthesized key repeat, so it may never stop on
     ///   frames that happen to have nothing to draw.
-    mutating func noteIdle(hadRecentCommit: Bool, heldActive: Bool = false) -> Bool {
+    /// - Parameter framePeriod: seconds between frames.
+    mutating func noteIdle(
+        hadRecentCommit: Bool, heldActive: Bool = false, framePeriod: Double = referencePeriod
+    ) -> Bool {
         if heldActive || hadRecentCommit {
             idleFrames = 0
             return false
         }
         idleFrames += 1
-        return idleFrames > threshold
+        return idleFrames > Self.frames(threshold, framePeriod: framePeriod)
+    }
+
+    /// As many frames as last as long as `count` do at 60Hz, never fewer.
+    static func frames(_ count: Int, framePeriod: Double) -> Int {
+        guard framePeriod > 0 else { return count }
+        return max(count, Int((Double(count) * referencePeriod / framePeriod).rounded()))
     }
 }
 
@@ -500,17 +513,21 @@ struct SurfaceBlinkState {
 /// it was submitted, itself included. Two is the least a steady loop reaches.
 struct PresentQueueDrain {
     static let targetDepth = 2
-    /// Deep frames in a row before a present is left out. One left out while
+    /// Deep frames in a row before a present is left out, at 60Hz: what it
+    /// outlasts takes a time, not a number of frames. One left out while
     /// the window server is still taking up a new stream of frames leaves a
     /// hole on the glass and shortens nothing, so this outlasts that.
     static let streakLength = 8
     /// Left-out presents without effect before the depth is accepted. One can
     /// miss by chance and the next one work.
     static let attempts = 4
-    /// Shallow frames in a row that make a drain count as having worked. Where
+    /// Shallow frames in a row, at 60Hz, that make a drain count as having worked. Where
     /// the window server holds the queue deep, one left out can shorten it for
     /// a few frames, and taking that for success would leave out more for ever.
     static let lastingRun = 60
+
+    /// Seconds between frames.
+    var framePeriod = DrawLoopIdleCounter.referencePeriod
 
     /// When the latest shown frames reached the glass, a ring.
     private var glassNs: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
@@ -570,7 +587,7 @@ struct PresentQueueDrain {
         guard depth > acceptedDepth else {
             streak = 0
             shallowRun += 1
-            if shallowRun >= Self.lastingRun, drainedFrom != 0 {
+            if shallowRun >= DrawLoopIdleCounter.frames(Self.lastingRun, framePeriod: framePeriod), drainedFrom != 0 {
                 attemptsAllowed = Self.attempts
                 drainedFrom = 0
                 failures = 0
@@ -579,7 +596,7 @@ struct PresentQueueDrain {
         }
         shallowRun = 0
         streak += 1
-        guard streak >= Self.streakLength else { return }
+        guard streak >= DrawLoopIdleCounter.frames(Self.streakLength, framePeriod: framePeriod) else { return }
         streak = 0
         if drainedFrom != 0 {
             failures = depth < drainedFrom ? 0 : failures + 1

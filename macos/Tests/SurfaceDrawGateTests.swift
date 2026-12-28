@@ -606,10 +606,11 @@ private enum SurfaceDrawGateTests {
     /// it holds the queue back. Returns the ticks left out and the last
     /// frame's refreshes from submit to glass.
     private static func runQueue(
-        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0
+        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0, hz: Int = 60
     ) -> (skips: [Int], lastDepth: Int) {
-        let period: UInt64 = 16_666_667
+        let period = UInt64(1_000_000_000 / hz)
         var drain = PresentQueueDrain()
+        drain.framePeriod = 1.0 / Double(hz)
         drain.loopStarted(nowNs: 1)
         var queued: [(submit: UInt64, tick: Int, shown: Int)] = []
         var lastShown = 0
@@ -654,6 +655,34 @@ private enum SurfaceDrawGateTests {
         // A window server that holds a third frame: a few tries, then no more.
         expect(runQueue(ticks: 600, floor: 3, hiccups: [:]), skips: 4, depth: 3, "never shallower than three")
         expect(runQueue(ticks: 600, floor: 3, hiccups: [300: 1]), skips: 5, depth: 3, "above a floor of three")
+        // As long in seconds at every rate, and never judged on fewer frames.
+        for (hz, frames) in [(30, 8), (60, 8), (120, 16), (144, 19), (240, 32)] {
+            let got = runQueue(ticks: 10 * hz, floor: 2, hiccups: [1: 3], hz: hz)
+            expect(got, skips: 1, depth: 2, "one deep from the start at \(hz)Hz")
+            // Six ticks until the first deep frame has reached the glass.
+            let first = got.skips.first ?? 0
+            if first != frames + 6 {
+                failures += 1
+                print("FAIL present queue at \(hz)Hz: first left out at tick \(first), expected \(frames + 6)")
+            }
+        }
+    }
+
+    private static func verifyIdleAcrossRates() {
+        for (hz, frames) in [(30, 15), (60, 15), (120, 30), (144, 36), (240, 60)] {
+            var idle = DrawLoopIdleCounter()
+            var ran = 0
+            while !idle.noteIdle(hadRecentCommit: false, framePeriod: 1.0 / Double(hz)), ran < 1000 { ran += 1 }
+            if ran != frames {
+                failures += 1
+                print("FAIL idle loop at \(hz)Hz: ran \(ran) frames, expected \(frames)")
+            }
+        }
+        var unknown = DrawLoopIdleCounter(threshold: 0)
+        if !unknown.noteIdle(hadRecentCommit: false, framePeriod: 0) {
+            failures += 1
+            print("FAIL idle loop with no known period")
+        }
     }
 
     private static func verifyFrameLead() {
@@ -687,6 +716,7 @@ private enum SurfaceDrawGateTests {
         verifyFastScrollThreshold()
         verifySettleAgainstOwnCommit()
         verifyPresentQueueDrain()
+        verifyIdleAcrossRates()
         verifyFrameLead()
 
         // A term a surface does not have must never block its skip. The main

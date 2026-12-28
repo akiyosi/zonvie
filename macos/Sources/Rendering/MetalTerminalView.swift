@@ -521,7 +521,6 @@ final class MetalTerminalView: GridInputView {
 
         enableSetNeedsDisplay = true
         isPaused = true
-        preferredFramesPerSecond = 60
 
         // Safe initial drawable size.
         drawableSize = CGSize(width: 1, height: 1)
@@ -1653,7 +1652,8 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         // render (holding j at the end of the buffer).
         if drawLoopIdleCounter.noteIdle(
             hadRecentCommit: hadRecentCommit(withinNs: 50_000_000),
-            heldActive: core?.keyInput.synthesisHeld(by: self) == true
+            heldActive: core?.keyInput.synthesisHeld(by: self) == true,
+            framePeriod: drawLoopClock.framePeriod
         ) {
             deactivateSurfaceDrawLoop()
         }

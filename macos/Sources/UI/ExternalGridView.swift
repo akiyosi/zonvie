@@ -896,7 +896,6 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
 
         self.delegate = self
         self.colorPixelFormat = .bgra8Unorm
-        self.preferredFramesPerSecond = 60
         self.isPaused = true
         self.enableSetNeedsDisplay = true  // Idle mode: manual redraw via setNeedsDisplay
 

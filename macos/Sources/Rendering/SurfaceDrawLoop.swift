@@ -72,6 +72,9 @@ extension SurfaceDrawLoopHost {
 /// The continuous draw loop's clock: a CADisplayLink on the main run loop that
 /// has the view `draw()` once per tick. The view itself stays paused.
 ///
+/// The link follows the display the view is on, at whatever rate it runs, so
+/// no rate is set here and the period is read from each tick.
+///
 /// It ticks right after the refresh and draws late in it, as late as still
 /// makes the next one: FrameLead. When the present queue stays deep at the
 /// display a tick is left out: PresentQueueDrain.
@@ -89,6 +92,7 @@ final class SurfaceDrawLoopClock: NSObject {
         /// Starts the frame late in the refresh its tick opened.
         private var timer: DispatchSourceTimer?
         private(set) var drawBegan: CFTimeInterval = 0
+        private(set) var framePeriod: CFTimeInterval?
 
         func draw() {
             drawBegan = CACurrentMediaTime()
@@ -98,12 +102,14 @@ final class SurfaceDrawLoopClock: NSObject {
 
         @objc func tick(_ link: CADisplayLink) {
             ticked = true
-            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: link.timestamp, period: link.duration)
-            if pace.takeSkip() {
+            let period = link.targetTimestamp - link.timestamp
+            framePeriod = period > 0 ? period : nil
+            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: link.timestamp, period: period)
+            if pace.takeSkip(framePeriod: framePeriod) {
                 FrameTracer.trace(.presentQueueDrain)
                 return
             }
-            let wait = link.timestamp + link.duration - pace.lead() - CACurrentMediaTime()
+            let wait = link.targetTimestamp - pace.lead() - CACurrentMediaTime()
             guard wait > 0.0002 else {
                 draw()
                 return
@@ -125,6 +131,14 @@ final class SurfaceDrawLoopClock: NSObject {
     private var link: CADisplayLink?
     private(set) var isRunning = false
 
+    /// Seconds between frames: the latest tick's, or the display's shortest
+    /// before the first.
+    var framePeriod: Double {
+        if let ticked = target.framePeriod { return ticked }
+        let shortest = target.view?.window?.screen?.minimumRefreshInterval ?? 0
+        return shortest > 0 ? shortest : DrawLoopIdleCounter.referencePeriod
+    }
+
     func start(driving view: MTKView, firstFrameOnTick: Bool) {
         isRunning = true
         if link == nil {
@@ -132,13 +146,6 @@ final class SurfaceDrawLoopClock: NSObject {
             let created = view.displayLink(target: target, selector: #selector(Target.tick(_:)))
             created.add(to: .main, forMode: .common)
             link = created
-        }
-        // The link ticks at the panel's rate; the view's stays the limit.
-        let rate = Float(view.preferredFramesPerSecond)
-        if let screen = view.window?.screen, Float(screen.maximumFramesPerSecond) > rate {
-            link?.preferredFrameRateRange = CAFrameRateRange(minimum: rate, maximum: rate, preferred: rate)
-        } else {
-            link?.preferredFrameRateRange = .default
         }
         target.ticked = false
         target.running = true
@@ -204,7 +211,10 @@ final class FramePaceState: @unchecked Sendable {
 
     func lead() -> Double { lock.withLock { frameLead.seconds } }
 
-    func takeSkip() -> Bool {
-        lock.withLock { drain.takeSkip(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
+    func takeSkip(framePeriod: Double?) -> Bool {
+        lock.withLock {
+            if let framePeriod { drain.framePeriod = framePeriod }
+            return drain.takeSkip(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+        }
     }
 }
