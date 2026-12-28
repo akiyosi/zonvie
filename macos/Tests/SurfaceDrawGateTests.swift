@@ -606,7 +606,8 @@ private enum SurfaceDrawGateTests {
     /// it holds the queue back. Returns the ticks left out and the last
     /// frame's refreshes from submit to glass.
     private static func runQueue(
-        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0, hz: Int = 60
+        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0, hz: Int = 60,
+        slidingUntil: Int = 0
     ) -> (skips: [Int], lastDepth: Int) {
         let period = UInt64(1_000_000_000 / hz)
         var drain = PresentQueueDrain()
@@ -626,7 +627,7 @@ private enum SurfaceDrawGateTests {
             lastShown += hiccups[tick] ?? 0
             if relapseAfter > 0, tick == relapseTick { lastShown += 1 }
             let now = UInt64(tick) * period + 500_000
-            if drain.takeSkip(nowNs: now) {
+            if drain.takeSkip(nowNs: now, sliding: tick < slidingUntil) {
                 skips.append(tick)
                 relapseTick = tick + relapseAfter
                 continue
@@ -652,6 +653,10 @@ private enum SurfaceDrawGateTests {
         expect(runQueue(ticks: 600, floor: 3, hiccups: [:], restartAt: 300), skips: 5, depth: 3, "one try in a later run")
         // Shallower for a few frames after each, then deep again.
         expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], relapseAfter: 12), skips: 4, depth: 3, "each drain relapses")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], slidingUntil: 601), skips: 0, depth: 3, "sliding throughout")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], slidingUntil: 300), skips: 1, depth: 2, "drained once the slide ends")
+        // Drains forgotten during a slide use up no attempts.
+        expect(runQueue(ticks: 900, floor: 3, hiccups: [:], slidingUntil: 300), skips: 4, depth: 3, "attempts kept through a slide")
         // A window server that holds a third frame: a few tries, then no more.
         expect(runQueue(ticks: 600, floor: 3, hiccups: [:]), skips: 4, depth: 3, "never shallower than three")
         expect(runQueue(ticks: 600, floor: 3, hiccups: [300: 1]), skips: 5, depth: 3, "above a floor of three")
@@ -686,22 +691,49 @@ private enum SurfaceDrawGateTests {
     }
 
     private static func verifyFrameLead() {
-        func expect(_ lead: FrameLead, _ seconds: Double, _ what: String) {
-            if abs(lead.seconds - seconds) > 0.0002 {
+        func expect(_ lead: FrameLead, _ seconds: Double?, _ what: String, hz: Double = 60) {
+            let got = lead.seconds(period: 1 / hz)
+            if (got == nil) != (seconds == nil) || abs((got ?? 0) - (seconds ?? 0)) > 0.0002 {
                 failures += 1
-                print("FAIL frame lead, \(what): \(lead.seconds)")
+                print("FAIL frame lead, \(what): \(got as Double?)")
             }
         }
         var lead = FrameLead()
         expect(lead, FrameLead.shortest, "before any frame")
         for _ in 0..<30 { lead.frameFinished(work: 0.002) }
         expect(lead, FrameLead.shortest, "light frames")
+        lead.frameFinished(work: 0.005)
+        expect(lead, 0.005 + FrameLead.serverMargin, "one slower frame")
+        expect(lead, nil, "the same frame at 120Hz", hz: 120)
         lead.frameFinished(work: 0.010)
-        expect(lead, 0.010 + FrameLead.serverMargin, "one slow frame")
-        for _ in 0..<30 { lead.frameFinished(work: 0.002) }
+        expect(lead, nil, "one that takes most of a refresh")
+        expect(lead, 0.010 + FrameLead.serverMargin, "the same frame at 30Hz", hz: 30)
+        for _ in 0..<100 { lead.frameFinished(work: 0.002) }
         expect(lead, FrameLead.shortest, "light again")
+        expect(lead, FrameLead.shortest, "light frames at 120Hz", hz: 120)
         lead.frameFinished(work: -1)
         expect(lead, FrameLead.shortest, "a frame the GPU never ran")
+    }
+
+    private static func verifyKeyReplyTime() {
+        let lead = FrameLead.shortest, period = 1.0 / 60.0
+        func expect(_ time: KeyReplyTime, _ reply: Double, _ what: String) {
+            let got = time.sendLead(drawLead: lead, period: period) - lead
+            if abs(got - reply) > 0.0002 {
+                failures += 1
+                print("FAIL key reply time, \(what): \(got)")
+            }
+        }
+        var time = KeyReplyTime()
+        expect(time, KeyReplyTime.shortest, "before any reply")
+        for _ in 0..<30 { time.replied(after: 0.001) }
+        expect(time, KeyReplyTime.shortest, "quick replies")
+        time.replied(after: 0.008)
+        expect(time, 0.008 + KeyReplyTime.afterFrame, "one slow reply")
+        time.replied(after: 0.040)
+        expect(time, period - KeyReplyTime.afterFrame, "never before the frame ahead")
+        for _ in 0..<1000 { time.replied(after: 0.001) }
+        expect(time, KeyReplyTime.shortest, "quick again")
     }
 
     static func main() {
@@ -718,6 +750,7 @@ private enum SurfaceDrawGateTests {
         verifyPresentQueueDrain()
         verifyIdleAcrossRates()
         verifyFrameLead()
+        verifyKeyReplyTime()
 
         // A term a surface does not have must never block its skip. The main
         // surface has no staged scroll, no scroll-offset latch and no cursor

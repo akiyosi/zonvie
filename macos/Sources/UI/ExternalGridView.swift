@@ -585,6 +585,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// drawing one and rolls the latch back if that frame is abandoned.
     /// Guarded by `lock`, with the rest of the scroll-offset publication.
     private var scrollOffsetLatch = SurfaceScrollOffsetLatch()
+    override var isPictureSliding: Bool { lock.withLock { scrollOffsetLatch.isActive } }
     /// One offset per hosted grid that is scrolling in its own right, sorted by
     /// grid id for `surfaceScrollOffset`'s binary search. The root's own offset
     /// stays in `scrollOffsetData`: that is the one the surface-wide passes

@@ -614,10 +614,19 @@ struct PresentQueueDrain {
     }
 
     /// Called once per tick. True: draw nothing this tick.
-    mutating func takeSkip(nowNs: UInt64) -> Bool {
+    ///
+    /// Never while the picture slides (`sliding`): a refresh left out there is
+    /// a jump twice as long, and the slide trails the content by more than the
+    /// queue does. The drain is then forgotten, not a failure.
+    mutating func takeSkip(nowNs: UInt64, sliding: Bool) -> Bool {
         guard skipOwed else { return false }
         skipOwed = false
         judgeFromNs = nowNs
+        if sliding {
+            drainedFrom = 0
+            framesToSettle = 0
+            return false
+        }
         return true
     }
 }
@@ -634,12 +643,43 @@ struct FrameLead {
     /// Before the refresh the window server no longer takes a frame.
     static let serverMargin = 0.0025
 
-    /// The latest frames' longest time, forgotten within some ten frames.
+    /// The latest frames' longest time, halved in some 35 frames.
     private var recentWork = 0.0
 
     mutating func frameFinished(work: Double) {
-        recentWork = max(work, recentWork * 0.8)
+        recentWork = max(work, recentWork * 0.98)
     }
 
-    var seconds: Double { max(Self.shortest, recentWork + Self.serverMargin) }
+    /// Nil: draw at the tick. Frames that take most of a refresh have no time to
+    /// wait, and a start that follows their varying length spaces them unevenly
+    /// and runs into the one before still on the GPU.
+    func seconds(period: Double) -> Double? {
+        let needed = recentWork + Self.serverMargin
+        return needed > max(Self.shortest, period / 2) ? nil : max(Self.shortest, needed)
+    }
+}
+
+/// How long Neovim takes to answer a held key, so the key goes out as late as
+/// still has its reply in the frame it is meant for. A reply that misses its
+/// frame leaves one frame still and doubles the next one's step.
+///
+/// Every commit after a send counts, up to the next send: a plugin's own redraw
+/// moves the picture too.
+struct KeyReplyTime {
+    /// Neovim with no plugins, at p95.
+    static let shortest = 0.0027
+    /// A key goes out no sooner than this after the frame before.
+    static let afterFrame = 0.001
+
+    /// The latest replies' longest time, halved in some 140 of them.
+    private var recent = 0.0
+
+    mutating func replied(after seconds: Double) {
+        recent = max(seconds, recent * 0.995)
+    }
+
+    /// Before the next refresh, for a frame that starts `drawLead` before it.
+    func sendLead(drawLead: Double, period: Double) -> Double {
+        drawLead + min(max(Self.shortest, recent + Self.afterFrame), period - Self.afterFrame)
+    }
 }

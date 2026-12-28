@@ -2216,6 +2216,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// is then abandoned); an external surface latches when it presents.
     /// Protected by `lock` for the live half, render thread only for the latch.
     private var scrollOffsetLatch = SurfaceScrollOffsetLatch()
+    var hasActiveScrollOffset: Bool { lock.withLock { scrollOffsetLatch.isActive } }
     // Exact union of fixed, non-following float rects, represented as disjoint
     // horizontal intervals inside disjoint vertical bands. The fragment shader
     // binary-searches both levels instead of scanning every float per pixel.

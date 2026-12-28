@@ -107,6 +107,13 @@ final class SessionKeyInput {
     /// CACurrentMediaTime seconds. Protected by keyRepeatLock.
     private var refreshAt: Double = 0
     private var refreshPeriod: Double = 0
+    /// How long before the next refresh a repeat is sent; negative is after it.
+    /// Protected by keyRepeatLock.
+    private var repeatSendLead: Double = 0
+    /// When the latest repeat went out, uptimeNow() seconds, and how long the
+    /// replies take. Protected by keyRepeatLock.
+    private var repeatSentAt: Double = 0
+    private var replyTime = KeyReplyTime()
     /// The repeat's display link has called back. It takes some two refreshes
     /// to start; until then the draw loop's ticks schedule the sends, or the
     /// repeat runs a keystroke behind the OS's for as long as the key is held.
@@ -173,6 +180,7 @@ final class SessionKeyInput {
             ? 1.0 / 60.0 : max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
         os_unfair_lock_lock(&keyRepeatLock)
         synthInterval = interval
+        repeatSentAt = 0
         synthRepeatActive = true
         synthNextFire = Self.uptimeNow() + interval
         let code = heldKeyCode ?? 0
@@ -257,6 +265,7 @@ final class SessionKeyInput {
         // tickKeyRepeatSynthesis().
         os_unfair_lock_lock(&keyRepeatLock)
         let stillArmed = synthRepeatActive && keyRepeatGeneration == generation
+        if stillArmed { repeatSentAt = Self.uptimeNow() }
         os_unfair_lock_unlock(&keyRepeatLock)
         guard stillArmed else { return }
         FrameTracer.trace(.inputSend, a: UInt64(code))
@@ -310,15 +319,24 @@ final class SessionKeyInput {
         replayHeldKeyOffMain(code: code, action: action, generation: generation)
     }
 
-    /// How long before the next refresh a repeat is sent: the frame's own lead
-    /// and the time a reply takes, 1.8ms at p95.
-    private static let sendLead = FrameLead.shortest + 0.0027
+    /// Seconds after the refresh a key goes out when the frame is drawn at the
+    /// tick: past that frame, or its reply would race it.
+    private static let sendAfterTick = 0.002
 
-    /// The draw loop ticked. Main thread.
-    func noteRefresh(at refresh: Double, period: Double) {
+    /// Content was committed. Core thread.
+    func noteContentCommitted() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        if synthRepeatActive, repeatSentAt > 0 { replyTime.replied(after: Self.uptimeNow() - repeatSentAt) }
+        os_unfair_lock_unlock(&keyRepeatLock)
+    }
+
+    /// The draw loop ticked. The frame starts `drawLead` before the next
+    /// refresh, or nil: at this tick. Main thread.
+    func noteRefresh(at refresh: Double, period: Double, drawLead: Double?) {
         os_unfair_lock_lock(&keyRepeatLock)
         refreshAt = refresh
         refreshPeriod = period
+        repeatSendLead = drawLead.map { replyTime.sendLead(drawLead: $0, period: period) } ?? -Self.sendAfterTick
         let schedules = synthRepeatActive && !repeatLinkRuns
         os_unfair_lock_unlock(&keyRepeatLock)
         if schedules { scheduleRepeatSend() }
@@ -333,19 +351,20 @@ final class SessionKeyInput {
     }
 
     /// Send at a set point of the refresh, so the reply is in before the frame
-    /// that is drawn late in it. The display link calls back at a phase of its
+    /// that shows it is drawn. The display link calls back at a phase of its
     /// own. Never waits here: stopping the link would wait for the callback.
     private func scheduleRepeatSend() {
         os_unfair_lock_lock(&keyRepeatLock)
         let refresh = refreshAt
         let period = refreshPeriod
+        let lead = repeatSendLead
         os_unfair_lock_unlock(&keyRepeatLock)
         let now = CACurrentMediaTime()
         guard period > 0, now - refresh < 0.1, let timer = repeatSendTimer else {
             tickKeyRepeatSynthesisOffMain()
             return
         }
-        let sinceDue = (now - refresh + Self.sendLead).truncatingRemainder(dividingBy: period)
+        let sinceDue = (now - refresh + lead).truncatingRemainder(dividingBy: period)
         let wait = sinceDue <= 0 ? -sinceDue : period - sinceDue
         timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
     }

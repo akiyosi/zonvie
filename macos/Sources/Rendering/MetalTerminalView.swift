@@ -467,6 +467,7 @@ final class MetalTerminalView: GridInputView {
     var renderer: GridSurfaceRenderer!
 
     override var sharedResources: SharedRenderResources { renderer.shared }
+    override var isPictureSliding: Bool { renderer.hasActiveScrollOffset }
 
     override var dropInsertsPath: Bool { bufferDropInsertsPath }
 
@@ -1750,6 +1751,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     var drawLoopIdleCounter = DrawLoopIdleCounter()
     let drawLoopClock = SurfaceDrawLoopClock()
     var drawLoopTraceName: String { "main" }
+    var isPictureSliding: Bool { false }
 
     /// Whether this surface committed content within `withinNs`.
     func hadRecentCommit(withinNs: UInt64) -> Bool { false }

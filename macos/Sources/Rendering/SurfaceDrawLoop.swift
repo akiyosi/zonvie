@@ -14,6 +14,9 @@ protocol SurfaceDrawLoopHost: MTKView {
     /// switched mode.
     var drawLoopTraceName: String { get }
 
+    /// The picture is drawn at a scroll offset, so it moves on every frame.
+    var isPictureSliding: Bool { get }
+
     /// Ticks the continuous loop; running is what being in it means.
     var drawLoopClock: SurfaceDrawLoopClock { get }
 }
@@ -49,6 +52,7 @@ extension SurfaceDrawLoopHost {
     /// New content was committed, on the core thread: start the loop, and draw
     /// at once what this refresh's frame came too early for.
     func surfaceContentCommitted() {
+        (self as? GridInputView)?.core?.keyInput.noteContentCommitted()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // Starting the loop draws the first frame itself.
@@ -94,7 +98,8 @@ extension SurfaceDrawLoopHost {
 /// no rate is set here and the period is read from each tick.
 ///
 /// It ticks right after the refresh and draws late in it, as late as still
-/// makes the next one: FrameLead. When the present queue stays deep at the
+/// makes the next one: FrameLead. While the picture slides, or a frame takes
+/// most of a refresh, it draws at the tick. When the present queue stays deep at the
 /// display a tick is left out: PresentQueueDrain.
 ///
 /// AppKit stops the ticks while the view is on no display, so nothing that
@@ -159,12 +164,18 @@ final class SurfaceDrawLoopClock: NSObject {
             framePresented = false
             let period = refresh.next - refresh.at
             framePeriod = period > 0 ? period : nil
-            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: refresh.at, period: period)
-            if pace.takeSkip(framePeriod: framePeriod) {
+            // A sliding picture moves evenly only if every frame has its row, so
+            // the frame is drawn at the tick and a reply gets a whole refresh.
+            // Drawing late would show it no sooner: the slide trails it anyway.
+            let gridView = view as? GridInputView
+            let sliding = gridView?.isPictureSliding ?? false
+            let lead = sliding ? nil : pace.lead(period: period)
+            gridView?.core?.keyInput.noteRefresh(at: refresh.at, period: period, drawLead: lead)
+            if pace.takeSkip(framePeriod: framePeriod, sliding: sliding) {
                 FrameTracer.trace(.presentQueueDrain)
                 return
             }
-            let wait = refresh.next - pace.lead() - CACurrentMediaTime()
+            let wait = lead.map { refresh.next - $0 - CACurrentMediaTime() } ?? 0
             guard wait > 0.0002 else {
                 draw()
                 return
@@ -311,12 +322,12 @@ final class FramePaceState: @unchecked Sendable {
         lock.withLock { frameLead.frameFinished(work: work) }
     }
 
-    func lead() -> Double { lock.withLock { frameLead.seconds } }
+    func lead(period: Double) -> Double? { lock.withLock { frameLead.seconds(period: period) } }
 
-    func takeSkip(framePeriod: Double?) -> Bool {
+    func takeSkip(framePeriod: Double?, sliding: Bool) -> Bool {
         lock.withLock {
             if let framePeriod { drain.framePeriod = framePeriod }
-            return drain.takeSkip(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+            return drain.takeSkip(nowNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW), sliding: sliding)
         }
     }
 }
