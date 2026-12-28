@@ -849,7 +849,8 @@ func stageSurfaceEaseSeed(
     lock: NSLock,
     stagedSmoothScrollSeeds: inout [(gridId: Int64, rowsDelta: Int)]
 ) {
-    guard zonvie_scroll_ease_admits(viewMoved, Int32(clamping: rowsDelta), Int32(clamping: mousescrollVer),
+    guard ZonvieConfig.shared.scroll.animation,
+          zonvie_scroll_ease_admits(viewMoved, Int32(clamping: rowsDelta), Int32(clamping: mousescrollVer),
                                     ZonvieConfig.shared.scroll.largeJump) else { return }
     lock.lock()
     stagedSmoothScrollSeeds.append((gridId: gridId, rowsDelta: rowsDelta))

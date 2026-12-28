@@ -3734,6 +3734,8 @@ pub const zonvie_config_values = extern struct {
     // Config.WindowConfig.splitIslands: island_mode "split" under a unified
     // titlebar, the one place that rule is applied.
     window_split_islands: bool = cfg_defaults.window.splitIslands(),
+    // scroll: ease scrolled rows into place
+    scroll_animation: bool = cfg_defaults.scroll.animation,
 };
 
 const ConfigHandle = struct {
@@ -3859,6 +3861,7 @@ fn buildConfigValues(alloc: std.mem.Allocator, cfg: *const config.Config) zonvie
         .window_titlebar_style = @intFromEnum(cfg.window.titlebar_style),
         .scrollbar_layout = @intFromEnum(cfg.scrollbar.layout),
         .window_split_islands = cfg.window.splitIslands(),
+        .scroll_animation = cfg.scroll.animation,
     };
 }
 

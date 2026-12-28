@@ -2626,7 +2626,7 @@ pub const GridEase = struct {
                 r.row = scroll_ease.shiftedRow(r.row, s.rows_delta);
                 r.live = scroll_ease.keepsRetained(r.row, s.row_start, s.row_end);
             }
-            if (grid_id >= 2 and whole and
+            if (grid_id >= 2 and whole and ein.animation and
                 s_.seed(ein.now_ns, s.view_moved, s.rows_delta, row_h_px, s.row_start, s.row_end, ein.mousescroll_ver, ein.large_jump))
             {
                 if (applog.isEnabled()) applog.appLog("[smooth_scroll_seed] gridId={d} rowsDelta={d}\n", .{ grid_id, s.rows_delta });
@@ -4630,6 +4630,8 @@ pub const LayerEaseInput = struct {
     now_ns: i64,
     /// 'mousescroll' ver, read live: it caps every arrival.
     mousescroll_ver: i32,
+    /// config.scroll.animation: off, a scroll lands at once.
+    animation: bool,
     large_jump: scroll_ease.LargeJumpBehavior,
 
     /// This frame's input. Lock-free: ver is an atomic the core's reporter
@@ -4638,6 +4640,7 @@ pub const LayerEaseInput = struct {
         return .{
             .now_ns = @intCast(core.clock.nowNs()),
             .mousescroll_ver = @intCast(@min(core.zonvie_core_get_mousescroll_ver(app.corep), 32)),
+            .animation = app.config.scroll.animation,
             .large_jump = app.config.scroll.large_jump_behavior,
         };
     }

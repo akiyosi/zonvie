@@ -203,6 +203,8 @@ pub const App = struct {
     /// redraw) and the panel colours are read again once the flush carrying
     /// the batch's highlight definitions has committed. Guarded by mu.
     panel_colors_stale: bool = false,
+    /// config.scroll.animation; set before the core starts.
+    scroll_animation: bool = true,
     /// config.scroll.large_jump_behavior; set before the core starts.
     large_jump: scroll_ease.LargeJumpBehavior = .snap,
     title: [256]u8 = undefined,

@@ -552,6 +552,7 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
                 .row_h_px = app.cell_h_px,
                 // Lock-free: an atomic the core's reporter keeps current.
                 .mousescroll_ver = @intCast(@min(core.zonvie_core_get_mousescroll_ver(cp), 32)),
+                .animation = app.scroll_animation,
                 .large_jump = app.large_jump,
             });
             // The text the committed rows show, published with them under

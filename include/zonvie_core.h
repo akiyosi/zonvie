@@ -2678,6 +2678,9 @@ typedef struct zonvie_config_values {
     // in a card of its own. The frontend then hands the core its card metrics
     // (zonvie_core_set_split_islands) and draws the cards on_surface_cards gives.
     bool window_split_islands;
+    // scroll: ease the rows a key, the wheel or a command scrolls. False: land
+    // them at once. A trackpad gesture follows the finger either way.
+    bool scroll_animation;
 } zonvie_config_values;
 
 /* Load config from TOML file. path may be NULL for defaults only.

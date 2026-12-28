@@ -292,6 +292,7 @@ paths = [
 #### [scroll]
 | Key | Description |
 |-----|-------------|
+| `animation` | Ease rows scrolled by a key, the wheel or a command into place (true/false, default true). false shows each scroll at once, for the shortest delay; a trackpad gesture follows the finger either way |
 | `large_jump_behavior` | A scroll of up to one wheel event (`mousescroll` ver) rows is eased. A larger one (CTRL-D, page keys): "snap" lands it at once, "partial" eases its last rows (default "snap") |
 
 #### [cmdline]

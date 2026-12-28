@@ -15,6 +15,8 @@ pub const ScrollInput = struct {
     row_h_px: u32,
     /// 'mousescroll' ver, read live: it caps every arrival.
     mousescroll_ver: i32,
+    /// config.scroll.animation: off, a scroll no gesture owns lands at once.
+    animation: bool = true,
     large_jump: scroll_ease.LargeJumpBehavior,
 };
 
@@ -95,7 +97,7 @@ pub const GridEase = struct {
         const seeded = if (self.hold.owns())
             self.creditGesture(row_start, row_end, rows_delta, in)
         else
-            self.spring.seed(in.now_ns, view_moved, rows_delta, @intCast(in.row_h_px), row_start, row_end, in.mousescroll_ver, in.large_jump);
+            in.animation and self.spring.seed(in.now_ns, view_moved, rows_delta, @intCast(in.row_h_px), row_start, row_end, in.mousescroll_ver, in.large_jump);
         if (seeded) {
             const n: u32 = @intCast(@abs(rows_delta));
             const band_start: u32 = if (rows_delta > 0) row_end - n else row_start;
@@ -251,6 +253,20 @@ test "a refused seed keeps nothing" {
     const snap: ScrollInput = .{ .now_ns = 1, .row_h_px = 10, .mousescroll_ver = 0, .large_jump = .snap };
     e.beforeShift(0, 4, 1, snap);
     e.seedAndRetain(&rows, 0, 4, 1, true, snap);
+    try testing.expect(!e.retained[0].live);
+    try testing.expect(!e.moving());
+}
+
+test "with the animation off a scroll lands at once and keeps nothing" {
+    var e: GridEase = .{};
+    defer e.deinit(testing.allocator);
+    var rows: [4]TestRow = .{ .{}, .{}, .{}, .{} };
+    defer for (&rows) |*r| r.verts.deinit(testing.allocator);
+    try rows[3].verts.append(testing.allocator, vtx(-10));
+    var off = input;
+    off.animation = false;
+    e.beforeShift(0, 4, 1, off);
+    e.seedAndRetain(&rows, 0, 4, 1, true, off);
     try testing.expect(!e.retained[0].live);
     try testing.expect(!e.moving());
 }
