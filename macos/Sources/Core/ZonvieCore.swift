@@ -24,33 +24,6 @@ private final class MainThreadCallbackState<Result>: @unchecked Sendable {
     var isCancelled = false
 }
 
-extension NSScroller {
-    /// Show this scroller for `metrics`, or hide it when nothing scrolls.
-    ///
-    /// `alwaysVisible` is the config's "always" mode, which keeps the scroller
-    /// on screen instead of hiding it. With nothing to scroll it is disabled,
-    /// which draws the track and no knob, as a native scroll view's does.
-    ///
-    /// Both surfaces had this written out, identical but for one comment, and
-    /// both had to be edited together when the arithmetic behind `metrics`
-    /// moved into the core.
-    func apply(_ metrics: zonvie_scrollbar_metrics, alwaysVisible: Bool) {
-        guard metrics.is_scrollable != 0 else {
-            isHidden = !alwaysVisible
-            if alwaysVisible {
-                isEnabled = false
-                doubleValue = 0
-                knobProportion = 1.0
-            }
-            return
-        }
-        isHidden = false
-        isEnabled = true
-        doubleValue = metrics.scroll_position
-        knobProportion = metrics.knob_proportion
-    }
-}
-
 final class ZonvieCore {
     private var core: OpaquePointer?
     private var ctxPtr: UnsafeMutableRawPointer?

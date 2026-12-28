@@ -37,7 +37,114 @@ func neovimModifierString(_ flags: NSEvent.ModifierFlags) -> String {
 /// "always" mode it declines them while not drawn: a press or a
 /// 'mousemoveevent' move over a hidden (or not yet faded-in) bar reaches the
 /// grid. A knob drag runs in NSScroller's own tracking loop and is unaffected.
+///
+/// The knob is a layer holding AppKit's own drawing of it. For as long as an
+/// NSScroller's value keeps changing, AppKit holds key events until the next
+/// refresh; moving a layer does not. The scroller's value is brought up to
+/// date when something reads it: a press.
 final class SurfaceScroller: NSScroller {
+    private let knob = CALayer()
+    /// Where the knob is shown, while the scroller's own value is behind it.
+    private var unapplied: (position: Double, proportion: CGFloat)?
+    /// The length NSScroller gives its shortest knob.
+    private static let shortestKnobPt: CGFloat = 20
+
+    /// Show this scroller for `metrics`, or hide it when nothing scrolls.
+    ///
+    /// `alwaysVisible` is the config's "always" mode, which keeps the scroller
+    /// on screen instead of hiding it. With nothing to scroll it is disabled,
+    /// which draws the track and no knob, as a native scroll view's does.
+    func show(_ metrics: zonvie_scrollbar_metrics, alwaysVisible: Bool) {
+        let scrolls = metrics.is_scrollable != 0
+        knob.isHidden = !scrolls
+        guard scrolls else {
+            unapplied = nil
+            isHidden = !alwaysVisible
+            if alwaysVisible {
+                isEnabled = false
+                doubleValue = 0
+                knobProportion = 1.0
+            }
+            return
+        }
+        if isHidden { isHidden = false }
+        if !isEnabled { isEnabled = true }
+        unapplied = (metrics.scroll_position, metrics.knob_proportion)
+        placeKnob()
+    }
+
+    /// Give the scroller itself the value its knob shows.
+    func applyShownValue() {
+        guard let shown = unapplied else { return }
+        unapplied = nil
+        doubleValue = shown.position
+        knobProportion = shown.proportion
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        applyShownValue()
+        super.mouseDown(with: event)
+    }
+
+    override func accessibilityValue() -> Any? {
+        unapplied.map { NSNumber(value: $0.position) } ?? super.accessibilityValue()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        placeKnob()
+    }
+
+    /// `rect(for: .knob)` for a value the scroller does not have yet.
+    private func knobRect(position: Double, proportion: CGFloat) -> NSRect {
+        let slot = rect(for: .knobSlot)
+        let length = min(slot.height, max(Self.shortestKnobPt, (slot.height * proportion * 2).rounded(.down) / 2))
+        let top = ((slot.height - length) * CGFloat(position)).rounded()
+        return NSRect(x: slot.minX, y: slot.minY + top, width: slot.width, height: length)
+    }
+
+    private func placeKnob() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        knob.frame = unapplied.map { knobRect(position: $0.position, proportion: $0.proportion) } ?? rect(for: .knob)
+        CATransaction.commit()
+    }
+
+    /// Draws the knob's two ends into the layer, which stretches between them.
+    /// Runs when AppKit redraws the scroller, not when the knob moves.
+    override func drawKnob() {
+        let native = rect(for: .knob)
+        let scale = window?.backingScaleFactor ?? surfaceFallbackBackingScale
+        let end = Self.shortestKnobPt / 2
+        guard let layer, native.width > 0, native.height >= 2 * end,
+              let space = window?.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGContext(
+                  data: nil, width: Int(native.width * scale), height: Int(2 * end * scale),
+                  bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return }
+        image.translateBy(x: 0, y: 2 * end * scale)
+        image.scaleBy(x: scale, y: -scale)
+        let current = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: image, flipped: true)
+        for (top, nativeTop) in [(0, native.minY), (end, native.maxY - end)] {
+            image.saveGState()
+            image.clip(to: CGRect(x: 0, y: top, width: native.width, height: end))
+            image.translateBy(x: -native.minX, y: top - nativeTop)
+            super.drawKnob()
+            image.restoreGState()
+        }
+        NSGraphicsContext.current = current
+        if knob.superlayer == nil { layer.addSublayer(knob) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        knob.contents = image.makeImage()
+        knob.contentsScale = scale
+        knob.contentsCenter = CGRect(x: 0, y: 0.5, width: 1, height: 0)
+        CATransaction.commit()
+        placeKnob()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         if !ZonvieConfig.shared.scrollbar.isAlways, !isOnScreen { return nil }
         return super.hitTest(point)
@@ -77,7 +184,7 @@ final class SurfaceScroller: NSScroller {
 /// from its own mouseUp, which the scroller's tracking loop consumes, so the
 /// final position of a quick drag could be sent on the next unrelated click.
 final class SurfaceScrollbarController {
-    private weak var scroller: NSScroller?
+    private weak var scroller: SurfaceScroller?
     private let surfaceId: Int64
     private let core: () -> ZonvieCore?
 
@@ -101,7 +208,7 @@ final class SurfaceScrollbarController {
 
     /// `surfaceId` is 1 for the main window, an external window's root grid
     /// id for its own.
-    init(scroller: NSScroller, surfaceId: Int64, core: @escaping () -> ZonvieCore?) {
+    init(scroller: SurfaceScroller, surfaceId: Int64, core: @escaping () -> ZonvieCore?) {
         self.scroller = scroller
         self.surfaceId = surfaceId
         self.lastGrid = surfaceId
@@ -163,7 +270,7 @@ final class SurfaceScrollbarController {
         lastViewportTopline = viewport.topline
         lastViewportLineCount = viewport.lineCount
         lastViewportBotline = viewport.botline
-        scroller?.apply(viewport.scrollbarMetrics, alwaysVisible: config.isAlways)
+        scroller?.show(viewport.scrollbarMetrics, alwaysVisible: config.isAlways)
         if config.isScroll || config.isAlways {
             show()
         }
@@ -235,7 +342,9 @@ final class SurfaceScrollbarController {
                 let top = estimate.topline + (forward ? step : -step)
                 estimate.topline = max(0, min(estimate.lineCount - visible, top))
                 estimate.botline = estimate.topline + visible
-                sender.doubleValue = estimate.scrollbarMetrics.scroll_position
+                scroller?.show(estimate.scrollbarMetrics, alwaysVisible: ZonvieConfig.shared.scrollbar.isAlways)
+                // A press held on the track pages until the knob reaches it.
+                scroller?.applyShownValue()
             }
 
         case .knob, .knobSlot:
@@ -2294,7 +2403,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     // --- Scrollbar ---
 
 
-    lazy var verticalScroller: NSScroller = {
+    lazy var verticalScroller: SurfaceScroller = {
         let scroller = SurfaceScroller()
         scroller.scrollerStyle = .legacy
         scroller.controlSize = .regular
