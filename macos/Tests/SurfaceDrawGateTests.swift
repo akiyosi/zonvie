@@ -713,6 +713,25 @@ private enum SurfaceDrawGateTests {
         expect(lead, FrameLead.shortest, "light frames at 120Hz", hz: 120)
         lead.frameFinished(work: -1)
         expect(lead, FrameLead.shortest, "a frame the GPU never ran")
+        verifySlidingLead()
+    }
+
+    private static func verifySlidingLead() {
+        func expect(work: Double, then late: Double? = nil, hz: Double = 60, _ seconds: Double?, _ what: String) {
+            var lead = FrameLead()
+            for _ in 0..<200 { lead.frameFinished(work: work) }
+            if let late { lead.frameFinished(work: late) }
+            let got = lead.slidingSeconds(period: 1 / hz)
+            if (got == nil) != (seconds == nil) || abs((got ?? 0) - (seconds ?? 0)) > 0.0005 {
+                failures += 1
+                print("FAIL sliding lead, \(what): \(got as Double?)")
+            }
+        }
+        expect(work: 0.002, 1.0 / 120, "light frames, halfway")
+        expect(work: 0.005, then: 0.012, 1.0 / 120, "one slow frame changes little")
+        expect(work: 0.008, 0.008 + FrameLead.serverMargin, "as soon as slower ones need")
+        expect(work: 0.012, nil, "ones that take most of a refresh")
+        expect(work: 0.002, hz: 120, 0.002 + FrameLead.serverMargin, "light frames at 120Hz")
     }
 
     private static func verifyKeyReplyTime() {

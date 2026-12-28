@@ -98,9 +98,9 @@ extension SurfaceDrawLoopHost {
 /// no rate is set here and the period is read from each tick.
 ///
 /// It ticks right after the refresh and draws late in it, as late as still
-/// makes the next one: FrameLead. While the picture slides, or a frame takes
-/// most of a refresh, it draws at the tick. When the present queue stays deep at the
-/// display a tick is left out: PresentQueueDrain.
+/// makes the next one: FrameLead. While the picture slides it draws halfway,
+/// and where a frame takes most of a refresh, at the tick. When the present
+/// queue stays deep at the display a tick is left out: PresentQueueDrain.
 ///
 /// AppKit stops the ticks while the view is on no display, so nothing that
 /// must run for a hidden window may depend on them. Main thread only, but for
@@ -165,12 +165,12 @@ final class SurfaceDrawLoopClock: NSObject {
             let period = refresh.next - refresh.at
             framePeriod = period > 0 ? period : nil
             // A sliding picture moves evenly only if every frame has its row, so
-            // the frame is drawn at the tick and a reply gets a whole refresh.
-            // Drawing late would show it no sooner: the slide trails it anyway.
+            // it is drawn early enough to leave a reply almost a whole refresh.
             let gridView = view as? GridInputView
             let sliding = gridView?.isPictureSliding ?? false
-            let lead = sliding ? nil : pace.lead(period: period)
-            gridView?.core?.keyInput.noteRefresh(at: refresh.at, period: period, drawLead: lead)
+            let lead = pace.lead(period: period, sliding: sliding)
+            gridView?.core?.keyInput.noteRefresh(
+                at: refresh.at, period: period, drawLead: lead, sliding: sliding)
             if pace.takeSkip(framePeriod: framePeriod, sliding: sliding) {
                 FrameTracer.trace(.presentQueueDrain)
                 return
@@ -322,7 +322,9 @@ final class FramePaceState: @unchecked Sendable {
         lock.withLock { frameLead.frameFinished(work: work) }
     }
 
-    func lead(period: Double) -> Double? { lock.withLock { frameLead.seconds(period: period) } }
+    func lead(period: Double, sliding: Bool) -> Double? {
+        lock.withLock { sliding ? frameLead.slidingSeconds(period: period) : frameLead.seconds(period: period) }
+    }
 
     func takeSkip(framePeriod: Double?, sliding: Bool) -> Bool {
         lock.withLock {

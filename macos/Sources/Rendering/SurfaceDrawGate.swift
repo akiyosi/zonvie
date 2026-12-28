@@ -615,9 +615,9 @@ struct PresentQueueDrain {
 
     /// Called once per tick. True: draw nothing this tick.
     ///
-    /// Never while the picture slides (`sliding`): a refresh left out there is
-    /// a jump twice as long, and the slide trails the content by more than the
-    /// queue does. The drain is then forgotten, not a failure.
+    /// Never while the picture slides (`sliding`): the frame after a refresh
+    /// left out there moves half as far again, which shows. The drain is then
+    /// forgotten, not a failure.
     mutating func takeSkip(nowNs: UInt64, sliding: Bool) -> Bool {
         guard skipOwed else { return false }
         skipOwed = false
@@ -645,9 +645,12 @@ struct FrameLead {
 
     /// The latest frames' longest time, halved in some 35 frames.
     private var recentWork = 0.0
+    /// Their usual time, over some 16 frames.
+    private var usualWork = 0.0
 
     mutating func frameFinished(work: Double) {
         recentWork = max(work, recentWork * 0.98)
+        usualWork += (max(work, 0) - usualWork) / 16
     }
 
     /// Nil: draw at the tick. Frames that take most of a refresh have no time to
@@ -656,6 +659,17 @@ struct FrameLead {
     func seconds(period: Double) -> Double? {
         let needed = recentWork + Self.serverMargin
         return needed > max(Self.shortest, period / 2) ? nil : max(Self.shortest, needed)
+    }
+
+    /// While the picture slides: halfway through the refresh, or as much sooner
+    /// as the frames usually need. Nil: draw at the tick.
+    ///
+    /// The usual time and not the longest: a frame drawn at the tick shares the
+    /// GPU with the window server and takes longer for it, so one slow frame
+    /// would keep the rest there.
+    func slidingSeconds(period: Double) -> Double? {
+        let needed = usualWork + Self.serverMargin
+        return needed > period * 0.75 ? nil : max(period / 2, needed)
     }
 }
 

@@ -319,9 +319,9 @@ final class SessionKeyInput {
         replayHeldKeyOffMain(code: code, action: action, generation: generation)
     }
 
-    /// Seconds after the refresh a key goes out when the frame is drawn at the
-    /// tick: past that frame, or its reply would race it.
-    private static let sendAfterTick = 0.002
+    /// Seconds after a frame starts that a key goes out when its reply is to
+    /// have a whole refresh: past that frame, or the reply would race it.
+    private static let sendAfterDraw = 0.002
 
     /// Content was committed. Core thread.
     func noteContentCommitted() {
@@ -332,11 +332,15 @@ final class SessionKeyInput {
 
     /// The draw loop ticked. The frame starts `drawLead` before the next
     /// refresh, or nil: at this tick. Main thread.
-    func noteRefresh(at refresh: Double, period: Double, drawLead: Double?) {
+    func noteRefresh(at refresh: Double, period: Double, drawLead: Double?, sliding: Bool) {
         os_unfair_lock_lock(&keyRepeatLock)
         refreshAt = refresh
         refreshPeriod = period
-        repeatSendLead = drawLead.map { replyTime.sendLead(drawLead: $0, period: period) } ?? -Self.sendAfterTick
+        if let drawLead, !sliding {
+            repeatSendLead = replyTime.sendLead(drawLead: drawLead, period: period)
+        } else {
+            repeatSendLead = (drawLead ?? 0) - Self.sendAfterDraw
+        }
         let schedules = synthRepeatActive && !repeatLinkRuns
         os_unfair_lock_unlock(&keyRepeatLock)
         if schedules { scheduleRepeatSend() }
