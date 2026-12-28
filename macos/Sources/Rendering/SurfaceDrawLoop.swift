@@ -46,6 +46,21 @@ extension SurfaceDrawLoopHost {
         activateSurfaceDrawLoopOnMain(firstFrameOnTick: firstFrameOnTick)
     }
 
+    /// New content was committed, on the core thread: start the loop, and draw
+    /// at once what this refresh's frame came too early for.
+    func surfaceContentCommitted() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // Starting the loop draws the first frame itself.
+            guard self.drawLoopClock.isRunning else {
+                self.activateSurfaceDrawLoopOnMain(firstFrameOnTick: false)
+                return
+            }
+            self.drawLoopIdleCounter.noteActive()
+            self.drawLoopClock.drawIfRefreshUnused()
+        }
+    }
+
     private func activateSurfaceDrawLoopOnMain(firstFrameOnTick: Bool) {
         guard window != nil else { return }
         drawLoopIdleCounter.noteActive()
@@ -69,8 +84,11 @@ extension SurfaceDrawLoopHost {
     }
 }
 
-/// The continuous draw loop's clock: a CADisplayLink on the main run loop that
-/// has the view `draw()` once per tick. The view itself stays paused.
+/// The continuous draw loop's clock: a CADisplayLink that has the view `draw()`
+/// on the main thread once per tick. The view itself stays paused.
+///
+/// The link runs on a thread of its own: while one runs on the main run loop,
+/// AppKit holds every key event until the next refresh.
 ///
 /// The link follows the display the view is on, at whatever rate it runs, so
 /// no rate is set here and the period is read from each tick.
@@ -80,14 +98,20 @@ extension SurfaceDrawLoopHost {
 /// display a tick is left out: PresentQueueDrain.
 ///
 /// AppKit stops the ticks while the view is on no display, so nothing that
-/// must run for a hidden window may depend on them. Main thread only.
+/// must run for a hidden window may depend on them. Main thread only, but for
+/// the link itself, which only LinkThread touches once it is added.
 final class SurfaceDrawLoopClock: NSObject {
     /// The link retains its target, so the target is not the clock: the clock
     /// goes away with its view and invalidates the link then.
+    ///
+    /// Main thread only, but for `linkTicked` and `latest`.
     private final class Target: NSObject {
         weak var view: MTKView?
         var ticked = false
         var running = false
+        /// This refresh's frame was drawn, and whether it had anything to show.
+        private(set) var frameDrawn = false
+        var framePresented = false
         let pace = FramePaceState()
         /// Starts the frame late in the refresh its tick opened.
         private var timer: DispatchSourceTimer?
@@ -98,18 +122,49 @@ final class SurfaceDrawLoopClock: NSObject {
             drawBegan = CACurrentMediaTime()
             view?.draw()
             drawBegan = 0
+            frameDrawn = true
         }
 
-        @objc func tick(_ link: CADisplayLink) {
+        private struct Refresh {
+            let at: CFTimeInterval
+            let next: CFTimeInterval
+        }
+        /// The refresh the main thread has yet to take up. A main thread that
+        /// was busy for several draws once, for the last.
+        private var latest: Refresh?
+        private let latestLock = NSLock()
+
+        /// LinkThread.
+        @objc func linkTicked(_ link: CADisplayLink) {
+            let refresh = Refresh(at: link.timestamp, next: link.targetTimestamp)
+            let asked = latestLock.withLock {
+                defer { latest = refresh }
+                return latest != nil
+            }
+            if asked { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let taken = self.latestLock.withLock {
+                    defer { self.latest = nil }
+                    return self.latest
+                }
+                guard let taken, self.running else { return }
+                self.tick(taken)
+            }
+        }
+
+        private func tick(_ refresh: Refresh) {
             ticked = true
-            let period = link.targetTimestamp - link.timestamp
+            frameDrawn = false
+            framePresented = false
+            let period = refresh.next - refresh.at
             framePeriod = period > 0 ? period : nil
-            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: link.timestamp, period: period)
+            (view as? GridInputView)?.core?.keyInput.noteRefresh(at: refresh.at, period: period)
             if pace.takeSkip(framePeriod: framePeriod) {
                 FrameTracer.trace(.presentQueueDrain)
                 return
             }
-            let wait = link.targetTimestamp - pace.lead() - CACurrentMediaTime()
+            let wait = refresh.next - pace.lead() - CACurrentMediaTime()
             guard wait > 0.0002 else {
                 draw()
                 return
@@ -143,14 +198,14 @@ final class SurfaceDrawLoopClock: NSObject {
         isRunning = true
         if link == nil {
             target.view = view
-            let created = view.displayLink(target: target, selector: #selector(Target.tick(_:)))
-            created.add(to: .main, forMode: .common)
+            let created = view.displayLink(target: target, selector: #selector(Target.linkTicked(_:)))
+            LinkThread.shared.perform { created.add(to: .current, forMode: .common) }
             link = created
         }
         target.ticked = false
         target.running = true
         target.pace.loopStarted()
-        link?.isPaused = false
+        setPaused(false)
         if firstFrameOnTick { return }
         // Not in place: a draw can start the loop.
         DispatchQueue.main.async { [weak self] in
@@ -159,8 +214,17 @@ final class SurfaceDrawLoopClock: NSObject {
         }
     }
 
+    /// Draw now if this refresh's frame was due already and had nothing to show.
+    /// One present per refresh: a second would only deepen the queue. Before
+    /// the frame is due it is left to it, which reaches the glass as early.
+    func drawIfRefreshUnused() {
+        guard isRunning, target.frameDrawn, !target.framePresented else { return }
+        target.draw()
+    }
+
     /// Every present of the view, before `cmd` is committed.
     func notePresent(_ drawable: MTLDrawable, on cmd: MTLCommandBuffer) {
+        target.framePresented = true
         guard isRunning else { return }
         let submitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         drawable.addPresentedHandler { [pace = target.pace] shown in
@@ -177,17 +241,55 @@ final class SurfaceDrawLoopClock: NSObject {
     func stop() {
         isRunning = false
         target.running = false
-        link?.isPaused = true
+        setPaused(true)
+    }
+
+    private func setPaused(_ paused: Bool) {
+        guard let link else { return }
+        LinkThread.shared.perform { link.isPaused = paused }
     }
 
     /// The view left its window. The next start makes a new link.
     func invalidate() {
         stop()
-        link?.invalidate()
-        link = nil
+        invalidateLink()
     }
 
-    deinit { link?.invalidate() }
+    private func invalidateLink() {
+        guard let link else { return }
+        LinkThread.shared.perform { link.invalidate() }
+        self.link = nil
+    }
+
+    deinit { invalidateLink() }
+}
+
+/// The run loop every surface's display link ticks on. It forwards the times of
+/// each refresh to the main thread and does nothing else.
+private final class LinkThread {
+    static let shared = LinkThread()
+    private var runLoop: CFRunLoop!
+
+    private init() {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [unowned self] in
+            // A run loop with no source returns at once.
+            RunLoop.current.add(NSMachPort(), forMode: .common)
+            self.runLoop = CFRunLoopGetCurrent()
+            ready.signal()
+            while true { CFRunLoopRun() }
+        }
+        thread.name = "zonvie.display-link"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+    }
+
+    /// In the order asked.
+    func perform(_ work: @escaping () -> Void) {
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue, work)
+        CFRunLoopWakeUp(runLoop)
+    }
 }
 
 /// PresentQueueDrain and FrameLead behind a lock: frames report from Metal's own thread,

@@ -1437,7 +1437,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         isInFlush = false
         if hadContent {
             ZonvieCore.renderTrace("flush=\(renderTraceFlushId) event=surface_commit surface=\(gridId) write_set=\(tracedWriteSet)")
-            activateSurfaceDrawLoop()
+            surfaceContentCommitted()
         }
     }
 

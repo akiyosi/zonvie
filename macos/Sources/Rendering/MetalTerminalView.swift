@@ -1692,6 +1692,13 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         let geometry = currentRedrawGeometry()
         redrawScheduler.requestRedraw(rect: rect, bounds: geometry.bounds, window: geometry.window) { [weak self] redrawRect in
             guard let self else { return }
+            // The running loop draws every refresh without being asked, and a
+            // view marked every frame has AppKit hold key events until the next
+            // refresh.
+            guard !self.drawLoopClock.isRunning else {
+                self.redrawScheduler.didDrawFrame()
+                return
+            }
             if ZonvieCore.appLogEnabled {
                 ZonvieCore.appLog("setNeedsDisplay(out): surface=\(self.surfaceId) r=\(String(describing: redrawRect)) bounds=\(self.bounds)")
             }

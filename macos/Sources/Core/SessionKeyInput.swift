@@ -107,6 +107,11 @@ final class SessionKeyInput {
     /// CACurrentMediaTime seconds. Protected by keyRepeatLock.
     private var refreshAt: Double = 0
     private var refreshPeriod: Double = 0
+    /// The repeat's display link has called back. It takes some two refreshes
+    /// to start; until then the draw loop's ticks schedule the sends, or the
+    /// repeat runs a keystroke behind the OS's for as long as the key is held.
+    /// Protected by keyRepeatLock.
+    private var repeatLinkRuns = false
     /// Sends the repeat its display-link callback found due. Main thread
     /// creates it, the callback schedules it.
     private var repeatSendTimer: DispatchSourceTimer?
@@ -314,7 +319,17 @@ final class SessionKeyInput {
         os_unfair_lock_lock(&keyRepeatLock)
         refreshAt = refresh
         refreshPeriod = period
+        let schedules = synthRepeatActive && !repeatLinkRuns
         os_unfair_lock_unlock(&keyRepeatLock)
+        if schedules { scheduleRepeatSend() }
+    }
+
+    /// The repeat's display link called back, on its own thread.
+    private func repeatLinkFired() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatLinkRuns = true
+        os_unfair_lock_unlock(&keyRepeatLock)
+        scheduleRepeatSend()
     }
 
     /// Send at a set point of the refresh, so the reply is in before the frame
@@ -362,7 +377,7 @@ final class SessionKeyInput {
         CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx in
             guard let ctx else { return kCVReturnSuccess }
             let input = Unmanaged<SessionKeyInput>.fromOpaque(ctx).takeUnretainedValue()
-            input.scheduleRepeatSend()
+            input.repeatLinkFired()
             return kCVReturnSuccess
         }, retained.toOpaque())
         CVDisplayLinkStart(link)
@@ -373,6 +388,9 @@ final class SessionKeyInput {
         guard let link = repeatDisplayLink else { return }
         CVDisplayLinkStop(link)
         repeatDisplayLink = nil
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatLinkRuns = false
+        os_unfair_lock_unlock(&keyRepeatLock)
         repeatDisplayLinkContext?.release()
         repeatDisplayLinkContext = nil
     }
