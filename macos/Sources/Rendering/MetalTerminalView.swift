@@ -666,13 +666,13 @@ final class MetalTerminalView: GridInputView {
         }
 
         renderer.onBeforeCommittedSnapshot = { [weak self] in
-            guard let self else { return }
+            guard let self else { return true }
             // Drain seeds against the revision whose rows are snapshotted; a
             // commit landing after onPreDraw would otherwise draw its rows a
             // frame before their seed (ExternalGridView does the same).
             self.scrollModel?.serviceFrame()
             self.scrollModel?.processPendingScrollClears()
-            self.updateScrollShaderOffset()
+            return self.updateScrollShaderOffset()
         }
 
         renderer.onPreDraw = { [weak self] in
@@ -1013,11 +1013,14 @@ final class MetalTerminalView: GridInputView {
         grid.placedBySurface == 1
     }
 
-    private func updateScrollShaderOffset() {
-        guard let core else { return }
+    /// False: a displaced grid cannot be placed until the core is free to list
+    /// it. Nothing is published then, and a frame must not draw.
+    @discardableResult
+    private func updateScrollShaderOffset() -> Bool {
+        guard let core else { return true }
 
         let cellHeightPx = Float(renderer.cellHeightPx)
-        guard cellHeightPx > 0 else { return }
+        guard cellHeightPx > 0 else { return true }
 
         // Idle fast path: nothing to do once the model has held no offset
         // for more than one call. appendFloatScrollOffsets() itself no-ops
@@ -1026,10 +1029,10 @@ final class MetalTerminalView: GridInputView {
         // entirely. The FIRST empty call after a non-empty one still falls
         // through, so the transition still propagates an empty state to the
         // renderer (clearing stale offsets).
-        guard let scrollModel = scrollModel else { return }
+        guard let scrollModel = scrollModel else { return true }
         let isEmptyNow = !scrollModel.hasOffsets
         if isEmptyNow && !hadScrollOffsetsLastCall {
-            return
+            return true
         }
 
         // draw()'s vpHeight: the committed extent the vertices were baked
@@ -1037,7 +1040,7 @@ final class MetalTerminalView: GridInputView {
         let cellHi = max(1, UInt32(cellHeightPx.rounded(.up)))
         let drawableHeight = Float(renderer.committedViewportHeightPx(
             liveHeight: max(1, UInt32(drawableSize.height)), cellHi: cellHi))
-        guard drawableHeight > 0 else { return }
+        guard drawableHeight > 0 else { return true }
         hadScrollOffsetsLastCall = !isEmptyNow
 
         // Get grid info to look up margins and positions (non-blocking).
@@ -1051,6 +1054,8 @@ final class MetalTerminalView: GridInputView {
 
         visibleGridIdsScratch.removeAll(keepingCapacity: true)
         for key in gridInfoMap.keys { visibleGridIdsScratch.insert(key) }
+        // collectFrameOffsets forgets the offset of any grid not listed.
+        if !core.visibleGridsAreCurrent, scrollModel.hasOffset(outside: visibleGridIdsScratch) { return false }
 
         let ndcScale: Float = 2.0 / drawableHeight
 
@@ -1141,6 +1146,7 @@ final class MetalTerminalView: GridInputView {
         if !scrollOffsetInfoScratch.isEmpty {
             renderer.markAllRowsDirty(contentChanged: false)
         }
+        return true
     }
 
     /// Give float windows the sub-cell scroll offset of the window they sit over,

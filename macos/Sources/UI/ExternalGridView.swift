@@ -2841,16 +2841,19 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // pending grid_scroll and bumps the count, so it pairs with the
         // offset updateScrollShaderOffset publishes.
         var rootAnchorRowsUp = 0
+        var offsetsKnown = true
         let settled = settleSurfaceAgainstOwnCommit(
             lock: lock,
             commitRevision: { self.commitRevision },
             service: {
                 self.core?.scrollModel.serviceFrame()
                 rootAnchorRowsUp = self.core?.scrollModel.anchorLandedRowsUpSnapshot(self.gridId) ?? 0
-                f.hasScrollOffset = self.updateScrollShaderOffset()
+                let hasScrollOffset = self.updateScrollShaderOffset()
+                offsetsKnown = hasScrollOffset != nil
+                f.hasScrollOffset = hasScrollOffset ?? false
             }
         )
-        if !settled || rowCapacity.blocksDraw {
+        if !settled || !offsetsKnown || rowCapacity.blocksDraw {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
             FrameTracer.trace(.drawSkipRowCapacity, seq: UInt32(truncatingIfNeeded: gridId))
@@ -4066,8 +4069,10 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// Update scroll offset shader uniform for visual sub-cell scrolling.
     /// Uses shared scroll offset info and computation from GridSurfaceRenderer.
     /// Returns true if a non-zero scroll offset is active.
-    @discardableResult
-    private func updateScrollShaderOffset() -> Bool {
+    ///
+    /// Nil: a displaced grid cannot be placed until the core is free to list it.
+    /// Nothing is published then, and the frame must not draw.
+    private func updateScrollShaderOffset() -> Bool? {
         guard let scroll = core?.scrollModel else { return false }
 
         let cellHeightPx = Float(shared.cellHeightPx)
@@ -4124,13 +4129,17 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // A displaced grid's rows and margins, from one grid-info fetch per
         // update, taken only once some grid is displaced.
         var visibleGrids: [ZonvieCore.GridInfo]? = nil
+        var awaitsGridList = false
         func displacedInfo(_ id: Int64, gridTopYNDC: Float, zindex: Int32) -> GridSurfaceRenderer.ScrollOffsetInfo? {
             let gridFont = shared.gridFont(id)
             let fontRowHeightPx = gridFont.map { Float($0.cellHeightPx) } ?? 0
             guard let offsetPx = scroll.settledVisualOffsetPx(
                 gridId: id, cellHeightPx: fontRowHeightPx > 0 ? fontRowHeightPx : cellHeightPx) else { return nil }
             if visibleGrids == nil { visibleGrids = core?.getVisibleGridsCached() ?? [] }
-            guard let grid = visibleGrids?.first(where: { $0.gridId == id }) else { return nil }
+            guard let grid = visibleGrids?.first(where: { $0.gridId == id }) else {
+                if core?.visibleGridsAreCurrent == false { awaitsGridList = true }
+                return nil
+            }
             return GridSurfaceRenderer.ScrollOffsetInfo(
                 grid: grid, offsetYPx: offsetPx, gridTopYNDC: gridTopYNDC, zindex: zindex,
                 rowHeightPx: fontRowHeightPx,
@@ -4179,11 +4188,13 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // where pos.y includes the decorated-surface padding, so the grid's
         // top edge sits at pixel vpOriginY (zero for undecorated surfaces,
         // giving 1.0, the top of the viewport).
-        if let info = displacedInfo(
+        let rootInfo = displacedInfo(
             gridId,
             gridTopYNDC: 1.0 - vpOriginYPxForGridTop * (2.0 / viewportHeight),
             zindex: 0
-        ) {
+        )
+        if awaitsGridList { return nil }
+        if let info = rootInfo {
             // Use the grid-snapped viewport coordinate space, matching the
             // fragment shader's screen-space clipping for this surface (see
             // draw()'s vpHeight/vpOriginY computation).

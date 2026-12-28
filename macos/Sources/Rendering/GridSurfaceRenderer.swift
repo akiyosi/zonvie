@@ -2126,7 +2126,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
     /// was still arriving. onPreDraw runs too early to see such a commit: the
     /// scroll reconciliation it carries would land a frame after the rows it
     /// pays for. A no-op on a frame where nothing was published in between.
-    var onBeforeCommittedSnapshot: (() -> Void)?
+    /// False: the frame's scroll offsets cannot be known yet, so it must not draw.
+    var onBeforeCommittedSnapshot: (() -> Bool)?
 
     /// Called at the end of a successful commitFlush, on the core thread with
     /// no renderer lock held. A scroll reconciliation is staged while the flush
@@ -4326,12 +4327,13 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         // of all the one the guard band just waited for. Its rows are in
         // the set latched below, so it belongs to this frame. Shared with
         // ExternalGridView; returns with `lock` held.
+        var offsetsKnown = true
         let settled = settleSurfaceAgainstOwnCommit(
             lock: lock,
             commitRevision: { self.commitRevision },
-            service: { self.onBeforeCommittedSnapshot?() }
+            service: { offsetsKnown = self.onBeforeCommittedSnapshot?() ?? true }
         )
-        if !settled || rowCapacity.blocksDraw {
+        if !settled || !offsetsKnown || rowCapacity.blocksDraw {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
             FrameTracer.trace(.drawSkipRowCapacity)

@@ -1486,6 +1486,13 @@ final class SessionScrollModel {
         return !scrollOffsetPx.isEmpty
     }
 
+    /// Whether a grid not in `grids` is displaced.
+    func hasOffset(outside grids: Set<Int64>) -> Bool {
+        scrollOffsetLock.lock()
+        defer { scrollOffsetLock.unlock() }
+        return scrollOffsetPx.contains { !grids.contains($0.key) && abs($0.value) >= Self.scrollOffsetEpsilon }
+    }
+
     /// One frame's pass over the offsets, in one hold: forgets grids that are
     /// no longer visible, drops offsets that have settled, hands `visit` each
     /// remaining grid's clamped offset, and copies the anchor counters into

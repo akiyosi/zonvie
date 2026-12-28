@@ -3338,6 +3338,10 @@ final class ZonvieCore {
     /// pointer resolver.
     private var cachedVisibleGridsRaw: [zonvie_grid_info] = []
 
+    /// Whether the last `getVisibleGridsCached()` read the core's grids. False:
+    /// the core was busy, and a grid that has just opened may be missing.
+    private(set) var visibleGridsAreCurrent = true
+
     /// Cached visible grids for non-blocking UI queries (main thread only).
     /// Pre-reserved to 16 elements to avoid reallocation in steady state.
     private var cachedVisibleGrids: [GridInfo] = {
@@ -3358,7 +3362,9 @@ final class ZonvieCore {
     /// On failure returns previously cached data to avoid blocking the UI thread.
     /// Allocation-free in steady state (after query/cache high-water marks).
     func getVisibleGridsCached() -> [GridInfo] {
+        visibleGridsAreCurrent = true
         guard let core else { return cachedVisibleGrids }
+        visibleGridsAreCurrent = false
 
         // Bound this UI-thread query to two try-lock snapshots. If the grid
         // set keeps growing between them, retain the enlarged query storage
@@ -3413,6 +3419,7 @@ final class ZonvieCore {
                 }
             }
             while cachedVisibleGridsRaw.count > count { cachedVisibleGridsRaw.removeLast() }
+            visibleGridsAreCurrent = true
             return cachedVisibleGrids
         }
         return cachedVisibleGrids
