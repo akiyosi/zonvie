@@ -359,8 +359,8 @@ pub const Config = struct {
     pub const LargeJumpBehavior = @import("scroll_ease.zig").LargeJumpBehavior;
 
     pub const ScrollConfig = struct {
-        /// Ease the rows a key, the wheel or a command scrolls. A trackpad
-        /// gesture follows the finger either way.
+        /// Ease the rows a key, the wheel or a command scrolls. On macOS and
+        /// Linux a trackpad gesture follows the finger either way.
         animation: bool = true,
         large_jump_behavior: LargeJumpBehavior = .snap,
     };
