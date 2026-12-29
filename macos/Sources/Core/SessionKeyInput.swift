@@ -330,9 +330,11 @@ final class SessionKeyInput {
         os_unfair_lock_unlock(&keyRepeatLock)
     }
 
-    /// The draw loop ticked. The frame starts `drawLead` before the next
-    /// refresh, or nil: at this tick. Main thread.
-    func noteRefresh(at refresh: Double, period: Double, drawLead: Double?, sliding: Bool) {
+    /// `view`'s draw loop ticked. The frame starts `drawLead` before the next
+    /// refresh, or nil: at this tick. A held key is timed to the frames of the
+    /// view that holds it, so another view's ticks are left out. Main thread.
+    func noteRefresh(of view: NSView, at refresh: Double, period: Double, drawLead: Double?, sliding: Bool) {
+        if let heldKeyOwner, heldKeyOwner !== view { return }
         os_unfair_lock_lock(&keyRepeatLock)
         refreshAt = refresh
         refreshPeriod = period

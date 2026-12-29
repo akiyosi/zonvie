@@ -169,8 +169,10 @@ final class SurfaceDrawLoopClock: NSObject {
             let gridView = view as? GridInputView
             let sliding = gridView?.isPictureSliding ?? false
             let lead = pace.lead(period: period, sliding: sliding)
-            gridView?.core?.keyInput.noteRefresh(
-                at: refresh.at, period: period, drawLead: lead, sliding: sliding)
+            if let gridView {
+                gridView.core?.keyInput.noteRefresh(
+                    of: gridView, at: refresh.at, period: period, drawLead: lead, sliding: sliding)
+            }
             if pace.takeSkip(framePeriod: framePeriod, sliding: sliding) {
                 FrameTracer.trace(.presentQueueDrain)
                 return
