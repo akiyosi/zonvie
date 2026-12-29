@@ -171,6 +171,7 @@ pub const Governor = struct {
     /// on a switch.
     pub fn tick(self: *Governor, now_ns: u64) ?Mode {
         if (self.mode != .callback or now_ns < self.retry_at_ns) return null;
+        if (now_ns -| self.cb_last_ns > window_gap_ns) return null;
         if (self.cb_counted < window_frames or @popCount(self.cb_misses) > retry_misses) return null;
         self.cb_misses = 0;
         self.cb_counted = 0;
@@ -198,9 +199,10 @@ const testing = std.testing;
 const T: u64 = 16_678_000;
 const ms = std.time.ns_per_ms;
 
-/// A window of frames under the frame callback that make their vblanks.
-fn keepUp(g: *Governor, period: u64) void {
-    for (0..window_frames) |_| g.callbackFrame(g.cb_last_ns + period, period, period);
+/// A window of frames under the frame callback that make their vblanks, the
+/// last of them at `now`.
+fn keepUp(g: *Governor, now: u64, period: u64) void {
+    for (0..window_frames) |i| g.callbackFrame(now -| (window_frames - 1 - i) * period, period, period);
 }
 
 fn run(g: *Governor, now: *u64, n: usize, interval: u64) ?Mode {
@@ -238,7 +240,7 @@ test "bad from the start falls back within the window and retries later" {
     try testing.expectEqual(@as(?Mode, .callback), run(&g, &now, window_frames, 2 * T));
     try testing.expectEqual(Mode.callback, g.mode);
     // Nothing before the backoff.
-    keepUp(&g, T);
+    keepUp(&g, now + first_backoff_ns, T);
     try testing.expectEqual(@as(?Mode, null), g.tick(now + first_backoff_ns - 1));
     try testing.expectEqual(@as(?Mode, .presented), g.tick(now + first_backoff_ns));
 }
@@ -260,7 +262,7 @@ test "a state that stays bad retries less and less often, up to the cap" {
         try testing.expectEqual(Mode.callback, g.mode);
         w.* = g.retry_at_ns - now;
         now = g.retry_at_ns;
-        keepUp(&g, T);
+        keepUp(&g, now, T);
         try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
     }
     try testing.expectEqual(first_backoff_ns, waits[0]);
@@ -279,7 +281,7 @@ test "alternating good and bad does not retry without end" {
     while (now < end) {
         if (g.mode == .callback) {
             now = @max(now + 100 * ms, g.retry_at_ns);
-            keepUp(&g, T);
+            keepUp(&g, now, T);
             if (g.tick(now) != null) retries += 1;
             continue;
         }
@@ -295,12 +297,12 @@ test "a retry that holds long enough succeeds and takes a doubling back" {
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T); // fall back, failures 0
     now = g.retry_at_ns;
-    keepUp(&g, T);
+    keepUp(&g, now, T);
     _ = g.tick(now);
     _ = run(&g, &now, window_frames, 2 * T); // retry fails, failures 1
     try testing.expectEqual(@as(u6, 1), g.failures);
     now = g.retry_at_ns;
-    keepUp(&g, T);
+    keepUp(&g, now, T);
     _ = g.tick(now);
     _ = run(&g, &now, 60, T);
     try testing.expect(!g.retrying);
@@ -367,7 +369,7 @@ test "answers stopping right after a retry fail it and lengthen the wait" {
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T);
     now = g.retry_at_ns;
-    keepUp(&g, T);
+    keepUp(&g, now, T);
     try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
     for (0..overdue_fall_back) |_| {
         now += 100 * ms;
@@ -421,7 +423,7 @@ test "at every refresh, a retry succeeds after a second, not after a count of fr
         var now: u64 = 0;
         _ = runAt(&g, &now, window_frames, 2 * p, p);
         now = g.retry_at_ns;
-        keepUp(&g, p);
+        keepUp(&g, now, p);
         _ = g.tick(now);
         const started = now;
         while (g.retrying) _ = runAt(&g, &now, 1, p, p);
@@ -467,7 +469,7 @@ test "starts under the frame callback and tries presentation pacing once its fra
     try testing.expectEqual(first_backoff_ns, g.retry_at_ns - now);
     // The next one is, and failing it doubles the wait.
     now = g.retry_at_ns;
-    keepUp(&g, T);
+    keepUp(&g, now, T);
     try testing.expectEqual(@as(?Mode, .presented), g.tick(now));
     try testing.expect(g.retrying);
     _ = run(&g, &now, window_frames, 2 * T);
@@ -519,11 +521,19 @@ test "a pause under the frame callback is not counted, and a long gap starts the
     try testing.expectEqual(@as(?Mode, null), g.tick(now));
 }
 
+test "a window of frames under the frame callback is not acted on once it is old" {
+    var g: Governor = .{};
+    keepUp(&g, 0, T);
+    try testing.expectEqual(@as(?Mode, null), g.tick(window_gap_ns + 1));
+    try testing.expectEqual(Mode.callback, g.mode);
+    try testing.expectEqual(@as(?Mode, .presented), g.tick(window_gap_ns));
+}
+
 test "frames under the frame callback are wanted only once the backoff has run" {
     var g: Governor = .{};
     try testing.expect(g.watching(0));
-    keepUp(&g, T);
-    var now: u64 = g.cb_last_ns;
+    var now: u64 = window_frames * T;
+    keepUp(&g, now, T);
     _ = g.tick(now);
     try testing.expect(!g.watching(now));
     _ = run(&g, &now, window_frames, 2 * T);
@@ -534,13 +544,13 @@ test "frames under the frame callback are wanted only once the backoff has run" 
 
 test "falling back needs a fresh window of frames under the frame callback" {
     var g: Governor = .{};
-    keepUp(&g, T);
+    keepUp(&g, 0, T);
     try testing.expectEqual(@as(?Mode, .presented), g.tick(0));
     var now: u64 = 0;
     _ = run(&g, &now, window_frames, 2 * T);
     try testing.expectEqual(Mode.callback, g.mode);
     try testing.expectEqual(@as(?Mode, null), g.tick(g.retry_at_ns));
-    keepUp(&g, T);
+    keepUp(&g, g.retry_at_ns, T);
     try testing.expectEqual(@as(?Mode, .presented), g.tick(g.retry_at_ns));
 }
 
