@@ -119,6 +119,9 @@ final class SessionKeyInput {
     /// repeat runs a keystroke behind the OS's for as long as the key is held.
     /// Protected by keyRepeatLock.
     private var repeatLinkRuns = false
+    /// When the send timer is set to fire, CACurrentMediaTime seconds, or 0
+    /// with none pending. Protected by keyRepeatLock.
+    private var repeatSendDue: Double = 0
     /// Sends the repeat its display-link callback found due. Main thread
     /// creates it, the callback schedules it.
     private var repeatSendTimer: DispatchSourceTimer?
@@ -356,22 +359,45 @@ final class SessionKeyInput {
         scheduleRepeatSend()
     }
 
+    /// The send timer fired, on its queue. It sets itself for the send after:
+    /// the display link calls back at a phase of its own, and where that falls
+    /// next to the sends, a callback just past one would set the timer for the
+    /// one after it and leave this one out.
+    private func repeatSendTimerFired() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatSendDue = 0
+        os_unfair_lock_unlock(&keyRepeatLock)
+        tickKeyRepeatSynthesisOffMain()
+        scheduleRepeatSend(afterSend: true)
+    }
+
     /// Send at a set point of the refresh, so the reply is in before the frame
-    /// that shows it is drawn. The display link calls back at a phase of its
-    /// own. Never waits here: stopping the link would wait for the callback.
-    private func scheduleRepeatSend() {
+    /// that shows it is drawn. Never waits here: stopping the link would wait
+    /// for the callback.
+    private func scheduleRepeatSend(afterSend: Bool = false) {
         os_unfair_lock_lock(&keyRepeatLock)
         let refresh = refreshAt
         let period = refreshPeriod
         let lead = repeatSendLead
+        let pending = repeatSendDue
+        let active = synthRepeatActive
         os_unfair_lock_unlock(&keyRepeatLock)
         let now = CACurrentMediaTime()
         guard period > 0, now - refresh < 0.1, let timer = repeatSendTimer else {
-            tickKeyRepeatSynthesisOffMain()
+            if !afterSend { tickKeyRepeatSynthesisOffMain() }
             return
         }
+        guard active else { return }
+        // Due and about to fire: setting the timer again would take that send
+        // away. Over a period late, it is not coming.
+        if pending != 0, pending <= now, now - pending < period { return }
         let sinceDue = (now - refresh + lead).truncatingRemainder(dividingBy: period)
-        let wait = sinceDue <= 0 ? -sinceDue : period - sinceDue
+        var wait = sinceDue <= 0 ? -sinceDue : period - sinceDue
+        // The send just made was this refresh's.
+        if afterSend, wait < period / 2 { wait += period }
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatSendDue = now + wait
+        os_unfair_lock_unlock(&keyRepeatLock)
         timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
     }
 
@@ -380,7 +406,7 @@ final class SessionKeyInput {
         if repeatSendTimer == nil {
             let timer = DispatchSource.makeTimerSource(
                 flags: .strict, queue: DispatchQueue(label: "zonvie.key-repeat", qos: .userInteractive))
-            timer.setEventHandler { [weak self] in self?.tickKeyRepeatSynthesisOffMain() }
+            timer.setEventHandler { [weak self] in self?.repeatSendTimerFired() }
             timer.activate()
             repeatSendTimer = timer
         }
@@ -415,6 +441,7 @@ final class SessionKeyInput {
         repeatDisplayLink = nil
         os_unfair_lock_lock(&keyRepeatLock)
         repeatLinkRuns = false
+        repeatSendDue = 0
         os_unfair_lock_unlock(&keyRepeatLock)
         repeatDisplayLinkContext?.release()
         repeatDisplayLinkContext = nil
