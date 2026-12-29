@@ -69,7 +69,7 @@ final class SurfaceScroller: NSScroller {
         }
         if isHidden { isHidden = false }
         if !isEnabled { isEnabled = true }
-        unapplied = (metrics.scroll_position, metrics.knob_proportion)
+        unapplied = (metrics.scroll_position, CGFloat(metrics.knob_proportion))
         placeKnob()
     }
 
