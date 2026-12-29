@@ -28,6 +28,9 @@ test/perf/run_trace.py buffer 15 tmp/scrollperf/base.csv
 # Release build — use this for any conclusion you intend to keep
 ZONVIE_TRACE_CONFIG=Release test/perf/run_trace.py buffer 15 tmp/scrollperf/rel.csv
 
+# A held key through the app's own repeat path: the only one with send times
+ZONVIE_TRACE_CONFIG=Release test/perf/run_trace.py hold 15 tmp/scrollperf/hold.csv
+
 # tig diff scroll in a :terminal
 ZONVIE_TRACE_CONFIG=Release test/perf/run_trace.py tig 15 tmp/scrollperf/tig.csv
 
@@ -46,9 +49,10 @@ Build the Release app, keep its window visible, then run:
 ZONVIE_TRACE_CONFIG=Release test/perf/test_60fps.py
 ```
 
-This drives the real app at 60 updates/s over three no-wrap stress buffers
-(`--scenario atlas`, `emoji`, `dense`; all three by default) whose
-160-character lines stay populated past the viewport's right edge. It fails
+This drives the real app at 60 updates/s over four scenarios, all of them by
+default: three no-wrap stress buffers (`--scenario atlas`, `emoji`, `dense`)
+whose 160-character lines stay populated past the viewport's right edge, and
+a key held through the app's own repeat path (`--scenario hold`). It fails
 unless committed core flush p95 stays within the 16.67ms frame budget,
 committed content sustains 60 flushes/s, on-glass presentation sustains
 60.00fps (rounded to 0.01) with no slip, and visually stalled frames stay at
@@ -57,10 +61,18 @@ generation, atlas work, and publication, so merely presenting the same stale
 content at 60fps cannot hide an abort/retry loop that turns sparse scrolling
 into a full-row rebuild.
 
+It also fails when more than 5% of frames are submitted with over two frames
+waiting for the glass, or when `hold`'s key send -> glass p50 exceeds 50ms or
+more than 2 of its sends, one every 1/60s, are missing.
+A present queue that has run deep still shows 60fps and no slip, one refresh
+of latency late per extra frame, so the cadence limits alone pass it. In
+earlier captures a queue two deep measured about 23ms from submit to glass,
+and three deep about 40ms.
+
 To re-check an existing capture without opening the app:
 
 ```bash
-test/perf/test_60fps.py --trace tmp/scrollperf/60fps.csv
+test/perf/test_60fps.py --trace tmp/scrollperf/60fps-hold.csv
 ```
 
 **Use Release for anything you plan to act on.** Its `draw(in:)` finishes
@@ -75,12 +87,19 @@ consistently understates the problem.
 | `run_realkey.py` | same, but holds a real key so the app's repeat synthesis runs |
 | `holding.py` | motion inside the stretches where a key was genuinely held |
 | `analyze.py` | per-capture summary: on-glass cadence, dropped frames, phase timings |
+| `latency.py` | queue depth and key-to-glass latency, imported by `analyze.py` and `test_60fps.py` |
 | `drops.py` | timeline around each dropped frame, to attribute the cause |
 
 `run_trace.py` drives the scroll from a timer **inside** nvim rather than by
 synthesizing key events. That removes process-spawn cost and OS key-repeat
 jitter from the measurement, leaving the rendering pipeline. The tradeoff is
 in "Limitations" below.
+
+Its `hold` scenario is the exception. With `ZONVIE_TRACE_HOLD=1` the app holds
+`j` on SIGUSR2, sending at 60/s from the same display-link path a held key's
+repeats use, with no key event and no Accessibility permission. It starts
+where the takeover does, so the time from the keyboard to the app is not in
+it, and `send -> glass` begins at the app's send.
 
 It also points `XDG_CONFIG_HOME` at a scratch directory, so an ambient
 `~/.config/zonvie/config.toml` cannot force the string-formatting logger back
@@ -92,6 +111,13 @@ The numbers that matter most:
 
 - **`SLIPS (>1.5 vsync)`** — frames that failed to reach the glass on the next
   vsync. This is the metric that corresponds to perceived stutter.
+- **`present queue`** — how many frames, itself included, were waiting for the
+  glass when each frame was submitted. This is latency that no cadence number
+  shows.
+- **`key send -> glass`** — from the app sending a key to the first frame that
+  holds a commit made after it. The first such commit is taken to be the
+  reply, so a reply slower than the repeat period reads too short. Printed for
+  `hold` and real-key captures.
 - **`dropped frames (vsync with nothing new)`** — vsyncs where the renderer
   itself decided there was nothing to present, with the reason code. In a
   healthy capture this is ~0. When it tracks the slip count 1:1, the stutter

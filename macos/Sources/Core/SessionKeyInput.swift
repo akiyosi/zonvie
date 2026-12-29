@@ -103,10 +103,39 @@ final class SessionKeyInput {
     private var keyRepeatCapturedText: String? = nil
     private var keyRepeatCapturedCount = 0
 
+    /// The latest refresh the draw loop ticked on and the refresh period,
+    /// CACurrentMediaTime seconds. Protected by keyRepeatLock.
+    private var refreshAt: Double = 0
+    private var refreshPeriod: Double = 0
+    /// How long before the next refresh a repeat is sent; negative is after it.
+    /// Protected by keyRepeatLock.
+    private var repeatSendLead: Double = 0
+    /// When the latest repeat went out, uptimeNow() seconds, and how long the
+    /// replies take. Protected by keyRepeatLock.
+    private var repeatSentAt: Double = 0
+    private var replyTime = KeyReplyTime()
+    /// The repeat's display link has called back. It takes some two refreshes
+    /// to start; until then the draw loop's ticks schedule the sends, or the
+    /// repeat runs a keystroke behind the OS's for as long as the key is held.
+    /// Protected by keyRepeatLock.
+    private var repeatLinkRuns = false
+    /// When the send timer is set to fire, CACurrentMediaTime seconds, or 0
+    /// with none pending. Protected by keyRepeatLock.
+    private var repeatSendDue: Double = 0
+    /// Sends the repeat its display-link callback found due. Main thread
+    /// creates it, the callback schedules it.
+    private var repeatSendTimer: DispatchSourceTimer?
+
     private var repeatDisplayLink: CVDisplayLink? = nil
     /// Extra retain on self held while the display link may still fire;
     /// released in stopRepeatDisplayLink(). See startRepeatDisplayLink().
     private var repeatDisplayLinkContext: Unmanaged<SessionKeyInput>? = nil
+    /// The running repeat was started by beginTraceHold, so no key is down
+    /// and the safety disarm does not apply. Main thread only.
+    private var traceHold = false
+    /// Runs the safety disarm when a window loses the keyboard, while a repeat
+    /// is synthesized. Main thread only.
+    private var resignKeyObserver: NSObjectProtocol?
 
     private static func uptimeNow() -> Double {
         return Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000.0
@@ -122,6 +151,7 @@ final class SessionKeyInput {
     func disarmKeyRepeatSynthesis(_ reason: String) {
         os_unfair_lock_lock(&keyRepeatLock)
         let wasActive = synthRepeatActive
+        traceHold = false
         synthRepeatActive = false
         keyRepeatGeneration &+= 1
         heldKeyCode = nil
@@ -130,6 +160,10 @@ final class SessionKeyInput {
         os_unfair_lock_unlock(&keyRepeatLock)
         if wasActive {
             ZonvieCore.appLogScrollMode("[keyRepeat] disarm (\(reason))")
+        }
+        if let observer = resignKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignKeyObserver = nil
         }
         stopRepeatDisplayLink()
     }
@@ -144,20 +178,40 @@ final class SessionKeyInput {
         heldKeyOwner = owner
         // NSEvent.keyRepeatInterval mirrors the user's key-repeat setting.
         // Clamp defensively; 0 would spin and >1s is nonsense for repeats.
-        let interval = max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
+        // A traced hold repeats at one rate on every machine.
+        let interval = traceHold
+            ? 1.0 / 60.0 : max(1.0 / 120.0, min(1.0, NSEvent.keyRepeatInterval))
         os_unfair_lock_lock(&keyRepeatLock)
         synthInterval = interval
+        repeatSentAt = 0
         synthRepeatActive = true
         synthNextFire = Self.uptimeNow() + interval
         let code = heldKeyCode ?? 0
         os_unfair_lock_unlock(&keyRepeatLock)
         ZonvieCore.appLogScrollMode("[keyRepeat] takeover keyCode=0x\(String(code, radix: 16)) interval_ms=\(String(format: "%.2f", interval * 1000.0))")
+        // A window minimized or hidden with the key down gets no draw ticks to
+        // run the safety check from.
+        if resignKeyObserver == nil {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.tickKeyRepeatSynthesis() }
+        }
         // This OS repeat is replaced by an immediate synthesized one, then
         // the display link paces the rest.
         replayHeldKey()
         // The owner's draw loop runs the safety tick; keep it running.
-        (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop()
+        (owner as? SurfaceDrawLoopHost)?.activateSurfaceDrawLoop(firstFrameOnTick: true)
         startRepeatDisplayLink()
+    }
+
+    /// Hold `j` with no key event, for test/perf: the repeats go out from the
+    /// display-link thread exactly as a held key's do, and nothing is typed
+    /// into the rest of the system. Main thread only.
+    func beginTraceHold(owner: KeyRepeatOwner) {
+        disarmKeyRepeatSynthesis("trace hold")
+        traceHold = true
+        armHeldKey(owner: owner, code: 0x26, action: .text("j"))
+        takeOverKeyRepeat(owner: owner)
     }
 
     /// Whether `view` holds the running synthesized repeat. Its draw loop is
@@ -214,6 +268,7 @@ final class SessionKeyInput {
         // tickKeyRepeatSynthesis().
         os_unfair_lock_lock(&keyRepeatLock)
         let stillArmed = synthRepeatActive && keyRepeatGeneration == generation
+        if stillArmed { repeatSentAt = Self.uptimeNow() }
         os_unfair_lock_unlock(&keyRepeatLock)
         guard stillArmed else { return }
         FrameTracer.trace(.inputSend, a: UInt64(code))
@@ -267,8 +322,94 @@ final class SessionKeyInput {
         replayHeldKeyOffMain(code: code, action: action, generation: generation)
     }
 
+    /// Seconds after a frame starts that a key goes out when its reply is to
+    /// have a whole refresh: past that frame, or the reply would race it.
+    private static let sendAfterDraw = 0.002
+
+    /// Content was committed. Core thread.
+    func noteContentCommitted() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        if synthRepeatActive, repeatSentAt > 0 { replyTime.replied(after: Self.uptimeNow() - repeatSentAt) }
+        os_unfair_lock_unlock(&keyRepeatLock)
+    }
+
+    /// `view`'s draw loop ticked. The frame starts `drawLead` before the next
+    /// refresh, or nil: at this tick. A held key is timed to the frames of the
+    /// view that holds it, so another view's ticks are left out. Main thread.
+    func noteRefresh(of view: NSView, at refresh: Double, period: Double, drawLead: Double?, sliding: Bool) {
+        if let heldKeyOwner, heldKeyOwner !== view { return }
+        os_unfair_lock_lock(&keyRepeatLock)
+        refreshAt = refresh
+        refreshPeriod = period
+        if let drawLead, !sliding {
+            repeatSendLead = replyTime.sendLead(drawLead: drawLead, period: period)
+        } else {
+            repeatSendLead = (drawLead ?? 0) - Self.sendAfterDraw
+        }
+        let schedules = synthRepeatActive && !repeatLinkRuns
+        os_unfair_lock_unlock(&keyRepeatLock)
+        if schedules { scheduleRepeatSend() }
+    }
+
+    /// The repeat's display link called back, on its own thread.
+    private func repeatLinkFired() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatLinkRuns = true
+        os_unfair_lock_unlock(&keyRepeatLock)
+        scheduleRepeatSend()
+    }
+
+    /// The send timer fired, on its queue. It sets itself for the send after:
+    /// the display link calls back at a phase of its own, and where that falls
+    /// next to the sends, a callback just past one would set the timer for the
+    /// one after it and leave this one out.
+    private func repeatSendTimerFired() {
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatSendDue = 0
+        os_unfair_lock_unlock(&keyRepeatLock)
+        tickKeyRepeatSynthesisOffMain()
+        scheduleRepeatSend(afterSend: true)
+    }
+
+    /// Send at a set point of the refresh, so the reply is in before the frame
+    /// that shows it is drawn. Never waits here: stopping the link would wait
+    /// for the callback.
+    private func scheduleRepeatSend(afterSend: Bool = false) {
+        os_unfair_lock_lock(&keyRepeatLock)
+        let refresh = refreshAt
+        let period = refreshPeriod
+        let lead = repeatSendLead
+        let pending = repeatSendDue
+        let active = synthRepeatActive
+        os_unfair_lock_unlock(&keyRepeatLock)
+        let now = CACurrentMediaTime()
+        guard period > 0, now - refresh < 0.1, let timer = repeatSendTimer else {
+            if !afterSend { tickKeyRepeatSynthesisOffMain() }
+            return
+        }
+        guard active else { return }
+        // Due and about to fire: setting the timer again would take that send
+        // away. Over a period late, it is not coming.
+        if pending != 0, pending <= now, now - pending < period { return }
+        let sinceDue = (now - refresh + lead).truncatingRemainder(dividingBy: period)
+        var wait = sinceDue <= 0 ? -sinceDue : period - sinceDue
+        // The send just made was this refresh's.
+        if afterSend, wait < period / 2 { wait += period }
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatSendDue = now + wait
+        os_unfair_lock_unlock(&keyRepeatLock)
+        timer.schedule(deadline: .now() + wait, leeway: .nanoseconds(0))
+    }
+
     private func startRepeatDisplayLink() {
         guard repeatDisplayLink == nil else { return }
+        if repeatSendTimer == nil {
+            let timer = DispatchSource.makeTimerSource(
+                flags: .strict, queue: DispatchQueue(label: "zonvie.key-repeat", qos: .userInteractive))
+            timer.setEventHandler { [weak self] in self?.repeatSendTimerFired() }
+            timer.activate()
+            repeatSendTimer = timer
+        }
         var link: CVDisplayLink?
         let status = CVDisplayLinkCreateWithActiveCGDisplays(&link)
         guard status == kCVReturnSuccess, let link else {
@@ -287,7 +428,7 @@ final class SessionKeyInput {
         CVDisplayLinkSetOutputCallback(link, { _, _, _, _, _, ctx in
             guard let ctx else { return kCVReturnSuccess }
             let input = Unmanaged<SessionKeyInput>.fromOpaque(ctx).takeUnretainedValue()
-            input.tickKeyRepeatSynthesisOffMain()
+            input.repeatLinkFired()
             return kCVReturnSuccess
         }, retained.toOpaque())
         CVDisplayLinkStart(link)
@@ -298,6 +439,10 @@ final class SessionKeyInput {
         guard let link = repeatDisplayLink else { return }
         CVDisplayLinkStop(link)
         repeatDisplayLink = nil
+        os_unfair_lock_lock(&keyRepeatLock)
+        repeatLinkRuns = false
+        repeatSendDue = 0
+        os_unfair_lock_unlock(&keyRepeatLock)
         repeatDisplayLinkContext?.release()
         repeatDisplayLinkContext = nil
     }
@@ -309,7 +454,7 @@ final class SessionKeyInput {
         os_unfair_lock_lock(&keyRepeatLock)
         let active = synthRepeatActive
         os_unfair_lock_unlock(&keyRepeatLock)
-        guard active else { return }
+        guard active, !traceHold else { return }
         // Safety net: lost keyUps (Cmd-Tab etc.) and IME activation must
         // never leave a key repeating forever. Asked of the view holding the
         // key, which is an external window's whenever one started the repeat.

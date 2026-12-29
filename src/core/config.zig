@@ -359,6 +359,9 @@ pub const Config = struct {
     pub const LargeJumpBehavior = @import("scroll_ease.zig").LargeJumpBehavior;
 
     pub const ScrollConfig = struct {
+        /// Ease the rows a key, the wheel or a command scrolls. On macOS and
+        /// Linux a trackpad gesture follows the finger either way.
+        animation: bool = true,
         large_jump_behavior: LargeJumpBehavior = .snap,
     };
 
@@ -527,6 +530,7 @@ pub const Config = struct {
         }
 
         if (cfg.scroll) |s| {
+            if (s.animation) |b| self.scroll.animation = b;
             if (s.large_jump_behavior) |v| {
                 if (std.mem.eql(u8, v, "snap")) {
                     self.scroll.large_jump_behavior = .snap;
@@ -1003,6 +1007,7 @@ const TomlWindow = struct {
 };
 
 const TomlScroll = struct {
+    animation: ?bool = null,
     large_jump_behavior: ?[]const u8 = null,
 };
 
@@ -1149,6 +1154,7 @@ else "") ++
     \\
     \\
     \\    [scroll]
+    \\        animation       Ease scrolled rows into place (default: true)
     \\        large_jump_behavior  "snap" or "partial" (default: "snap")
     \\
     \\
@@ -1298,6 +1304,19 @@ fn parseForTest(alloc: std.mem.Allocator, toml_src: []const u8) !Config {
     errdefer cfg.deinit();
     try cfg.parseToml(toml_src);
     return cfg;
+}
+
+test "scroll.animation is on unless the config turns it off" {
+    var absent = try parseForTest(std.testing.allocator, "[scroll]\n");
+    defer absent.deinit();
+    try std.testing.expect(absent.scroll.animation);
+
+    var off = try parseForTest(std.testing.allocator,
+        \\[scroll]
+        \\animation = false
+    );
+    defer off.deinit();
+    try std.testing.expect(!off.scroll.animation);
 }
 
 test "scroll.large_jump_behavior parses both values and ignores unknown ones" {

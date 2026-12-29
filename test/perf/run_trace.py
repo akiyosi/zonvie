@@ -11,7 +11,10 @@ compiled in; `ZONVIE_TRACE=1` arms it). On SIGUSR1 the app dumps its ring
 buffer to CSV, which analyze.py and drops.py read.
 
 Usage:
-    test/perf/run_trace.py <buffer|atlas|tig> [seconds] [out.csv] [producer_ms]
+    test/perf/run_trace.py <buffer|hold|atlas|emoji|dense|tig> [seconds] [out.csv] [producer_ms]
+
+`hold` scrolls the same buffer as `buffer`, but the app sends the keys, from
+its own key-repeat path. It is the only scenario with key send times.
 
 Environment:
     ZONVIE_TRACE_CONFIG     Debug (default) or Release. Release is the honest
@@ -99,9 +102,9 @@ STRESS_CELLS = {
 
 def main():
     scenario = sys.argv[1] if len(sys.argv) > 1 else "buffer"
-    if scenario not in ("buffer", "tig", *STRESS_CELLS):
+    if scenario not in ("buffer", "hold", "tig", *STRESS_CELLS):
         sys.exit(f"unknown scenario: {scenario} "
-                 f"(expected buffer, tig, or one of {', '.join(STRESS_CELLS)})")
+                 f"(expected buffer, hold, tig, or one of {', '.join(STRESS_CELLS)})")
     secs = float(sys.argv[2]) if len(sys.argv) > 2 else 15.0
     out = sys.argv[3] if len(sys.argv) > 3 else str(WORK / "trace.csv")
     # Producer period in ms. The display consumes at 60Hz; driving the producer
@@ -144,6 +147,8 @@ def main():
         # force the string-formatting logger on and pollute the timings.
         "XDG_CONFIG_HOME": str(CFGHOME),
     })
+    if scenario == "hold":
+        env["ZONVIE_TRACE_HOLD"] = "1"
     app_proc = subprocess.Popen([app, f"--connect-nvim={SOCK}"], env=env)
 
     # Let the UI attach, size itself and settle.
@@ -203,7 +208,15 @@ def main():
         print(f"windows after opening floats: {r.stdout.strip()}")
         time.sleep(1)
 
-    if scenario == "tig":
+    lua = None
+    if scenario == "hold":
+        # From the last visible line, so the first key already scrolls. Long
+        # enough after the move for the draw loop to park, which keeps the
+        # move out of the window the checker selects.
+        remote_expr("execute('normal! L')")
+        time.sleep(1)
+        app_proc.send_signal(signal.SIGUSR2)
+    elif scenario == "tig":
         commit = biggest_recent_commit()
         remote_expr(f"execute('terminal cd {REPO} && tig show {commit}')")
         time.sleep(4)
@@ -218,9 +231,10 @@ def main():
                "vim.api.nvim_feedkeys('j', 'n', false) end, "
                "{['repeat'] = -1})")
 
-    r = remote_expr(f'luaeval("{lua}")')
-    if r.returncode != 0:
-        print("failed to start the scroll timer:", r.stderr, file=sys.stderr)
+    if lua:
+        r = remote_expr(f'luaeval("{lua}")')
+        if r.returncode != 0:
+            print("failed to start the scroll timer:", r.stderr, file=sys.stderr)
 
     time.sleep(secs)
 

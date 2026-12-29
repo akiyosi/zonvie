@@ -1817,6 +1817,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer alloc.destroy(app);
     app.* = .{
         .alloc = alloc,
+        .scroll_animation = config.scroll.animation,
         .large_jump = config.scroll.large_jump_behavior,
         .font_cfg = config.font,
         .msg_pos = config.messages.msg_pos,

@@ -24,33 +24,6 @@ private final class MainThreadCallbackState<Result>: @unchecked Sendable {
     var isCancelled = false
 }
 
-extension NSScroller {
-    /// Show this scroller for `metrics`, or hide it when nothing scrolls.
-    ///
-    /// `alwaysVisible` is the config's "always" mode, which keeps the scroller
-    /// on screen instead of hiding it. With nothing to scroll it is disabled,
-    /// which draws the track and no knob, as a native scroll view's does.
-    ///
-    /// Both surfaces had this written out, identical but for one comment, and
-    /// both had to be edited together when the arithmetic behind `metrics`
-    /// moved into the core.
-    func apply(_ metrics: zonvie_scrollbar_metrics, alwaysVisible: Bool) {
-        guard metrics.is_scrollable != 0 else {
-            isHidden = !alwaysVisible
-            if alwaysVisible {
-                isEnabled = false
-                doubleValue = 0
-                knobProportion = 1.0
-            }
-            return
-        }
-        isHidden = false
-        isEnabled = true
-        doubleValue = metrics.scroll_position
-        knobProportion = metrics.knob_proportion
-    }
-}
-
 final class ZonvieCore {
     private var core: OpaquePointer?
     private var ctxPtr: UnsafeMutableRawPointer?
@@ -1384,7 +1357,7 @@ final class ZonvieCore {
                     }
                     // Activate continuous draw loop so the new commit gets rendered
                     // at display refresh rate without async dispatch latency.
-                    me.terminalView?.activateSurfaceDrawLoop()
+                    me.terminalView?.surfaceContentCommitted()
                     // requestRedraw as fallback: triggers setNeedsDisplay for the
                     // first frame when still in paused mode.  No-op in active mode
                     // (enableSetNeedsDisplay=false).
@@ -3365,6 +3338,10 @@ final class ZonvieCore {
     /// pointer resolver.
     private var cachedVisibleGridsRaw: [zonvie_grid_info] = []
 
+    /// Whether the last `getVisibleGridsCached()` read the core's grids. False:
+    /// the core was busy, and a grid that has just opened may be missing.
+    private(set) var visibleGridsAreCurrent = true
+
     /// Cached visible grids for non-blocking UI queries (main thread only).
     /// Pre-reserved to 16 elements to avoid reallocation in steady state.
     private var cachedVisibleGrids: [GridInfo] = {
@@ -3385,7 +3362,9 @@ final class ZonvieCore {
     /// On failure returns previously cached data to avoid blocking the UI thread.
     /// Allocation-free in steady state (after query/cache high-water marks).
     func getVisibleGridsCached() -> [GridInfo] {
+        visibleGridsAreCurrent = true
         guard let core else { return cachedVisibleGrids }
+        visibleGridsAreCurrent = false
 
         // Bound this UI-thread query to two try-lock snapshots. If the grid
         // set keeps growing between them, retain the enlarged query storage
@@ -3440,6 +3419,7 @@ final class ZonvieCore {
                 }
             }
             while cachedVisibleGridsRaw.count > count { cachedVisibleGridsRaw.removeLast() }
+            visibleGridsAreCurrent = true
             return cachedVisibleGrids
         }
         return cachedVisibleGrids

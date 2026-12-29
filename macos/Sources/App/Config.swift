@@ -111,6 +111,7 @@ struct ZonvieConfig {
     }
 
     struct ScrollConfig {
+        var animation: Bool = true
         /// ZONVIE_LARGE_JUMP_PARTIAL or ZONVIE_LARGE_JUMP_SNAP
         var largeJump: UInt8 = UInt8(ZONVIE_LARGE_JUMP_SNAP)
     }
@@ -307,6 +308,7 @@ struct ZonvieConfig {
         config.scrollbar.opacity = Double(v.scrollbar_opacity)
         config.scrollbar.delay = Double(v.scrollbar_delay)
         config.scrollbar.column = v.scrollbar_layout == 1
+        config.scroll.animation = v.scroll_animation
         config.scroll.largeJump = v.scroll_large_jump
 
         // Ext features

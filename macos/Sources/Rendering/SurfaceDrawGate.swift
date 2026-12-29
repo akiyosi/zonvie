@@ -160,6 +160,10 @@ struct DrawLoopIdleCounter {
 
     static let surfaceThreshold = 15
 
+    /// The refresh the threshold is meant for. A faster display allows more
+    /// frames, so the loop outlasts the same pause between commits.
+    static let referencePeriod = 1.0 / 60.0
+
     init(threshold: Int = DrawLoopIdleCounter.surfaceThreshold) {
         self.threshold = threshold
     }
@@ -180,13 +184,22 @@ struct DrawLoopIdleCounter {
     /// - Parameter heldActive: something outside this frame needs the loop as
     ///   its clock, such as a synthesized key repeat, so it may never stop on
     ///   frames that happen to have nothing to draw.
-    mutating func noteIdle(hadRecentCommit: Bool, heldActive: Bool = false) -> Bool {
+    /// - Parameter framePeriod: seconds between frames.
+    mutating func noteIdle(
+        hadRecentCommit: Bool, heldActive: Bool = false, framePeriod: Double = referencePeriod
+    ) -> Bool {
         if heldActive || hadRecentCommit {
             idleFrames = 0
             return false
         }
         idleFrames += 1
-        return idleFrames > threshold
+        return idleFrames > Self.frames(threshold, framePeriod: framePeriod)
+    }
+
+    /// As many frames as last as long as `count` do at 60Hz, never fewer.
+    static func frames(_ count: Int, framePeriod: Double) -> Int {
+        guard framePeriod > 0 else { return count }
+        return max(count, Int((Double(count) * referencePeriod / framePeriod).rounded()))
     }
 }
 
@@ -455,6 +468,26 @@ func settleSurfaceAgainstOwnCommit(
     }
 }
 
+/// The frames in a row that wait for the core's grid list to hold a grid that
+/// slides. The list is read without waiting for the core, so through a long
+/// flush it stays behind; past `limit` the frame is drawn with that grid
+/// unplaced, sooner than the whole surface stands still.
+struct GridListWait {
+    static let limit = 3
+    private var waited = 0
+
+    /// Whether this frame waits. `missing`: a sliding grid is not listed yet.
+    mutating func waits(missing: Bool) -> Bool {
+        guard missing else {
+            waited = 0
+            return false
+        }
+        guard waited < Self.limit else { return false }
+        waited += 1
+        return true
+    }
+}
+
 /// A surface's cursor blink phase, and what its last frame drew with.
 ///
 /// Both surfaces kept the same two fields and the same lock-guarded accessor,
@@ -485,5 +518,202 @@ struct SurfaceBlinkState {
         lock.lock()
         visible = newValue
         lock.unlock()
+    }
+}
+
+/// Decides when the continuous draw loop leaves out a present so the queue in
+/// front of the display gets shorter.
+///
+/// The loop presents once per refresh and the display takes one per refresh,
+/// so a queue that got deep stays deep, and every frame is shown a refresh
+/// later per extra step. Leaving out one present shortens it by one while the
+/// display goes on showing what was queued.
+///
+/// A frame's depth is the number of presented frames not yet on the glass when
+/// it was submitted, itself included. Two is the least a steady loop reaches.
+struct PresentQueueDrain {
+    static let targetDepth = 2
+    /// Deep frames in a row before a present is left out, at 60Hz: what it
+    /// outlasts takes a time, not a number of frames. One left out while
+    /// the window server is still taking up a new stream of frames leaves a
+    /// hole on the glass and shortens nothing, so this outlasts that.
+    static let streakLength = 8
+    /// Left-out presents without effect before the depth is accepted. One can
+    /// miss by chance and the next one work.
+    static let attempts = 4
+    /// Shallow frames in a row, at 60Hz, that make a drain count as having worked. Where
+    /// the window server holds the queue deep, one left out can shorten it for
+    /// a few frames, and taking that for success would leave out more for ever.
+    static let lastingRun = 60
+
+    /// Seconds between frames.
+    var framePeriod = DrawLoopIdleCounter.referencePeriod
+
+    /// When the latest shown frames reached the glass, a ring.
+    private var glassNs: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
+        (0, 0, 0, 0, 0, 0, 0, 0)
+    private var glassNext = 0
+
+    private var streak = 0
+    private var shallowRun = 0
+    private var skipOwed = false
+    private var failures = 0
+    /// Attempts for this run: one once a run used them all in vain, so a
+    /// display that is never shallower costs a frame per run, not four.
+    private var attemptsAllowed = attempts
+    /// Frames submitted before this were queued ahead of the last left-out
+    /// present and say nothing about its effect.
+    private var judgeFromNs: UInt64 = 0
+    /// Frames after a left-out present still to pass over: until the queue has
+    /// filled again behind the gap, a frame counts fewer ahead of it than it
+    /// waits for.
+    private var framesToSettle = 0
+    /// The depth the last drain started from, 0 before any.
+    private var drainedFrom = 0
+    /// A depth draining did not improve: the window server or the GPU holds
+    /// the queue there, and leaving out more presents would only drop frames.
+    private var acceptedDepth = targetDepth
+
+    /// The loop started. What an earlier run accepted may no longer hold.
+    mutating func loopStarted(nowNs: UInt64) {
+        streak = 0
+        shallowRun = 0
+        skipOwed = false
+        failures = 0
+        drainedFrom = 0
+        framesToSettle = 0
+        acceptedDepth = Self.targetDepth
+        judgeFromNs = nowNs
+    }
+
+    /// A frame reached the glass, or never did (`shownNs` 0). Frames report in
+    /// the order they were submitted.
+    mutating func framePresented(submitNs: UInt64, shownNs: UInt64) {
+        guard shownNs != 0 else { return }
+        var depth = 1
+        withUnsafeBytes(of: glassNs) { raw in
+            for earlier in raw.bindMemory(to: UInt64.self) where earlier > submitNs { depth += 1 }
+        }
+        withUnsafeMutableBytes(of: &glassNs) { raw in
+            raw.bindMemory(to: UInt64.self)[glassNext] = shownNs
+        }
+        glassNext = (glassNext + 1) % 8
+
+        guard submitNs >= judgeFromNs, !skipOwed else { return }
+        guard framesToSettle == 0 else {
+            framesToSettle -= 1
+            return
+        }
+        guard depth > acceptedDepth else {
+            streak = 0
+            shallowRun += 1
+            if shallowRun >= DrawLoopIdleCounter.frames(Self.lastingRun, framePeriod: framePeriod), drainedFrom != 0 {
+                attemptsAllowed = Self.attempts
+                drainedFrom = 0
+                failures = 0
+            }
+            return
+        }
+        shallowRun = 0
+        streak += 1
+        guard streak >= DrawLoopIdleCounter.frames(Self.streakLength, framePeriod: framePeriod) else { return }
+        streak = 0
+        if drainedFrom != 0 {
+            failures = depth < drainedFrom ? 0 : failures + 1
+            if failures >= attemptsAllowed {
+                attemptsAllowed = 1
+                acceptedDepth = depth
+                drainedFrom = 0
+                failures = 0
+                return
+            }
+        }
+        drainedFrom = depth
+        skipOwed = true
+        framesToSettle = depth
+    }
+
+    /// Called once per tick. True: draw nothing this tick.
+    ///
+    /// Never while the picture slides (`sliding`): the frame after a refresh
+    /// left out there moves half as far again, which shows. The drain is then
+    /// forgotten, not a failure.
+    mutating func takeSkip(nowNs: UInt64, sliding: Bool) -> Bool {
+        guard skipOwed else { return false }
+        skipOwed = false
+        judgeFromNs = nowNs
+        if sliding {
+            drainedFrom = 0
+            framesToSettle = 0
+            return false
+        }
+        return true
+    }
+}
+
+/// How long before the next refresh a frame starts drawing.
+///
+/// A frame started any time in a refresh reaches the glass at the same one, as
+/// long as it makes the window server's deadline, so starting late costs
+/// nothing and shows newer content: a held key's reply lands about 10ms into
+/// the refresh. The lead covers the time the latest frames took, up to the end
+/// of their GPU work, plus the server's own.
+struct FrameLead {
+    static let shortest = 0.006
+    /// Before the refresh the window server no longer takes a frame.
+    static let serverMargin = 0.0025
+
+    /// The latest frames' longest time, halved in some 35 frames.
+    private var recentWork = 0.0
+    /// Their usual time, over some 16 frames.
+    private var usualWork = 0.0
+
+    mutating func frameFinished(work: Double) {
+        recentWork = max(work, recentWork * 0.98)
+        usualWork += (max(work, 0) - usualWork) / 16
+    }
+
+    /// Nil: draw at the tick. Frames that take most of a refresh have no time to
+    /// wait, and a start that follows their varying length spaces them unevenly
+    /// and runs into the one before still on the GPU.
+    func seconds(period: Double) -> Double? {
+        let needed = recentWork + Self.serverMargin
+        return needed > max(Self.shortest, period / 2) ? nil : max(Self.shortest, needed)
+    }
+
+    /// While the picture slides: halfway through the refresh, or as much sooner
+    /// as the frames usually need. Nil: draw at the tick.
+    ///
+    /// The usual time and not the longest: a frame drawn at the tick shares the
+    /// GPU with the window server and takes longer for it, so one slow frame
+    /// would keep the rest there.
+    func slidingSeconds(period: Double) -> Double? {
+        let needed = usualWork + Self.serverMargin
+        return needed > period * 0.75 ? nil : max(period / 2, needed)
+    }
+}
+
+/// How long Neovim takes to answer a held key, so the key goes out as late as
+/// still has its reply in the frame it is meant for. A reply that misses its
+/// frame leaves one frame still and doubles the next one's step.
+///
+/// Every commit after a send counts, up to the next send: a plugin's own redraw
+/// moves the picture too.
+struct KeyReplyTime {
+    /// Neovim with no plugins, at p95.
+    static let shortest = 0.0027
+    /// A key goes out no sooner than this after the frame before.
+    static let afterFrame = 0.001
+
+    /// The latest replies' longest time, halved in some 140 of them.
+    private var recent = 0.0
+
+    mutating func replied(after seconds: Double) {
+        recent = max(seconds, recent * 0.995)
+    }
+
+    /// Before the next refresh, for a frame that starts `drawLead` before it.
+    func sendLead(drawLead: Double, period: Double) -> Double {
+        drawLead + min(max(Self.shortest, recent + Self.afterFrame), period - Self.afterFrame)
     }
 }

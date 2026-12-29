@@ -25,7 +25,7 @@ final class SessionScrollModel {
     private func wakeDrawLoop(showing gridId: Int64) {
         guard let core else { return }
         let view: GridInputView? = core.externalViewShowing(gridId: gridId) ?? core.terminalView
-        guard let view, view.isPaused else { return }
+        guard let view, !view.drawLoopClock.isRunning else { return }
         view.activateSurfaceDrawLoop()
     }
     // --- Scroll state for smooth scrolling ---
@@ -938,7 +938,8 @@ final class SessionScrollModel {
         guard rowHeightPx > 0 else { return }
 
         let now = CFAbsoluteTimeGetCurrent()
-        guard now - lastScrollEdgeTickTime >= 0.008 else { return }
+        // Once per frame, though every surface's draw gets here.
+        guard now - lastScrollEdgeTickTime >= framePeriod / 2 else { return }
         // Elapsed time in 60fps frames, for rate-independent decay.
         let elapsedFrames = min((now - lastScrollEdgeTickTime) * 60.0, 3.0)
         lastScrollEdgeTickTime = now
@@ -1250,17 +1251,16 @@ final class SessionScrollModel {
         // to avoid deadlock when this is called from Zig thread (which holds grid_mu).
     }
 
+    /// Seconds between the main view's frames at the display's current rate.
+    private var framePeriod: Double {
+        core?.terminalView?.drawLoopClock.framePeriod ?? DrawLoopIdleCounter.referencePeriod
+    }
+
     /// The draw's time rounded to whole refresh periods since the last tick.
     /// Several ticks within one frame advance it once. Main thread only.
     private func advanceEaseClock() -> Int64 {
         let rawNs = Int64(clamping: DispatchTime.now().uptimeNanoseconds)
-        // The view draws at its own preferred rate, which a 120Hz panel does
-        // not raise, so the period is the longer of the two.
-        let view = core?.terminalView
-        let refreshS = view?.window?.screen?.minimumRefreshInterval ?? 0
-        let drawS = view.map { 1.0 / Double(max($0.preferredFramesPerSecond, 1)) } ?? 0
-        let periodS = max(refreshS, drawS)
-        let periodNs = periodS > 0 ? Int64(periodS * 1e9) : 16_666_667
+        let periodNs = Int64(framePeriod * 1e9)
         if easeClockNs == 0 {
             easeClockNs = rawNs
             easeClockPhaseNs = rawNs
@@ -1484,6 +1484,13 @@ final class SessionScrollModel {
         scrollOffsetLock.lock()
         defer { scrollOffsetLock.unlock() }
         return !scrollOffsetPx.isEmpty
+    }
+
+    /// Whether a grid not in `grids` is displaced.
+    func hasOffset(outside grids: Set<Int64>) -> Bool {
+        scrollOffsetLock.lock()
+        defer { scrollOffsetLock.unlock() }
+        return scrollOffsetPx.contains { !grids.contains($0.key) && abs($0.value) >= Self.scrollOffsetEpsilon }
     }
 
     /// One frame's pass over the offsets, in one hold: forgets grids that are

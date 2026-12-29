@@ -601,6 +601,160 @@ private enum SurfaceDrawGateTests {
         expect(run([1], maxAttempts: 1), settled: false, services: 1, "one attempt, raced")
     }
 
+    /// A display that shows one frame per refresh, in order, `floor` refreshes
+    /// after its submit at the earliest. `hiccups` maps a tick to the refreshes
+    /// it holds the queue back. Returns the ticks left out and the last
+    /// frame's refreshes from submit to glass.
+    private static func runQueue(
+        ticks: Int, floor: Int, hiccups: [Int: Int], restartAt: Int = 0, relapseAfter: Int = 0, hz: Int = 60,
+        slidingUntil: Int = 0
+    ) -> (skips: [Int], lastDepth: Int) {
+        let period = UInt64(1_000_000_000 / hz)
+        var drain = PresentQueueDrain()
+        drain.framePeriod = 1.0 / Double(hz)
+        drain.loopStarted(nowNs: 1)
+        var queued: [(submit: UInt64, tick: Int, shown: Int)] = []
+        var lastShown = 0
+        var skips: [Int] = []
+        var relapseTick = 0
+        var lastDepth = 0
+        for tick in 1...ticks {
+            while let first = queued.first, first.shown < tick {
+                drain.framePresented(submitNs: first.submit, shownNs: UInt64(first.shown) * period)
+                queued.removeFirst()
+            }
+            if tick == restartAt { drain.loopStarted(nowNs: UInt64(tick) * period) }
+            lastShown += hiccups[tick] ?? 0
+            if relapseAfter > 0, tick == relapseTick { lastShown += 1 }
+            let now = UInt64(tick) * period + 500_000
+            if drain.takeSkip(nowNs: now, sliding: tick < slidingUntil) {
+                skips.append(tick)
+                relapseTick = tick + relapseAfter
+                continue
+            }
+            lastShown = max(lastShown + 1, tick + floor)
+            queued.append((now, tick, lastShown))
+            lastDepth = lastShown - tick
+        }
+        return (skips, lastDepth)
+    }
+
+    private static func verifyPresentQueueDrain() {
+        func expect(_ got: (skips: [Int], lastDepth: Int), skips: Int, depth: Int, _ what: String) {
+            if got.skips.count != skips || got.lastDepth != depth {
+                failures += 1
+                print("FAIL present queue, \(what): left out \(got.skips), ended \(got.lastDepth) deep")
+            }
+        }
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [:]), skips: 0, depth: 2, "steady at two")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3]), skips: 1, depth: 2, "one deep from the start")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 4]), skips: 2, depth: 2, "two deep from the start")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3, 300: 1]), skips: 2, depth: 2, "deep again mid-run")
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [:], restartAt: 300), skips: 5, depth: 3, "one try in a later run")
+        // Shallower for a few frames after each, then deep again.
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], relapseAfter: 12), skips: 4, depth: 3, "each drain relapses")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], slidingUntil: 601), skips: 0, depth: 3, "sliding throughout")
+        expect(runQueue(ticks: 600, floor: 2, hiccups: [1: 3], slidingUntil: 300), skips: 1, depth: 2, "drained once the slide ends")
+        // Drains forgotten during a slide use up no attempts.
+        expect(runQueue(ticks: 900, floor: 3, hiccups: [:], slidingUntil: 300), skips: 4, depth: 3, "attempts kept through a slide")
+        // A window server that holds a third frame: a few tries, then no more.
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [:]), skips: 4, depth: 3, "never shallower than three")
+        expect(runQueue(ticks: 600, floor: 3, hiccups: [300: 1]), skips: 5, depth: 3, "above a floor of three")
+        // As long in seconds at every rate, and never judged on fewer frames.
+        for (hz, frames) in [(30, 8), (60, 8), (120, 16), (144, 19), (240, 32)] {
+            let got = runQueue(ticks: 10 * hz, floor: 2, hiccups: [1: 3], hz: hz)
+            expect(got, skips: 1, depth: 2, "one deep from the start at \(hz)Hz")
+            // Six ticks until the first deep frame has reached the glass.
+            let first = got.skips.first ?? 0
+            if first != frames + 6 {
+                failures += 1
+                print("FAIL present queue at \(hz)Hz: first left out at tick \(first), expected \(frames + 6)")
+            }
+        }
+    }
+
+    private static func verifyIdleAcrossRates() {
+        for (hz, frames) in [(30, 15), (60, 15), (120, 30), (144, 36), (240, 60)] {
+            var idle = DrawLoopIdleCounter()
+            var ran = 0
+            while !idle.noteIdle(hadRecentCommit: false, framePeriod: 1.0 / Double(hz)), ran < 1000 { ran += 1 }
+            if ran != frames {
+                failures += 1
+                print("FAIL idle loop at \(hz)Hz: ran \(ran) frames, expected \(frames)")
+            }
+        }
+        var unknown = DrawLoopIdleCounter(threshold: 0)
+        if !unknown.noteIdle(hadRecentCommit: false, framePeriod: 0) {
+            failures += 1
+            print("FAIL idle loop with no known period")
+        }
+    }
+
+    private static func verifyFrameLead() {
+        func expect(_ lead: FrameLead, _ seconds: Double?, _ what: String, hz: Double = 60) {
+            let got = lead.seconds(period: 1 / hz)
+            if (got == nil) != (seconds == nil) || abs((got ?? 0) - (seconds ?? 0)) > 0.0002 {
+                failures += 1
+                print("FAIL frame lead, \(what): \(got as Double?)")
+            }
+        }
+        var lead = FrameLead()
+        expect(lead, FrameLead.shortest, "before any frame")
+        for _ in 0..<30 { lead.frameFinished(work: 0.002) }
+        expect(lead, FrameLead.shortest, "light frames")
+        lead.frameFinished(work: 0.005)
+        expect(lead, 0.005 + FrameLead.serverMargin, "one slower frame")
+        expect(lead, nil, "the same frame at 120Hz", hz: 120)
+        lead.frameFinished(work: 0.010)
+        expect(lead, nil, "one that takes most of a refresh")
+        expect(lead, 0.010 + FrameLead.serverMargin, "the same frame at 30Hz", hz: 30)
+        for _ in 0..<100 { lead.frameFinished(work: 0.002) }
+        expect(lead, FrameLead.shortest, "light again")
+        expect(lead, FrameLead.shortest, "light frames at 120Hz", hz: 120)
+        lead.frameFinished(work: -1)
+        expect(lead, FrameLead.shortest, "a frame the GPU never ran")
+        verifySlidingLead()
+    }
+
+    private static func verifySlidingLead() {
+        func expect(work: Double, then late: Double? = nil, hz: Double = 60, _ seconds: Double?, _ what: String) {
+            var lead = FrameLead()
+            for _ in 0..<200 { lead.frameFinished(work: work) }
+            if let late { lead.frameFinished(work: late) }
+            let got = lead.slidingSeconds(period: 1 / hz)
+            if (got == nil) != (seconds == nil) || abs((got ?? 0) - (seconds ?? 0)) > 0.0005 {
+                failures += 1
+                print("FAIL sliding lead, \(what): \(got as Double?)")
+            }
+        }
+        expect(work: 0.002, 1.0 / 120, "light frames, halfway")
+        expect(work: 0.005, then: 0.012, 1.0 / 120, "one slow frame changes little")
+        expect(work: 0.008, 0.008 + FrameLead.serverMargin, "as soon as slower ones need")
+        expect(work: 0.012, nil, "ones that take most of a refresh")
+        expect(work: 0.002, hz: 120, 0.002 + FrameLead.serverMargin, "light frames at 120Hz")
+    }
+
+    private static func verifyKeyReplyTime() {
+        let lead = FrameLead.shortest, period = 1.0 / 60.0
+        func expect(_ time: KeyReplyTime, _ reply: Double, _ what: String) {
+            let got = time.sendLead(drawLead: lead, period: period) - lead
+            if abs(got - reply) > 0.0002 {
+                failures += 1
+                print("FAIL key reply time, \(what): \(got)")
+            }
+        }
+        var time = KeyReplyTime()
+        expect(time, KeyReplyTime.shortest, "before any reply")
+        for _ in 0..<30 { time.replied(after: 0.001) }
+        expect(time, KeyReplyTime.shortest, "quick replies")
+        time.replied(after: 0.008)
+        expect(time, 0.008 + KeyReplyTime.afterFrame, "one slow reply")
+        time.replied(after: 0.040)
+        expect(time, period - KeyReplyTime.afterFrame, "never before the frame ahead")
+        for _ in 0..<1000 { time.replied(after: 0.001) }
+        expect(time, KeyReplyTime.shortest, "quick again")
+    }
+
     static func main() {
         verifyScrollBlitGate()
         verifyMainSurface()
@@ -612,6 +766,10 @@ private enum SurfaceDrawGateTests {
         verifyIdleCounter()
         verifyFastScrollThreshold()
         verifySettleAgainstOwnCommit()
+        verifyPresentQueueDrain()
+        verifyIdleAcrossRates()
+        verifyFrameLead()
+        verifyKeyReplyTime()
 
         // A term a surface does not have must never block its skip. The main
         // surface has no staged scroll, no scroll-offset latch and no cursor
@@ -621,6 +779,18 @@ private enum SurfaceDrawGateTests {
         if !SurfaceIdleTerms(hasPresentedOnce: true).skipsFrame {
             failures += 1
             print("FAIL: a surface with nothing but a presented frame does not skip")
+        }
+
+        // A frame waits for the grid list `limit` times in a row and no more,
+        // and a frame that need not wait starts the count again.
+        var listWait = GridListWait()
+        for frame in 0..<(GridListWait.limit + 2) where listWait.waits(missing: true) != (frame < GridListWait.limit) {
+            failures += 1
+            print("FAIL: grid list wait, frame \(frame) in a row")
+        }
+        if listWait.waits(missing: false) || !listWait.waits(missing: true) {
+            failures += 1
+            print("FAIL: grid list wait does not start again")
         }
 
         // Both outcomes must actually occur, or the loops assert nothing.

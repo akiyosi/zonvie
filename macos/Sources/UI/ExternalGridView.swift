@@ -585,6 +585,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// drawing one and rolls the latch back if that frame is abandoned.
     /// Guarded by `lock`, with the rest of the scroll-offset publication.
     private var scrollOffsetLatch = SurfaceScrollOffsetLatch()
+    override var isPictureSliding: Bool { lock.withLock { scrollOffsetLatch.isActive } }
     /// One offset per hosted grid that is scrolling in its own right, sorted by
     /// grid id for `surfaceScrollOffset`'s binary search. The root's own offset
     /// stays in `scrollOffsetData`: that is the one the surface-wide passes
@@ -593,6 +594,8 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// The viewport height `scrollOffsetData` and `hostedScrollOffsetData`
     /// were converted to NDC against. Written under `lock` with them.
     private var scrollOffsetViewportHeight: Float = 0
+    /// Bounds the frames that wait for a sliding grid to be listed.
+    private var gridListWait = GridListWait()
     /// Built outside `lock` (resolving an offset takes the main view's own
     /// locks) and copied in, so neither lock is ever held while taking the
     /// other. Persistent, so a scrolled frame does no heap work for it.
@@ -896,7 +899,6 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
 
         self.delegate = self
         self.colorPixelFormat = .bgra8Unorm
-        self.preferredFramesPerSecond = 60
         self.isPaused = true
         self.enableSetNeedsDisplay = true  // Idle mode: manual redraw via setNeedsDisplay
 
@@ -1438,7 +1440,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         isInFlush = false
         if hadContent {
             ZonvieCore.renderTrace("flush=\(renderTraceFlushId) event=surface_commit surface=\(gridId) write_set=\(tracedWriteSet)")
-            activateSurfaceDrawLoop()
+            surfaceContentCommitted()
         }
     }
 
@@ -2841,19 +2843,24 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // pending grid_scroll and bumps the count, so it pairs with the
         // offset updateScrollShaderOffset publishes.
         var rootAnchorRowsUp = 0
+        var offsetsKnown = true
         let settled = settleSurfaceAgainstOwnCommit(
             lock: lock,
             commitRevision: { self.commitRevision },
             service: {
                 self.core?.scrollModel.serviceFrame()
                 rootAnchorRowsUp = self.core?.scrollModel.anchorLandedRowsUpSnapshot(self.gridId) ?? 0
-                f.hasScrollOffset = self.updateScrollShaderOffset()
+                let hasScrollOffset = self.updateScrollShaderOffset()
+                offsetsKnown = hasScrollOffset != nil
+                f.hasScrollOffset = hasScrollOffset ?? false
             }
         )
-        if !settled || rowCapacity.blocksDraw {
+        if !settled || !offsetsKnown || rowCapacity.blocksDraw {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
-            FrameTracer.trace(.drawSkipRowCapacity, seq: UInt32(truncatingIfNeeded: gridId))
+            FrameTracer.trace(
+                settled && !rowCapacity.blocksDraw ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity,
+                seq: UInt32(truncatingIfNeeded: gridId))
             inflightSemaphore.signal()
             redrawScheduler.didDrawFrame()
             finishedRedraw = true
@@ -4023,6 +4030,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             }
         }
         FrameTracer.tracePresented(drawable, seq: UInt32(truncatingIfNeeded: gridId))
+        drawLoopClock.notePresent(drawable, on: cmd)
         FrameTracer.trace(.presentCall, seq: UInt32(truncatingIfNeeded: gridId))
         cmd.present(drawable)
         // The same semaphore and lock draw captured for its
@@ -4065,8 +4073,10 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// Update scroll offset shader uniform for visual sub-cell scrolling.
     /// Uses shared scroll offset info and computation from GridSurfaceRenderer.
     /// Returns true if a non-zero scroll offset is active.
-    @discardableResult
-    private func updateScrollShaderOffset() -> Bool {
+    ///
+    /// Nil: a displaced grid cannot be placed until the core is free to list it.
+    /// Nothing is published then, and the frame must not draw.
+    private func updateScrollShaderOffset() -> Bool? {
         guard let scroll = core?.scrollModel else { return false }
 
         let cellHeightPx = Float(shared.cellHeightPx)
@@ -4123,13 +4133,17 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // A displaced grid's rows and margins, from one grid-info fetch per
         // update, taken only once some grid is displaced.
         var visibleGrids: [ZonvieCore.GridInfo]? = nil
+        var awaitsGridList = false
         func displacedInfo(_ id: Int64, gridTopYNDC: Float, zindex: Int32) -> GridSurfaceRenderer.ScrollOffsetInfo? {
             let gridFont = shared.gridFont(id)
             let fontRowHeightPx = gridFont.map { Float($0.cellHeightPx) } ?? 0
             guard let offsetPx = scroll.settledVisualOffsetPx(
                 gridId: id, cellHeightPx: fontRowHeightPx > 0 ? fontRowHeightPx : cellHeightPx) else { return nil }
             if visibleGrids == nil { visibleGrids = core?.getVisibleGridsCached() ?? [] }
-            guard let grid = visibleGrids?.first(where: { $0.gridId == id }) else { return nil }
+            guard let grid = visibleGrids?.first(where: { $0.gridId == id }) else {
+                if core?.visibleGridsAreCurrent == false { awaitsGridList = true }
+                return nil
+            }
             return GridSurfaceRenderer.ScrollOffsetInfo(
                 grid: grid, offsetYPx: offsetPx, gridTopYNDC: gridTopYNDC, zindex: zindex,
                 rowHeightPx: fontRowHeightPx,
@@ -4178,11 +4192,13 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // where pos.y includes the decorated-surface padding, so the grid's
         // top edge sits at pixel vpOriginY (zero for undecorated surfaces,
         // giving 1.0, the top of the viewport).
-        if let info = displacedInfo(
+        let rootInfo = displacedInfo(
             gridId,
             gridTopYNDC: 1.0 - vpOriginYPxForGridTop * (2.0 / viewportHeight),
             zindex: 0
-        ) {
+        )
+        if gridListWait.waits(missing: awaitsGridList) { return nil }
+        if let info = rootInfo {
             // Use the grid-snapped viewport coordinate space, matching the
             // fragment shader's screen-space clipping for this surface (see
             // draw()'s vpHeight/vpOriginY computation).
