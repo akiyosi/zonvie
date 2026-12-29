@@ -2139,6 +2139,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     else
         lifecycle.revealText(start_kind) orelse "";
     crash.is_form = form_kind != null;
+    // Before the core starts: its thread records too.
+    frame_trace.init();
     // The core and Neovim first: Neovim loads while the window and its GL
     // context come up. A container that is rebuilt first has no Neovim to
     // start yet: that start follows `devcontainer up` (onDevcontainerUp).
@@ -2170,7 +2172,6 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     if (std.c.getenv("ZONVIE_TEST_FULL_REDRAW")) |v| {
         if (std.mem.eql(u8, std.mem.span(v), "1")) _ = g_unix_signal_add(@intFromEnum(std.posix.SIG.USR2), &onTestFullRedraw, app);
     }
-    frame_trace.init();
     const clk = zwl_presentation_clock();
     // Without wp_presentation the frame callback paces, whatever is chosen.
     if (clk >= 0) {
