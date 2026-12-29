@@ -594,6 +594,8 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// The viewport height `scrollOffsetData` and `hostedScrollOffsetData`
     /// were converted to NDC against. Written under `lock` with them.
     private var scrollOffsetViewportHeight: Float = 0
+    /// Bounds the frames that wait for a sliding grid to be listed.
+    private var gridListWait = GridListWait()
     /// Built outside `lock` (resolving an offset takes the main view's own
     /// locks) and copied in, so neither lock is ever held while taking the
     /// other. Persistent, so a scrolled frame does no heap work for it.
@@ -2857,7 +2859,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
             FrameTracer.trace(
-                settled && !offsetsKnown ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity,
+                settled && !rowCapacity.blocksDraw ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity,
                 seq: UInt32(truncatingIfNeeded: gridId))
             inflightSemaphore.signal()
             redrawScheduler.didDrawFrame()
@@ -4195,7 +4197,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             gridTopYNDC: 1.0 - vpOriginYPxForGridTop * (2.0 / viewportHeight),
             zindex: 0
         )
-        if awaitsGridList { return nil }
+        if gridListWait.waits(missing: awaitsGridList) { return nil }
         if let info = rootInfo {
             // Use the grid-snapped viewport coordinate space, matching the
             // fragment shader's screen-space clipping for this surface (see

@@ -506,6 +506,8 @@ final class MetalTerminalView: GridInputView {
     // Dictionary/Set/array below every frame while still running the one
     // "just went empty" transition call that clears the renderer's state.
     private var hadScrollOffsetsLastCall = false
+    /// Bounds the frames that wait for a sliding grid to be listed.
+    private var gridListWait = GridListWait()
 
     /// Upper bound on the total scroll-offset entry count (directly-scrolled
     /// windows + followed floats combined) passed to the renderer each
@@ -1055,7 +1057,8 @@ final class MetalTerminalView: GridInputView {
         visibleGridIdsScratch.removeAll(keepingCapacity: true)
         for key in gridInfoMap.keys { visibleGridIdsScratch.insert(key) }
         // collectFrameOffsets forgets the offset of any grid not listed.
-        if !core.visibleGridsAreCurrent, scrollModel.hasOffset(outside: visibleGridIdsScratch) { return false }
+        let missing = !core.visibleGridsAreCurrent && scrollModel.hasOffset(outside: visibleGridIdsScratch)
+        if gridListWait.waits(missing: missing) { return false }
 
         let ndcScale: Float = 2.0 / drawableHeight
 

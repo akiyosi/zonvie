@@ -4336,7 +4336,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if !settled || !offsetsKnown || rowCapacity.blocksDraw {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
-            FrameTracer.trace(settled && !offsetsKnown ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity)
+            FrameTracer.trace(settled && !rowCapacity.blocksDraw ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity)
             inflightSemaphore.signal()
             host?.didDrawFrame()
             // A hard failure is terminal and never cleared, so re-requesting

@@ -468,6 +468,26 @@ func settleSurfaceAgainstOwnCommit(
     }
 }
 
+/// The frames in a row that wait for the core's grid list to hold a grid that
+/// slides. The list is read without waiting for the core, so through a long
+/// flush it stays behind; past `limit` the frame is drawn with that grid
+/// unplaced, sooner than the whole surface stands still.
+struct GridListWait {
+    static let limit = 3
+    private var waited = 0
+
+    /// Whether this frame waits. `missing`: a sliding grid is not listed yet.
+    mutating func waits(missing: Bool) -> Bool {
+        guard missing else {
+            waited = 0
+            return false
+        }
+        guard waited < Self.limit else { return false }
+        waited += 1
+        return true
+    }
+}
+
 /// A surface's cursor blink phase, and what its last frame drew with.
 ///
 /// Both surfaces kept the same two fields and the same lock-guarded accessor,

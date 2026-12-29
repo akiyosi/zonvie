@@ -781,6 +781,18 @@ private enum SurfaceDrawGateTests {
             print("FAIL: a surface with nothing but a presented frame does not skip")
         }
 
+        // A frame waits for the grid list `limit` times in a row and no more,
+        // and a frame that need not wait starts the count again.
+        var listWait = GridListWait()
+        for frame in 0..<(GridListWait.limit + 2) where listWait.waits(missing: true) != (frame < GridListWait.limit) {
+            failures += 1
+            print("FAIL: grid list wait, frame \(frame) in a row")
+        }
+        if listWait.waits(missing: false) || !listWait.waits(missing: true) {
+            failures += 1
+            print("FAIL: grid list wait does not start again")
+        }
+
         // Both outcomes must actually occur, or the loops assert nothing.
         if skipSeen == 0 || drawSeen == 0 {
             failures += 1
