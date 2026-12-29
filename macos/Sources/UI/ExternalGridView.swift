@@ -2856,7 +2856,9 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         if !settled || !offsetsKnown || rowCapacity.blocksDraw {
             let terminal = rowCapacity.hardFailure
             lock.unlock()
-            FrameTracer.trace(.drawSkipRowCapacity, seq: UInt32(truncatingIfNeeded: gridId))
+            FrameTracer.trace(
+                settled && !offsetsKnown ? .drawSkipOffsetsUnknown : .drawSkipRowCapacity,
+                seq: UInt32(truncatingIfNeeded: gridId))
             inflightSemaphore.signal()
             redrawScheduler.didDrawFrame()
             finishedRedraw = true

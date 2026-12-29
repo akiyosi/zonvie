@@ -88,6 +88,8 @@ enum FrameTraceTag: UInt32 {
     /// The draw loop left out this tick to shorten the present queue. 27 to 31
     /// are the Linux frontend's.
     case presentQueueDrain = 32
+    /// A draw left out because a sliding grid was not in the grid list yet.
+    case drawSkipOffsetsUnknown = 33
 }
 
 struct FrameTraceEvent {
