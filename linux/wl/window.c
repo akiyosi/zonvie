@@ -1521,6 +1521,14 @@ void zwl_request_frame(void) {
     wl_callback_add_listener(w.frame, &frame_listener, NULL);
 }
 
+// A frame request takes effect with the commit after it: this one commits
+// it with no buffer, for when no swap follows to carry it.
+void zwl_request_frame_alone(void) {
+    if (w.frame || !w.surface) return;
+    zwl_request_frame();
+    wl_surface_commit(w.surface);
+}
+
 int zwl_frame_pending(void) { return w.frame != NULL; }
 
 // A feedback carries its frame's submit time as its user data.

@@ -81,6 +81,7 @@ extern "c" fn zwl_placed() c_int;
 extern "c" fn zwl_blur() void;
 extern "c" fn zwl_set_buffer_scale(scale: i32) void;
 extern "c" fn zwl_request_frame() void;
+extern "c" fn zwl_request_frame_alone() void;
 extern "c" fn zwl_frame_pending() c_int;
 extern "c" fn zwl_presentation_clock() c_int;
 extern "c" fn zwl_presentation_listen(f: *const fn (u64, u64, u32, u64, u32) callconv(.c) void) void;
@@ -415,8 +416,9 @@ fn onPresented(submit_ns: u64, presented_ns: u64, refresh_ns: u32, msc: u64, fla
     if (presented_ns == 0) {
         // Discarded with nothing newer committed: the compositor is not
         // showing frames now, and drawing at once would only be discarded
-        // again. The frame callback says when it shows them.
-        zwl_request_frame();
+        // again. The frame callback says when it shows them: asked for
+        // with a commit of its own, as no swap follows to carry it.
+        zwl_request_frame_alone();
         return;
     }
     // The frame before is on screen: what changed since goes now, at most

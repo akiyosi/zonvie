@@ -71,7 +71,10 @@ void zwl_blur(void);
 // of it: set it between the last buffer of the old size and the first of the
 // new one.
 void zwl_set_buffer_scale(int32_t scale);
+// Asks for a frame callback with the next commit: the swap that follows.
 void zwl_request_frame(void);
+// The same, committed at once without a buffer: for when nothing is drawn.
+void zwl_request_frame_alone(void);
 int zwl_frame_pending(void);
 // wp_presentation on the main surface. The clock its times are on (a
 // clockid_t), or -1 when the compositor has no wp_presentation.
