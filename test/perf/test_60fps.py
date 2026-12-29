@@ -11,6 +11,7 @@ then checks both the producer and consumer sides of the frame budget:
   * visually stalled frames <= 10%
   * at most 5% of frames submitted with more than 2 waiting for the glass
   * key send -> glass p50 <= 50 ms (the `hold` scenario)
+  * a key send every 1/60 s, at most 2 missing (the `hold` scenario)
 
 Usage:
     test/perf/test_60fps.py
@@ -26,7 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from latency import queue_depths, send_to_glass, submit_to_glass
+from latency import key_sends, queue_depths, send_to_glass, submit_to_glass
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -34,9 +35,12 @@ DEFAULT_TRACE = REPO / "tmp" / "scrollperf" / "60fps.csv"
 FRAME_BUDGET_NS = 1_000_000_000 / 60
 MIN_EFFECTIVE_FPS = 60.0
 MIN_COMMITTED_FPS = 60.0
-# A held key is sent once a refresh, so its rate is the display's own and the
-# ends of the capture window move it a little either way.
-MIN_HELD_KEY_COMMITTED_FPS = MIN_COMMITTED_FPS * 0.98
+# The traced hold repeats at this rate on every machine. The ends of the
+# capture window can each cost it a send.
+HELD_KEY_SENDS_PER_SECOND = 60.0
+MAX_MISSING_KEY_SENDS = 2
+# A capture with this many key sends is of a held key.
+MIN_HELD_KEY_SENDS = 100
 MAX_SLIPS_PER_SECOND = 0.0
 MAX_VISUAL_STALL_RATIO = 0.10
 MIN_ACTIVE_SECONDS = 5.0
@@ -195,13 +199,18 @@ def check_trace(path, needs_sends=False):
             f"committed core flush p95 {flush_p95_ns / 1e6:.3f}ms "
             f"> {FRAME_BUDGET_NS / 1e6:.3f}ms"
         )
-    min_committed_fps = (
-        MIN_HELD_KEY_COMMITTED_FPS if needs_sends else MIN_COMMITTED_FPS
-    )
-    if committed_fps < min_committed_fps:
+    if committed_fps < MIN_COMMITTED_FPS:
         failures.append(
             f"committed content rate {committed_fps:.2f}/s "
-            f"< {min_committed_fps:.2f}/s"
+            f"< {MIN_COMMITTED_FPS:.2f}/s"
+        )
+    sends = key_sends(active)
+    held = needs_sends or len(sends) >= MIN_HELD_KEY_SENDS
+    due_sends = int(active_seconds * HELD_KEY_SENDS_PER_SECOND)
+    if held and len(sends) < due_sends - MAX_MISSING_KEY_SENDS:
+        failures.append(
+            f"key sends {len(sends)} < {due_sends - MAX_MISSING_KEY_SENDS} "
+            f"({HELD_KEY_SENDS_PER_SECOND:.0f}/s over the active window)"
         )
 
     effective_fps = 0.0
@@ -263,7 +272,7 @@ def check_trace(path, needs_sends=False):
             f"key send -> glass p50 {percentile(latencies, 50) / 1e6:.1f}ms "
             f"> {MAX_SEND_TO_GLASS_P50_NS / 1e6:.1f}ms"
         )
-    if needs_sends and not latencies:
+    if held and not latencies:
         failures.append("no key send reached the glass")
 
     print(f"=== 60 fps scroll test: {path}")

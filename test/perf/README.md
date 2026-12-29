@@ -62,7 +62,8 @@ content at 60fps cannot hide an abort/retry loop that turns sparse scrolling
 into a full-row rebuild.
 
 It also fails when more than 5% of frames are submitted with over two frames
-waiting for the glass, or when `hold`'s key send -> glass p50 exceeds 50ms.
+waiting for the glass, or when `hold`'s key send -> glass p50 exceeds 50ms or
+more than 2 of its sends, one every 1/60s, are missing.
 A present queue that has run deep still shows 60fps and no slip, one refresh
 of latency late per extra frame, so the cadence limits alone pass it. In
 earlier captures a queue two deep measured about 23ms from submit to glass,
@@ -71,7 +72,7 @@ and three deep about 40ms.
 To re-check an existing capture without opening the app:
 
 ```bash
-test/perf/test_60fps.py --trace tmp/scrollperf/60fps.csv
+test/perf/test_60fps.py --trace tmp/scrollperf/60fps-hold.csv
 ```
 
 **Use Release for anything you plan to act on.** Its `draw(in:)` finishes

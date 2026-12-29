@@ -37,6 +37,12 @@ def submit_to_glass(events):
     return [glass - submit for submit, glass in displayed_frames(events)]
 
 
+def key_sends(events):
+    """When each key went out to Neovim."""
+    return sorted(t for t, tag, seq, _, _ in events
+                  if tag == INPUT_SEND and seq == 0)
+
+
 def send_to_glass(events):
     """Per key send, the time until a frame holding its reply was on the glass.
 
@@ -45,8 +51,7 @@ def send_to_glass(events):
     reads too short.
     """
     events = sorted(events)
-    sends = [t for t, tag, seq, _, _ in events
-             if tag == INPUT_SEND and seq == 0]
+    sends = key_sends(events)
     commits = [t for t, tag, seq, _, _ in events
                if tag == COMMIT_FLUSH and seq == 0]
 
