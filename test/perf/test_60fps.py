@@ -34,6 +34,9 @@ DEFAULT_TRACE = REPO / "tmp" / "scrollperf" / "60fps.csv"
 FRAME_BUDGET_NS = 1_000_000_000 / 60
 MIN_EFFECTIVE_FPS = 60.0
 MIN_COMMITTED_FPS = 60.0
+# A held key is sent once a refresh, so its rate is the display's own and the
+# ends of the capture window move it a little either way.
+MIN_HELD_KEY_COMMITTED_FPS = MIN_COMMITTED_FPS * 0.98
 MAX_SLIPS_PER_SECOND = 0.0
 MAX_VISUAL_STALL_RATIO = 0.10
 MIN_ACTIVE_SECONDS = 5.0
@@ -192,10 +195,13 @@ def check_trace(path, needs_sends=False):
             f"committed core flush p95 {flush_p95_ns / 1e6:.3f}ms "
             f"> {FRAME_BUDGET_NS / 1e6:.3f}ms"
         )
-    if committed_fps < MIN_COMMITTED_FPS:
+    min_committed_fps = (
+        MIN_HELD_KEY_COMMITTED_FPS if needs_sends else MIN_COMMITTED_FPS
+    )
+    if committed_fps < min_committed_fps:
         failures.append(
             f"committed content rate {committed_fps:.2f}/s "
-            f"< {MIN_COMMITTED_FPS:.2f}/s"
+            f"< {min_committed_fps:.2f}/s"
         )
 
     effective_fps = 0.0
@@ -360,7 +366,7 @@ def main():
         if not trace.exists():
             print(f"FAIL: trace not found: {trace}", file=sys.stderr)
             return 1
-        return check_trace(trace)
+        return check_trace(trace, needs_sends=args.scenario == "hold")
 
     scenarios = SCENARIOS if args.scenario == "all" else (args.scenario,)
     output = args.output.resolve()
