@@ -468,6 +468,9 @@ var trace_keys: TraceKeys = .{};
 fn startTraceKeys(spec: []const u8) void {
     var it = std.mem.splitScalar(u8, spec, ':');
     const ch = it.next() orelse return;
+    // utf8Decode takes exactly one sequence of the length its first byte
+    // names: anything else is not a character to send.
+    if (ch.len == 0 or ch.len != (std.unicode.utf8ByteSequenceLength(ch[0]) catch return)) return;
     const cp = (std.unicode.utf8Decode(ch) catch return);
     const interval = std.fmt.parseInt(c_uint, it.next() orelse return, 10) catch return;
     const count = std.fmt.parseInt(u32, it.next() orelse return, 10) catch return;
