@@ -219,6 +219,8 @@ static struct {
     struct wl_output* outputs[MAX_OUTPUTS];
     uint32_t output_name[MAX_OUTPUTS];
     int32_t output_scale[MAX_OUTPUTS];
+    // The current mode's refresh, mHz; 0 when the output gave none.
+    int32_t output_refresh_mhz[MAX_OUTPUTS];
     int n_outputs;
     // The outputs the main surface is on, a bit per slot.
     uint32_t entered;
@@ -258,6 +260,12 @@ static struct {
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_with_damage;
 
     uint32_t wm_base_version;
+
+    // wp_presentation, and the clock its times are on (-1 before its
+    // clock_id event).
+    struct wl_proxy* presentation;
+    int presentation_clock;
+    zwl_presented_fn presented;
 
     // External windows (zwl_ext_open).
     struct zwl_ext {
@@ -303,7 +311,21 @@ static void output_geometry(void* d, struct wl_output* o, int32_t x, int32_t y, 
     (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)make; (void)model; (void)tr;
 }
 static void output_mode(void* d, struct wl_output* o, uint32_t f, int32_t wd, int32_t h, int32_t r) {
-    (void)d; (void)o; (void)f; (void)wd; (void)h; (void)r;
+    (void)d; (void)wd; (void)h;
+    // WL_OUTPUT_MODE_CURRENT: the mode the output runs at now, sent again
+    // when it changes.
+    if (!(f & WL_OUTPUT_MODE_CURRENT)) return;
+    for (int i = 0; i < w.n_outputs; i++) {
+        if (w.outputs[i] == o) w.output_refresh_mhz[i] = r > 0 ? r : 0;
+    }
+}
+
+int32_t zwl_output_refresh_mhz(void) {
+    int32_t r = 0;
+    for (int i = 0; i < w.n_outputs; i++) {
+        if (w.outputs[i] && (w.entered & (1u << i)) && w.output_refresh_mhz[i] > r) r = w.output_refresh_mhz[i];
+    }
+    return r;
 }
 int zwl_scale(void) {
     int32_t s = 1;
@@ -539,6 +561,34 @@ enum {
     ACTIVATION_TOKEN_COMMIT = 3,
     ACTIVATION_TOKEN_DESTROY = 4,
 };
+// presentation-time, version 1, as the scanner would emit it: when a
+// committed buffer reached the screen, on the clock the compositor names.
+static const struct wl_interface presentation_feedback_interface;
+static const struct wl_interface* presentation_types[] = {
+    NULL,
+    &wl_surface_interface, &presentation_feedback_interface,
+    &wl_output_interface,
+};
+static const struct wl_message presentation_requests[] = {
+    { "destroy", "", presentation_types + 0 },
+    { "feedback", "on", presentation_types + 1 },
+};
+static const struct wl_message presentation_events[] = {
+    { "clock_id", "u", presentation_types + 0 },
+};
+static const struct wl_interface presentation_interface = {
+    "wp_presentation", 1, 2, presentation_requests, 1, presentation_events,
+};
+static const struct wl_message presentation_feedback_events[] = {
+    { "sync_output", "o", presentation_types + 3 },
+    { "presented", "uuuuuuu", presentation_types + 0 },
+    { "discarded", "", presentation_types + 0 },
+};
+static const struct wl_interface presentation_feedback_interface = {
+    "wp_presentation_feedback", 1, 0, NULL, 3, presentation_feedback_events,
+};
+enum { PRESENTATION_FEEDBACK = 1 };
+
 // The cursor theme's name for a wp_cursor_shape_device_v1.shape, with an
 // older name some themes still carry.
 static void cursor_names(int shape, const char** name, const char** old) {
@@ -1228,6 +1278,14 @@ static void wm_base_ping(void* d, struct wl_proxy* base, uint32_t serial) {
 }
 static const struct { void (*ping)(void*, struct wl_proxy*, uint32_t); } wm_base_listener = { wm_base_ping };
 
+static void presentation_clock_id(void* d, struct wl_proxy* p, uint32_t clk) {
+    (void)d; (void)p;
+    w.presentation_clock = (int)clk;
+}
+static const struct { void (*clock_id)(void*, struct wl_proxy*, uint32_t); } presentation_listener = {
+    presentation_clock_id,
+};
+
 static void on_global(void* d, struct wl_registry* reg, uint32_t name, const char* iface, uint32_t version) {
     (void)d;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -1261,6 +1319,9 @@ static void on_global(void* d, struct wl_registry* reg, uint32_t name, const cha
         w.cursor_shape_manager = wl_registry_bind(reg, name, &cursor_shape_manager_interface, 1);
     } else if (strcmp(iface, activation_interface.name) == 0) {
         w.activation = wl_registry_bind(reg, name, &activation_interface, 1);
+    } else if (strcmp(iface, presentation_interface.name) == 0) {
+        w.presentation = wl_registry_bind(reg, name, &presentation_interface, 1);
+        wl_proxy_add_listener(w.presentation, (void (**)(void))&presentation_listener, NULL);
     } else if (strcmp(iface, wl_output_interface.name) == 0 && version >= 2) {
         // An unplugged output's slot first, so plugging one in and out
         // does not run through them.
@@ -1271,6 +1332,7 @@ static void on_global(void* d, struct wl_registry* reg, uint32_t name, const cha
         w.outputs[i] = wl_registry_bind(reg, name, &wl_output_interface, 2);
         w.output_name[i] = name;
         w.output_scale[i] = 1;
+        w.output_refresh_mhz[i] = 0;
         wl_output_add_listener(w.outputs[i], &output_listener, NULL);
     }
 }
@@ -1292,6 +1354,7 @@ int zwl_open(const zwl_listener* l, void* data) {
     w.data = data;
     w.repeat_rate = 25;
     w.repeat_delay = 600;
+    w.presentation_clock = -1;
     w.display = wl_display_connect(NULL);
     if (!w.display) return -1;
     w.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -1458,7 +1521,53 @@ void zwl_request_frame(void) {
     wl_callback_add_listener(w.frame, &frame_listener, NULL);
 }
 
+// A frame request takes effect with the commit after it: this one commits
+// it with no buffer, for when no swap follows to carry it.
+void zwl_request_frame_alone(void) {
+    if (w.frame || !w.surface) return;
+    zwl_request_frame();
+    wl_surface_commit(w.surface);
+}
+
 int zwl_frame_pending(void) { return w.frame != NULL; }
+
+// A feedback carries its frame's submit time as its user data.
+_Static_assert(sizeof(void*) >= sizeof(uint64_t), "submit time rides in a pointer");
+
+static void feedback_sync_output(void* d, struct wl_proxy* f, struct wl_proxy* output) {
+    (void)d; (void)f; (void)output;
+}
+static void feedback_presented(void* d, struct wl_proxy* f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                               uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
+    wl_proxy_destroy(f);
+    uint64_t sec = ((uint64_t)sec_hi << 32) | sec_lo;
+    uint64_t msc = ((uint64_t)seq_hi << 32) | seq_lo;
+    if (w.presented) w.presented((uint64_t)(uintptr_t)d, sec * 1000000000ull + nsec, refresh, msc, flags);
+}
+static void feedback_discarded(void* d, struct wl_proxy* f) {
+    wl_proxy_destroy(f);
+    if (w.presented) w.presented((uint64_t)(uintptr_t)d, 0, 0, 0, 0);
+}
+static const struct {
+    void (*sync_output)(void*, struct wl_proxy*, struct wl_proxy*);
+    void (*presented)(void*, struct wl_proxy*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    void (*discarded)(void*, struct wl_proxy*);
+} feedback_listener = { feedback_sync_output, feedback_presented, feedback_discarded };
+
+int zwl_presentation_clock(void) {
+    return w.presentation ? w.presentation_clock : -1;
+}
+
+void zwl_presentation_listen(zwl_presented_fn fn) { w.presented = fn; }
+
+int zwl_presentation_feedback(uint64_t submit_ns) {
+    if (!w.presentation || !w.surface) return -1;
+    struct wl_proxy* f = wl_proxy_marshal_flags(w.presentation, PRESENTATION_FEEDBACK, &presentation_feedback_interface,
+                                                1, 0, w.surface, NULL);
+    if (!f) return -1;
+    wl_proxy_add_listener(f, (void (**)(void))&feedback_listener, (void*)(uintptr_t)submit_ns);
+    return 0;
+}
 
 // Unmaps the window: its toplevel role is given up and the buffer taken
 // off. No frame callback comes for a surface that is not shown.

@@ -31,6 +31,7 @@ const session = @import("ui.zig").session;
 const shader_inputs = @import("shader_inputs.zig");
 const split_plan = core.split_plan;
 const main_view = @import("main_view.zig");
+const frame_trace = @import("frame_trace.zig");
 
 pub fn makeCallbacks() core.Callbacks {
     return .{
@@ -575,6 +576,7 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
                 if (surfaceShowing(app, gid)) |s| app.activate_surface = s;
             }
             committed = true;
+            frame_trace.commitFlush();
             app.flush_outcome.store(.committed, .release);
             if (app.panel_colors_stale) {
                 app.panel_colors_stale = false;
@@ -602,9 +604,12 @@ fn idleQueueRender(data: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
-/// How long the resize handler waits for Neovim's answer, and how often it
-/// looks: under half a 60 Hz frame.
-const resize_wait_ns = 8 * std.time.ns_per_ms;
+/// How long the resize handler waits for Neovim's answer, at most half a
+/// display period so the resized frame still makes the vblank it would
+/// have; and how often it looks.
+fn resizeWaitNs() i128 {
+    return @intCast(ui.window.framePeriodNs() / 2);
+}
 const resize_poll_ns = 200 * std.time.ns_per_us;
 
 /// From the window's configure handler, after the new layout went to the
@@ -624,7 +629,7 @@ pub fn awaitResizeAnswer(app: *App) void {
     const rows = want.rows;
     const cols = want.cols;
     const io = clock.io();
-    const deadline_ns = clock.nowNs() + resize_wait_ns;
+    const deadline_ns = clock.nowNs() + resizeWaitNs();
     while (true) {
         lock(app);
         const root: [2]u32 = for (app.surface.committedLayers()) |l| {

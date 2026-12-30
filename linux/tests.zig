@@ -17,6 +17,7 @@ test {
     _ = @import("window_size.zig");
     _ = @import("ime_off.zig");
     _ = @import("layer_geom.zig");
+    _ = @import("occlusion.zig");
     _ = @import("font_spec.zig");
     _ = @import("pixel_scroll.zig");
     _ = @import("lifecycle.zig");
@@ -32,4 +33,7 @@ test {
     _ = @import("frame_damage.zig");
     _ = @import("ui_layer.zig");
     _ = @import("ext_window.zig");
+    _ = @import("frame_trace.zig");
+    _ = @import("present_pacing.zig");
+    _ = @import("refresh.zig");
 }

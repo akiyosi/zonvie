@@ -71,8 +71,25 @@ void zwl_blur(void);
 // of it: set it between the last buffer of the old size and the first of the
 // new one.
 void zwl_set_buffer_scale(int32_t scale);
+// Asks for a frame callback with the next commit: the swap that follows.
 void zwl_request_frame(void);
+// The same, committed at once without a buffer: for when nothing is drawn.
+void zwl_request_frame_alone(void);
 int zwl_frame_pending(void);
+// wp_presentation on the main surface. The clock its times are on (a
+// clockid_t), or -1 when the compositor has no wp_presentation.
+int zwl_presentation_clock(void);
+// The current mode's refresh in mHz of the outputs the main surface is on
+// (the fastest when on several), 0 when unknown or on none.
+int32_t zwl_output_refresh_mhz(void);
+// The main surface's next commit reports when it reached the screen, to the
+// function given to zwl_presentation_listen: `presented_ns` 0 when it was
+// discarded, `refresh_ns` 0 when unknown, `flags` the feedback's kind flags.
+// Ask before the swap that commits it. 0, or -1 with no wp_presentation.
+typedef void (*zwl_presented_fn)(uint64_t submit_ns, uint64_t presented_ns, uint32_t refresh_ns, uint64_t msc,
+                                 uint32_t flags);
+void zwl_presentation_listen(zwl_presented_fn fn);
+int zwl_presentation_feedback(uint64_t submit_ns);
 // Unmaps the window, and maps it again (a configure follows; no buffer may
 // be attached between the two).
 void zwl_hide(void);

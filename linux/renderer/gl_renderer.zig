@@ -19,11 +19,13 @@ const rules = core.frontend_rules;
 const postfx = @import("postfx.zig");
 const scrollbar = @import("../scrollbar.zig");
 const layer_geom = @import("../layer_geom.zig");
+const occlusion = @import("../occlusion.zig");
 const chrome = @import("../ui.zig").chrome;
 const frame_damage = @import("../frame_damage.zig");
 const Band = frame_damage.Band;
 const split_plan = core.split_plan;
 const main_view = @import("../main_view.zig");
+const frame_trace = @import("../frame_trace.zig");
 
 const shader_src = @embedFile("../shaders/main.glsl");
 const initial_vbo_bytes: usize = 64 * 1024;
@@ -97,6 +99,11 @@ pub const Target = struct {
     /// One layer's rows concatenated for a single upload; capacity reused
     /// across frames.
     scratch: std.ArrayListUnmanaged(core.Vertex) = .empty,
+    /// This frame's occlusion plan (planOcclusion): the root layer's rows
+    /// its windows hide whole, and the rects of it they leave open. Fixed
+    /// size: set every frame, never allocated.
+    root_covered: [max_covered_rows]bool = undefined,
+    root_open: [max_open_rects]occlusion.Rect = undefined,
     /// Set while a partial frame repaints one band: every scissor is cut to
     /// `clip` (framebuffer px, top-down: x0, y0, x1, y1), and each layer
     /// draws only its rows that meet `band` (view px).
@@ -285,6 +292,12 @@ fn syncAtlas(app: *App) void {
 /// Uploads `verts` into the target's persistent VBO and draws them as
 /// triangles, scrollable content `scroll_offset_px` lower.
 fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Layer, scroll_offset_px: f32) void {
+    drawVertsIn(app, t, verts, layer, scroll_offset_px, &.{});
+}
+
+/// drawVerts, clipped to each of `rects` (surface px) in turn when there
+/// are any: one upload, a draw per rect.
+fn drawVertsIn(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Layer, scroll_offset_px: f32, rects: []const occlusion.Rect) void {
     if (verts.len == 0) return;
     // Written after the vertices kept at the buffer's front (the split
     // islands' cards, Target.vbo_base).
@@ -293,7 +306,13 @@ fn drawVerts(app: *App, t: *Target, verts: []const core.Vertex, layer: core.Laye
     ensureVbo(t, (base + verts.len) * stride);
     gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(base * stride), @intCast(verts.len * stride), verts.ptr);
     layerUniforms(app, t, layer, scroll_offset_px);
-    gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(base), @intCast(verts.len));
+    if (rects.len == 0) return gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(base), @intCast(verts.len));
+    gl.glEnable(gl.GL_SCISSOR_TEST);
+    for (rects) |r| {
+        scissor(t, r.x, r.y, r.w, r.h);
+        gl.glDrawArrays(gl.GL_TRIANGLES, @intCast(base), @intCast(verts.len));
+    }
+    endScissor(t);
 }
 
 /// The bound main buffer holds at least `bytes`. Growing it drops its
@@ -377,13 +396,86 @@ fn bandRows(app: *const App, t: *const Target, layer: core.Layer, len: usize) [2
     return .{ r[0], r[1] + 1 };
 }
 
-/// Appends rows [start, end) to the target's scratch buffer; none when the
-/// range is empty.
-fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize) void {
+/// What a layer leaves out of its rows (planOcclusion): rows `skip`
+/// marks, and with `drop_bg` (0xRRGGBB) its opaque cells of that colour,
+/// which would paint over the clear in the clear's own colour. The rows
+/// drawn are clipped to `open` (surface px) when that holds any rect.
+const Occlusion = struct {
+    skip: []const bool = &.{},
+    open: []const occlusion.Rect = &.{},
+    drop_bg: ?u32 = null,
+};
+
+/// Appends rows [start, end) to the target's scratch buffer, but those
+/// `occ.skip` marks; none when the range is empty. A row keeps its
+/// background under a row whose glyphs reach down into it, which that
+/// background paints over, whether or not this frame draws the row above.
+fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize, occ: Occlusion) void {
     if (start >= end) return;
-    for (rows[start..end]) |row| {
-        t.scratch.appendSlice(app.alloc, row.verts.items) catch break;
+    for (rows[start..end], start..) |row, i| {
+        if (i < occ.skip.len and occ.skip[i]) continue;
+        const verts = row.verts.items;
+        const bg = occ.drop_bg orelse {
+            t.scratch.appendSlice(app.alloc, verts) catch break;
+            continue;
+        };
+        if (i > 0 and occlusion.reachesBelow(rows[i - 1].verts.items)) {
+            t.scratch.appendSlice(app.alloc, verts) catch break;
+            continue;
+        }
+        var kept: occlusion.KeptRuns = .{ .verts = verts, .bg = bg };
+        while (kept.next()) |run| t.scratch.appendSlice(app.alloc, run) catch return;
     }
+}
+
+/// Rows of the root, and open rects of it, past which a frame is not
+/// planned.
+const max_covered_rows = 512;
+const max_open_rects = 32;
+
+/// The frame's occlusion (occlusion.zig) for the root layer `layers[0]`
+/// (the result's [0]) and the colour its windows leave out (the result's
+/// [1]), or nothing when a window may let what is under it show or the
+/// clear is not the editor's opaque background: a translucent window, blur
+/// (the core drops default-background cells, so a window paints no opaque
+/// ground), and the passes that draw a subset of the layers or over a
+/// frame they do not clear. Floats and the message grid are no windows
+/// here: a float may be blended, and either may not fill its rect. The
+/// root never eases (surface_store.zig), so its rows are where its layer
+/// puts them. Caller holds App.mu.
+fn planOcclusion(app: *const App, t: *Target, layers: []const core.Layer) struct { Occlusion, ?u32 } {
+    const none = .{ Occlusion{}, null };
+    if (layers.len < 2 or layers[0].z != 0 or t.only_grid != null or t.below_z != null or t.skip_floats) return none;
+    if (app.window_cfg.opacity < 1.0 or app.cellBlur()) return none;
+    const root = layers[0];
+    const g = layerGeom(app, root);
+    var windows: [64]occlusion.Window = undefined;
+    var n: usize = 0;
+    var floats = false;
+    for (layers[1..]) |l| {
+        if (l.flags & (core.LAYER_FLOAT | core.LAYER_MSG) != 0) {
+            floats = true;
+            continue;
+        }
+        if (n == windows.len) return none;
+        const lg = layerGeom(app, l);
+        windows[n] = .{ .rect = layer_geom.cellsRect(l, lg), .painted = painted(app, l), .plain = !floats and lg.extent == null };
+        n += 1;
+    }
+    const p = occlusion.plan(layer_geom.cellsRect(root, g), g.row_h_px, root.rows, windows[0..n], @intCast(t.w_px), @intCast(t.h_px), &t.root_covered, &t.root_open) orelse return none;
+    const bg = app.default_bg & 0xffffff;
+    // With no open rect every row is skipped: nothing is drawn unclipped.
+    return .{ .{ .skip = p.skip, .open = p.open, .drop_bg = bg }, if (p.windows_drop) bg else null };
+}
+
+/// Whether `layer`'s committed rows paint its whole rect: all of its rows
+/// are there and none is empty.
+fn painted(app: *const App, layer: core.Layer) bool {
+    const grid = app.surface.committedGrid(layer.grid_id) orelse return false;
+    const rows = grid.committedRows();
+    if (rows.len < layer.rows) return false;
+    for (rows[0..layer.rows]) |r| if (r.verts.items.len == 0) return false;
+    return true;
 }
 
 /// Draws one layer's committed rows. An eased grid's scroll region is drawn
@@ -394,7 +486,7 @@ fn gatherRows(app: *App, t: *Target, rows: []const Row, start: usize, end: usize
 /// caller set, so the ext UI overlays, whose grids are no Neovim windows and
 /// never get a font, are the only callers that set one. Returns the vertex
 /// count drawn.
-fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, region: [2]u32, offset_px: f32) usize {
+fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, region: [2]u32, offset_px: f32, occ: Occlusion) usize {
     const rows = grid.committedRows();
     const r0: usize = @min(region[0], rows.len);
     const r1: usize = @min(region[1], rows.len);
@@ -408,14 +500,16 @@ fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, re
     defer if (boxed) endScissor(t);
 
     t.scratch.clearRetainingCapacity();
-    gatherRows(app, t, rows, span[0], @min(r0, span[1]));
-    gatherRows(app, t, rows, @max(r1, span[0]), span[1]);
+    gatherRows(app, t, rows, span[0], @min(r0, span[1]), occ);
+    gatherRows(app, t, rows, @max(r1, span[0]), span[1], occ);
     total += t.scratch.items.len;
-    drawVerts(app, t, t.scratch.items, layer, 0);
+    drawVertsIn(app, t, t.scratch.items, layer, 0, occ.open);
     if (r0 == r1) return total;
 
     t.scratch.clearRetainingCapacity();
-    gatherRows(app, t, rows, @max(r0, span[0]), @min(r1, span[1]));
+    // The eased rows move over one another and over the rows they scrolled
+    // out: drawn with their backgrounds.
+    gatherRows(app, t, rows, @max(r0, span[0]), @min(r1, span[1]), .{});
     for (grid.retainedRows()) |r| {
         if (!r.live) continue;
         t.scratch.appendSlice(app.alloc, r.verts.items) catch break;
@@ -691,6 +785,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
     }
     if (split) drawSplitCards(app, t);
     const root_bottom = if (split) app.split_draw.root_bottom else 0;
+    const plan = if (split) .{ Occlusion{}, null } else planOcclusion(app, t, layers);
     // The core sends layers back-to-front; draw in order (windows/app.zig:4432).
     for (layers) |layer| {
         if (t.skip_floats and layer.flags & core.LAYER_FLOAT != 0 and layer.flags & core.LAYER_MSG == 0) continue;
@@ -726,7 +821,7 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
             gl.glEnable(gl.GL_SCISSOR_TEST);
             scissor(t, -t.origin_px[0], -t.origin_px[1], @intCast(t.w_px), root_bottom);
         }
-        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px);
+        out.verts += drawLayer(app, t, shifted(t, followed(app, layer, layers)), grid, ease.region(), ease.offset_px, if (layer.z == 0) plan[0] else if (layer.flags & (core.LAYER_FLOAT | core.LAYER_MSG) == 0) .{ .drop_bg = plan[1] } else .{});
         if (cut) endScissor(t);
     }
     const cur = app.surface.committedCursor();
@@ -845,7 +940,7 @@ pub fn drawGlowExtract(app: *App, t: *Target, scale: f32, surface_id: i64) void 
             continue;
         }
         const ease = app.surface.gridEase(layer.grid_id).?;
-        _ = drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px);
+        _ = drawLayer(app, t, followed(app, layer, layers), grid, ease.region(), ease.offset_px, .{});
     }
     gl.glUniform1i(t.u_mode, 0);
 }
@@ -995,6 +1090,7 @@ const Plan = union(enum) {
 fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan {
     app.mu.lockUncancelable(clock.io());
     defer app.mu.unlock(clock.io());
+    frame_trace.frameContent();
     var owed = app.surface.damage.take();
     const cur = cursorBand(app, t);
     if (app.surface.cursor_changed or !std.meta.eql(cur, t.last_cursor)) {
@@ -1621,7 +1717,7 @@ fn drawPanel(app: *App, t: *Target, kind: overlay_layout.Kind, r: overlay_layout
             var placed = layer;
             placed.x_px += r.x + origin[0];
             placed.y_px += r.y + origin[1];
-            if (app.surface.committedGrid(layer.grid_id)) |grid| total += drawLayer(app, t, placed, grid, .{ 0, 0 }, 0);
+            if (app.surface.committedGrid(layer.grid_id)) |grid| total += drawLayer(app, t, placed, grid, .{ 0, 0 }, 0, .{});
             if (cur.verts.len != 0 and cur.grid_id == layer.grid_id and app.cursor_blink.visible and !t.skip_cursor and
                 overlay_layout.panelCursorShown(kind, app.ime_composing.load(.acquire)))
             {

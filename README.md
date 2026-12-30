@@ -763,6 +763,12 @@ bare `xdg_toplevel` through EGL. It does not run under an X11 session.
   place its windows.
 - **Devcontainer**: Docker must already be running; zonvie does not start
   it. The window shows the progress while `devcontainer up` runs.
+- **Frame pacing**: where the compositor has `wp_presentation`, zonvie
+  draws a frame as soon as the one before reaches the screen, once frames
+  paced by the frame callback keep to the display's refresh, and goes back
+  to the frame callback while frames keep missing it. Should that choice
+  misbehave on a compositor, `ZONVIE_PRESENT_PACING=callback` in the
+  environment keeps the frame callback (`presented` forces the other).
 - **`--renderer=`** is accepted and ignored, so that a command line written
   for an earlier version still starts: there is one renderer, which
   presents the window's own surface.

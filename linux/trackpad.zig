@@ -13,6 +13,8 @@ const glib = @import("glib.zig");
 const applog = @import("app_log.zig");
 const input = @import("pointer.zig");
 const pixel_scroll = @import("pixel_scroll.zig");
+const ui = @import("ui.zig");
+const refresh = @import("refresh.zig");
 
 /// One window's touchpad gesture, from its first step to its end.
 pub const State = struct {
@@ -45,6 +47,9 @@ pub const State = struct {
 /// A gesture with no step for this long, and no momentum, has ended.
 const idle_end_ns: i64 = 500 * std.time.ns_per_ms;
 
+/// Momentum steps by the time elapsed, so its speed does not depend on
+/// this; it steps at least this often, and once a display period on a
+/// display faster than that.
 const momentum_tick_ms = 8;
 
 /// The fingers lifted at (vel_x, vel_y) logical px/s, the pointer axis's
@@ -61,7 +66,7 @@ pub fn decelerate(p: *input.Pointer, vel_x: f64, vel_y: f64) void {
     p.scroll.momentum_px_s = if (vertical_on) v else 0;
     p.scroll.momentum_x_px_s = if (horizontal_on) vx else 0;
     p.scroll.last_tick_ns = clock.nowNs();
-    if (p.scroll.momentum_timer == 0) p.scroll.momentum_timer = glib.g_timeout_add(momentum_tick_ms, &onMomentumTick, p);
+    if (p.scroll.momentum_timer == 0) p.scroll.momentum_timer = glib.g_timeout_add(@min(momentum_tick_ms, refresh.periodsMs(ui.window.framePeriodNs(), 1)), &onMomentumTick, p);
 }
 
 fn onMomentumTick(data: ?*anyopaque) callconv(.c) c_int {
