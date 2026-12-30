@@ -340,7 +340,8 @@ fn draw() void {
     }
     if (!window.present_paced) zwl_request_frame();
     presentCall(0);
-    if (zwl_swap_damage(swap.rects.ptr, @intCast(swap.rects.len)) != 0) {
+    const swapped = zwl_swap_damage(swap.rects.ptr, @intCast(swap.rects.len)) == 0;
+    if (!swapped) {
         // The frame never left: the damage history counts one no buffer
         // holds, so the next frame owes the whole window.
         gl_renderer.drawWholeNext(&window.app.gl);
@@ -352,7 +353,7 @@ fn draw() void {
         window.cb_last_presented_ns = 0;
     }
     if (frame_trace.enabled) {
-        frame_trace.trace(.swapEnd, 0, 0);
+        frame_trace.trace(.swapEnd, if (swapped) 0 else 2, 0);
         frame_trace.trace(.drawEnd, 0, 0);
     }
     pump();

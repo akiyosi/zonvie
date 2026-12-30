@@ -36,11 +36,13 @@ pub const Tag = enum(u32) {
     /// hw_completion, 8 zero_copy), a = the output's MSC, b = refresh in ns
     /// (0 when unknown).
     presentedDetail = 27,
-    /// queueRender found a frame callback pending: the draw waits for it.
+    /// queueRender found a frame callback or a presentation feedback
+    /// pending: the draw waits for it.
     renderDeferred = 28,
     /// The frame callback fired. a = 1 when a draw was owed, else 0.
     frameCallback = 29,
-    /// The swap returned. a = 1 for a buffer given back undrawn, else 0.
+    /// The swap returned. a = 1 for a buffer given back undrawn, 2 for a
+    /// swap that failed, else 0.
     swapEnd = 30,
     /// The buffer age query returned, at the start of a draw. a = the age.
     bufferAge = 31,
@@ -126,7 +128,8 @@ extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
 extern "c" fn fwrite(p: [*]const u8, size: usize, n: usize, f: *FILE) usize;
 extern "c" fn fclose(f: *FILE) c_int;
 
-/// Writes the ring out, oldest first. Main thread, off the draw path.
+/// Writes the ring out, oldest first. Main thread: no frame is drawn while
+/// it writes, so it is asked for after the frames to be read.
 pub fn dump() void {
     const r = ring orelse return;
     const path: [*:0]const u8 = std.c.getenv("ZONVIE_TRACE_PATH") orelse "zonvie-frametrace.csv";
