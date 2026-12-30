@@ -9,7 +9,7 @@ For Claude-specific repository guidance, see `CLAUDE.md`.
 
 ### Common
 
-- Zig 0.15.x
+- Zig 0.16.x (`minimum_zig_version` in `build.zig.zon`)
 - Git
 - Neovim available on `PATH` or configured explicitly
 
@@ -19,34 +19,64 @@ For Claude-specific repository guidance, see `CLAUDE.md`.
 - Xcode Command Line Tools (`xcode-select --install`)
 - Metal-capable macOS system
 
+FreeType, HarfBuzz and libpng are built from source by `zig build` and linked
+statically (`pkg/hbft`); no Homebrew library is needed.
+
 ### Windows
 
-- Windows SDK
-- A working Zig toolchain targeting `x86_64-windows-gnu`
+- A Zig toolchain targeting `x86_64-windows-gnu` or `aarch64-windows-gnu`.
+  The app cross-compiles from any host.
+- The Windows SDK's `fxc` only to regenerate the shader bytecode under
+  `windows/shaders/`; CI does that on a Windows runner.
+
+### Linux
+
+- Development packages of Wayland (client, egl, cursor), xkbcommon,
+  EGL/OpenGL (libglvnd), GLib, FreeType, HarfBuzz and Fontconfig. On
+  Debian/Ubuntu: `libwayland-dev libxkbcommon-dev libopengl-dev libegl-dev
+  libglib2.0-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev`.
+- A Wayland session to run the app in.
 
 ## Repository Layout
 
 ```text
 zonvie/
 ├── build.zig                 # Zig build graph
-├── include/                  # Public C ABI headers
-├── src/
-│   ├── core/                 # Shared Zig core: RPC, redraw, grid, flush, config
-│   └── text/                 # Shaping, atlas, and rasterization helpers
+├── include/                  # Public C ABI headers (zonvie_core.h, zonvie_hbft.h, ...)
+├── src/core/                 # Shared Zig core: RPC, redraw, grid, flush, config,
+│                             # shader compiling, and the rules the frontends share
+├── pkg/                      # Build recipes for vendored C/C++ dependencies
+│                             # (FreeType/HarfBuzz, glslang, SPIRV-Cross)
 ├── macos/
 │   ├── Sources/App/          # App lifecycle and view controller
 │   ├── Sources/Core/         # Swift ↔ Zig bridge and app-side core integration
+│   ├── Sources/Font/         # Glyph atlas and the HarfBuzz/FreeType bridge
 │   ├── Sources/Rendering/    # Metal renderer and view
 │   ├── Sources/UI/           # macOS-specific UI components
+│   ├── Scripts/              # build_zig_core.sh, run by the Xcode build
+│   ├── Tests/                # Swift unit tests, run by `zig build test`
 │   └── zonvie.xcodeproj
 ├── windows/
-│   ├── renderer/             # D3D11 / DWrite / composition renderers
+│   ├── renderer/             # D3D11 / DWrite / custom shader pipeline
 │   ├── ui/                   # Windows UI helpers (messages, tabbar, dialogs, etc.)
+│   ├── shaders/              # HLSL and its compiled bytecode
 │   ├── callbacks.zig         # Core callback handling
 │   ├── app.zig               # App state
 │   ├── input.zig             # Input translation
 │   └── main.zig              # Windows entry point
-└── test/                     # Zig unit tests
+├── linux/
+│   ├── wl/                   # Wayland protocol bindings
+│   ├── renderer/             # OpenGL renderer, fonts, post-process
+│   ├── shaders/              # GLSL
+│   ├── callbacks.zig         # Core callback handling
+│   ├── app.zig               # App state
+│   └── main.zig              # Linux entry point
+├── contrib/                  # Sample shaders and the agent-status Lua plugin
+└── test/
+    ├── *.zig                 # Unit tests
+    ├── e2e/                  # Headless scenarios against a real nvim
+    ├── gui/                  # Scenarios against the real app (windows appear)
+    └── perf/                 # macOS scroll performance harness
 ```
 
 ## Build
@@ -59,16 +89,33 @@ Useful when working on shared code or checking ABI-level breakage:
 zig build core
 ```
 
-### Run Zig unit tests
+### Tests
 
 ```bash
-zig build test
+zig build test        # unit tests (on macOS also the Swift ones in macos/Tests)
+zig build e2e         # headless scenarios against a real nvim
+zig build gui-test    # scenarios against the real app; real windows appear
 ```
+
+All three take `-Dtest-filter=<substring>` to run the tests whose name
+contains it, e.g. `zig build gui-test -Dtest-filter=gui:main_cursor_scroll_clip`.
+
+- `e2e` and `gui-test` start `nvim` from `PATH`; `ZONVIE_TEST_NVIM` names
+  another binary.
+- `gui-test` needs the app built first (the sections below). It launches
+  the build in this checkout (on macOS the Debug one); `ZONVIE_TEST_APP` names another
+  binary. Scenarios are gated per OS in `test/gui/runner.zig`.
+- On macOS the scenarios that post scroll gestures or drags need the test
+  binary trusted under System Settings > Privacy & Security >
+  Accessibility, and skip themselves without it.
+- On Linux `gui-test` runs under Hyprland or sway; CI uses a headless sway.
 
 ### macOS
 
 The Xcode project builds the Zig core automatically as part of the app build.
-It invokes `zig build core` for both `aarch64-macos` and `x86_64-macos`, then creates a universal static library.
+`macos/Scripts/build_zig_core.sh` invokes `zig build core` for both
+`aarch64-macos` and `x86_64-macos`, then merges the core and its static
+dependencies into one universal static library.
 
 Debug build:
 
@@ -81,10 +128,8 @@ xcodebuild -project macos/zonvie.xcodeproj \
   build
 ```
 
-Release build (single-arch, matching the CI release pipeline — Homebrew
-on Apple Silicon ships arm64-only dylibs, so a universal link is not
-possible locally; official releases build each arch on its native
-runner, see `.github/workflows/release.yml`):
+Release build (single-arch, matching the CI release pipeline, which builds
+each arch on its native runner; see `.github/workflows/release.yml`):
 
 ```bash
 xcodebuild -project macos/zonvie.xcodeproj \
@@ -123,6 +168,21 @@ Binary output:
 windows/zig-out/zonvie.exe
 ```
 
+`-Dtarget=aarch64-windows-gnu` builds the arm64 binary.
+
+### Linux
+
+```bash
+zig build linux
+zig build linux -Doptimize=ReleaseFast
+```
+
+Binary output:
+
+```text
+linux/zig-out/zonvie
+```
+
 ## Architecture Overview
 
 Zonvie is split into a shared Zig core and thin native frontends.
@@ -154,7 +214,7 @@ Shaping and rasterization are driven from the core through the HarfBuzz/
 FreeType bridge (`include/zonvie_hbft.h`), with the frontends supplying the
 rasterizer. The glyph atlas uses a two-phase core-managed approach:
 - Core manages shelf packing and glyph cache (zero per-cell allocation)
-- Frontend handles rasterization (FreeType on macOS, DirectWrite on Windows) and texture upload
+- Frontend handles rasterization (FreeType on macOS and Linux, DirectWrite on Windows) and texture upload
 - Atlas textures are double-buffered with COW detach for safe concurrent read/write
 
 ### Frontends
@@ -171,6 +231,13 @@ Windows frontend:
 - D3D11 / DXGI rendering
 - DirectWrite / Direct2D text integration
 - renderer and UI helpers under `windows/renderer/` and `windows/ui/`
+
+Linux frontend:
+
+- Wayland client with no toolkit, drawing on a bare `xdg_toplevel`
+- OpenGL through EGL (`linux/renderer/gl_renderer.zig`)
+- FreeType / HarfBuzz / Fontconfig text
+- GLib/GIO for D-Bus (single instance, tray)
 
 ## Core ↔ Frontend Contract
 
@@ -203,7 +270,7 @@ Other existing verbose records may contain buffer text; inspect before sharing.
 - `side=core`: `layout_stage` and per-grid `placement`, `row_send`,
   `cursor_send`, `row_shift_send`, `destroy_stage`, `destroy_release`, and the
   final `end outcome=commit|abort`. A retry has a new flush ID.
-- `side=macos|windows`: row receipt/routing, hosted row staging, cursor routing
+- `side=macos|windows|linux`: row receipt/routing, hosted row staging, cursor routing
   or `cursor_ignore reason=empty_nonowner`, layout staging or deferral,
   surface commit/abort, destruction staging/release, and the bracket outcome.
   A receive/route record alone does not prove successful publication; check
@@ -279,7 +346,7 @@ Important contract areas:
   - tabline
   - external windows
 
-When changing shared behavior, verify both frontend consumers, not just the header.
+When changing shared behavior, verify every frontend consumer (macOS, Windows, Linux), not just the header.
 
 ## Rendering / Flush Model
 
@@ -387,13 +454,17 @@ The current codebase includes development-sensitive behavior for:
 - ext_tabline
 - ext_windows (each Neovim window as a separate OS window)
 - neon/glow effects (Dual Kawase bloom post-processing)
+- custom shader chains (whole-surface and per-window) and their cell inputs
+- smooth scrolling (keyboard ease, trackpad gestures, retained rows)
+- per-window fonts
+- editor cards and split islands (`[window] titlebar_style`, `island_mode`)
 - variable font support (fvar variation axes)
 - SSH mode and askpass flow
 - devcontainer mode and rebuild flow
 - quit confirmation / unsaved-buffer checks
 - default color updates and other UI-side notifications
 
-Changes in these areas usually require checking both macOS and Windows implementations.
+Changes in these areas usually require checking the macOS, Windows and Linux implementations.
 
 ## Logging and Debugging
 
@@ -413,10 +484,15 @@ enabled = true
 path = "/tmp/zonvie.log"
 ```
 
+`[log] perf_only`, `scroll_only` and `verbose` choose which lines are
+written (see the README). Log formatting costs enough to move frame
+timings: for timing work on macOS use the allocation-free frame tracer and
+the harness in `test/perf/` (its `README.md`) instead of the log.
+
 ### Development notes
 
 - Prefer narrow builds/tests while iterating.
-- When touching shared ABI or redraw behavior, inspect both frontends before concluding a change is safe.
+- When touching shared ABI or redraw behavior, inspect every frontend before concluding a change is safe.
 - When touching performance-sensitive code, note whether allocations, lock contention, or flush behavior changed.
 
 ### Speeding up `grid_line` decoding
@@ -515,4 +591,10 @@ Before considering a change complete, validate the narrowest relevant subset of 
 ### Automated checks
 
 - `zig build test`
+- `zig build e2e` for redraw, RPC and message-routing changes
+- `zig build gui-test -Dtest-filter=<scenario>` for what only shows on screen
 - targeted platform build for the code you touched
+
+CI (`.github/workflows/`) builds the app for macOS, Windows and Linux on
+both architectures (`ci.yml`). `test.yml` runs the unit and GUI tests on all
+three and the E2E tests on macOS and Linux.

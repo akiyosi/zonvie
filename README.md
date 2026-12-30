@@ -38,11 +38,15 @@ Zonvie is a Fast, feature-rich Neovim GUI built with Zig, native on macOS, Windo
 
 ### macOS
 
-Build from source (requires Xcode):
+Build from source (requires Xcode and Zig 0.16.x; the Xcode build runs
+`zig build core` itself):
 
 ```bash
-xcodebuild -project macos/zonvie.xcodeproj -scheme zonvie -configuration Release build
+xcodebuild -project macos/zonvie.xcodeproj -scheme zonvie -configuration Release \
+  -derivedDataPath macos/.derived build
 ```
+
+The app is `macos/.derived/Build/Products/Release/zonvie.app`.
 
 ### Windows
 
@@ -51,6 +55,9 @@ Build from source (requires Zig 0.16.x):
 ```bash
 zig build windows -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast
 ```
+
+The binary is `windows/zig-out/zonvie.exe`. `aarch64-windows-gnu` builds the
+arm64 one.
 
 ### Linux
 
@@ -73,7 +80,7 @@ zonvie [OPTIONS] [--] [NVIM_ARGS...]
 
 | Option | Description |
 |--------|-------------|
-| `--nofork` | Don't fork; stay attached to terminal, keep cwd |
+| `--nofork` | Don't fork; stay attached to terminal, keep cwd (macOS and Linux) |
 | `--nvim <path>` | Path to Neovim executable (overrides config) |
 | `--log <path>` | Write application logs to specified file path |
 | `--extcmdline` | Enable external command line UI |
@@ -81,6 +88,7 @@ zonvie [OPTIONS] [--] [NVIM_ARGS...]
 | `--extmessages` | Enable external messages UI |
 | `--exttabline` | Enable external tabline UI |
 | `--extwindows` | Enable external windows (each Neovim window as OS window) |
+| `--wsl`, `--wsl=<distro>` | Windows: run Neovim inside WSL (the default distro, or the named one) |
 | `--ssh=<user@host[:port]>` | Connect to remote host via SSH |
 | `--ssh-identity=<path>` | Path to SSH private key file |
 | `--devcontainer=<workspace>` | Run inside a devcontainer |
@@ -161,6 +169,7 @@ blur = true
 opacity = 0.85
 blur_radius = 20
 titlebar_style = "native"  # "native", "hidden" or "unified"
+island_mode = "editor"     # "editor" or "split" (one card per split; unified only)
 
 [scrollbar]
 enabled = true
@@ -168,6 +177,10 @@ show_mode = "scroll"  # "always", "hover", "scroll", or combinations like "hover
 opacity = 0.7
 delay = 1.0
 layout = "overlay"  # "overlay" (over the grid) or "column" (a strip beside it)
+
+[scroll]
+animation = true              # ease scrolled rows into place
+large_jump_behavior = "snap"  # "snap" or "partial"
 
 [cmdline]
 external = true
@@ -258,8 +271,8 @@ paths = [
 | Key | Description |
 |-----|-------------|
 | `path` | Path to Neovim executable |
-| `wsl` | Enable WSL mode on Windows (true/false) |
-| `wsl_distro` | WSL distribution name |
+| `wsl` | Windows: enable WSL mode (true/false) |
+| `wsl_distro` | Windows: WSL distribution name |
 | `ssh` | Enable SSH mode (true/false) |
 | `ssh_host` | SSH host (user@host format) |
 | `ssh_port` | SSH port number |
@@ -277,8 +290,9 @@ paths = [
 |-----|-------------|
 | `blur` | Enable blur effect (true/false) |
 | `opacity` | Background opacity (0.0-1.0, when blur=true) |
-| `blur_radius` | Blur radius (1-100, when blur=true). Not applicable on Linux, where the compositor blurs |
+| `blur_radius` | macOS: blur radius (0-100, when blur=true; 0 keeps the window translucent with no blur). Windows and Linux do not read it; on Linux the compositor picks the strength |
 | `titlebar_style` | macOS and Windows, main and external windows: `"hidden"` hides the native titlebar and extends the content to the window top; the window buttons (traffic lights) and a bar that drags the window show once the pointer has rested in the top band for 2 seconds, and hide when it leaves. With `[tabline] style = "sidebar"` the sidebar reaches the top and a toggle button sits next to the traffic lights; with `style = "titlebar"` the tabs float over the editor surface. On Windows the window buttons and the sidebar toggle sit at the top-right. Window separators fade in across that band. `"unified"` replaces the native titlebar with a self-drawn band showing the window title; the editor starts below it. With `"native"` and `"unified"` the main window draws the editor in a rounded card on a ground colour derived from the colorscheme background, which the sidebar, the band and titlebar tabs (under `"unified"`) share; `"hidden"` keeps the editor edge to edge. Linux follows the same table with a header bar, the hover-revealed buttons and the title band it draws itself (default: `"native"`) |
+| `island_mode` | What the editor card holds: `"editor"` draws one card round the whole editor, `"split"` gives every split window a card of its own. `"split"` applies under `titlebar_style = "unified"` only; any other style keeps the one editor card, or none (default: `"editor"`) |
 
 #### [scrollbar]
 | Key | Description |
@@ -359,10 +373,10 @@ as a single live dialog rather than as messages — so the override exists for
 | Key | Description |
 |-----|-------------|
 | `external` | Use external tabline UI (true/false) |
-| `style` | Tabline style: "titlebar", "menu", or "sidebar" |
+| `style` | Tabline style: "titlebar", "menu", or "sidebar" ("menu" on macOS and Linux only) |
 | `sidebar_position` | Sidebar position: "left" or "right" (for sidebar style) |
 | `sidebar_width` | Sidebar width in pixels (100-500, for sidebar style) |
-| `agent_indicator` | Show AI-agent status icon on terminal tabs (true/false, default true) |
+| `agent_indicator` | Show AI-agent status icon on terminal tabs (true/false, default true). The Neovim side is [`contrib/lua/zonvie_agent_status.lua`](contrib/lua/zonvie_agent_status.md) |
 | `agent_notification` | OS notification when an AI agent finishes (true/false, default true) |
 | `cards` | Sidebar draws each tab as a multi-line card from `'guitablabel'` (true/false, default true) |
 | `card_provider` | Fill `'guitablabel'` with Zonvie's default card (title, cwd · branch, status) when you have not set it. Applies to the macOS and Linux sidebar with `cards` and to the titlebar tab bar when the external tabline is on (true/false, default false) |
@@ -385,6 +399,9 @@ The `"titlebar"` style draws the same multi-line label in each tab, up to 4 line
 |-----|-------------|
 | `enabled` | Enable logging (true/false) |
 | `path` | Log file path |
+| `perf_only` | Write only the `[perf...]` lines (true/false, default false) |
+| `scroll_only` | Write only the `[perf...]` and `[scroll_debug]` lines; wins over `perf_only` (true/false, default false) |
+| `verbose` | Also write the per-row and per-glyph lines. Their cost is large enough to change what is being measured (true/false, default false) |
 
 #### [performance]
 | Key | Description |
@@ -399,7 +416,7 @@ The `"titlebar"` style draws the same multi-line label in each tab, up to 4 line
 | Key | Description |
 |-----|-------------|
 | `swap_colon_semicolon` | Swap the `:` and `;` keys (true/false). Applies to single keypresses only; pasted text and IME commits are unaffected |
-| `option_as_meta` | Map Option key as Meta: "both", "none", "only_left", "only_right" |
+| `option_as_meta` | macOS and Linux: map Option key as Meta: "both", "none", "only_left", "only_right" |
 | `ime_disable_on_activate` | Disable IME when app becomes active (true/false) |
 | `ime_disable_on_modechange` | Disable IME on Vim mode change (true/false) |
 | `ime_preedit_mode` | IME preedit display: "overlay" (floating overlay) or "inline" (inline virt_text that shifts following text; falls back to overlay outside insert/replace) |
@@ -449,7 +466,7 @@ cell under a pixel carries the i-th of them; `zonvieCellText`,
 colours and attributes. A name starting with `ZonvieTs` is a marker Zonvie
 places from the buffer's Tree-sitter tree (the function under the cursor,
 its parameters, nesting depth, syntax errors, ...). See
-[`contrib/shaders/`](contrib/shaders/README.md) for the markers and five
+[`contrib/shaders/`](contrib/shaders/README.md) for the markers and the
 sample shaders.
 
 `iChannel0` aliases the terminal contents (back buffer) so existing
