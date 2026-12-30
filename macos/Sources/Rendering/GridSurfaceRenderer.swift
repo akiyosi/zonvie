@@ -6793,6 +6793,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             fixedFloatBands: f.fixedFloatBands,
             // mask a scrolling cursor under a fixed float
             fixedFloatIntervals: f.fixedFloatIntervals,
+            // The offsets' clip bounds and the mask are in the grid's space,
+            // which this pass draws at the inset.
+            clipOriginPx: simd_float2(Float(viewportMetrics.originX), Float(viewportMetrics.originY)),
             prepare: { cursorRPD in
                 gpuSampler.attach(to: cursorRPD, label: "cursor")
                 gpuSampler.attachStats(to: cursorRPD, label: "cursor")

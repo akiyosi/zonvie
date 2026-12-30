@@ -181,6 +181,12 @@ test "gui:main_margin_scroll_flicker" {
     try gated(is_macos, @import("scenarios/macos/main_margin_scroll_flicker.zig"));
 }
 
+test "gui:main_cursor_scroll_clip" {
+    // macOS only: the cursor overlay pass and the grid insets are the macOS
+    // frontend's.
+    try gated(is_macos, @import("scenarios/macos/main_cursor_scroll_clip.zig"));
+}
+
 test "gui:float_stack_scroll_continuity" {
     // macOS only: it drives real trackpad pixel gestures, which Windows has
     // no equivalent for (its wheel synthesis is notch-only, so there is no

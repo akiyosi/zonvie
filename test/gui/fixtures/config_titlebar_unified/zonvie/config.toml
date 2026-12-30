@@ -1,0 +1,5 @@
+# titlebar_style = "unified" with no ext_tabline, for main_cursor_scroll_clip:
+# a title band over an editor card, so the grid sits inside the drawable by
+# insets on every side.
+[window]
+titlebar_style = "unified"

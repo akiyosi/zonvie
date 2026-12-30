@@ -153,6 +153,8 @@ struct DrawableSize {
     var width: Float
     var height: Float
     var separatorFadePx: Float = 0
+    var clipOriginX: Float = 0
+    var clipOriginY: Float = 0
 }
 
 final class SurfaceRowBufferState {
@@ -3985,10 +3987,12 @@ func bindSurfaceFragmentState(
     backgroundAlpha: Float,
     fixedFloatBands: [GridSurfaceRenderer.FixedFloatBand] = [],
     fixedFloatIntervals: [GridSurfaceRenderer.FixedFloatInterval] = [],
-    separatorFadePx: Float = 0
+    separatorFadePx: Float = 0,
+    clipOriginPx: simd_float2 = simd_float2(0, 0)
 ) {
     var size = DrawableSize(width: viewportMetrics.fragmentWidth, height: viewportMetrics.fragmentHeight,
-                            separatorFadePx: separatorFadePx)
+                            separatorFadePx: separatorFadePx,
+                            clipOriginX: clipOriginPx.x, clipOriginY: clipOriginPx.y)
     encoder.setFragmentBytes(&size, length: MemoryLayout<DrawableSize>.size, index: 0)
 
     var alpha = backgroundAlpha
@@ -4467,6 +4471,7 @@ func beginSurfaceRowPass(
     fixedFloatBands: [GridSurfaceRenderer.FixedFloatBand],
     fixedFloatIntervals: [GridSurfaceRenderer.FixedFloatInterval],
     separatorFadePx: Float = 0,
+    clipOriginPx: simd_float2 = simd_float2(0, 0),
     bindScrollOffsets: (MTLRenderCommandEncoder) -> Void
 ) {
     viewportMetrics.applyViewport(to: enc)
@@ -4482,7 +4487,8 @@ func beginSurfaceRowPass(
         backgroundAlpha: backgroundAlpha,
         fixedFloatBands: fixedFloatBands,
         fixedFloatIntervals: fixedFloatIntervals,
-        separatorFadePx: separatorFadePx
+        separatorFadePx: separatorFadePx,
+        clipOriginPx: clipOriginPx
     )
     var zeroTranslation: Float = 0
     enc.setVertexBytes(&zeroTranslation, length: MemoryLayout<Float>.size, index: 3)
@@ -4546,6 +4552,9 @@ func encodeSurfaceCursorOverlay(
     backgroundAlpha: Float,
     fixedFloatBands: [GridSurfaceRenderer.FixedFloatBand],
     fixedFloatIntervals: [GridSurfaceRenderer.FixedFloatInterval],
+    /// Where the space the scroll offsets' clip bounds and the fixed-float
+    /// mask are given in starts on `drawableTexture`.
+    clipOriginPx: simd_float2 = simd_float2(0, 0),
     prepare: (MTLRenderPassDescriptor) -> Void = { _ in },
     bindScrollOffsets: (MTLRenderCommandEncoder) -> Void
 ) -> Bool {
@@ -4564,6 +4573,7 @@ func encodeSurfaceCursorOverlay(
         backgroundAlpha: backgroundAlpha,
         fixedFloatBands: fixedFloatBands,
         fixedFloatIntervals: fixedFloatIntervals,
+        clipOriginPx: clipOriginPx,
         bindScrollOffsets: bindScrollOffsets
     )
     // The cursor is in its own layer's pixel space; applyViewport above set the

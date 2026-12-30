@@ -84,6 +84,11 @@ struct DrawableSize {
     float height;
     // Height of window chrome over the grid top; 0 leaves separators alone.
     float separatorFadePx;
+    // Where the space the scroll clip bounds and the fixed-float mask are
+    // given in starts on the render target. Zero when the pass draws that
+    // space at the target's own origin.
+    float clipOriginX;
+    float clipOriginY;
 };
 
 // Alpha factor for a DECO_SEPARATOR glyph: 0 at the surface top, 1 below the
@@ -281,9 +286,12 @@ static inline void clipScrolledContent(VSOut in, constant DrawableSize& drawable
     if (in.was_content <= 0.5) {
         return;
     }
+    // The fragment position is in render-target pixels; the bounds and the
+    // mask are in the space that starts at clipOrigin.
+    float2 pixel = in.position.xy - float2(drawableSize.clipOriginX, drawableSize.clipOriginY);
     // Convert fragment position from screen coords to NDC: screen.y is in
     // pixels from top, NDC.y goes from +1 (top) to -1 (bottom).
-    float ndc_y = 1.0 - (in.position.y / drawableSize.height) * 2.0;
+    float ndc_y = 1.0 - (pixel.y / drawableSize.height) * 2.0;
     if (ndc_y > in.content_top_y || ndc_y < in.content_bottom_y) {
         discard_fragment();
     }
@@ -292,7 +300,7 @@ static inline void clipScrolledContent(VSOut in, constant DrawableSize& drawable
     // against the mask segment's z, so a float scrolling above a lower fixed
     // float (e.g. its own backdrop) keeps drawing.
     if (fixedFloatBandCount > 0u) {
-        if (insideFixedFloatAbove(in.position.x, in.position.y, in.scroll_z, fixedFloatBands, fixedFloatBandCount, fixedFloatIntervals)) {
+        if (insideFixedFloatAbove(pixel.x, pixel.y, in.scroll_z, fixedFloatBands, fixedFloatBandCount, fixedFloatIntervals)) {
             discard_fragment();
         }
     }
