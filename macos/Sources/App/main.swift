@@ -34,7 +34,7 @@ let connectDialogEnabled = zonvieArgs.contains("--dialog")
 
 // Collect arguments that are NOT zonvie-specific (these will be passed to nvim)
 // zonvie-specific arguments:
-//   --nofork, --nvim <path>, --log <path>, --extcmdline, --extpopup, --extpopupmenu,
+//   --nofork, --nvim <path>, --log <path>, --extcmdline, --extpopup,
 //   --extmessages, --exttabline, --extwindows, --ssh=*, --ssh-identity=*,
 //   --devcontainer=*, --devcontainer-config=*, --devcontainer-rebuild,
 //   --connect-nvim=*, --remote-ui=* (alias),
@@ -95,7 +95,7 @@ do {
 
         // Check for zonvie-specific arguments
         if arg == "--nofork" || arg == "--help" || arg == "-h" ||
-           arg == "--extcmdline" || arg == "--extpopup" || arg == "--extpopupmenu" ||
+           arg == "--extcmdline" || arg == "--extpopup" ||
            arg == "--extmessages" || arg == "--exttabline" || arg == "--extwindows" ||
            arg == "--devcontainer-rebuild" || arg == "--install" || arg == "--version" ||
            arg == "--dialog" {
@@ -215,7 +215,7 @@ if zonvieArgs.contains("--help") || zonvieArgs.contains("-h") {
             --log <path>                  Write application logs to specified file path
             --log=<path>                  Same as above (equals-separated)
             --extcmdline                  Enable external command line UI
-            --extpopup, --extpopupmenu    Enable external popup menu UI
+            --extpopup                    Enable external popup menu UI
             --extmessages                 Enable external messages UI
             --exttabline                  Enable external tabline UI (Chrome-style tabs)
             --extwindows                  Enable external windows (each Neovim window as OS window)

@@ -1905,8 +1905,8 @@ final class ZonvieCore {
         }
 
         // ext_popupmenu: connection dialog (if any) > CLI flag > config file
-        let hasExtPopup = connectionConfig?.extPopupmenu ?? ((zonvieArgs.contains("--extpopup") || zonvieArgs.contains("--extpopupmenu")) || ZonvieConfig.shared.popup.external)
-        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\((zonvieArgs.contains("--extpopup") || zonvieArgs.contains("--extpopupmenu"))), config=\(ZonvieConfig.shared.popup.external))")
+        let hasExtPopup = connectionConfig?.extPopupmenu ?? (zonvieArgs.contains("--extpopup") || ZonvieConfig.shared.popup.external)
+        ZonvieCore.appLog("[start] hasExtPopup = \(hasExtPopup) (cli=\(zonvieArgs.contains("--extpopup")), config=\(ZonvieConfig.shared.popup.external))")
 
         if hasExtPopup {
             ZonvieCore.appLog("[start] enabling ext_popupmenu")

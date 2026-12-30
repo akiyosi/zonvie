@@ -1931,7 +1931,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             devcontainer_rebuild = true;
         } else if (std.mem.eql(u8, arg, "--extcmdline")) {
             ext_cmdline = true;
-        } else if (std.mem.eql(u8, arg, "--extpopup") or std.mem.eql(u8, arg, "--extpopupmenu")) {
+        } else if (std.mem.eql(u8, arg, "--extpopup")) {
             ext_popupmenu = true;
         } else if (std.mem.eql(u8, arg, "--extmessages")) {
             ext_messages = true;

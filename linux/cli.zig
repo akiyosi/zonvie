@@ -46,7 +46,7 @@ const usage =
     \\    --log <path>                  Write application logs to specified file path
     \\    --log=<path>                  Same as above (equals-separated)
     \\    --extcmdline                  Enable external command line UI
-    \\    --extpopup, --extpopupmenu    Enable external popup menu UI
+    \\    --extpopup                    Enable external popup menu UI
     \\    --extmessages                 Enable external messages UI
     \\    --exttabline                  Enable external tabline UI
     \\    --extwindows                  Enable external windows UI

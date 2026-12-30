@@ -541,7 +541,7 @@ pub fn main() u8 {
         if (std.mem.eql(u8, arg, "--extcmdline")) {
             ext_cmdline_enabled = true;
             if (applog.isEnabled()) applog.appLog("[win] --extcmdline flag detected (override config)\n", .{});
-        } else if (std.mem.eql(u8, arg, "--extpopup") or std.mem.eql(u8, arg, "--extpopupmenu")) {
+        } else if (std.mem.eql(u8, arg, "--extpopup")) {
             ext_popup_enabled = true;
             if (applog.isEnabled()) applog.appLog("[win] --extpopup flag detected (override config)\n", .{});
         } else if (std.mem.eql(u8, arg, "--extmessages")) {
