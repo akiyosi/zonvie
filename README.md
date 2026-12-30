@@ -629,17 +629,40 @@ shaders work unchanged.
   external window can have a chain of its own, like a float on the main
   window.
 
-Re-assign on `BufWinEnter` to follow the buffer in a window. A repeat of the
-current assignment sends nothing:
+To keep a chain on every window that shows a kind of buffer, re-assign
+whenever a window's buffer or that buffer's filetype changes. `BufWinEnter`
+alone is not enough: it does not fire for `:split` without an argument, for a
+filetype set or changed later, or for windows that were open before the
+autocmd existed. A repeat of the current assignment sends nothing, so calling
+`use` from all of these is cheap:
 
 ```lua
 zonvie.shader.define("paper", { paths = { "~/shaders/paper.glsl" } })
-vim.api.nvim_create_autocmd("BufWinEnter", {
+
+local function sync(win)
+  if not vim.api.nvim_win_is_valid(win) then return end
+  -- Floats are left alone (an LSP hover is a markdown buffer too).
+  if vim.api.nvim_win_get_config(win).relative ~= "" then return end
+  local md = vim.bo[vim.api.nvim_win_get_buf(win)].filetype == "markdown"
+  -- use() raises for a 17th window with a chain; that window stays plain.
+  pcall(zonvie.shader.use, md and "paper" or nil, { win = win })
+end
+
+-- A buffer entered a window, or its filetype changed while shown.
+vim.api.nvim_create_autocmd({ "BufWinEnter", "FileType" }, {
   callback = function(ev)
-    local md = vim.bo[ev.buf].filetype == "markdown"
-    zonvie.shader.use(md and "paper" or nil, { win = 0 })
+    for _, win in ipairs(vim.fn.win_findbuf(ev.buf)) do sync(win) end
   end,
 })
+-- `:split` without an argument: the new window is the current one.
+vim.api.nvim_create_autocmd("WinNew", {
+  callback = function()
+    local win = vim.api.nvim_get_current_win()
+    vim.schedule(function() sync(win) end)
+  end,
+})
+-- Windows that are already open.
+for _, win in ipairs(vim.api.nvim_list_wins()) do sync(win) end
 ```
 
 Limits:
