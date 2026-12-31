@@ -9,6 +9,7 @@ const mp = @import("msgpack.zig");
 const rpc = @import("rpc_encode.zig");
 const redraw = @import("redraw_handler.zig");
 const config = @import("config.zig");
+const grid_mod = @import("grid.zig");
 const log_mod = @import("log.zig");
 const Logger = log_mod.Logger;
 const flush = @import("flush.zig");
@@ -1951,6 +1952,94 @@ pub fn setupLastStatusReporter(self: *Core) void {
     };
 }
 
+/// Lua for setupHorizontalScrollReporter.
+///
+/// Reports, per window of the current tabpage, "zonvie_hscroll" with
+/// [winid, leftcol, text_cols, content_cols, textoff_cols], and
+/// [winid] alone for a window that closed:
+///   - text_cols: the window's width less its gutter (getwininfo's textoff);
+///   - content_cols: the display width of the longest line the window shows
+///     (topline..botline), the extent gVim's horizontal scrollbar uses; 0
+///     under 'wrap', where nothing scrolls sideways.
+/// A window is reported only when its values changed, so the autocmds may
+/// fire as often as they like. The redraw a change causes is flushed after
+/// the autocmd that reports it ran, on the same channel: the report reaches
+/// the core before the rows it describes.
+pub const horizontal_scroll_reporter_lua =
+    \\local sent = {}
+    \\local function report_win(win)
+    \\  local info = vim.fn.getwininfo(win)[1]
+    \\  if not info then return end
+    \\  local left, content = 0, 0
+    \\  if not vim.wo[win].wrap then
+    \\    left = info.leftcol or 0
+    \\    for l = info.topline, info.botline do
+    \\      local n = vim.fn.virtcol({ l, '$' }, false, win) - 1
+    \\      if n > content then content = n end
+    \\    end
+    \\  end
+    \\  local textw = info.width - info.textoff
+    \\  local key = left .. ' ' .. textw .. ' ' .. content .. ' ' .. info.textoff
+    \\  if sent[win] == key then return end
+    \\  sent[win] = key
+    \\  -- Own channel, not 0: a broadcast reaches other RPC clients too.
+    \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win, left, textw, content, info.textoff)
+    \\end
+    \\local function report()
+    \\  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    \\    pcall(report_win, win)
+    \\  end
+    \\end
+    \\report()
+    \\local grp = vim.api.nvim_create_augroup('zonvie_hscroll', { clear = true })
+    \\vim.api.nvim_create_autocmd({
+    \\  'WinScrolled', 'WinResized', 'WinEnter', 'BufWinEnter', 'TabEnter', 'VimEnter',
+    \\  'TextChanged', 'TextChangedI', 'TextChangedP', 'OptionSet',
+    \\}, { group = grp, callback = function() report() end })
+    \\vim.api.nvim_create_autocmd('WinClosed', {
+    \\  group = grp,
+    \\  callback = function(ev)
+    \\    local win = tonumber(ev.match)
+    \\    if not win then return end
+    \\    sent[win] = nil
+    \\    pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win)
+    \\  end,
+    \\})
+;
+
+/// Report every window's sideways view (Grid.horizontal_views) and keep
+/// reporting it, for a frontend that draws a horizontal scrollbar
+/// (Core.horizontal_scroll_report). Fire-and-forget; augroup clear=true keeps
+/// re-injection idempotent.
+pub fn setupHorizontalScrollReporter(self: *Core) void {
+    self.requestExecLua(horizontal_scroll_reporter_lua) catch |e| {
+        self.log.write("setupHorizontalScrollReporter: requestExecLua failed: {any}\n", .{e});
+        return;
+    };
+    self.log.write("hscroll reporter installed\n", .{});
+}
+
+/// A "zonvie_hscroll" report (horizontal_scroll_reporter_lua) into
+/// Grid.horizontal_views. Anything but [winid > 0] or [winid > 0, four
+/// integers] is dropped.
+fn handleHorizontalScrollReport(self: *Core, params: []const mp.Value) void {
+    if (params.len == 0 or params[0] != .int or params[0].int <= 0) return;
+    const win = params[0].int;
+    var view: ?grid_mod.HorizontalView = null;
+    if (params.len >= 5) {
+        for (params[1..5]) |p| if (p != .int) return;
+        view = .{
+            .leftcol = params[1].int,
+            .text_cols = params[2].int,
+            .content_cols = params[3].int,
+            .textoff_cols = params[4].int,
+        };
+    } else if (params.len != 1) return;
+    self.grid_mu.lockUncancelable(clock.io());
+    defer self.grid_mu.unlock(clock.io());
+    self.grid.setHorizontalView(win, view) catch {};
+}
+
 /// Borrow 'smoothscroll' for the duration of a trackpad gesture, and hand it
 /// back when the gesture ends.
 ///
@@ -2423,6 +2512,8 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
             const clamped: u32 = if (v <= 0) 0 else if (v > 256) 256 else @intCast(v);
             self.mousescroll_hor.store(clamped, .release);
         }
+    } else if (std.mem.eql(u8, method, "zonvie_hscroll")) {
+        handleHorizontalScrollReport(self, params);
     } else if (std.mem.eql(u8, method, "zonvie_laststatus")) {
         // 'laststatus' is 0..3; anything else keeps the last value.
         if (params.len > 0 and params[0] == .int and params[0].int >= 0 and params[0].int <= 3) {
@@ -3128,6 +3219,7 @@ pub fn runLoop(self: *Core) void {
         setupMouseScrollReporter(self);
         // Split islands read 'laststatus' to place statuslines in cards.
         setupLastStatusReporter(self);
+        if (self.horizontal_scroll_report) setupHorizontalScrollReporter(self);
         if (self.perGridFontsEnabled()) setupWindowFontHelper(self);
 
         // Unlink the shader's declared groups in this session's Neovim.

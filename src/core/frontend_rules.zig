@@ -738,6 +738,23 @@ pub fn splitLayoutWidthPx(w_px: u32, column_bar: bool, strip_px: u32, core_margi
     return w_px - strip_px + @min(core_margin_px, strip_px);
 }
 
+/// splitLayoutWidthPx for the other axis: the height to lay split islands'
+/// cards out in, for a main view `h_px` high whose horizontal scrollbar
+/// ([scrollbar] horizontal) takes a strip of `strip_px` at its bottom edge.
+/// That bar always stands in a strip of its own, so with one (`strip_px` > 0)
+/// the strip comes off and the core's margin under the last card
+/// (`core_margin_px`) is handed back. `h_px` unchanged for `strip_px` 0; at
+/// least 1 px.
+pub fn splitLayoutHeightPx(h_px: u32, strip_px: u32, core_margin_px: u32) u32 {
+    return splitLayoutWidthPx(h_px, strip_px > 0, strip_px, core_margin_px);
+}
+
+test "splitLayoutHeightPx: the horizontal bar's strip comes off, the margin under the cards is handed back" {
+    try std.testing.expectEqual(@as(u32, 900), splitLayoutHeightPx(900, 0, 6));
+    try std.testing.expectEqual(@as(u32, 900 - 16 + 6), splitLayoutHeightPx(900, 16, 6));
+    try std.testing.expectEqual(@as(u32, 1), splitLayoutHeightPx(10, 16, 6));
+}
+
 test "splitLayoutWidthPx: an overlay bar keeps the margins equal, a column bar stands beside" {
     // Windows at 1x: client 1440, strip 12 + 2 * 2, margin 6.
     try std.testing.expectEqual(@as(u32, 1440), splitLayoutWidthPx(1440, false, 16, 6));

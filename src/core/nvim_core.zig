@@ -1285,6 +1285,10 @@ pub const Core = struct {
     // Inherit CWD from parent process (when true, don't set child cwd to $HOME)
     inherit_cwd: bool = false,
 
+    // The frontend draws a horizontal scrollbar: install the reporter that
+    // feeds Grid.horizontal_views. See zonvie_core_set_horizontal_scroll_report.
+    horizontal_scroll_report: bool = false,
+
     // Background opacity for transparency (0.0 = fully transparent, 1.0 = opaque)
     background_opacity: f32 = 1.0,
 
@@ -4112,6 +4116,35 @@ pub const Core = struct {
         self.requestPageScroll(grid_id, forward) catch |e| {
             self.log.write("pageScroll err: {any}\n", .{e});
         };
+    }
+
+    /// Scroll `grid_id`'s window sideways so display column `leftcol`
+    /// (0-based) is its first text column. Fire-and-forget.
+    pub fn scrollToLeftcol(self: *Core, grid_id: i64, leftcol: i64) void {
+        self.requestScrollToLeftcol(grid_id, leftcol) catch |e| {
+            self.log.write("scrollToLeftcol err: {any}\n", .{e});
+        };
+    }
+
+    /// Non-blocking read of a grid's sideways view. Null when grid_mu is
+    /// held; 0 when the grid has none (no window, or not reported yet).
+    pub fn tryGetHorizontalViewInfo(self: *Core, grid_id: i64, out: *c_api.HorizontalViewInfo) ?i32 {
+        if (!self.grid_mu.tryLock()) return null;
+        defer self.grid_mu.unlock(clock.io());
+        return self.getHorizontalViewInfoLocked(grid_id, out);
+    }
+
+    /// tryGetHorizontalViewInfo with grid_mu already held.
+    pub fn getHorizontalViewInfoLocked(self: *Core, grid_id: i64, out: *c_api.HorizontalViewInfo) i32 {
+        const v = self.grid.getHorizontalView(grid_id) orelse return 0;
+        out.* = .{
+            .grid_id = grid_id,
+            .leftcol = v.leftcol,
+            .text_cols = v.text_cols,
+            .content_cols = v.content_cols,
+            .textoff_cols = v.textoff_cols,
+        };
+        return 1;
     }
 
     /// The grid a surface's scrollbar should show: the cursor's grid when this
@@ -7840,6 +7873,67 @@ pub const Core = struct {
         self.log.write("rpc send: nvim_exec_lua scrollToLine (id={d}) line={d} bottom={any}\n", .{ id, line, use_bottom });
     }
 
+    /// Lua for requestScrollToLeftcol; args (leftcol, winid).
+    ///
+    /// Neovim keeps the cursor in view, so a bare `leftcol` is undone on the
+    /// next redraw whenever the cursor would be left outside it. The cursor
+    /// is therefore moved first, by the rule Neovim's own horizontal wheel
+    /// follows (mouse.c do_mousescroll_horiz, then leftcol_changed):
+    ///   - when the cursor line ends left of the new view, to the longest
+    ///     line the window shows;
+    ///   - then to the nearest column of that line inside the new view,
+    ///     'sidescrolloff' kept.
+    /// A window under 'wrap' is left alone.
+    pub const scroll_to_leftcol_lua =
+        \\local col, winid = ...
+        \\local win = winid > 0 and winid or vim.api.nvim_get_current_win()
+        \\if not vim.api.nvim_win_is_valid(win) or vim.wo[win].wrap then return end
+        \\vim.api.nvim_win_call(win, function()
+        \\  local info = vim.fn.getwininfo(win)[1]
+        \\  local textw = math.max(1, info.width - info.textoff)
+        \\  local function len(l) return vim.fn.virtcol({ l, '$' }) - 1 end
+        \\  local lnum = vim.fn.line('.')
+        \\  if len(lnum) <= col then
+        \\    local best = len(lnum)
+        \\    for l = info.topline, info.botline do
+        \\      local n = len(l)
+        \\      if n > best then lnum, best = l, n end
+        \\    end
+        \\  end
+        \\  local siso = math.min(vim.wo.sidescrolloff, math.floor((textw - 1) / 2))
+        \\  local vc = vim.fn.virtcol('.')
+        \\  vc = math.max(col + 1 + siso, math.min(col + textw - siso, vc))
+        \\  if vim.fn.mode() == 't' then vim.cmd('stopinsert') end
+        \\  vim.cmd('keepjumps normal! ' .. lnum .. 'G' .. vc .. '|')
+        \\  vim.fn.winrestview({ leftcol = col })
+        \\end)
+    ;
+
+    fn requestScrollToLeftcol(self: *Core, grid_id: i64, leftcol: i64) !void {
+        const id = self.nextMsgId();
+        var buf: rpc.Buf = .empty;
+        defer buf.deinit(self.alloc);
+
+        try self.sendRequestHeader(&buf, id, "nvim_exec_lua");
+
+        // The dragged bar's window, not whichever holds the cursor.
+        const winid: i64 = blk: {
+            self.grid_mu.lockUncancelable(clock.io());
+            defer self.grid_mu.unlock(clock.io());
+            break :blk self.grid.getWinId(grid_id) orelse 0;
+        };
+
+        try rpc.packArray(&buf, self.alloc, 2);
+        try rpc.packStr(&buf, self.alloc, scroll_to_leftcol_lua);
+        try rpc.packArray(&buf, self.alloc, 2);
+        try rpc.packInt(&buf, self.alloc, @max(0, leftcol));
+        try rpc.packInt(&buf, self.alloc, winid);
+
+        try self.sendRaw(buf.items);
+
+        self.log.write("rpc send: nvim_exec_lua scrollToLeftcol (id={d}) grid={d} winid={d} leftcol={d}\n", .{ id, grid_id, winid, leftcol });
+    }
+
     /// Send page scroll via nvim_exec_lua using winsaveview/winrestview API.
     /// Resolves grid_id to a Neovim winid and uses nvim_win_call for explicit
     /// window targeting. Uses winsaveview to preserve full view state (topfill,
@@ -9824,6 +9918,37 @@ test "mousescroll report carries both the ver and hor components" {
     rpc_session.handleRpcNotification(&core, std.testing.allocator, &top_ver_only);
     try std.testing.expectEqual(@as(u32, 2), core.mousescroll_ver.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), core.mousescroll_hor.load(.acquire));
+}
+
+test "an hscroll report is read back through the window's grid, and a bare winid forgets it" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.grid.resizeGrid(2, 10, 40);
+    _ = try core.grid.setWinExternalPosAt(2, 1000, 0, 0);
+
+    var info: c_api.HorizontalViewInfo = undefined;
+    try std.testing.expectEqual(@as(i32, 0), core.getHorizontalViewInfoLocked(2, &info));
+
+    var params = [_]mp.Value{ .{ .int = 1000 }, .{ .int = 12 }, .{ .int = 36 }, .{ .int = 120 }, .{ .int = 4 } };
+    var top = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_hscroll" }, .{ .arr = &params } };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    try std.testing.expectEqual(@as(i32, 1), core.getHorizontalViewInfoLocked(2, &info));
+    try std.testing.expectEqual(c_api.HorizontalViewInfo{ .grid_id = 2, .leftcol = 12, .text_cols = 36, .content_cols = 120, .textoff_cols = 4 }, info);
+    // Another window's grid has none.
+    try std.testing.expectEqual(@as(i32, 0), core.getHorizontalViewInfoLocked(3, &info));
+
+    // A malformed report changes nothing.
+    var short = [_]mp.Value{ .{ .int = 1000 }, .{ .int = 99 } };
+    var top_short = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_hscroll" }, .{ .arr = &short } };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top_short);
+    try std.testing.expectEqual(@as(i32, 1), core.getHorizontalViewInfoLocked(2, &info));
+    try std.testing.expectEqual(@as(i64, 12), info.leftcol);
+
+    // WinClosed.
+    var closed = [_]mp.Value{.{ .int = 1000 }};
+    var top_closed = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_hscroll" }, .{ .arr = &closed } };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top_closed);
+    try std.testing.expectEqual(@as(i32, 0), core.getHorizontalViewInfoLocked(2, &info));
 }
 
 test "redraw recovery retains resize that cannot queue after fresh attach" {

@@ -1362,6 +1362,20 @@ pub const Viewport = struct {
     view_moved: bool = false,
 };
 
+/// A window's sideways view, from the "zonvie_hscroll" reporter
+/// (rpc_session.setupHorizontalScrollReporter). All in display columns.
+pub const HorizontalView = struct {
+    /// First text column shown, 0-based ('leftcol').
+    leftcol: i64 = 0,
+    /// Columns of the window that show text: its width less the gutter.
+    text_cols: i64 = 0,
+    /// Display width of the longest line the window shows; 0 under 'wrap',
+    /// where nothing scrolls sideways.
+    content_cols: i64 = 0,
+    /// The gutter (number, sign and fold columns) left of the text.
+    textoff_cols: i64 = 0,
+};
+
 /// Distinct rows one flush may stamp before the whole cell-age texture is
 /// cleared instead. Two covers the cursor row plus one wrapped continuation;
 /// anything wider is a bulk update whose ghosts would be misplaced. A core
@@ -1507,6 +1521,8 @@ pub const Grid = struct {
 
     // Viewport info per grid (from win_viewport / win_viewport_margins)
     viewport: std.AutoHashMapUnmanaged(i64, Viewport) = .{},
+    /// Keyed by Neovim window handle, not grid: the reporter knows windows.
+    horizontal_views: std.AutoHashMapUnmanaged(i64, HorizontalView) = .{},
     viewport_margins: std.AutoHashMapUnmanaged(i64, ViewportMargins) = .{},
 
     // cursor state (grid-relative)
@@ -1689,6 +1705,7 @@ pub const Grid = struct {
         self.font_releases_pending.deinit(self.alloc);
         self.font_grids_resized.deinit(self.alloc);
         self.viewport.deinit(self.alloc);
+        self.horizontal_views.deinit(self.alloc);
         self.viewport_margins.deinit(self.alloc);
 
         self.cursor_valid = false;
@@ -1774,6 +1791,7 @@ pub const Grid = struct {
         self.win_layer.deinit(self.alloc);
         self.win_layer = .{};
         self.viewport.clearRetainingCapacity();
+        self.horizontal_views.clearRetainingCapacity();
         self.viewport_margins.clearRetainingCapacity();
         self.grid_metrics.clearRetainingCapacity();
         // Slot references are dropped by Core.resetFontSlotsForNewSession.
@@ -3654,6 +3672,28 @@ pub const Grid = struct {
     pub fn getViewport(self: *const Grid, grid_id: i64) ?Viewport {
         const effective_id = if (grid_id == -1) self.cursor_grid else grid_id;
         return self.viewport.get(effective_id);
+    }
+
+    /// Record window `win`'s sideways view, or forget it (null: the window
+    /// closed). Negative fields are stored as 0.
+    pub fn setHorizontalView(self: *Grid, win: i64, view: ?HorizontalView) !void {
+        const v = view orelse {
+            _ = self.horizontal_views.remove(win);
+            return;
+        };
+        try self.horizontal_views.put(self.alloc, win, .{
+            .leftcol = @max(0, v.leftcol),
+            .text_cols = @max(0, v.text_cols),
+            .content_cols = @max(0, v.content_cols),
+            .textoff_cols = @max(0, v.textoff_cols),
+        });
+    }
+
+    /// The sideways view of `grid_id`'s window (-1: the cursor's grid). Null
+    /// for a grid with no window or one the reporter has not described.
+    pub fn getHorizontalView(self: *const Grid, grid_id: i64) ?HorizontalView {
+        const win = self.getWinId(grid_id) orelse return null;
+        return self.horizontal_views.get(win);
     }
 
     /// Get Neovim window handle (winid) for a grid.

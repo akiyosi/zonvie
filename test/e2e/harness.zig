@@ -92,6 +92,9 @@ pub const Options = struct {
     /// Plain external floats (nvim_open_win external=true) already work via
     /// ext_multigrid + win_external_pos and do NOT need this.
     ext_windows: bool = false,
+    /// Install the sideways-view reporter, as a frontend with a horizontal
+    /// scrollbar does (zonvie_core_set_horizontal_scroll_report).
+    hscroll_report: bool = false,
     /// Install deterministic per-grid font callbacks: the global cell is
     /// 10x20 px, a slot is 10x20 x scale, doubled when its size field is 28.
     font_slots: bool = false,
@@ -267,6 +270,7 @@ pub const Harness = struct {
         // Must be set before start(): requestUiAttach reads it.
         h.core.ext_windows_enabled = opts.ext_windows;
         h.core.ext_messages_enabled = opts.ext_messages;
+        h.core.horizontal_scroll_report = opts.hscroll_report;
         if (opts.msg_routes) |routes| h.core.msg_config.messages.routes = routes;
         if (opts.msg_views) |views| h.core.msg_config.messages.views = views;
 
@@ -1343,6 +1347,13 @@ pub const Harness = struct {
             return @intCast(vp.topline);
         }
         return 0;
+    }
+
+    /// The sideways view the reporter last described for a grid's window.
+    pub fn horizontalView(h: *Harness, grid_id: i64) ?zc.grid_mod.HorizontalView {
+        h.core.grid_mu.lockUncancelable(zc.clock.io());
+        defer h.core.grid_mu.unlock(zc.clock.io());
+        return h.core.grid.getHorizontalView(grid_id);
     }
 
     /// Get the scroll_delta reported by the last win_viewport event for a grid.

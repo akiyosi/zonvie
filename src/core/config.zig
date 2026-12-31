@@ -246,6 +246,16 @@ pub const Config = struct {
         /// `column` reserves a strip beside the grid for the bar; `overlay`
         /// draws it over the rightmost cells.
         layout: ScrollbarLayout = .overlay,
+        /// A second bar along the bottom of each surface for a 'nowrap'
+        /// window's sideways view. It always stands in a strip of its own
+        /// under the grid, whatever `layout` says: drawn over the grid it
+        /// would cover the statusline or the command line.
+        horizontal: bool = false,
+
+        /// Whether the horizontal bar and its strip are there.
+        pub fn isHorizontal(self: ScrollbarConfig) bool {
+            return self.enabled and self.horizontal;
+        }
 
         pub fn hasMode(self: ScrollbarConfig, mode: []const u8) bool {
             var it = std.mem.splitScalar(u8, self.show_mode, ',');
@@ -520,6 +530,7 @@ pub const Config = struct {
             if (s.show_mode) |m| self.scrollbar.show_mode = alloc.dupe(u8, m) catch self.scrollbar.show_mode;
             if (s.opacity) |o| self.scrollbar.opacity = @max(0.0, @min(1.0, o));
             if (s.delay) |d| self.scrollbar.delay = @max(0.1, @min(10.0, d));
+            if (s.horizontal) |h| self.scrollbar.horizontal = h;
             if (s.layout) |v| {
                 if (std.mem.eql(u8, v, "overlay")) {
                     self.scrollbar.layout = .overlay;
@@ -1017,6 +1028,7 @@ const TomlScrollbar = struct {
     opacity: ?f32 = null,
     delay: ?f32 = null,
     layout: ?[]const u8 = null,
+    horizontal: ?bool = null,
 };
 
 const TomlCmdline = struct {
@@ -1151,6 +1163,7 @@ else "") ++
     \\        opacity         Scrollbar opacity (0.0-1.0)
     \\        delay           Seconds before hiding in "scroll" mode
     \\        layout          "overlay" (over the grid) or "column" (a strip beside it) (default: "overlay")
+    \\        horizontal      Also show a horizontal bar, in a strip under the grid (default: false)
     \\
     \\
     \\    [scroll]
@@ -1464,6 +1477,29 @@ test "scrollbar.layout parses both values, ignores unknown ones, and needs the b
     );
     defer disabled.deinit();
     try std.testing.expect(!disabled.scrollbar.isColumn());
+}
+
+test "scrollbar.horizontal is off by default and needs the bar enabled" {
+    var def = try parseForTest(std.testing.allocator, "");
+    defer def.deinit();
+    try std.testing.expect(!def.scrollbar.isHorizontal());
+
+    var on = try parseForTest(std.testing.allocator,
+        \\[scrollbar]
+        \\horizontal = true
+    );
+    defer on.deinit();
+    try std.testing.expect(on.scrollbar.isHorizontal());
+    // Its strip does not depend on the vertical bar's layout.
+    try std.testing.expect(!on.scrollbar.isColumn());
+
+    var disabled = try parseForTest(std.testing.allocator,
+        \\[scrollbar]
+        \\enabled = false
+        \\horizontal = true
+    );
+    defer disabled.deinit();
+    try std.testing.expect(!disabled.scrollbar.isHorizontal());
 }
 
 test "tabline cards default on, card_provider default off, both parse" {

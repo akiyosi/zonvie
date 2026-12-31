@@ -1,0 +1,68 @@
+// hscroll_report — what the horizontal scrollbar is drawn from and what its
+// drag asks for, against a real Neovim:
+//   * the injected reporter describes a 'nowrap' window's sideways view
+//     (leftcol, text width, longest shown line, gutter) and keeps it current
+//     through scrolling, edits and option changes;
+//   * under 'wrap' it reports nothing to scroll;
+//   * scrollToLeftcol lands on the column it names, also when the cursor's
+//     own line is too short to be scrolled that far (the cursor then moves to
+//     the longest shown line, as under Neovim's horizontal wheel).
+
+const std = @import("std");
+const Harness = @import("../harness.zig").Harness;
+const zc = @import("zonvie_core");
+const View = zc.grid_mod.HorizontalView;
+
+fn waitView(h: *Harness, g: i64, want: View) !void {
+    const Ctx = struct { g: i64, want: View };
+    h.waitUntil(Ctx{ .g = g, .want = want }, struct {
+        fn check(c: Ctx, hh: *Harness) bool {
+            const v = hh.horizontalView(c.g) orelse return false;
+            return std.meta.eql(v, c.want);
+        }
+    }.check, h.opts.timeout_ms) catch |e| {
+        std.debug.print("[e2e] hscroll_report: want {any}, have {any}\n", .{ want, h.horizontalView(g) });
+        return e;
+    };
+}
+
+pub fn run(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{ .cols = 40, .hscroll_report = true });
+    defer h.deinit();
+    const g = h.winGrid();
+
+    try h.command("set nowrap sidescroll=1 sidescrolloff=0");
+    try h.command("call setline(1, [repeat('x', 100), 'ab', repeat('y', 60)])");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+
+    // A scroll Neovim makes itself.
+    try h.command("normal! 10zl");
+    try waitView(h, g, .{ .leftcol = 10, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+
+    // The bar's drag.
+    h.core.scrollToLeftcol(g, 55);
+    try waitView(h, g, .{ .leftcol = 55, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+    h.core.scrollToLeftcol(g, 0);
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+
+    // From a line that ends left of the target: the cursor goes to the
+    // longest shown line and the view still lands.
+    try h.command("normal! 2G0");
+    h.core.scrollToLeftcol(g, 30);
+    try waitView(h, g, .{ .leftcol = 30, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+    try h.waitCursor(0, 0, h.opts.timeout_ms);
+
+    // An edit that shortens the longest line.
+    h.core.scrollToLeftcol(g, 0);
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 40, .content_cols = 100, .textoff_cols = 0 });
+    try h.command("call setline(1, 'short')");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 40, .content_cols = 60, .textoff_cols = 0 });
+
+    // The gutter comes off the text width.
+    try h.command("set number");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 60, .textoff_cols = 4 });
+
+    // Under 'wrap' nothing scrolls sideways.
+    try h.command("set wrap");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 0, .textoff_cols = 4 });
+}

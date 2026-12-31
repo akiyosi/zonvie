@@ -404,6 +404,40 @@ ZONVIE_API void zonvie_core_scrollbar_drag_target(
     int64_t line_count,
     zonvie_scrollbar_drag_target *out);
 
+/* The horizontal bar's knob for a window whose text area is text_cols wide,
+   shows from display column leftcol (0-based) and whose longest shown line is
+   content_cols wide (zonvie_horizontal_view_info). scroll_position is 0 at
+   the left end of the travel, 1 at the right.
+   Not scrollable exactly when the longest line fits and the view is at column
+   0, and for text_cols <= 0. Neovim lets a view scroll past the longest line;
+   the track then stands for the columns up to the view's right edge, so the
+   knob stays inside it, at the right end.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API void zonvie_core_hscrollbar_metrics(
+    int64_t leftcol,
+    int64_t text_cols,
+    int64_t content_cols,
+    zonvie_scrollbar_metrics *out);
+
+/* The leftcol a horizontal knob at `ratio` of its travel (0 left, 1 right;
+   clamped, NaN is 0) names, for the view zonvie_core_hscrollbar_metrics
+   describes: the knob drawn at that call's scroll_position names the leftcol
+   it was given. Pass the result to zonvie_core_scroll_to_leftcol.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API int64_t zonvie_core_hscrollbar_drag_leftcol(
+    double ratio, int64_t leftcol, int64_t text_cols, int64_t content_cols);
+
+/* The leftcol a press on the track beside the knob asks for: the text width
+   less two columns toward `forward` (right), never below 0 and never past
+   the column that brings the longest line's end to the right edge (a view
+   already past it stays).
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API int64_t zonvie_core_hscrollbar_page_leftcol(
+    bool forward, int64_t leftcol, int64_t text_cols, int64_t content_cols);
+
 /* One OS window for the window-layout plan: top-left origin, Y growing down,
    in whatever unit the frontend uses (only comparisons and top-left positions
    matter, so a Y-up frontend passes y = -maxY). `id` is the frontend's own. */

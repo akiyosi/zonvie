@@ -62,6 +62,7 @@ const pairs = .{
     .{ c.zonvie_msg_show_chrome, frontend_rules.MsgShowChrome },
     .{ c.zonvie_scroll_spring, scroll_ease.Spring },
     .{ c.zonvie_viewport_info, c_api.ViewportInfo },
+    .{ c.zonvie_horizontal_view_info, c_api.HorizontalViewInfo },
     .{ c.zonvie_glow_pass, glow_chain.Pass },
     .{ c.zonvie_glow_chain, glow_chain.Chain },
     .{ c.zonvie_route_result, c_api.zonvie_route_result },

@@ -436,6 +436,15 @@ pub const ViewportInfo = extern struct {
     scroll_delta: i64, // Lines scrolled since last update
 };
 
+/// zonvie_horizontal_view_info: a window's sideways view, in display columns.
+pub const HorizontalViewInfo = extern struct {
+    grid_id: i64,
+    leftcol: i64,
+    text_cols: i64,
+    content_cols: i64,
+    textoff_cols: i64,
+};
+
 // ext_cmdline types
 /// A single highlighted chunk in cmdline content.
 pub const CmdlineChunk = extern struct {
@@ -3212,6 +3221,59 @@ pub export fn zonvie_core_scroll_to_line(
     box.core.scrollToLine(grid_id, line, use_bottom);
 }
 
+/// zonvie_core_set_horizontal_scroll_report (include/zonvie_core.h).
+pub export fn zonvie_core_set_horizontal_scroll_report(p: ?*zonvie_core, enabled: i32) callconv(.c) void {
+    if (p == null) return;
+    asBox(p.?).core.horizontal_scroll_report = (enabled != 0);
+}
+
+/// zonvie_core_try_get_horizontal_view: 1 found, 0 none, -1 lock busy.
+pub export fn zonvie_core_try_get_horizontal_view(
+    p: ?*zonvie_core,
+    grid_id: i64,
+    out: ?*HorizontalViewInfo,
+) callconv(.c) i32 {
+    if (p == null or out == null) return -1;
+    return asBox(p.?).core.tryGetHorizontalViewInfo(grid_id, out.?) orelse -1;
+}
+
+/// zonvie_core_get_horizontal_view_locked: inside a flush callback only.
+pub export fn zonvie_core_get_horizontal_view_locked(
+    p: ?*zonvie_core,
+    grid_id: i64,
+    out: ?*HorizontalViewInfo,
+) callconv(.c) i32 {
+    if (p == null or out == null) return 0;
+    const box = asBox(p.?);
+    std.debug.assert(box.core.onRedrawThread());
+    return box.core.getHorizontalViewInfoLocked(grid_id, out.?);
+}
+
+/// zonvie_core_scroll_to_leftcol (include/zonvie_core.h).
+pub export fn zonvie_core_scroll_to_leftcol(p: ?*zonvie_core, grid_id: i64, leftcol: i64) callconv(.c) void {
+    if (p == null) return;
+    asBox(p.?).core.scrollToLeftcol(grid_id, leftcol);
+}
+
+/// zonvie_core_hscrollbar_metrics, _drag_leftcol, _page_leftcol
+/// (include/zonvie_frontend.h): scrollbar_metrics' horizontal rules. Pure.
+pub export fn zonvie_core_hscrollbar_metrics(
+    leftcol: i64,
+    text_cols: i64,
+    content_cols: i64,
+    out: ?*scrollbar_metrics.Metrics,
+) callconv(.c) void {
+    if (out) |o| o.* = scrollbar_metrics.computeHorizontal(leftcol, text_cols, content_cols);
+}
+
+pub export fn zonvie_core_hscrollbar_drag_leftcol(ratio: f64, leftcol: i64, text_cols: i64, content_cols: i64) callconv(.c) i64 {
+    return scrollbar_metrics.dragLeftcol(ratio, leftcol, text_cols, content_cols);
+}
+
+pub export fn zonvie_core_hscrollbar_page_leftcol(forward: bool, leftcol: i64, text_cols: i64, content_cols: i64) callconv(.c) i64 {
+    return scrollbar_metrics.pageLeftcol(forward, leftcol, text_cols, content_cols);
+}
+
 /// Scroll a window by one page (Neovim's <C-f>/<C-b>).
 /// grid_id: target grid (-1 for cursor grid / current window).
 /// forward: true for page down, false for page up.
@@ -3734,6 +3796,8 @@ pub const zonvie_config_values = extern struct {
     // Config.WindowConfig.splitIslands: island_mode "split" under a unified
     // titlebar, the one place that rule is applied.
     window_split_islands: bool = cfg_defaults.window.splitIslands(),
+    // scrollbar: the horizontal bar and its strip (ScrollbarConfig.isHorizontal)
+    scrollbar_horizontal: bool = cfg_defaults.scrollbar.isHorizontal(),
     // scroll: ease scrolled rows into place
     scroll_animation: bool = cfg_defaults.scroll.animation,
 };
@@ -3861,6 +3925,7 @@ fn buildConfigValues(alloc: std.mem.Allocator, cfg: *const config.Config) zonvie
         .window_titlebar_style = @intFromEnum(cfg.window.titlebar_style),
         .scrollbar_layout = @intFromEnum(cfg.scrollbar.layout),
         .window_split_islands = cfg.window.splitIslands(),
+        .scrollbar_horizontal = cfg.scrollbar.isHorizontal(),
         .scroll_animation = cfg.scroll.animation,
     };
 }
