@@ -1908,16 +1908,32 @@ test "the unified title band shifts a sidebar surface down as well" {
 }
 
 test "externalCardLayoutPx: the card fills the client less its margin, the strip replaces the right padding" {
-    try std.testing.expect(helpers.externalCardLayoutPx(false, false, 1.0) == null);
+    try std.testing.expect(helpers.externalCardLayoutPx(false, false, false, 1.0) == null);
     const rules = core.frontend_rules;
     const m = rules.island_margin_pt * 2;
     const p = rules.island_padding_pt * 2;
-    const l = helpers.externalCardLayoutPx(true, false, 2.0).?;
+    const l = helpers.externalCardLayoutPx(true, false, false, 2.0).?;
     try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m, .top = m, .right = m, .bottom = m }, l.card);
     try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m + p, .top = m + p, .right = m + p, .bottom = m + p }, l.grid);
-    const col = helpers.externalCardLayoutPx(true, true, 2.0).?;
+    const col = helpers.externalCardLayoutPx(true, true, false, 2.0).?;
     try std.testing.expectEqual(m, col.grid.right);
     try std.testing.expectEqual(m + p, col.grid.left);
+    try std.testing.expectEqual(m + p, col.grid.bottom);
+}
+
+test "externalCardLayoutPx: the horizontal bar's strip replaces the bottom padding" {
+    const rules = core.frontend_rules;
+    const m = rules.island_margin_pt * 2;
+    const p = rules.island_padding_pt * 2;
+    const row = helpers.externalCardLayoutPx(true, false, true, 2.0).?;
+    try std.testing.expectEqual(m, row.grid.bottom);
+    try std.testing.expectEqual(m + p, row.grid.right);
+    try std.testing.expectEqual(m + p, row.grid.top);
+    // The card itself keeps its edges.
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = m, .top = m, .right = m, .bottom = m }, row.card);
+    const both = helpers.externalCardLayoutPx(true, true, true, 2.0).?;
+    try std.testing.expectEqual(m, both.grid.bottom);
+    try std.testing.expectEqual(m, both.grid.right);
 }
 
 test "a blink-off frame draws no cursor vertices" {
@@ -2487,5 +2503,213 @@ test "scrollbarTakesPointer: always mode always, otherwise only while drawn" {
     try std.testing.expect(!takes(false, 0.001));
     try std.testing.expect(takes(false, 0.15));
     try std.testing.expect(takes(false, 1.0));
+}
+
+/// The bars' chrome at 1x: 12 px thick, 2 px margins, a 20 px shortest knob.
+const bar_chrome: helpers.ScrollbarChromePx = .{ .thickness_px = 12, .margin_px = 2, .min_knob_px = 20 };
+
+test "scrollbarTrackPx: the vertical track runs down the right edge, the horizontal one along the bottom" {
+    const track = helpers.scrollbarTrackPx;
+    try std.testing.expectEqual(@as(f32, 16), bar_chrome.stripPx());
+
+    const v = track(.vertical, 800, 600, .{}, bar_chrome);
+    try std.testing.expectEqual(helpers.ScrollbarTrackPx{ .left = 786, .top = 2, .right = 798, .bottom = 598 }, v);
+    const h = track(.horizontal, 800, 600, .{}, bar_chrome);
+    try std.testing.expectEqual(helpers.ScrollbarTrackPx{ .left = 2, .top = 586, .right = 798, .bottom = 598 }, h);
+
+    // The vertical bar ends above the horizontal bar's strip, and the
+    // horizontal one left of a "column" vertical bar's: the two never share
+    // a pixel.
+    const v_above = track(.vertical, 800, 600, .{ .top = 32, .bottom = 16 }, bar_chrome);
+    try std.testing.expectEqual(helpers.ScrollbarTrackPx{ .left = 786, .top = 34, .right = 798, .bottom = 582 }, v_above);
+    const h_beside = track(.horizontal, 800, 600, .{ .left = 200, .right = 16 }, bar_chrome);
+    try std.testing.expectEqual(helpers.ScrollbarTrackPx{ .left = 202, .top = 586, .right = 782, .bottom = 598 }, h_beside);
+    try std.testing.expect(v_above.bottom <= h_beside.top);
+    try std.testing.expect(h_beside.right <= v_above.left);
+
+    // In an editor card both stand inside its margin.
+    const h_card = track(.horizontal, 800, 600, .{ .left = 12, .right = 12, .bottom = 6 }, bar_chrome);
+    try std.testing.expectEqual(helpers.ScrollbarTrackPx{ .left = 14, .top = 580, .right = 786, .bottom = 592 }, h_card);
+}
+
+test "scrollbarTrackDamageRect: whole pixels inside the client, null where no pixel is left" {
+    const damage = helpers.scrollbarTrackDamageRect;
+    const track = helpers.scrollbarTrackPx;
+    try std.testing.expectEqual(
+        TestRect{ .left = 786, .top = 2, .right = 798, .bottom = 598 },
+        damage(TestRect, track(.vertical, 800, 600, .{}, bar_chrome), 800, 600).?,
+    );
+    try std.testing.expectEqual(
+        TestRect{ .left = 2, .top = 586, .right = 798, .bottom = 598 },
+        damage(TestRect, track(.horizontal, 800, 600, .{}, bar_chrome), 800, 600).?,
+    );
+    // Fractional chrome (1.25x): floor the near edge, ceil the far one.
+    const chrome_125: helpers.ScrollbarChromePx = .{ .thickness_px = 15, .margin_px = 2.5, .min_knob_px = 25 };
+    try std.testing.expectEqual(
+        TestRect{ .left = 2, .top = 582, .right = 798, .bottom = 598 },
+        damage(TestRect, track(.horizontal, 800, 600, .{}, chrome_125), 800, 600).?,
+    );
+    // A client shorter than the strip: the track is cut at the client's top.
+    try std.testing.expectEqual(
+        TestRect{ .left = 2, .top = 0, .right = 798, .bottom = 8 },
+        damage(TestRect, track(.horizontal, 800, 10, .{}, bar_chrome), 800, 10).?,
+    );
+    // No pixel left: a client the margins use up, insets wider than the
+    // client, an empty client.
+    try std.testing.expect(damage(TestRect, track(.horizontal, 4, 600, .{}, bar_chrome), 4, 600) == null);
+    try std.testing.expect(damage(TestRect, track(.horizontal, 800, 600, .{ .left = 500, .right = 400 }, bar_chrome), 800, 600) == null);
+    try std.testing.expect(damage(TestRect, track(.vertical, 800, 2, .{}, bar_chrome), 800, 2) == null);
+    try std.testing.expect(damage(TestRect, track(.horizontal, 0, 0, .{}, bar_chrome), 0, 0) == null);
+}
+
+test "scrollbarGeometry: the knob stays inside the track at both ends of the travel" {
+    const geometry = helpers.scrollbarGeometry;
+    const h_track = helpers.scrollbarTrackPx(.horizontal, 800, 600, .{}, bar_chrome);
+
+    // A quarter of the content shown, at the left end.
+    const left = geometry(.horizontal, h_track, true, 0.25, 0.0, 20);
+    try std.testing.expect(left.is_scrollable);
+    try std.testing.expectEqual(@as(f32, 2), left.knob_start);
+    try std.testing.expectEqual(@as(f32, 2 + 199), left.knob_end);
+    try std.testing.expectEqual(@as(f32, 796 - 199), left.knobTravelPx());
+    // At the right end the knob ends where the track does.
+    const right = geometry(.horizontal, h_track, true, 0.25, 1.0, 20);
+    try std.testing.expectEqual(@as(f32, 798), right.knob_end);
+    try std.testing.expectEqual(@as(f32, 798 - 199), right.knob_start);
+    // A view scrolled past its content reports a position the core clamps
+    // to 1; a raw value past either end is clamped here too.
+    try std.testing.expectEqual(right, geometry(.horizontal, h_track, true, 0.25, 3.5, 20));
+    try std.testing.expectEqual(left, geometry(.horizontal, h_track, true, 0.25, -1.0, 20));
+    // The knob is across the track's whole thickness, less its inset.
+    try std.testing.expectEqual([4]f32{ 2, 586, 201, 598 }, left.knobRectPx(0));
+    try std.testing.expectEqual([4]f32{ 2, 587, 201, 597 }, left.knobRectPx(1));
+
+    // A sliver of the content shown: the knob keeps its shortest length.
+    const sliver = geometry(.horizontal, h_track, true, 0.001, 0.5, 20);
+    try std.testing.expectEqual(@as(f32, 20), sliver.knob_end - sliver.knob_start);
+    try std.testing.expectEqual(@as(f32, 2 + (796 - 20) / 2), sliver.knob_start);
+
+    // The vertical bar is the same rule along y.
+    const v_track = helpers.scrollbarTrackPx(.vertical, 800, 600, .{}, bar_chrome);
+    const bottom = geometry(.vertical, v_track, true, 0.5, 1.0, 20);
+    try std.testing.expectEqual(@as(f32, 598), bottom.knob_end);
+    try std.testing.expectEqual(@as(f32, 598 - 298), bottom.knob_start);
+    try std.testing.expectEqual([4]f32{ 787, 300, 797, 598 }, bottom.knobRectPx(1));
+}
+
+test "scrollbarGeometry: nothing scrollable and a tiny client leave a knob that spans the track" {
+    const geometry = helpers.scrollbarGeometry;
+    const h_track = helpers.scrollbarTrackPx(.horizontal, 800, 600, .{}, bar_chrome);
+    // Nothing scrolls sideways (the longest line fits, or 'wrap').
+    const still = geometry(.horizontal, h_track, false, 1.0, 0.0, 20);
+    try std.testing.expect(!still.is_scrollable);
+    try std.testing.expectEqual(@as(f32, 2), still.knob_start);
+    try std.testing.expectEqual(@as(f32, 798), still.knob_end);
+    try std.testing.expectEqual(@as(f32, 0), still.knobTravelPx());
+
+    // A track shorter than the shortest knob: the knob is the track, with
+    // no travel, and still inside it.
+    const short = geometry(.horizontal, helpers.scrollbarTrackPx(.horizontal, 20, 600, .{}, bar_chrome), true, 0.25, 1.0, 20);
+    try std.testing.expect(short.is_scrollable);
+    try std.testing.expectEqual(@as(f32, 2), short.knob_start);
+    try std.testing.expectEqual(@as(f32, 18), short.knob_end);
+    try std.testing.expectEqual(@as(f32, 0), short.knobTravelPx());
+
+    // A client the margins use up has no track: not scrollable.
+    const gone = geometry(.horizontal, helpers.scrollbarTrackPx(.horizontal, 4, 600, .{}, bar_chrome), true, 0.25, 0.5, 20);
+    try std.testing.expect(!gone.is_scrollable);
+    try std.testing.expectEqual(helpers.ScrollbarHit.none, helpers.scrollbarHit(gone, true, 2, 590));
+}
+
+test "scrollbarHit: the knob, the track on either side of it, and nothing outside the track" {
+    const hit = helpers.scrollbarHit;
+    const Hit = helpers.ScrollbarHit;
+    const h_track = helpers.scrollbarTrackPx(.horizontal, 800, 600, .{}, bar_chrome);
+    // Knob over x 300.5 .. 499.5.
+    const geom = helpers.scrollbarGeometry(.horizontal, h_track, true, 0.25, 0.5, 20);
+    try std.testing.expectEqual(Hit.knob, hit(geom, false, 400, 590));
+    try std.testing.expectEqual(Hit.knob, hit(geom, false, 301, 586));
+    try std.testing.expectEqual(Hit.track_before, hit(geom, false, 300, 590));
+    try std.testing.expectEqual(Hit.track_before, hit(geom, false, 2, 598));
+    try std.testing.expectEqual(Hit.track_after, hit(geom, false, 500, 590));
+    try std.testing.expectEqual(Hit.track_after, hit(geom, false, 798, 590));
+    // The margins and the grid above the strip are not the track.
+    try std.testing.expectEqual(Hit.none, hit(geom, false, 1, 590));
+    try std.testing.expectEqual(Hit.none, hit(geom, false, 799, 590));
+    try std.testing.expectEqual(Hit.none, hit(geom, false, 400, 585));
+    try std.testing.expectEqual(Hit.none, hit(geom, false, 400, 599));
+
+    // The vertical bar reads y.
+    const v_geom = helpers.scrollbarGeometry(.vertical, helpers.scrollbarTrackPx(.vertical, 800, 600, .{}, bar_chrome), true, 0.5, 0.0, 20);
+    try std.testing.expectEqual(Hit.knob, hit(v_geom, false, 790, 100));
+    try std.testing.expectEqual(Hit.track_after, hit(v_geom, false, 790, 400));
+    try std.testing.expectEqual(Hit.none, hit(v_geom, false, 400, 100));
+}
+
+test "scrollbarHit: with nothing to scroll, the track is the bar's in always mode only" {
+    const hit = helpers.scrollbarHit;
+    const Hit = helpers.ScrollbarHit;
+    for ([_]helpers.ScrollbarAxis{ .vertical, .horizontal }) |axis| {
+        const geom = helpers.scrollbarGeometry(axis, helpers.scrollbarTrackPx(axis, 800, 600, .{}, bar_chrome), false, 1.0, 0.0, 20);
+        const x: i32 = if (axis == .vertical) 790 else 400;
+        const y: i32 = if (axis == .vertical) 300 else 590;
+        try std.testing.expectEqual(Hit.knob, hit(geom, true, x, y));
+        try std.testing.expectEqual(Hit.none, hit(geom, true, 400, 300));
+        try std.testing.expectEqual(Hit.none, hit(geom, false, x, y));
+    }
+    // No viewport yet: there is no track.
+    try std.testing.expectEqual(Hit.none, hit(helpers.ScrollbarGeometry.none, true, 0, 0));
+}
+
+test "scrollbarDragRatio: the grabbed point of the knob stays under the pointer" {
+    const ratio = helpers.scrollbarDragRatio;
+    const h_track = helpers.scrollbarTrackPx(.horizontal, 800, 600, .{}, bar_chrome);
+    // Knob 199 px long on a 796 px track: 597 px of travel from x = 2.
+    const geom = helpers.scrollbarGeometry(.horizontal, h_track, true, 0.25, 0.0, 20);
+    // Grabbed 50 px into the knob.
+    try std.testing.expectEqual(@as(f64, 0.0), ratio(geom, 52, 50).?);
+    try std.testing.expectEqual(@as(f64, 1.0), ratio(geom, 2 + 597 + 50, 50).?);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), ratio(geom, 2 + 298.5 + 50, 50).?, 1e-6);
+    // Past either end of the travel the ratio is clamped.
+    try std.testing.expectEqual(@as(f64, 0.0), ratio(geom, -400, 50).?);
+    try std.testing.expectEqual(@as(f64, 1.0), ratio(geom, 5000, 50).?);
+
+    // No travel: nothing scrollable, or a knob that fills the track.
+    try std.testing.expect(ratio(helpers.scrollbarGeometry(.horizontal, h_track, false, 1.0, 0.0, 20), 400, 0) == null);
+    try std.testing.expect(ratio(helpers.scrollbarGeometry(.horizontal, h_track, true, 1.0, 0.0, 20), 400, 0) == null);
+    const short = helpers.scrollbarGeometry(.horizontal, helpers.scrollbarTrackPx(.horizontal, 20, 600, .{}, bar_chrome), true, 0.25, 0.0, 20);
+    try std.testing.expect(ratio(short, 10, 0) == null);
+}
+
+test "hscrollbarStripContains: the whole band under the grid, drawn or not, and the corner under a column bar" {
+    const in_strip = helpers.hscrollbarStripContains;
+    // The band is y 584 .. 599 of a 600 px client.
+    try std.testing.expect(in_strip(800, 600, .{}, 0, bar_chrome, 400, 584));
+    try std.testing.expect(in_strip(800, 600, .{}, 0, bar_chrome, 400, 599));
+    try std.testing.expect(in_strip(800, 600, .{}, 0, bar_chrome, 0, 590));
+    try std.testing.expect(in_strip(800, 600, .{}, 0, bar_chrome, 799, 590));
+    // The margins are the strip's too, though no track is there.
+    try std.testing.expect(in_strip(800, 600, .{}, 0, bar_chrome, 1, 585));
+    // The last grid row above it is not.
+    try std.testing.expect(!in_strip(800, 600, .{}, 0, bar_chrome, 400, 583));
+    try std.testing.expect(!in_strip(800, 600, .{}, 0, bar_chrome, 400, 600));
+
+    // Beside a left sidebar and a "column" vertical bar: the sidebar keeps
+    // its points, the corner under the vertical bar's strip is the band's.
+    const lane: helpers.ScrollbarLanePx = .{ .left = 200, .right = 16 };
+    try std.testing.expect(!in_strip(800, 600, lane, 16, bar_chrome, 199, 590));
+    try std.testing.expect(in_strip(800, 600, lane, 16, bar_chrome, 200, 590));
+    try std.testing.expect(in_strip(800, 600, lane, 16, bar_chrome, 790, 590));
+    try std.testing.expect(!in_strip(800, 600, lane, 0, bar_chrome, 790, 590));
+
+    // In an editor card the band stands above the card's margin.
+    const card: helpers.ScrollbarLanePx = .{ .left = 12, .right = 12, .bottom = 6 };
+    try std.testing.expect(!in_strip(800, 600, card, 0, bar_chrome, 400, 594));
+    try std.testing.expect(in_strip(800, 600, card, 0, bar_chrome, 400, 593));
+    try std.testing.expect(in_strip(800, 600, card, 0, bar_chrome, 400, 578));
+    try std.testing.expect(!in_strip(800, 600, card, 0, bar_chrome, 400, 577));
+
+    // A client shorter than the strip is all strip.
+    try std.testing.expect(in_strip(800, 10, .{}, 0, bar_chrome, 400, 0));
 }
 

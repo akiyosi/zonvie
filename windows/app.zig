@@ -63,6 +63,13 @@ pub const zonvie_scrollbar_drag_target = core.zonvie_scrollbar_drag_target;
 pub const zonvie_core_popupmenu_top = core.zonvie_core_popupmenu_top;
 pub const zonvie_core_cmdline_popupmenu_top = core.zonvie_core_cmdline_popupmenu_top;
 pub const zonvie_core_scroll_to_line = core.zonvie_core_scroll_to_line;
+pub const HorizontalViewInfo = core.HorizontalViewInfo;
+pub const zonvie_core_set_horizontal_scroll_report = core.zonvie_core_set_horizontal_scroll_report;
+pub const zonvie_core_try_get_horizontal_view = core.zonvie_core_try_get_horizontal_view;
+pub const zonvie_core_hscrollbar_metrics = core.zonvie_core_hscrollbar_metrics;
+pub const zonvie_core_hscrollbar_drag_leftcol = core.zonvie_core_hscrollbar_drag_leftcol;
+pub const zonvie_core_hscrollbar_page_leftcol = core.zonvie_core_hscrollbar_page_leftcol;
+pub const zonvie_core_scroll_to_leftcol = core.zonvie_core_scroll_to_leftcol;
 pub const zonvie_core_page_scroll = core.zonvie_core_page_scroll;
 pub const zonvie_core_send_mouse_input = core.zonvie_core_send_mouse_input;
 pub const zonvie_core_update_layout_px = core.zonvie_core_update_layout_px;
@@ -315,6 +322,14 @@ pub const TIMER_COPY_BUTTON_REVERT: c.UINT_PTR = 21;
 pub const COPY_BUTTON_REVERT_MS: c.UINT = 800;
 /// One-shot trailing send of a knob drag position the throttle held back.
 pub const TIMER_SCROLLBAR_DRAG_FLUSH: c.UINT_PTR = 22;
+/// The horizontal bar's auto-hide, fade, track repeat and drag flush: the
+/// counterparts of TIMER_SCROLLBAR_AUTOHIDE, _FADE, _REPEAT and _DRAG_FLUSH.
+/// Both bars of a surface run on its one window, so each has ids of its own
+/// (ui/scrollbar.zig maps an id to its bar).
+pub const TIMER_HSCROLLBAR_AUTOHIDE: c.UINT_PTR = 28;
+pub const TIMER_HSCROLLBAR_FADE: c.UINT_PTR = 29;
+pub const TIMER_HSCROLLBAR_REPEAT: c.UINT_PTR = 30;
+pub const TIMER_HSCROLLBAR_DRAG_FLUSH: c.UINT_PTR = 31;
 /// One-shot re-read for a copy click whose grid try-lock was busy.
 pub const TIMER_COPY_BUTTON_RETRY: c.UINT_PTR = 23;
 /// A reused decorated window is shown cloaked and uncloaked by its first
@@ -354,6 +369,32 @@ pub fn scrollbarMinKnobHeight(dpi_scale: f32) f32 {
 }
 pub fn scrollbarReservedWidth(dpi_scale: f32) f32 {
     return scrollbarWidth(dpi_scale) + scrollbarMargin(dpi_scale) * 2;
+}
+/// Both bars' chrome at a surface's DPI scale; its stripPx is
+/// scrollbarReservedWidth.
+pub fn scrollbarChromePx(dpi_scale: f32) render_pipeline_helpers.ScrollbarChromePx {
+    return .{
+        .thickness_px = scrollbarWidth(dpi_scale),
+        .margin_px = scrollbarMargin(dpi_scale),
+        .min_knob_px = scrollbarMinKnobHeight(dpi_scale),
+    };
+}
+/// Height of the strip the horizontal bar ([scrollbar] horizontal) stands in
+/// under a surface's grid, 0 without one. As thick as a "column" vertical
+/// bar's strip is wide. The bar never draws over the grid, so every site that
+/// derives rows from a client height takes this off.
+pub fn hscrollbarStripPx(cfg: core.config.Config.ScrollbarConfig, dpi_scale: f32) u32 {
+    return if (cfg.isHorizontal()) @intFromFloat(scrollbarReservedWidth(dpi_scale)) else 0;
+}
+
+test "hscrollbarStripPx: a strip as thick as the column bar's, only with the horizontal bar on" {
+    var cfg: core.config.Config.ScrollbarConfig = .{ .enabled = false };
+    try std.testing.expectEqual(@as(u32, 0), hscrollbarStripPx(cfg, 1.0));
+    cfg.horizontal = true;
+    try std.testing.expectEqual(@as(u32, 0), hscrollbarStripPx(cfg, 1.0));
+    cfg.enabled = true;
+    try std.testing.expectEqual(@as(u32, 16), hscrollbarStripPx(cfg, 1.0));
+    try std.testing.expectEqual(@as(u32, 24), hscrollbarStripPx(cfg, 1.5));
 }
 
 // =========================================================================
@@ -3067,32 +3108,54 @@ pub const SurfacePaintState = struct {
     }
 };
 
-/// One surface's overlay scrollbar: fade, drag, track-repeat and the viewport
-/// it last showed. The main window and every external window hold one, and
-/// ui/scrollbar.zig drives them all; they used to be two sets of fields with
-/// two sets of functions, which had drifted (fade speed, pending-line test,
-/// capture order, which grid a drag read).
+/// One bar of one surface: fade, drag, track-repeat and the view it last
+/// showed. The main window and every external window hold one for the
+/// vertical bar and one for the horizontal bar, and ui/scrollbar.zig drives
+/// them all through one implementation.
+///
+/// A "view" is the three numbers the core's rules for the bar's axis take:
+/// topline, botline and line_count for the vertical bar; leftcol, text_cols
+/// and content_cols for the horizontal one.
 pub const ScrollbarState = struct {
     visible: bool = false,
     alpha: f32 = 0.0,
     target_alpha: f32 = 0.0,
     hover: bool = false,
     dragging: bool = false,
-    // Where on the knob the press landed, from its top edge: the knob keeps
-    // that point under the pointer for the whole drag.
+    // Where on the knob the press landed, from its start along the axis: the
+    // knob keeps that point under the pointer for the whole drag.
     drag_grab_px: f32 = 0,
-    repeat_dir: i8 = 0, // -1 = page up, 1 = page down, 0 = none
+    repeat_dir: i8 = 0, // -1 = page up / left, 1 = page down / right, 0 = none
     repeat_timer: c.UINT_PTR = 0,
     hide_timer: c.UINT_PTR = 0,
     last_scroll_time: i64 = 0, // ms, drag RPC throttle
-    pending_line: i64 = -1, // throttled drag target, -1 = none
+    // Throttled drag target, -1 = none: a line for the vertical bar (with
+    // pending_use_bottom), a leftcol for the horizontal one.
+    pending_target: i64 = -1,
     pending_use_bottom: bool = false,
-    // Viewport last shown (-1 = never).
-    last_viewport_topline: i64 = -1,
-    last_viewport_line_count: i64 = -1,
-    last_viewport_botline: i64 = -1,
+    // View last shown (first number -1 = never).
+    last_view: [3]i64 = .{ -1, -1, -1 },
     // Grid the bar last showed (0 = none yet); kept while grid_mu is busy.
     last_grid: i64 = 0,
+    // Horizontal bar: the view last read for `held_view_grid` (0 = none),
+    // served while grid_mu is busy. The vertical bar's is App.viewport_cache.
+    held_view: [3]i64 = .{ 0, 0, 0 },
+    held_view_grid: i64 = 0,
+};
+
+/// Both bars' alphas as a paint snapshots them under its lock.
+pub const ScrollbarAlphas = struct {
+    vertical: f32 = 0,
+    horizontal: f32 = 0,
+
+    pub fn of(self: ScrollbarAlphas, axis: render_pipeline_helpers.ScrollbarAxis) f32 {
+        return if (axis == .vertical) self.vertical else self.horizontal;
+    }
+
+    /// Whether either bar is drawn at all.
+    pub fn any(self: ScrollbarAlphas) bool {
+        return self.vertical > 0.001 or self.horizontal > 0.001;
+    }
 };
 
 /// What every window's surface keeps, the main window's and each external
@@ -3107,8 +3170,10 @@ pub const WindowSurface = struct {
     tbs: TripleBufferedSurface = .{},
     // The draw buffers.
     paint: SurfacePaintState = .{},
-    // The overlay scrollbar (ui/scrollbar.zig).
+    // The vertical scrollbar (ui/scrollbar.zig).
     scrollbar: ScrollbarState = .{},
+    // The horizontal scrollbar; idle unless [scrollbar] horizontal is on.
+    hscrollbar: ScrollbarState = .{},
     /// This flush owes the window an invalidate. Set under `app.mu` by work
     /// that joins the open flush (core callbacks, and a window seeding its
     /// write set mid-flush), cleared only by onFlushEnd or a failed flush —
@@ -3149,6 +3214,21 @@ pub const WindowSurface = struct {
         /// the root's.
         layer: bool = false,
     };
+
+    /// Whether a knob of either bar is being dragged.
+    pub fn barDragging(self: *const WindowSurface) bool {
+        return self.scrollbar.dragging or self.hscrollbar.dragging;
+    }
+
+    /// Whether either bar holds the left button: a knob drag or a track
+    /// press that repeats. Its release is the bar's, not the editor's.
+    pub fn barPressHeld(self: *const WindowSurface) bool {
+        return self.barDragging() or self.scrollbar.repeat_timer != 0 or self.hscrollbar.repeat_timer != 0;
+    }
+
+    pub fn barAlphas(self: *const WindowSurface) ScrollbarAlphas {
+        return .{ .vertical = self.scrollbar.alpha, .horizontal = self.hscrollbar.alpha };
+    }
 
     /// Detach one of this surface's device-bound buffers without calling COM,
     /// for device-loss teardown; the caller releases it after dropping app.mu.
@@ -5780,21 +5860,21 @@ pub const PresentRectBuilder = struct {
     }
 };
 
+/// Draw the bars' quads into the frame that is presented. The caller has
+/// captured the underlay of every bar in `scrollbar_verts`
+/// (Renderer.captureScrollbarUnderlay).
 pub fn drawScrollbarOverlayOverUnderlay(
     g: *d3d11.Renderer,
     vb_ptr: *?*c.ID3D11Buffer,
     vb_bytes_ptr: *usize,
     scrollbar_verts: []const Vertex,
-    track_rect: c.RECT,
-) !?c.RECT {
-    const captured_rect = (try g.captureScrollbarUnderlay(track_rect)) orelse return null;
+) !void {
     // With window chains the frame presented is the window stage's copy:
     // the bar goes over the window results there, and back_tex stays clean
     // (the copy is made afresh from it every row frame).
     const on_composite = g.window_chain_count != 0 and g.bindWindowCompositeTarget();
     defer if (on_composite) g.bindBackTarget();
     try drawScrollbarOverlay(g, vb_ptr, vb_bytes_ptr, scrollbar_verts);
-    return captured_rect;
 }
 
 pub fn drawScrollbarOverlay(
@@ -7160,16 +7240,7 @@ pub fn drawBloomRowsOverlay(
     return g.drawBloomFromRowBuffers(&rows_ctx, drawBloomRowBuffers, cursor_verts, glow_intensity, bvp.x, bvp.y, bvp.w, bvp.h);
 }
 
-/// Scrollbar geometry result type
-pub const ScrollbarGeometry = struct {
-    track_left: f32,
-    track_top: f32,
-    track_right: f32,
-    track_bottom: f32,
-    knob_top: f32,
-    knob_bottom: f32,
-    is_scrollable: bool,
-};
+pub const ScrollbarGeometry = render_pipeline_helpers.ScrollbarGeometry;
 
 // =========================================================================
 // App — central application state
@@ -9703,6 +9774,8 @@ test {
     // Message placement rules and the status/confirm stack rules.
     _ = @import("ui/messages.zig");
     _ = @import("ui/scrollbar.zig");
+    // The rows an external window's client height holds.
+    _ = @import("ui/external_windows.zig");
     // The tab drag threshold rule shared by the titlebar and the sidebar.
     _ = @import("ui/tabbar.zig");
     // Caption band rules: hover reveal, drag bar, caption colours, slots.

@@ -36,7 +36,7 @@ fn mainUiTakesPress(hwnd: c.HWND, app: *App, x: i32, y: i32) bool {
     if (sidebar_caption.takesPressAt(hwnd, app, x, y)) return true;
     var client: c.RECT = undefined;
     _ = c.GetClientRect(hwnd, &client);
-    return scrollbar.hitTest(app, scrollbar.mainSurface(hwnd, app), client.right, client.bottom, x, y) != .none;
+    return scrollbar.takesPointerAt(app, scrollbar.mainBars(hwnd, app), client.right, client.bottom, x, y);
 }
 
 /// Hover reveal of the main window's self-drawn buttons. `source` is the
@@ -1843,6 +1843,9 @@ fn loadConfigAndApplyCoreOptions(app: *App) void {
     if (app.ext_windows_enabled) core.zonvie_core_set_ext_windows(app.corep, 1);
     core.zonvie_core_set_background_opacity(app.corep, app.config.window.opacity);
     core.zonvie_core_set_blur_enabled(app.corep, if (app.config.window.blur) 1 else 0);
+    // The horizontal bar has nothing to show without the core's sideways
+    // view reports, which are installed when the UI attaches: before start.
+    core.zonvie_core_set_horizontal_scroll_report(app.corep, if (app.config.scrollbar.isHorizontal()) 1 else 0);
     // [performance] sizes: zonvie_core_load_config.
 }
 
@@ -2189,7 +2192,7 @@ const MainPaintSnapshot = struct {
     shared_metrics_gen: u64,
     row_mode_max_row_end: u32,
     row_h_px: u32,
-    scrollbar_alpha: f32,
+    scrollbar_alphas: app_mod.ScrollbarAlphas,
     atlas: ?*dwrite_d2d.Renderer,
     gpu: ?*d3d11.Renderer,
     atlas_reset_consumed: bool,
@@ -2373,7 +2376,7 @@ fn snapshotMainPaint(hwnd: c.HWND, app: *App, tbs_snapshot: *const app_mod.Paint
         .shared_metrics_gen = app.shared_metrics_gen,
         .row_mode_max_row_end = row_mode_max_row_end_snapshot,
         .row_h_px = app.rowHeightPx(),
-        .scrollbar_alpha = app.surf.scrollbar.alpha,
+        .scrollbar_alphas = app.surf.barAlphas(),
         .atlas = atlas_ptr,
         .gpu = gpu_ptr,
         .atlas_reset_consumed = atlas_reset_consumed,
@@ -2660,12 +2663,13 @@ fn drawMainFlatFrame(hwnd: c.HWND, app: *App, g: *d3d11.Renderer, in: MainFrameI
     // A mode transition can leave a row-mode scrollbar in
     // retained back_tex. Restore it and widen this flat
     // draw's damage so the clean strip is also presented.
-    const restored_scrollbar_rect = g.restoreScrollbarUnderlay() catch |e| {
+    const restored_scrollbar_rects = g.restoreScrollbarUnderlays() catch |e| {
         if (log_enabled) applog.appLog("restoreScrollbarUnderlay failed: {any}\n", .{e});
         recoverMainPaintFailure(hwnd, app);
         return .abort;
     };
-    if (restored_scrollbar_rect) |restored_rect| {
+    for (restored_scrollbar_rects) |restored| {
+        const restored_rect = restored orelse continue;
         dirty = if (dirty) |old| callbacks.unionRect(old, restored_rect) else restored_rect;
     }
 
@@ -3148,9 +3152,9 @@ fn drawMainRowFrame(
 
     // Reserve every rect this paint can add: one span per
     // row the pass may end up redrawing, the copied paint
-    // damage, one per layer, and ten singletons — restored
-    // and captured scrollbar, rcPaint, gutter, three cursor
-    // rects, three chrome strips.
+    // damage, one per layer, and twelve singletons — restored
+    // and captured for each of the two scrollbars, rcPaint,
+    // gutter, three cursor rects, three chrome strips.
     var present = app_mod.PresentRectBuilder.begin(
         &app.surf.paint.present_rects,
         app.alloc,
@@ -3158,7 +3162,7 @@ fn drawMainRowFrame(
             max_valid_row,
             effective_rows,
             tbs_snapshot.layers.len,
-            paint_rects_snapshot.items.len + 10,
+            paint_rects_snapshot.items.len + 12,
         ),
     );
     const present_rects = present.list;
@@ -3168,12 +3172,12 @@ fn drawMainRowFrame(
     // this frame's row/cursor updates; the returned strip is
     // real back_tex damage and must reach every swapchain
     // buffer through the per-buffer damage queue.
-    const restored_scrollbar_rect = g.restoreScrollbarUnderlay() catch |e| {
+    const restored_scrollbar_rects = g.restoreScrollbarUnderlays() catch |e| {
         if (log_enabled) applog.appLog("restoreScrollbarUnderlay failed: {any}\n", .{e});
         recoverMainPaintFailure(hwnd, app);
         return .abort;
     };
-    present.addOpt(restored_scrollbar_rect);
+    for (restored_scrollbar_rects) |restored| present.addOpt(restored);
 
     // Build full-width present_rects initially.
     // Add content_y_offset for ext_tabline (present_rects are in screen coords)
@@ -3560,15 +3564,15 @@ fn presentMainRowFrame(
 ) bool {
     const present_rects = present.list;
     var render_ok = false;
-    // Save only the track strip before drawing the
+    // Save only each bar's track before drawing the
     // alpha-blended overlay. The next fade/update paint
-    // restores this clean copy instead of clearing and
+    // restores these clean copies instead of clearing and
     // regenerating the entire row set.
-    const captured_scrollbar_rect = scrollbar.drawOverlay(
+    const captured_scrollbar_rects = scrollbar.drawOverlay(
         app,
         g,
-        scrollbar.mainSurface(hwnd, app),
-        snap.scrollbar_alpha,
+        scrollbar.mainBars(hwnd, app),
+        snap.scrollbar_alphas,
         client.right,
         client.bottom,
         &app.surf.paint.scrollbar_vb,
@@ -3578,7 +3582,9 @@ fn presentMainRowFrame(
         return false;
     };
     // An empty list already presents it.
-    if (present_rects.items.len != 0) present.addOpt(captured_scrollbar_rect);
+    if (present_rects.items.len != 0) {
+        for (captured_scrollbar_rects) |captured| present.addOpt(captured);
+    }
 
     // When seed_clear is true, the back buffer was just cleared.
     // We must do a full present to sync the cleared state to all swapchain buffers,
@@ -3765,7 +3771,16 @@ pub export fn WndProc(
                     // Exclude scrollbar area from right-edge resize detection
                     const on_right = x >= window_rect.right - frame_x and !in_scrollbar_area;
                     const on_top = y < window_rect.top + frame_y;
-                    const on_bottom = y >= window_rect.bottom - frame_y and !in_scrollbar_area;
+                    // The horizontal bar's track lies along the bottom
+                    // border: on it the press is the bar's, as the vertical
+                    // bar's strip is exempt on the right. The 2 px at the
+                    // window's edge stay the border's.
+                    const in_hscrollbar_track = y >= window_rect.bottom - frame_y and y < window_rect.bottom - resize_edge_width and blk: {
+                        var bar_pt: c.POINT = .{ .x = x, .y = y };
+                        _ = c.ScreenToClient(hwnd, &bar_pt);
+                        break :blk scrollbar.pointOnHorizontalTrack(scrollbar.mainBars(hwnd, app), bar_pt.x, bar_pt.y);
+                    };
+                    const on_bottom = y >= window_rect.bottom - frame_y and !in_scrollbar_area and !in_hscrollbar_track;
 
                     if (on_top) {
                         if (on_left) return c.HTTOPLEFT;
@@ -4981,9 +4996,9 @@ pub export fn WndProc(
                     messages.updateMiniText(app, .custom, "");
                     messages.updateMiniWindows(app);
                 }
-            } else if (wParam == TIMER_SCROLLBAR_AUTOHIDE or wParam == TIMER_SCROLLBAR_FADE or wParam == TIMER_SCROLLBAR_REPEAT or wParam == app_mod.TIMER_SCROLLBAR_DRAG_FLUSH) {
+            } else if (scrollbar.isBarTimer(wParam)) {
                 if (getApp(hwnd)) |app| {
-                    _ = scrollbar.onTimer(app, scrollbar.mainSurface(hwnd, app), wParam);
+                    _ = scrollbar.onTimer(app, scrollbar.mainBars(hwnd, app), wParam);
                 } else {
                     _ = c.KillTimer(hwnd, wParam);
                 }
@@ -6376,11 +6391,16 @@ pub export fn WndProc(
                         }
                     }
 
-                    // Check scrollbar hit first (left button only)
+                    // Check scrollbar hit first (left button only). The
+                    // horizontal bar's strip is under the grid, not in it:
+                    // no button's press there names a cell.
+                    const bars = scrollbar.mainBars(hwnd, app);
                     if (msg == c.WM_LBUTTONDOWN) {
-                        if (scrollbar.mouseDown(app, scrollbar.mainSurface(hwnd, app), @as(i32, x), @as(i32, y))) {
+                        if (scrollbar.mouseDown(app, bars, @as(i32, x), @as(i32, y))) {
                             return 0; // Handled by scrollbar
                         }
+                    } else if (scrollbar.pointInStrip(bars, @as(i32, x), @as(i32, y))) {
+                        return input.mouseButtonResult(msg);
                     }
                 }
 
@@ -6416,8 +6436,8 @@ pub export fn WndProc(
                 // released into the chrome branches below, which returned
                 // before ending the drag -- capture stayed, and every later
                 // move scrolled the buffer.
-                if (msg == c.WM_LBUTTONUP and (app.surf.scrollbar.dragging or app.surf.scrollbar.repeat_timer != 0)) {
-                    scrollbar.mouseUp(app, scrollbar.mainSurface(hwnd, app));
+                if (msg == c.WM_LBUTTONUP and app.surf.barPressHeld()) {
+                    scrollbar.mouseUp(app, scrollbar.mainBars(hwnd, app));
                     return 0;
                 }
 
@@ -6571,7 +6591,7 @@ pub export fn WndProc(
                         if (app.tabline_state.dragging_tab != null or sidebar_button_pressed or (!editor_drag and in_sb3)) {
                             tabline_mod.handleSidebarMouseMove(app, hwnd, @as(c_int, x), @as(c_int, y));
                             // The right sidebar borders the scrollbar track.
-                            scrollbar.leave(app, scrollbar.mainSurface(hwnd, app));
+                            scrollbar.leave(app, scrollbar.mainBars(hwnd, app));
                             // Consume event: sidebar area is UI, not Neovim editor input
                             return 0;
                         } else {
@@ -6581,12 +6601,12 @@ pub export fn WndProc(
                 }
 
                 // Handle scrollbar dragging
-                if (app.surf.scrollbar.dragging) {
-                    scrollbar.mouseMove(app, scrollbar.mainSurface(hwnd, app), @as(i32, y));
+                if (app.surf.barDragging()) {
+                    _ = scrollbar.mouseMove(app, scrollbar.mainBars(hwnd, app), @as(i32, x), @as(i32, y));
                     return 0;
                 }
 
-                if (scrollbar.hover(app, scrollbar.mainSurface(hwnd, app), @as(i32, x), @as(i32, y))) {
+                if (scrollbar.hover(app, scrollbar.mainBars(hwnd, app), @as(i32, x), @as(i32, y))) {
                     // A pointer leaving through the right edge sends no
                     // further WM_MOUSEMOVE: ask for WM_MOUSELEAVE, as the
                     // external window does, or the bar stays up.
@@ -6884,7 +6904,7 @@ pub export fn WndProc(
             // the window, so leaving fast (or onto a window over it) left the
             // tab and its close button lit.
             if (getApp(hwnd)) |app| {
-                scrollbar.leave(app, scrollbar.mainSurface(hwnd, app));
+                scrollbar.leave(app, scrollbar.mainBars(hwnd, app));
                 tabline_mod.clearTablineHover(app, hwnd);
                 sidebar_caption.onLeave(hwnd, app);
                 updateMainCaptionReveal(hwnd, app, null);
@@ -6901,7 +6921,7 @@ pub export fn WndProc(
                 // cleared both for the same reason.
                 input.cancelMouseButtons(app);
                 // The scrollbar's drag and track-repeat end the same way.
-                scrollbar.cancelPointer(scrollbar.mainSurface(hwnd, app));
+                scrollbar.cancelPointer(scrollbar.mainBars(hwnd, app));
                 if (app.ext_tabline_enabled) tabline_mod.cancelTablinePointer(app, hwnd);
             }
             return 0;

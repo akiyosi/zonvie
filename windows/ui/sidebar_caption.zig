@@ -234,19 +234,50 @@ pub fn chromeOnGround(app: *const App) bool {
     return l.island() and l.style.paintsEditorBg();
 }
 
+/// Height of the strip the horizontal scrollbar stands in under the main
+/// window's grid, 0 without one (app_mod.hscrollbarStripPx).
+pub fn hstripPx(app: *const App) c_int {
+    return @intCast(app_mod.hscrollbarStripPx(app.config.scrollbar, app.dpi_scale));
+}
+
+/// What the horizontal scrollbar's strip takes off the height the main
+/// window's grid is laid out in. The whole strip, except under split islands
+/// (`split_margin_px` their margin): there the core's margin under the last
+/// card is handed back (frontend_rules.splitLayoutHeightPx), so the cards end
+/// where the strip starts.
+pub fn hstripLayoutPx(strip_px: u32, split_margin_px: ?u32) u32 {
+    const margin_px = split_margin_px orelse return strip_px;
+    const ref_h_px: u32 = 1 << 16;
+    return ref_h_px - core.frontend_rules.splitLayoutHeightPx(ref_h_px, strip_px, margin_px);
+}
+
+test "hstripLayoutPx: the whole strip, less the margin split islands hand back" {
+    try std.testing.expectEqual(@as(u32, 0), hstripLayoutPx(0, null));
+    try std.testing.expectEqual(@as(u32, 16), hstripLayoutPx(16, null));
+    try std.testing.expectEqual(@as(u32, 0), hstripLayoutPx(0, 6));
+    try std.testing.expectEqual(@as(u32, 10), hstripLayoutPx(16, 6));
+    // A margin wider than the strip hands back no more than the strip.
+    try std.testing.expectEqual(@as(u32, 0), hstripLayoutPx(16, 20));
+}
+
 /// Pixels the grid leaves at each side: the sidebar's, the title band or
-/// titlebar tabs above it, and inside an editor card its margin and padding.
+/// titlebar tabs above it, inside an editor card its margin and padding, and
+/// at the bottom the horizontal scrollbar's strip (hstripLayoutPx).
 /// A "column" scrollbar's strip is not in `right`: the content width
-/// already leaves it out (app.getEffectiveContentWidth). In a card that
-/// strip takes the right padding's place, so the grid ends at it.
+/// already leaves it out (app.getEffectiveContentWidth). In a card either
+/// strip takes its side's padding's place, so the grid ends at it.
 pub fn gridInsetsPx(app: *const App) Insets {
+    const hstrip = hstripPx(app);
     if (editorCard(app)) |card| {
         const p = app.scalePx(ISLAND_PADDING_PT);
         const right_pad = if (columnPx(app) > 0) 0 else p;
-        return .{ .left = card.left + p, .right = card.right + right_pad, .top = card.top + p, .bottom = card.bottom + p };
+        const bottom_pad = if (hstrip > 0) hstrip else p;
+        return .{ .left = card.left + p, .right = card.right + right_pad, .top = card.top + p, .bottom = card.bottom + bottom_pad };
     }
     var insets = sidebarInsetsPx(app);
     insets.top = editorTopPx(app);
+    const split_margin_px: ?u32 = if (splitIslands(app)) @intCast(@max(0, app.scalePx(ISLAND_MARGIN_PT))) else null;
+    insets.bottom = @intCast(hstripLayoutPx(@intCast(hstrip), split_margin_px));
     return insets;
 }
 
@@ -431,7 +462,7 @@ pub fn onTimer(hwnd: c.HWND, app: *App, id: usize) bool {
 /// An editor selection or scrollbar-knob drag on the main window owns the
 /// pointer: the chrome neither consumes its moves nor reveals under it.
 pub fn editorDrag(app: *const App) bool {
-    return app.surf.scrollbar.dragging or editorPressHeld(app);
+    return app.surf.barDragging() or editorPressHeld(app);
 }
 
 /// A press that reached an editor grid is held. The claim is app-wide, so it
