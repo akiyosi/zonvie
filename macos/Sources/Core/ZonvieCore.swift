@@ -2598,9 +2598,12 @@ final class ZonvieCore {
         // band crosses.
         setBlurEnabled(true)
         setInheritCwd(noforkMode)
-        // The report feeds the horizontal scrollbar and the sideways ease.
-        let reportsHorizontalScroll = ZonvieConfig.shared.scrollbar.horizontal || ZonvieConfig.shared.scroll.animation
-        zonvie_core_set_horizontal_scroll_report(core, reportsHorizontalScroll ? 1 : 0)
+        // The bar needs the longest shown line measured; the sideways ease
+        // alone needs only the shift, which costs Neovim nothing per key.
+        let hscrollReport = ZonvieConfig.shared.scrollbar.horizontal
+            ? ZONVIE_HSCROLL_REPORT_VIEW
+            : ZonvieConfig.shared.scroll.animation ? ZONVIE_HSCROLL_REPORT_SHIFT : ZONVIE_HSCROLL_REPORT_OFF
+        zonvie_core_set_horizontal_scroll_report(core, hscrollReport)
         // The run thread logs from its first instruction, so its logger
         // must already be in its final state.
         applyCoreLogOptions()

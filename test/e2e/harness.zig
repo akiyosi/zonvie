@@ -92,9 +92,9 @@ pub const Options = struct {
     /// Plain external floats (nvim_open_win external=true) already work via
     /// ext_multigrid + win_external_pos and do NOT need this.
     ext_windows: bool = false,
-    /// Install the sideways-view reporter, as a frontend with a horizontal
-    /// scrollbar does (zonvie_core_set_horizontal_scroll_report).
-    hscroll_report: bool = false,
+    /// Install the sideways-view reporter at this level
+    /// (zonvie_core_set_horizontal_scroll_report).
+    hscroll_report: zc.HorizontalScrollReport = .off,
     /// Install deterministic per-grid font callbacks: the global cell is
     /// 10x20 px, a slot is 10x20 x scale, doubled when its size field is 28.
     font_slots: bool = false,

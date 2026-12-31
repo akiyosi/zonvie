@@ -2868,9 +2868,9 @@ test "cursorRidesHEase: only a cursor inside the text area's rows and columns mo
     try std.testing.expect(!helpers.cursorRidesHEase(0, 0, .{}, 10));
 }
 
-test "wantsHorizontalScrollReport: the bar or the animation, either alone" {
-    try std.testing.expect(!helpers.wantsHorizontalScrollReport(false, false));
-    try std.testing.expect(helpers.wantsHorizontalScrollReport(true, false));
-    try std.testing.expect(helpers.wantsHorizontalScrollReport(false, true));
-    try std.testing.expect(helpers.wantsHorizontalScrollReport(true, true));
+test "horizontalScrollReportLevel: the bar measures the view, the animation alone takes the shift" {
+    try std.testing.expectEqual(@as(c_int, 0), helpers.horizontalScrollReportLevel(false, false));
+    try std.testing.expectEqual(@as(c_int, 1), helpers.horizontalScrollReportLevel(true, false));
+    try std.testing.expectEqual(@as(c_int, 2), helpers.horizontalScrollReportLevel(false, true));
+    try std.testing.expectEqual(@as(c_int, 1), helpers.horizontalScrollReportLevel(true, true));
 }

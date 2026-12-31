@@ -2369,12 +2369,25 @@ ZONVIE_API void zonvie_core_scroll_to_line(
 /* --- Horizontal scrollbar support --- */
 
 /* Ask the core to keep every window's sideways view (zonvie_horizontal_view_info)
-   up to date, for a frontend that draws a horizontal scrollbar. It installs a
-   reporter in Neovim (autocmds on scrolling, resizing and text changes) that
-   costs one pass over a window's shown lines per event, so a frontend without
-   the bar leaves it off. Call before zonvie_core_start; the value is read
-   when the UI attaches. Off by default. */
-ZONVIE_API void zonvie_core_set_horizontal_scroll_report(zonvie_core *core, int enabled);
+   up to date, by a reporter it installs in Neovim. `level`:
+     ZONVIE_HSCROLL_REPORT_OFF    no reporter.
+     ZONVIE_HSCROLL_REPORT_VIEW   for a horizontal scrollbar: content_cols is
+                                  the longest shown line. Autocmds on scrolling,
+                                  resizing and text changes each cost one pass
+                                  over a window's shown lines, on every
+                                  keystroke that changes text.
+     ZONVIE_HSCROLL_REPORT_SHIFT  for easing a sideways scroll without the bar:
+                                  nothing is measured and text changes are not
+                                  followed. content_cols is then only a lower
+                                  bound, leftcol + text_cols; the shift
+                                  (zonvie_core_grid_horizontal_shift_locked) is
+                                  reported as under VIEW.
+   Any other value reads as VIEW. Call before zonvie_core_start; the value is
+   read when the UI attaches. Off by default. */
+#define ZONVIE_HSCROLL_REPORT_OFF 0
+#define ZONVIE_HSCROLL_REPORT_VIEW 1
+#define ZONVIE_HSCROLL_REPORT_SHIFT 2
+ZONVIE_API void zonvie_core_set_horizontal_scroll_report(zonvie_core *core, int level);
 
 /* A window's sideways view, all in display columns. */
 typedef struct zonvie_horizontal_view_info {

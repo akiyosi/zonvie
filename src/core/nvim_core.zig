@@ -751,6 +751,29 @@ test "MouseMoveFilter: off sends nothing, on sends once per cell" {
     try std.testing.expect(f.admit(true, 2, 4, 5));
 }
 
+/// What the "zonvie_hscroll" reporter (rpc_session) sends for a 'nowrap'
+/// window. Values are the levels of zonvie_core_set_horizontal_scroll_report.
+pub const HorizontalScrollReport = enum(u8) {
+    off = 0,
+    /// The whole view: `content_cols` is the longest shown line, measured
+    /// on every scroll and text change. For a horizontal scrollbar.
+    view = 1,
+    /// The shift alone: nothing is measured and text changes are not
+    /// followed; `content_cols` is only a lower bound (what the view shows).
+    /// For easing a sideways scroll without the bar.
+    shift = 2,
+
+    /// Pre: none. Any level past the known ones reads as `view`, the level
+    /// that leaves nothing out.
+    pub fn fromLevel(level: i32) HorizontalScrollReport {
+        return switch (level) {
+            0 => .off,
+            2 => .shift,
+            else => .view,
+        };
+    }
+};
+
 pub const Core = struct {
     pub const MAX_WRITE_QUEUE_SIZE: usize = 4 * 1024 * 1024; // 4MB cap for write queue
     const UI_STATE_WRITE_RESERVE_SIZE: usize = 64 * 1024;
@@ -1286,9 +1309,9 @@ pub const Core = struct {
     // Inherit CWD from parent process (when true, don't set child cwd to $HOME)
     inherit_cwd: bool = false,
 
-    // The frontend draws a horizontal scrollbar: install the reporter that
-    // feeds Grid.horizontal_views. See zonvie_core_set_horizontal_scroll_report.
-    horizontal_scroll_report: bool = false,
+    // Which reporter feeds Grid.horizontal_views; see
+    // zonvie_core_set_horizontal_scroll_report.
+    horizontal_scroll_report: HorizontalScrollReport = .off,
 
     // Background opacity for transparency (0.0 = fully transparent, 1.0 = opaque)
     background_opacity: f32 = 1.0,
@@ -12724,4 +12747,12 @@ test "shader rpc: a default declaration that overflows is reported with an empty
     try std.testing.expect(sentContains(&core, "the [shaders] chain declares more highlight groups than are free; its groups are off"));
     // name "", generation 0, ok false
     try std.testing.expect(sentContains(&core, "\xa0\x00\xc2"));
+}
+
+test "HorizontalScrollReport.fromLevel: the header's levels, and view for any other" {
+    try std.testing.expectEqual(HorizontalScrollReport.off, HorizontalScrollReport.fromLevel(0));
+    try std.testing.expectEqual(HorizontalScrollReport.view, HorizontalScrollReport.fromLevel(1));
+    try std.testing.expectEqual(HorizontalScrollReport.shift, HorizontalScrollReport.fromLevel(2));
+    try std.testing.expectEqual(HorizontalScrollReport.view, HorizontalScrollReport.fromLevel(3));
+    try std.testing.expectEqual(HorizontalScrollReport.view, HorizontalScrollReport.fromLevel(-1));
 }

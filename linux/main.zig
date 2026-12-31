@@ -1730,7 +1730,15 @@ fn startCore(app: *App) bool {
     if (start.ext_windows) core.zonvie_core_set_ext_windows(cp, 1);
     // The horizontal scrollbar's data, and the shifts a sideways scroll is
     // eased from: read when the UI attaches.
-    if (app.scrollbar_cfg.isHorizontal() or app.scroll_animation) core.zonvie_core_set_horizontal_scroll_report(cp, 1);
+    // The bar needs the longest shown line measured; the sideways ease alone
+    // needs only the shift, which costs Neovim nothing per key.
+    const hscroll_report: core.HorizontalScrollReport = if (app.scrollbar_cfg.isHorizontal())
+        .view
+    else if (app.scroll_animation)
+        .shift
+    else
+        .off;
+    core.zonvie_core_set_horizontal_scroll_report(cp, @intFromEnum(hscroll_report));
     lock(app);
     if (app.drawable_w_px == 0 or app.drawable_h_px == 0) {
         app.drawable_w_px = @intCast(window.free_w * window.scale);

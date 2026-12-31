@@ -18,6 +18,7 @@ pub const clock = @import("clock.zig");
 // Re-exports for test access
 pub const nvim_core = core;
 pub const grid_mod = @import("grid.zig");
+pub const HorizontalScrollReport = core.HorizontalScrollReport;
 pub const flush_mod = @import("flush.zig");
 pub const render_layout = @import("render_layout.zig");
 pub const row_scroll = @import("row_scroll.zig");
@@ -3254,9 +3255,9 @@ pub export fn zonvie_core_scroll_to_line(
 }
 
 /// zonvie_core_set_horizontal_scroll_report (include/zonvie_core.h).
-pub export fn zonvie_core_set_horizontal_scroll_report(p: ?*zonvie_core, enabled: i32) callconv(.c) void {
+pub export fn zonvie_core_set_horizontal_scroll_report(p: ?*zonvie_core, level: i32) callconv(.c) void {
     if (p == null) return;
-    asBox(p.?).core.horizontal_scroll_report = (enabled != 0);
+    asBox(p.?).core.horizontal_scroll_report = core.HorizontalScrollReport.fromLevel(level);
 }
 
 /// zonvie_core_try_get_horizontal_view: 1 found, 0 none, -1 lock busy.

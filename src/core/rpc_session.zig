@@ -1962,11 +1962,17 @@ pub fn setupLastStatusReporter(self: *Core) void {
 ///   - content_cols: the display width of the longest line the window shows
 ///     (topline..botline), the extent gVim's horizontal scrollbar uses; 0
 ///     under 'wrap', where nothing scrolls sideways.
+/// Measuring that extent is one virtcol() per shown line on every event, and
+/// the text-change events run it on every keystroke, ahead of the redraw. So
+/// the body reads `measure`, which its prefix sets (reporterLua): without
+/// it, content_cols is leftcol + text_cols (what the view shows, a lower
+/// bound) and text changes are not followed. 'leftcol' cannot move without
+/// WinScrolled firing, so the shift is reported either way.
 /// A window is reported only when its values changed, so the autocmds may
 /// fire as often as they like. The redraw a change causes is flushed after
 /// the autocmd that reports it ran, on the same channel: the report reaches
 /// the core before the rows it describes.
-pub const horizontal_scroll_reporter_lua =
+const horizontal_scroll_reporter_body =
     \\local sent = {}
     \\local function report_win(win)
     \\  local info = vim.fn.getwininfo(win)[1]
@@ -1974,9 +1980,13 @@ pub const horizontal_scroll_reporter_lua =
     \\  local left, content = 0, 0
     \\  if not vim.wo[win].wrap then
     \\    left = info.leftcol or 0
-    \\    for l = info.topline, info.botline do
-    \\      local n = vim.fn.virtcol({ l, '$' }, false, win) - 1
-    \\      if n > content then content = n end
+    \\    if measure then
+    \\      for l = info.topline, info.botline do
+    \\        local n = vim.fn.virtcol({ l, '$' }, false, win) - 1
+    \\        if n > content then content = n end
+    \\      end
+    \\    else
+    \\      content = left + info.width - info.textoff
     \\    end
     \\  end
     \\  local textw = info.width - info.textoff
@@ -2002,10 +2012,9 @@ pub const horizontal_scroll_reporter_lua =
     \\end
     \\report()
     \\local grp = vim.api.nvim_create_augroup('zonvie_hscroll', { clear = true })
-    \\vim.api.nvim_create_autocmd({
-    \\  'WinScrolled', 'WinResized', 'WinEnter', 'BufWinEnter', 'TabEnter', 'VimEnter',
-    \\  'TextChanged', 'TextChangedI', 'TextChangedP', 'OptionSet',
-    \\}, { group = grp, callback = function() report() end })
+    \\local events = { 'WinScrolled', 'WinResized', 'WinEnter', 'BufWinEnter', 'TabEnter', 'VimEnter', 'OptionSet' }
+    \\if measure then vim.list_extend(events, { 'TextChanged', 'TextChangedI', 'TextChangedP' }) end
+    \\vim.api.nvim_create_autocmd(events, { group = grp, callback = function() report() end })
     \\vim.api.nvim_create_autocmd('WinClosed', {
     \\  group = grp,
     \\  callback = function(ev)
@@ -2017,19 +2026,27 @@ pub const horizontal_scroll_reporter_lua =
     \\})
 ;
 
+/// The reporter for `level`. Pre: level != .off.
+pub fn reporterLua(level: nvim_core.HorizontalScrollReport) []const u8 {
+    return switch (level) {
+        .off => unreachable,
+        .view => "local measure = true\n" ++ horizontal_scroll_reporter_body,
+        .shift => "local measure = false\n" ++ horizontal_scroll_reporter_body,
+    };
+}
+
 /// Report every window's sideways view (Grid.horizontal_views) and keep
-/// reporting it, for a frontend that draws a horizontal scrollbar
-/// (Core.horizontal_scroll_report). Fire-and-forget; augroup clear=true keeps
-/// re-injection idempotent.
+/// reporting it, at the level Core.horizontal_scroll_report asks for.
+/// Fire-and-forget; augroup clear=true keeps re-injection idempotent.
 pub fn setupHorizontalScrollReporter(self: *Core) void {
-    self.requestExecLua(horizontal_scroll_reporter_lua) catch |e| {
+    self.requestExecLua(reporterLua(self.horizontal_scroll_report)) catch |e| {
         self.log.write("setupHorizontalScrollReporter: requestExecLua failed: {any}\n", .{e});
         return;
     };
     self.log.write("hscroll reporter installed\n", .{});
 }
 
-/// A "zonvie_hscroll" report (horizontal_scroll_reporter_lua) into
+/// A "zonvie_hscroll" report (reporterLua) into
 /// Grid.horizontal_views. Anything but [winid > 0] or [winid > 0, seven
 /// integers] is dropped.
 fn handleHorizontalScrollReport(self: *Core, params: []const mp.Value) void {
@@ -3232,7 +3249,7 @@ pub fn runLoop(self: *Core) void {
         setupMouseScrollReporter(self);
         // Split islands read 'laststatus' to place statuslines in cards.
         setupLastStatusReporter(self);
-        if (self.horizontal_scroll_report) setupHorizontalScrollReporter(self);
+        if (self.horizontal_scroll_report != .off) setupHorizontalScrollReporter(self);
         if (self.perGridFontsEnabled()) setupWindowFontHelper(self);
 
         // Unlink the shader's declared groups in this session's Neovim.

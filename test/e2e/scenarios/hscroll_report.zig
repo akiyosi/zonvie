@@ -4,6 +4,8 @@
 //     (leftcol, text width, longest shown line, gutter, text area) and keeps it current
 //     through scrolling, edits and option changes;
 //   * under 'wrap' it reports nothing to scroll;
+//   * at the shift level it measures nothing and does not follow edits, yet
+//     still reports where 'leftcol' went;
 //   * scrollToLeftcol lands on the column it names, also when the cursor's
 //     own line is too short to be scrolled that far (the cursor then moves to
 //     the longest shown line, as under Neovim's horizontal wheel).
@@ -30,8 +32,32 @@ fn waitView(h: *Harness, g: i64, want: View) !void {
     };
 }
 
+/// The shift level: content_cols is what the view shows (leftcol + text_cols),
+/// whatever the lines hold.
+fn runShiftLevel(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{ .cols = 40, .hscroll_report = .shift });
+    defer h.deinit();
+    const g = h.winGrid();
+
+    try h.command("set nowrap sidescroll=1 sidescrolloff=0");
+    try h.command("call setline(1, [repeat('x', 100), 'ab', repeat('y', 60)])");
+    try h.command("normal! 10zl");
+    try waitView(h, g, .{ .leftcol = 10, .text_cols = 40, .content_cols = 50, .textoff_cols = 0 });
+
+    // An edit is not followed: the longest line shrinks and nothing is
+    // reported. The next scroll still is, with the gutter as it then stands.
+    try h.command("call setline(1, repeat('x', 70))");
+    try h.command("set number");
+    try h.command("normal! 3zl");
+    try waitView(h, g, .{ .leftcol = 13, .text_cols = 36, .content_cols = 49, .textoff_cols = 4, .text_col = 4 });
+
+    try h.command("set wrap");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 0, .textoff_cols = 4, .text_col = 4 });
+}
+
 pub fn run(alloc: std.mem.Allocator) !void {
-    var h = try Harness.init(alloc, .{ .cols = 40, .hscroll_report = true });
+    try runShiftLevel(alloc);
+    var h = try Harness.init(alloc, .{ .cols = 40, .hscroll_report = .view });
     defer h.deinit();
     const g = h.winGrid();
 

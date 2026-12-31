@@ -2127,11 +2127,13 @@ pub const clampRowsDelta = core.row_scroll.clampRowsDelta;
 
 const hscroll_ease = core.hscroll_ease;
 
-/// Whether the core is asked to report every window's sideways view
-/// (zonvie_core_set_horizontal_scroll_report): the horizontal scrollbar
-/// shows it, and a smooth sideways scroll is seeded from its shifts.
-pub fn wantsHorizontalScrollReport(horizontal_scrollbar: bool, scroll_animation: bool) bool {
-    return horizontal_scrollbar or scroll_animation;
+/// The level the core is asked to report every window's sideways view at
+/// (zonvie_core_set_horizontal_scroll_report; 0 off, 1 view, 2 shift): the
+/// horizontal scrollbar needs the longest shown line measured, a smooth
+/// sideways scroll alone only the shift, which costs Neovim nothing per key.
+pub fn horizontalScrollReportLevel(horizontal_scrollbar: bool, scroll_animation: bool) c_int {
+    if (horizontal_scrollbar) return 1;
+    return if (scroll_animation) 2 else 0;
 }
 
 /// What the flushes since the last paint did to one grid's sideways view

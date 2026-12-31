@@ -1848,7 +1848,7 @@ fn loadConfigAndApplyCoreOptions(app: *App) void {
     // when the UI attaches: before start.
     core.zonvie_core_set_horizontal_scroll_report(
         app.corep,
-        if (render_helpers.wantsHorizontalScrollReport(app.config.scrollbar.isHorizontal(), app.config.scroll.animation)) 1 else 0,
+        render_helpers.horizontalScrollReportLevel(app.config.scrollbar.isHorizontal(), app.config.scroll.animation),
     );
     // [performance] sizes: zonvie_core_load_config.
 }
