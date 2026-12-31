@@ -79,7 +79,7 @@ struct ZonvieConfig {
     struct ScrollbarConfig {
         var enabled: Bool = true
         /// Show mode: "always", "hover", "scroll", or combinations like "hover,scroll"
-        var showMode: String = "scroll"
+        var showMode: String = "always"
         /// Opacity (0.0 - 1.0)
         var opacity: Double = 0.7
         /// Delay in seconds before hiding (for "scroll" mode)

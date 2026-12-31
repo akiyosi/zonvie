@@ -3767,7 +3767,7 @@ pub const zonvie_config_values = extern struct {
     window_blur_radius: i32 = cfg_defaults.window.blur_radius,
     // scrollbar
     scrollbar_enabled: bool = true,
-    scrollbar_show_mode: [*:0]const u8 = "scroll",
+    scrollbar_show_mode: [*:0]const u8 = "always",
     scrollbar_opacity: f32 = 0.7,
     scrollbar_delay: f32 = 1.0,
     // ext features
@@ -3902,7 +3902,7 @@ fn buildConfigValues(alloc: std.mem.Allocator, cfg: *const config.Config) zonvie
         .window_blur_radius = cfg.window.blur_radius,
         // scrollbar
         .scrollbar_enabled = cfg.scrollbar.enabled,
-        .scrollbar_show_mode = dupeZForC(alloc, cfg.scrollbar.show_mode, "scroll"),
+        .scrollbar_show_mode = dupeZForC(alloc, cfg.scrollbar.show_mode, "always"),
         .scrollbar_opacity = cfg.scrollbar.opacity,
         .scrollbar_delay = cfg.scrollbar.delay,
         // ext features

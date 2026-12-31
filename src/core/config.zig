@@ -240,7 +240,7 @@ pub const Config = struct {
 
     pub const ScrollbarConfig = struct {
         enabled: bool = true,
-        show_mode: []const u8 = "scroll",
+        show_mode: []const u8 = "always",
         opacity: f32 = 0.7,
         delay: f32 = 1.0,
         /// `column` reserves a strip beside the grid for the bar; `overlay`
@@ -1159,7 +1159,7 @@ else "") ++
     \\
     \\    [scrollbar]
     \\        enabled         Show the scrollbar (default: true)
-    \\        show_mode       "always", "hover", "scroll" or a combination (default: "scroll")
+    \\        show_mode       "always", "hover", "scroll" or a combination (default: "always")
     \\        opacity         Scrollbar opacity (0.0-1.0)
     \\        delay           Seconds before hiding in "scroll" mode
     \\        layout          "overlay" (over the grid) or "column" (a strip beside it) (default: "overlay")
@@ -1477,6 +1477,21 @@ test "scrollbar.layout parses both values, ignores unknown ones, and needs the b
     );
     defer disabled.deinit();
     try std.testing.expect(!disabled.scrollbar.isColumn());
+}
+
+test "scrollbar.show_mode is always unless the config names another" {
+    var def = try parseForTest(std.testing.allocator, "");
+    defer def.deinit();
+    try std.testing.expect(def.scrollbar.isAlways());
+    try std.testing.expect(!def.scrollbar.isScroll());
+
+    var named = try parseForTest(std.testing.allocator,
+        \\[scrollbar]
+        \\show_mode = "scroll"
+    );
+    defer named.deinit();
+    try std.testing.expect(!named.scrollbar.isAlways());
+    try std.testing.expect(named.scrollbar.isScroll());
 }
 
 test "scrollbar.horizontal is off by default and needs the bar enabled" {
