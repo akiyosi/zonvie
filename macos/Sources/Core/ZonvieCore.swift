@@ -1323,11 +1323,13 @@ final class ZonvieCore {
                 // external one; the one that did not still draws from the
                 // texture this flush published.
                 let mainJoined = me.terminalView?.renderer.isFlushOpen ?? false
+                let hscroll = me.hscrollCommitInputs()
                 if mainJoined {
                     me.terminalView?.renderer.commitFlush(
                         drawableW: dw, drawableH: dh,
                         publishedAtlasTexture: publishedAtlasTexture,
-                        defaultBgRGB: defaultBg
+                        defaultBgRGB: defaultBg,
+                        hscroll: hscroll
                     )
                 } else {
                     me.terminalView?.renderer.adoptPublishedAtlas(publishedAtlasTexture)
@@ -1377,7 +1379,7 @@ final class ZonvieCore {
                 // (for the flushFailed check) — nothing mutates
                 // externalGridViews between there and here.
                 for gridView in me.extViewsScratch {
-                    gridView.commitFlush(publishedAtlasTexture: publishedAtlasTexture)
+                    gridView.commitFlush(publishedAtlasTexture: publishedAtlasTexture, hscroll: hscroll)
                 }
                 if let colors = me.pendingDefaultColors {
                     me.pendingDefaultColors = nil
@@ -2596,7 +2598,9 @@ final class ZonvieCore {
         // band crosses.
         setBlurEnabled(true)
         setInheritCwd(noforkMode)
-        zonvie_core_set_horizontal_scroll_report(core, ZonvieConfig.shared.scrollbar.horizontal ? 1 : 0)
+        // The report feeds the horizontal scrollbar and the sideways ease.
+        let reportsHorizontalScroll = ZonvieConfig.shared.scrollbar.horizontal || ZonvieConfig.shared.scroll.animation
+        zonvie_core_set_horizontal_scroll_report(core, reportsHorizontalScroll ? 1 : 0)
         // The run thread logs from its first instruction, so its logger
         // must already be in its final state.
         applyCoreLogOptions()
@@ -3994,6 +3998,27 @@ final class ZonvieCore {
     func gridViewMovedInFlush(_ gridId: Int64) -> Bool {
         guard let core else { return false }
         return zonvie_core_grid_view_moved_locked(core, gridId)
+    }
+
+    /// What the flush being committed shifted `gridId`'s text area sideways
+    /// by, nil when it did not. Reads core state without locking: core
+    /// thread, inside a flush bracket only.
+    func gridHorizontalShiftInFlush(_ gridId: Int64) -> zonvie_hscroll_shift? {
+        guard let core else { return nil }
+        var shift = zonvie_hscroll_shift()
+        return zonvie_core_grid_horizontal_shift_locked(core, gridId, &shift) ? shift : nil
+    }
+
+    /// What this flush's commit hands each surface for the sideways ease.
+    /// Core thread, inside a flush bracket.
+    func hscrollCommitInputs() -> SurfaceHScrollCommitInputs {
+        SurfaceHScrollCommitInputs(
+            core: self,
+            nowNs: Int64(clamping: DispatchTime.now().uptimeNanoseconds),
+            mousescrollHor: Int32(clamping: getMouseScrollHor()),
+            animationEnabled: ZonvieConfig.shared.scroll.animation,
+            largeJump: ZonvieConfig.shared.scroll.largeJump
+        )
     }
 
     /// The 'hor' component of 'mousescroll', read the same way.

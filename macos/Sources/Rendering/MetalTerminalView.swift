@@ -782,6 +782,10 @@ final class MetalTerminalView: GridInputView {
             return self.updateScrollShaderOffset()
         }
 
+        renderer.hscrollClockNs = { [weak self] in
+            self?.scrollModel?.frameEaseClockNs() ?? Int64(clamping: DispatchTime.now().uptimeNanoseconds)
+        }
+
         renderer.onPreDraw = { [weak self] in
             self?.scrollModel?.serviceFrame()
             // Keep the draw loop alive while an edge bounce is held/animating,

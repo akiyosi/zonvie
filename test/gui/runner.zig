@@ -577,6 +577,11 @@ test "gui:hscrollbar_follows_leftcol" {
     try gated(is_macos, @import("scenarios/macos/hscrollbar_follows_leftcol.zig"));
 }
 
+test "gui:hscroll_keys_ease" {
+    // macOS only: the sideways ease is drawn by the macOS frontend.
+    try gated(is_macos, @import("scenarios/macos/hscroll_keys_ease.zig"));
+}
+
 test "gui:extwin_float_stack_scroll_continuity" {
     // macOS only: ExternalGridView hosts the layer and the trackpad gesture
     // is driven through macos_window.zig.

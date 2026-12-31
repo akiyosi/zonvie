@@ -219,9 +219,205 @@ private func verifyPointerShape() {
     expect(PointerShape.hand.divider == .none && PointerShape.arrow.divider == .none ? 1 : 0, 1, "the hand and the arrow are no divider")
 }
 
+private func expectTrue(_ condition: Bool, _ what: String) {
+    if !condition {
+        print("FAIL: \(what)")
+        failures += 1
+    }
+}
+
+/// A commit's verdict on a grid's sideways ease: a vertical move or a resize
+/// voids it, a shift seeds it only with animation on and the vertical ease
+/// at rest, and a flush with no shift leaves an ease in flight alone.
+private func verifyHScrollCommitAction() {
+    for rowsShifted in [false, true] {
+        for sizeChanged in [false, true] {
+            for hasShift in [false, true] {
+                for animation in [false, true] {
+                    for vertical in [false, true] {
+                        let action = hscrollCommitAction(
+                            rowsShifted: rowsShifted, sizeChanged: sizeChanged, hasShift: hasShift,
+                            animationEnabled: animation, verticalEaseMoving: vertical)
+                        let expected: HScrollCommitAction
+                        if rowsShifted || sizeChanged {
+                            expected = .reset
+                        } else if !hasShift {
+                            expected = .leave
+                        } else {
+                            expected = animation && !vertical ? .seed : .reset
+                        }
+                        expectTrue(action == expected,
+                                   "commit action rows=\(rowsShifted) size=\(sizeChanged) shift=\(hasShift) anim=\(animation) vertical=\(vertical): got \(action)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A grid of 24 rows by 50 columns in 10 x 20 px cells whose text area is
+/// rows [1, 21), columns [4, 44): x [40, 440), y [20, 420).
+private let hscrollRegion = HScrollRegion(row: 1, rows: 20, col: 4, cols: 40)
+
+private func hscrollPlan(_ passes: HScrollPasses, region: HScrollRegion = hscrollRegion, rowCount: Int = 24) -> HScrollDrawPlan? {
+    HScrollDrawPlan.make(passes: passes, region: region, rowCount: rowCount,
+                         cellHeightPx: 20, widthPx: 500, heightPx: rowCount * 20)
+}
+
+private func area(_ r: HScrollRectPx) -> Int {
+    r.isEmpty ? 0 : (r.x1 - r.x0) * (r.y1 - r.y0)
+}
+
+private func overlap(_ a: HScrollRectPx, _ b: HScrollRectPx) -> Bool {
+    !a.isEmpty && !b.isEmpty && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+}
+
+private func verifyHScrollDrawPlan() {
+    // At rest, and within half a pixel of it, the grid is drawn as always.
+    let rest = HScrollPasses(newDxPx: 0, newClipX0Px: 40, newClipX1Px: 440, oldSlot: -1,
+                             oldDxPx: 0, oldClipX0Px: 440, oldClipX1Px: 440)
+    expectTrue(hscrollPlan(rest) == nil, "no plan at rest")
+
+    // 'leftcol' grew by 3: the new rows start 30 px right of home and the
+    // kept frame fills the strip at the left edge where it was drawn.
+    let left = HScrollPasses(newDxPx: 30, newClipX0Px: 70, newClipX1Px: 440, oldSlot: 0,
+                             oldDxPx: 0, oldClipX0Px: 40, oldClipX1Px: 70)
+    guard let p = hscrollPlan(left) else {
+        expectTrue(false, "a moving ease has a plan")
+        return
+    }
+    expectTrue(p.regionRows == 1..<21, "region rows")
+    expectTrue(p.textArea == HScrollRectPx(x0: 40, y0: 20, x1: 440, y1: 420), "text area")
+    expectTrue(p.above == HScrollRectPx(x0: 0, y0: 0, x1: 500, y1: 20), "rows above stay")
+    expectTrue(p.below == HScrollRectPx(x0: 0, y0: 420, x1: 500, y1: 480), "rows below stay")
+    expectTrue(p.gutter == HScrollRectPx(x0: 0, y0: 20, x1: 40, y1: 420), "the gutter stays")
+    expectTrue(p.trailing == HScrollRectPx(x0: 440, y0: 20, x1: 500, y1: 420), "columns right of the text stay")
+    expectTrue(p.newClip == HScrollRectPx(x0: 70, y0: 20, x1: 440, y1: 420), "new clip")
+    expectTrue(p.oldClip == HScrollRectPx(x0: 40, y0: 20, x1: 70, y1: 420), "old clip")
+    expectTrue(p.newDxPx == 30 && p.oldDxPx == 0 && p.oldSlot == 0, "translations and slot")
+    expectTrue(p.aboveRows == 0..<1, "rows drawn above")
+    expectTrue(p.belowRows(rowCount: 24) == 20..<24, "rows drawn below include the last region row")
+
+    // The six rects tile the grid: no pass paints over another, and nothing
+    // is left out.
+    let rects = [p.above, p.below, p.gutter, p.trailing, p.newClip, p.oldClip]
+    for i in rects.indices {
+        for j in rects.indices where j > i {
+            expectTrue(!overlap(rects[i], rects[j]), "plan rects \(i) and \(j) overlap")
+        }
+    }
+    expectTrue(rects.reduce(0) { $0 + area($1) } == 500 * 480, "the plan covers the grid")
+
+    // The other way the strip opens at the right edge.
+    let right = HScrollPasses(newDxPx: -20, newClipX0Px: 40, newClipX1Px: 420, oldSlot: 1,
+                              oldDxPx: 0, oldClipX0Px: 420, oldClipX1Px: 440)
+    if let q = hscrollPlan(right) {
+        expectTrue(q.newClip == HScrollRectPx(x0: 40, y0: 20, x1: 420, y1: 420), "new clip, shift right")
+        expectTrue(q.oldClip == HScrollRectPx(x0: 420, y0: 20, x1: 440, y1: 420), "old clip, shift right")
+        expectTrue(q.oldSlot == 1, "the pass names its slot")
+    } else {
+        expectTrue(false, "a shift right has a plan")
+    }
+
+    // Nothing kept: the strip is left to the background.
+    let uncovered = HScrollPasses(newDxPx: 60, newClipX0Px: 100, newClipX1Px: 440, oldSlot: -1,
+                                  oldDxPx: 0, oldClipX0Px: 40, oldClipX1Px: 100)
+    expectTrue(hscrollPlan(uncovered)?.oldClip.isEmpty == true, "no old pass without a kept frame")
+
+    // A kept frame that does not reach across the strip covers what it can:
+    // its text columns translated by 10 px start at x 50, and its gutter
+    // must not show in [40, 50).
+    let short = HScrollPasses(newDxPx: 30, newClipX0Px: 70, newClipX1Px: 440, oldSlot: 0,
+                              oldDxPx: 10, oldClipX0Px: 40, oldClipX1Px: 70)
+    expectTrue(hscrollPlan(short)?.oldClip == HScrollRectPx(x0: 50, y0: 20, x1: 70, y1: 420),
+               "a short kept frame is cut to its own text columns")
+    let shortRight = HScrollPasses(newDxPx: -30, newClipX0Px: 40, newClipX1Px: 410, oldSlot: 0,
+                                   oldDxPx: -10, oldClipX0Px: 410, oldClipX1Px: 440)
+    expectTrue(hscrollPlan(shortRight)?.oldClip == HScrollRectPx(x0: 410, y0: 20, x1: 430, y1: 420),
+               "a short kept frame at the right edge")
+
+    // The region is cut to the rows the grid has; none of them is no plan.
+    expectTrue(hscrollPlan(left, rowCount: 10)?.regionRows == 1..<10, "region cut to the grid's rows")
+    expectTrue(hscrollPlan(left, rowCount: 10)?.below.isEmpty == true, "no rows below a region reaching the last row")
+    expectTrue(hscrollPlan(left, rowCount: 10)?.belowRows(rowCount: 10) == 9..<10, "the last row still draws its margin")
+    expectTrue(hscrollPlan(left, rowCount: 1) == nil, "a region past the grid's rows has no plan")
+    expectTrue(hscrollPlan(left, region: HScrollRegion(row: 0, rows: 24, col: 4, cols: 40))?.above.isEmpty == true,
+               "a region from row 0 has nothing above")
+    expectTrue(HScrollDrawPlan.make(passes: left, region: hscrollRegion, rowCount: 24,
+                                    cellHeightPx: 0, widthPx: 500, heightPx: 480) == nil,
+               "no plan without a cell height")
+
+    // The cursor moves with the text only inside the text area.
+    expectTrue(p.carriesCursor(xPx: 40, yPx: 20), "first text cell carries the cursor")
+    expectTrue(p.carriesCursor(xPx: 430, yPx: 400), "last text cell carries the cursor")
+    expectTrue(!p.carriesCursor(xPx: 30, yPx: 20), "the gutter does not")
+    expectTrue(!p.carriesCursor(xPx: 440, yPx: 20), "right of the text does not")
+    expectTrue(!p.carriesCursor(xPx: 40, yPx: 0), "a row above does not")
+    expectTrue(!p.carriesCursor(xPx: 40, yPx: 420), "a row below does not")
+}
+
+private func verifyHScrollScissor() {
+    let base = MTLScissorRect(x: 100, y: 50, width: 500, height: 480)
+    func same(_ a: MTLScissorRect?, _ x: Int, _ y: Int, _ w: Int, _ h: Int) -> Bool {
+        guard let a else { return false }
+        return a.x == x && a.y == y && a.width == w && a.height == h
+    }
+    expectTrue(same(hscrollScissor(HScrollRectPx(x0: 40, y0: 20, x1: 70, y1: 420),
+                                   originXPx: 100, originYPx: 50, within: base), 140, 70, 30, 400),
+               "a rect inside the grid lands at the grid's origin")
+    expectTrue(same(hscrollScissor(HScrollRectPx(x0: -20, y0: -10, x1: 600, y1: 900),
+                                   originXPx: 100, originYPx: 50, within: base), 100, 50, 500, 480),
+               "a rect past the grid is cut to the base clip")
+    expectTrue(hscrollScissor(HScrollRectPx(x0: 500, y0: 0, x1: 520, y1: 480),
+                              originXPx: 100, originYPx: 50, within: base) == nil,
+               "a rect touching the base clip's edge from outside is nothing")
+    expectTrue(hscrollScissor(.empty, originXPx: 100, originYPx: 50, within: base) == nil,
+               "an empty rect is nothing")
+}
+
+/// A capture never lands in a frame a slot holds, and a frame a slot gave
+/// up is not written again until every other free frame has been.
+private func verifyHScrollKeptFrames() {
+    let frames = HScrollKeptFrames()
+    expectTrue(frames.frame(slot: 0) == nil && frames.frame(slot: 1) == nil, "a new grid keeps nothing")
+    expectTrue(frames.frame(slot: -1) == nil && frames.frame(slot: 2) == nil, "no frame outside the slots")
+
+    let a = frames.take(slot: 0)
+    expectTrue(frames.frame(slot: 0) === a, "the slot holds what it took")
+    let b = frames.take(slot: 1)
+    expectTrue(a !== b, "two slots hold two frames")
+
+    // Slot 0 gives `a` up; the captures that follow must not reach it before
+    // the ring's other free frames.
+    var taken: [HScrollKeptFrame] = []
+    var reusedAfter = -1
+    for i in 0..<HScrollKeptFrames.ringSize * 3 {
+        let next = frames.take(slot: 0)
+        expectTrue(next !== frames.frame(slot: 1), "a capture never takes the other slot's frame")
+        if let last = taken.last { expectTrue(next !== last, "a capture never takes the frame it replaces") }
+        if next === a, reusedAfter < 0 { reusedAfter = i }
+        taken.append(next)
+    }
+    expectTrue(reusedAfter == HScrollKeptFrames.ringSize - HScrollKeptFrames.slotCount,
+               "a released frame comes back after the other free frames, got \(reusedAfter)")
+
+    frames.releaseAll()
+    expectTrue(frames.frame(slot: 0) == nil && frames.frame(slot: 1) == nil, "released slots hold nothing")
+    frames.release(slot: 0)
+    expectTrue(frames.frame(slot: 0) == nil, "releasing an empty slot is harmless")
+}
+
 @main
 struct ScrollAdjustedRowTests {
     static func main() {
+        verifyHScrollCommitAction()
+
+        verifyHScrollDrawPlan()
+
+        verifyHScrollScissor()
+
+        verifyHScrollKeptFrames()
+
         verifySplitPointerCell()
 
         verifyPointerShape()
