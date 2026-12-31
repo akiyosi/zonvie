@@ -4481,6 +4481,7 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
             // whole. A frame drawn as one pane leaves the split panes'
             // pixels behind.
             if f.splitCards == nil { splitPanesStale = true }
+            if f.splitCards != nil { recordSplitHScrollPlans(f) }
             if let split = f.splitCards,
                !encodeSplitPanes(&f, split, cmd: cmd, pixelFormat: view.colorPixelFormat) {
                 abandonSubmittedFrame("split pane encoder creation failed", cmd: cmd, release: releaseFrameState, &f, host: host)
@@ -6442,6 +6443,35 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         var retained = 0
         for r in f.retained where r.gridId == gridId { retained += 1 }
         h.combine(retained)
+        // A sideways ease moves the text area each frame, and leaves once.
+        if let d = hscrollDraws.first(where: { $0.gridId == gridId }) {
+            h.combine(d.passes.newDxPx); h.combine(d.passes.oldDxPx); h.combine(d.passes.oldSlot)
+        } else {
+            h.combine(0 as UInt8)
+        }
+    }
+
+    /// Split islands: the sideways plan of every layer easing this frame, for
+    /// the cursor. The panes draw from the same plan (encodeLayerPass), but a
+    /// pane whose terms did not change is not redrawn, and the cursor is
+    /// composited every frame.
+    private func recordSplitHScrollPlans(_ f: MainSurfaceFrame) {
+        guard !hscrollDraws.isEmpty else { return }
+        for entry in layerSnapshot.dropFirst() {
+            let layer = entry.layer
+            let rows = f.layerResolvableRowCount(entry)
+            let cellH = layer.rowHeightPx(surfaceCellHeightPx: Int(f.cellHi))
+            guard rows > 0, let eased = surfaceHScrollPlan(
+                hscrollDraws, gridId: layer.gridId, rowCount: rows,
+                cellWidthPx: layer.cellWidthPx > 0 ? layer.cellWidthPx : Int(f.cellWi),
+                cellHeightPx: cellH, widthPx: layer.drawWidthPx(surfaceCellWidthPx: Int(f.cellWi)),
+                heightPx: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: Int(f.cellHi))
+            ) else { continue }
+            hscrollLayerPlans.append((layer.gridId, eased.plan))
+            if ZonvieCore.appLogEnabled {
+                ZonvieCore.appLog("[hscroll_draw] surface=\(Self.rootGridId) grid=\(layer.gridId) dxPx=\(eased.plan.newDxPx) oldSlot=\(eased.kept == nil ? -1 : eased.plan.oldSlot) oldDxPx=\(eased.plan.oldDxPx)")
+            }
+        }
     }
 
     /// Why a pane owes rows this frame (logged as the redraw reason).
@@ -6536,6 +6566,8 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
         if state.drawAllRows || layer.cellHeightPx > 0 || layer.isTranslucent { return false }
         if surfaceScrollOffset(gridId: layer.gridId, offsets: f.scrollOffsets) != nil { return false }
         if f.retained.contains(where: { $0.gridId == layer.gridId }) { return false }
+        // Rows drawn over the pane would land at rest among eased ones.
+        if hscrollDraws.contains(where: { $0.gridId == layer.gridId }) { return false }
         let gridX = Int(layer.originPx.x.rounded(.down)) - Int(c.x_px)
         let gridY = Int(layer.originPx.y.rounded(.down)) - Int(c.y_px)
         if let scroll = state.drawScroll {

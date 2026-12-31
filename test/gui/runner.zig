@@ -582,6 +582,11 @@ test "gui:hscroll_keys_ease" {
     try gated(is_macos, @import("scenarios/macos/hscroll_keys_ease.zig"));
 }
 
+test "gui:hscroll_split_islands_ease" {
+    // macOS only: split islands and the sideways ease are macOS frontend code.
+    try gated(is_macos, @import("scenarios/macos/hscroll_split_islands_ease.zig"));
+}
+
 test "gui:extwin_float_stack_scroll_continuity" {
     // macOS only: ExternalGridView hosts the layer and the trackpad gesture
     // is driven through macos_window.zig.
