@@ -87,6 +87,15 @@ struct ZonvieConfig {
         /// "column" layout: the bar owns a strip beside the grid instead of
         /// covering its rightmost cells.
         var column: Bool = false
+        /// `horizontal = true` with the bar enabled: a second bar in a strip
+        /// under the grid, for a 'nowrap' window's sideways view.
+        var horizontal: Bool = false
+
+        /// Points the horizontal bar's strip takes off the grid's bottom
+        /// edge; 0 without the bar.
+        var rowHeightPt: CGFloat {
+            horizontal ? Self.scrollerWidthPt : 0
+        }
 
         /// The scroller's width: what it is laid out at, hit-tested over and,
         /// in "column" layout, what the grid gives up.
@@ -308,6 +317,7 @@ struct ZonvieConfig {
         config.scrollbar.opacity = Double(v.scrollbar_opacity)
         config.scrollbar.delay = Double(v.scrollbar_delay)
         config.scrollbar.column = v.scrollbar_layout == 1
+        config.scrollbar.horizontal = v.scrollbar_horizontal
         config.scroll.animation = v.scroll_animation
         config.scroll.largeJump = v.scroll_large_jump
 

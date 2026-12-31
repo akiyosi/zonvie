@@ -227,19 +227,25 @@ struct EditorCardLayout: Equatable {
     /// The scroller's insets from the surface edges (`left` unused): it runs
     /// along the card's right edge, level with the grid's top and bottom.
     let scrollbar: EdgeInsetsPt
+    /// The horizontal scroller's insets from the surface edges (`top`
+    /// unused): it runs along the card's bottom edge, as wide as the grid.
+    let horizontalScrollbar: EdgeInsetsPt
 
-    /// Pre: `area` and `columnPt` are >= 0. A band above already holds the
-    /// card off the top; a "column" scrollbar strip takes the right padding's
-    /// place, a gap in from the card's edge.
-    init(area: EdgeInsetsPt, columnPt: CGFloat) {
-        precondition(area.left >= 0 && area.right >= 0 && area.top >= 0 && area.bottom >= 0 && columnPt >= 0)
+    /// Pre: `area`, `columnPt` and `rowPt` are >= 0. A band above already
+    /// holds the card off the top; a "column" scrollbar strip takes the right
+    /// padding's place, a gap in from the card's edge, and the horizontal
+    /// bar's strip (`rowPt`) the bottom padding's.
+    init(area: EdgeInsetsPt, columnPt: CGFloat, rowPt: CGFloat) {
+        precondition(area.left >= 0 && area.right >= 0 && area.top >= 0 && area.bottom >= 0 && columnPt >= 0 && rowPt >= 0)
         let m = Self.marginPt, p = Self.paddingPt, gap = Self.scrollbarGapPt
         card = EdgeInsetsPt(left: area.left + m, right: area.right + m,
                             top: max(area.top, m), bottom: area.bottom + m)
         grid = EdgeInsetsPt(left: card.left + p,
                             right: card.right + (columnPt > 0 ? gap + columnPt : p),
-                            top: card.top + p, bottom: card.bottom + p)
+                            top: card.top + p,
+                            bottom: card.bottom + (rowPt > 0 ? gap + rowPt : p))
         scrollbar = EdgeInsetsPt(right: card.right + gap, top: grid.top, bottom: grid.bottom)
+        horizontalScrollbar = EdgeInsetsPt(left: grid.left, right: grid.right, bottom: card.bottom + gap)
     }
 
     /// The border from the card's bg (0xRRGGBB).
@@ -263,20 +269,28 @@ struct ExternalWindowChrome: Equatable {
     let grid: EdgeInsetsPt
     /// The scroller's insets from the view edges (`left` unused).
     let scrollbarInView: EdgeInsetsPt
+    /// The horizontal scroller's insets from the view edges (`top` unused).
+    let horizontalScrollbarInView: EdgeInsetsPt
     let hasCard: Bool
 
-    init(layout: TitlebarLayout, bandPt: CGFloat, columnPt: CGFloat) {
+    /// `rowPt`: the horizontal bar's strip under the grid, 0 without it.
+    init(layout: TitlebarLayout, bandPt: CGFloat, columnPt: CGFloat, rowPt: CGFloat) {
         if layout.island {
-            let c = EditorCardLayout(area: EdgeInsetsPt(top: bandPt), columnPt: columnPt)
+            let c = EditorCardLayout(area: EdgeInsetsPt(top: bandPt), columnPt: columnPt, rowPt: rowPt)
             view = c.card
             grid = c.grid
             scrollbarInView = EdgeInsetsPt(right: c.scrollbar.right - c.card.right,
                                            top: c.scrollbar.top - c.card.top,
                                            bottom: c.scrollbar.bottom - c.card.bottom)
+            horizontalScrollbarInView = EdgeInsetsPt(left: c.horizontalScrollbar.left - c.card.left,
+                                                     right: c.horizontalScrollbar.right - c.card.right,
+                                                     bottom: c.horizontalScrollbar.bottom - c.card.bottom)
         } else {
             view = EdgeInsetsPt(top: bandPt)
-            grid = EdgeInsetsPt(right: columnPt, top: bandPt)
-            scrollbarInView = EdgeInsetsPt()
+            grid = EdgeInsetsPt(right: columnPt, top: bandPt, bottom: rowPt)
+            // The vertical bar ends where the horizontal one's strip begins.
+            scrollbarInView = EdgeInsetsPt(bottom: rowPt)
+            horizontalScrollbarInView = EdgeInsetsPt(right: columnPt)
         }
         hasCard = layout.island
     }

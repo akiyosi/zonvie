@@ -88,7 +88,7 @@ final class ViewController: NSViewController {
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         // A "column" scrollbar keeps its strip from launch, chrome or not;
         // updateGridInsets re-adds it whenever the chrome moves the grid.
-        terminalView.gridInsetsPt = (0, ZonvieConfig.shared.scrollbar.columnWidthPt, 0, 0)
+        terminalView.gridInsetsPt = (0, ZonvieConfig.shared.scrollbar.columnWidthPt, 0, ZonvieConfig.shared.scrollbar.rowHeightPt)
 
         view.addSubview(terminalView)
 
@@ -517,22 +517,33 @@ final class ViewController: NSViewController {
         // the renderer draws the cards it reports instead of one editor card.
         let splitIslands = titlebarLayout.island && ZonvieConfig.shared.window.splitIslands
         terminalView.splitIslandsEnabled = splitIslands
+        let row = ZonvieConfig.shared.scrollbar.rowHeightPt
         guard titlebarLayout.island, !splitIslands else {
             terminalView.islandInsetsPt = nil
-            terminalView.scrollbarCardInsetsPt = (0, 0, 0)
             // The core puts a margin after the area's right edge; next to a
             // scrollbar column the cards stand only the scrollbar gap off it.
             let rightPt = splitIslands && column > 0
                 ? max(0, right + column + EditorCardLayout.scrollbarGapPt - EditorCardLayout.marginPt)
                 : right + column
-            terminalView.gridInsetsPt = (left, rightPt, top, 0)
+            // The horizontal bar's strip lies under the grid, as wide as it;
+            // the vertical bar ends above it.
+            terminalView.scrollbarCardInsetsPt = (0, 0, row)
+            terminalView.horizontalScrollbarInsetsPt = (left: left, right: rightPt, bottom: 0)
+            // The same under the cards: the core's margin below the last
+            // card gives way to the strip.
+            let bottomPt = splitIslands && row > 0
+                ? max(0, row + EditorCardLayout.scrollbarGapPt - EditorCardLayout.marginPt)
+                : row
+            terminalView.gridInsetsPt = (left, rightPt, top, bottomPt)
             return
         }
-        let l = EditorCardLayout(area: EdgeInsetsPt(left: left, right: right, top: top), columnPt: column)
+        let l = EditorCardLayout(area: EdgeInsetsPt(left: left, right: right, top: top), columnPt: column, rowPt: row)
         terminalView.islandInsetsPt = (l.card.left, l.card.right, l.card.top, l.card.bottom)
         // The scrollbar runs along the card's right edge, measured from the
         // view's: the sidebar's cover is already in scrollbarInsetRightPt.
         terminalView.scrollbarCardInsetsPt = (right: l.scrollbar.right - right, top: l.scrollbar.top, bottom: l.scrollbar.bottom)
+        let h = l.horizontalScrollbar
+        terminalView.horizontalScrollbarInsetsPt = (left: h.left, right: h.right, bottom: h.bottom)
         terminalView.gridInsetsPt = (l.grid.left, l.grid.right, l.grid.top, l.grid.bottom)
     }
 
