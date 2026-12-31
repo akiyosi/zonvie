@@ -553,9 +553,9 @@ fn pushLayout(app: *App) void {
     if (w == 0 or h == 0 or cw == 0 or ch == 0) return;
     syncSplitIslands(app, cp, scale);
     const cols = callbacks.cmdlineCols(app, w, cw);
-    const grid_w = callbacks.layoutWidthPx(app, w, scale);
+    const grid = callbacks.mainSide(app, scale).layoutPx(.{ w, h });
     // The core holds its grid lock through a flush: asked again shortly.
-    if (!core.zonvie_core_try_update_layout_px(cp, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols)) {
+    if (!core.zonvie_core_try_update_layout_px(cp, grid[0], grid[1], cw, ch, cols.screen_cols, cols.default_cols)) {
         if (!window.layout_retry_queued) {
             window.layout_retry_queued = true;
             _ = g_timeout_add(layout_retry_ms, &retryLayout, null);
@@ -683,7 +683,7 @@ fn frameWith(app: *App, in: shell.Insets) main_view.Frame {
 
 /// Neovim resized its grid (`:set lines` / `:set columns`): the window
 /// follows, to the view that gives that grid (main_view.resizedView: the
-/// cells and a "column" scrollbar's strip, and under split islands the
+/// cells and the scrollbars' strips, and under split islands the
 /// cards' margins, paddings and gaps by the committed layout's map, with an
 /// axis whose count did not change left at its pixels). The
 /// layout update that follows fits the same grid again, so asking twice
@@ -761,11 +761,14 @@ fn onSnap(_: ?*anyopaque) callconv(.c) c_int {
         return 0;
     }
     const strip = scrollbar.columnStripPx(app.scrollbar_cfg, scale);
-    if (vw <= strip) return 0;
-    // The view is the grid's cells and the "column" scrollbar's strip
-    // beside them: the strip is the "chrome" between the two sizes.
+    const row_strip = scrollbar.rowStripPx(app.scrollbar_cfg, scale);
+    if (vw <= strip or vh <= row_strip) return 0;
+    // The view is the grid's cells, the "column" scrollbar's strip beside
+    // them and the horizontal scrollbar's under them: the strips are the
+    // "chrome" between the two sizes.
     const desired_w = if (window.desired_w_px > strip) window.desired_w_px - strip else 0;
-    const snap = core.frontend_rules.snapMainWindowOuterSize(@intCast(vw), @intCast(vh), vw - strip, vh, desired_w, window.desired_h_px, cw, ch) orelse return 0;
+    const desired_h = if (window.desired_h_px > row_strip) window.desired_h_px - row_strip else 0;
+    const snap = core.frontend_rules.snapMainWindowOuterSize(@intCast(vw), @intCast(vh), vw - strip, vh - row_strip, desired_w, desired_h, cw, ch) orelse return 0;
     setViewPx(@intCast(snap.outer_w), @intCast(snap.outer_h));
     return 0;
 }
@@ -1369,6 +1372,9 @@ fn onPointerButton(_: ?*anyopaque, code: u32, pressed: c_int, mods_mask: u32) ca
             return;
         }
     }
+    // The horizontal scrollbar's strip holds no cell: no button's press there
+    // is Neovim's. Its release then finds no claim and sends nothing.
+    if (pressed != 0 and p.claim.held_mask == 0 and scrollbar.inStrip(app, p.surface_id, p.x, p.y)) return;
     const b = buttonOf(code) orelse return;
     var mods: [5]u8 = undefined;
     const m = keymap.mouseModString(mods_mask, &mods);
@@ -1722,6 +1728,8 @@ fn startCore(app: *App) bool {
     if (start.ext_messages) core.zonvie_core_set_ext_messages(cp, 1);
     if (start.ext_tabline) core.zonvie_core_set_ext_tabline(cp, 1);
     if (start.ext_windows) core.zonvie_core_set_ext_windows(cp, 1);
+    // The horizontal scrollbar's data: read when the UI attaches.
+    if (app.scrollbar_cfg.isHorizontal()) core.zonvie_core_set_horizontal_scroll_report(cp, 1);
     lock(app);
     if (app.drawable_w_px == 0 or app.drawable_h_px == 0) {
         app.drawable_w_px = @intCast(window.free_w * window.scale);

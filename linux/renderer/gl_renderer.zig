@@ -1164,7 +1164,9 @@ pub fn drawWholeNext(t: *Target) void {
 /// Caller holds App.mu.
 fn frameKey(app: *App, t: *const Target, fx: bool) u64 {
     var h = std.hash.Wyhash.init(0);
-    const sb = scrollbar.drawn(app, &app.scrollbar, 1);
+    const sb = scrollbar.drawn(app, &app.scrollbar, 1, .vertical);
+    const hb = scrollbar.drawn(app, &app.scrollbar, 1, .horizontal);
+    const hview: surface_store.ScrollView = hb orelse .{ .topline = 0, .botline = 0, .line_count = 0 };
     const view = sb orelse surface_store.ScrollView{ .topline = 0, .botline = 0, .line_count = 0 };
     const parts = .{
         t.w_px,                     t.h_px,                  t.ox_px,              t.oy_px,        t.fb_w_px,        t.fb_h_px,
@@ -1175,7 +1177,8 @@ fn frameKey(app: *App, t: *const Target, fx: bool) u64 {
         overlay_layout.inViewPanels(&app.overlays, app.panel_popups),
         // The UI layer and the textures the frame samples.
         app.chrome_gen,             app.ui_atlas.gen,        app.atlas_pending.gen,
-        sb != null,                 view.grid,               view.topline,         view.botline,   view.line_count,  app.scrollbar.alpha,
+        sb != null,                 view.grid,               view.topline,         view.botline,   view.line_count,  app.scrollbar.alpha(.vertical),
+        hb != null,                 hview.grid,              hview.h.leftcol,      hview.h.text_cols, hview.h.content_cols, app.scrollbar.alpha(.horizontal),
         app.split.active,
     };
     inline for (parts) |v| {
@@ -1406,19 +1409,22 @@ fn drawChrome(app: *App, t: *Target, surface_id: i64) usize {
     return drawOverlays(app, t, surface_id);
 }
 
-/// The surface's scrollbar over its grids, under the ext UI overlays.
+/// The surface's scrollbars over its view, under the ext UI overlays: the
+/// vertical one over the grids, the horizontal one in its strip below them.
 /// Caller holds App.mu.
 fn drawScrollbar(app: *App, t: *Target, st: *const scrollbar.State, surface_id: i64) void {
-    const vp = scrollbar.drawn(app, st, surface_id) orelse return;
-    const g = scrollbar.geometry(vp, @floatFromInt(t.w_px), @floatFromInt(t.h_px), app.scale);
-    if (!g.scrollable and !app.scrollbar_cfg.isAlways()) return;
-    const c = scrollbar.colors(app, st.alpha);
+    const area = scrollbar.Area.of(app.scrollbar_cfg, t.w_px, t.h_px, app.scale);
     t.scratch.clearRetainingCapacity();
-    const tl: i32 = @intFromFloat(@floor(g.track_left));
-    const tw: i32 = @intFromFloat(@ceil(g.track_right - g.track_left));
-    pushRect(app, t, tl, @intFromFloat(g.track_top), tw, @intFromFloat(g.track_bottom - g.track_top), c.track);
-    if (g.scrollable) pushRect(app, t, tl, @intFromFloat(g.knob_top), tw, @intFromFloat(@max(1, g.knob_bottom - g.knob_top)), c.knob);
-    drawVerts(app, t, t.scratch.items, surface_layer, 0);
+    for (scrollbar.axes) |axis| {
+        const vp = scrollbar.drawn(app, st, surface_id, axis) orelse continue;
+        const g = scrollbar.geometry(axis, vp, area);
+        if (!g.scrollable and !app.scrollbar_cfg.isAlways()) continue;
+        const c = scrollbar.colors(app, st.alpha(axis));
+        const r = scrollbar.rects(g);
+        pushRect(app, t, r.track.x, r.track.y, r.track.w, r.track.h, c.track);
+        if (g.scrollable) pushRect(app, t, r.knob.x, r.knob.y, r.knob.w, r.knob.h, c.knob);
+    }
+    if (t.scratch.items.len != 0) drawVerts(app, t, t.scratch.items, surface_layer, 0);
 }
 
 /// An external window's render signal: the surface rooted at `surface_id`.

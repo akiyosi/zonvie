@@ -172,14 +172,15 @@ fn cellPx(app: *App, grid_id: i64) struct { w: u32, h: u32, scale: f32 } {
 }
 
 /// Device px for a grid of rows x cols in the grid's own cell, with the
-/// "column" scrollbar's strip beside it, rounded up to whole logical px,
-/// with the view's insets (viewInsetsPx) around it.
+/// scrollbars' strips beside and under it (scrollbar.sizeFor, the inverse of
+/// fit's gridFor), rounded up to whole logical px, with the view's insets
+/// (viewInsetsPx) around it.
 fn sizePx(app: *App, grid_id: i64, rows: u32, cols: u32) [2]u32 {
     const c = cellPx(app, grid_id);
     const s: u32 = @max(1, @as(u32, @intFromFloat(c.scale)));
-    const strip = scrollbar.columnStripPx(app.scrollbar_cfg, c.scale);
-    const w = cols * c.w + strip;
-    const h = rows * c.h;
+    const view_px = scrollbar.sizeFor(app.scrollbar_cfg, rows, cols, c.w, c.h, c.scale);
+    const w = view_px[0];
+    const h = view_px[1];
     const in = insetsPx(app);
     return .{ (w + s - 1) / s * s + @as(u32, @intCast(in.left + in.right)), (h + s - 1) / s * s + @as(u32, @intCast(in.top + in.bottom)) };
 }

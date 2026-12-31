@@ -7,7 +7,8 @@
 //!   - the surface: the toplevel, logical px;
 //!   - the view: what the chrome leaves of it, device px (App.drawable_*);
 //!   - the drawable: what the view hands zonvie_core_update_layout_px, less
-//!     a "column" scrollbar's strip.
+//!     a "column" scrollbar's strip beside it and the horizontal scrollbar's
+//!     strip under it.
 //! Under split islands every drawable <-> grid and cell -> px conversion is
 //! the core's (zonvie_split_map_*), with the map of the committed frame.
 
@@ -27,10 +28,10 @@ pub fn splitMetrics(scale: f32) Metrics {
     return split_plan.metrics(@intFromFloat(scale), rules.island_margin_pt, rules.island_padding_pt);
 }
 
-/// What stands between the view's width and the drawable's: a "column"
-/// scrollbar's strip, and under split islands the core's own margin handed
-/// back beside it (frontend_rules.splitLayoutWidthPx). The height is the
-/// view's.
+/// What stands between the view's size and the drawable's: a "column"
+/// scrollbar's strip off the width, the horizontal scrollbar's strip off the
+/// height, and under split islands the core's own margin handed back beside
+/// each (frontend_rules.splitLayoutWidthPx, splitLayoutHeightPx).
 pub const Side = struct {
     bar: core.config.Config.ScrollbarConfig,
     scale: f32,
@@ -41,10 +42,19 @@ pub const Side = struct {
         return scrollbar.columnStripPx(s.bar, s.scale);
     }
 
-    /// The core's margin a column strip hands back to the cards.
-    fn handedBackPx(s: Side) u32 {
+    fn rowStripPx(s: Side) u32 {
+        return scrollbar.rowStripPx(s.bar, s.scale);
+    }
+
+    /// The core's margin a strip of `strip_px` hands back to the cards.
+    fn handedBackPx(s: Side, strip_px: u32) u32 {
         const m = s.split orelse return 0;
-        return @min(@as(u32, @intCast(@max(0, m.margin_px))), s.stripPx());
+        return @min(@as(u32, @intCast(@max(0, m.margin_px))), strip_px);
+    }
+
+    /// The view length that leaves `layout_px` beside a strip of `strip_px`.
+    fn viewLenPx(s: Side, layout_px: u32, strip_px: u32) u32 {
+        return layout_px + strip_px - @min(s.handedBackPx(strip_px), layout_px);
     }
 
     /// The drawable width a view `view_w_px` wide hands the core.
@@ -58,7 +68,29 @@ pub const Side = struct {
     /// Post: layoutWidthPx(viewWidthPx(w)) == w for every w a view wider than
     /// the strip can give (w >= 1, and above the handed-back margin).
     pub fn viewWidthPx(s: Side, layout_w_px: u32) u32 {
-        return layout_w_px + s.stripPx() - @min(s.handedBackPx(), layout_w_px);
+        return s.viewLenPx(layout_w_px, s.stripPx());
+    }
+
+    /// The drawable height a view `view_h_px` high hands the core.
+    pub fn layoutHeightPx(s: Side, view_h_px: u32) u32 {
+        if (s.split) |m| return scrollbar.splitGridHeightPx(s.bar, view_h_px, s.scale, @intCast(@max(0, m.margin_px)));
+        return scrollbar.gridHeightPx(s.bar, view_h_px, s.scale);
+    }
+
+    /// The view height that hands the core a drawable `layout_h_px` high:
+    /// layoutHeightPx's inverse, with viewWidthPx's postcondition.
+    pub fn viewHeightPx(s: Side, layout_h_px: u32) u32 {
+        return s.viewLenPx(layout_h_px, s.rowStripPx());
+    }
+
+    /// The drawable a view of `view` px hands the core.
+    pub fn layoutPx(s: Side, view: [2]u32) [2]u32 {
+        return .{ s.layoutWidthPx(view[0]), s.layoutHeightPx(view[1]) };
+    }
+
+    /// The view that hands the core the drawable `layout`: layoutPx's inverse.
+    pub fn viewPx(s: Side, layout: [2]u32) [2]u32 {
+        return .{ s.viewWidthPx(layout[0]), s.viewHeightPx(layout[1]) };
     }
 };
 
@@ -90,16 +122,15 @@ pub const Frame = struct {
     /// The drawable a surface `surface` logical px in size hands
     /// zonvie_core_update_layout_px, device px.
     pub fn drawablePx(f: Frame, surface: [2]u32) [2]u32 {
-        const v = f.viewPx(surface);
-        return .{ f.side.layoutWidthPx(v[0]), v[1] };
+        return f.side.layoutPx(f.viewPx(surface));
     }
 
     /// The smallest surface that hands the core a drawable holding
     /// `drawable`: drawablePx's inverse.
     /// Post: drawablePx(surfaceFor(d)) is d or up to scale - 1 px more on
-    /// each axis (exactly d at scale 1), for d as Side.viewWidthPx takes it.
+    /// each axis (exactly d at scale 1), for d as Side.viewPx takes it.
     pub fn surfaceFor(f: Frame, drawable: [2]u32) [2]u32 {
-        return f.surfaceForView(.{ f.side.viewWidthPx(drawable[0]), drawable[1] });
+        return f.surfaceForView(f.side.viewPx(drawable));
     }
 };
 
@@ -120,7 +151,7 @@ fn editorCardMap(m: Metrics, cell_w_px: u32, cell_h_px: u32) ?core.SplitMap {
 
 /// The main grid the core asks Neovim for when the main view is `view_w_px`
 /// x `view_h_px` at a cell of `cell_w_px` x `cell_h_px`:
-///   - without split islands, whole cells of what the column strip leaves
+///   - without split islands, whole cells of what the scrollbars' strips leave
 ///     (scrollbar.gridFor);
 ///   - with them, zonvie_split_map_grid_size of `map`, the committed
 ///     layout's, for the drawable the view hands the core; before the first
@@ -133,7 +164,7 @@ pub fn gridFor(side: Side, map: ?*const core.SplitMap, view_w_px: u32, view_h_px
         const editor = if (map == null) editorCardMap(m, cell_w_px, cell_h_px) else null;
         var g: Grid = undefined;
         const from: ?*const core.SplitMap = map orelse if (editor) |*e| e else null;
-        if (core.zonvie_split_map_grid_size(from, @intCast(side.layoutWidthPx(view_w_px)), @intCast(view_h_px), &g.rows, &g.cols) != 0) return g;
+        if (core.zonvie_split_map_grid_size(from, @intCast(side.layoutWidthPx(view_w_px)), @intCast(side.layoutHeightPx(view_h_px)), &g.rows, &g.cols) != 0) return g;
     }
     return scrollbar.gridFor(side.bar, view_w_px, view_h_px, cell_w_px, cell_h_px, side.scale);
 }
@@ -150,10 +181,10 @@ pub fn viewFor(side: Side, map: ?*const core.SplitMap, rows: u32, cols: u32, cel
         var h: i32 = 0;
         const from: ?*const core.SplitMap = map orelse if (editor) |*e| e else null;
         if (core.zonvie_split_map_size_px(from, rows, cols, &w, &h) != 0) {
-            return .{ side.viewWidthPx(@intCast(@max(1, w))), @intCast(@max(1, h)) };
+            return side.viewPx(.{ @intCast(@max(1, w)), @intCast(@max(1, h)) });
         }
     }
-    return .{ side.viewWidthPx(cols * cell_w_px), rows * cell_h_px };
+    return side.viewPx(.{ cols * cell_w_px, rows * cell_h_px });
 }
 
 /// The main view to resize to when Neovim itself chose a main grid of `rows`
@@ -170,8 +201,8 @@ pub fn resizedView(side: Side, map: ?*const core.SplitMap, view: [2]u32, rows: u
         var w: i32 = 0;
         var h: i32 = 0;
         const from: ?*const core.SplitMap = map orelse if (editor) |*e| e else null;
-        if (core.zonvie_split_map_resize_px(from, @intCast(side.layoutWidthPx(view[0])), @intCast(view[1]), rows, cols, &w, &h) != 0) {
-            return .{ side.viewWidthPx(@intCast(@max(1, w))), @intCast(@max(1, h)) };
+        if (core.zonvie_split_map_resize_px(from, @intCast(side.layoutWidthPx(view[0])), @intCast(side.layoutHeightPx(view[1])), rows, cols, &w, &h) != 0) {
+            return side.viewPx(.{ @intCast(@max(1, w)), @intCast(@max(1, h)) });
         }
     }
     return viewFor(side, map, rows, cols, cell_w_px, cell_h_px);
@@ -251,6 +282,8 @@ const bars = [_]Bar{
     .{ .enabled = true, .layout = .column },
     .{ .enabled = true, .layout = .overlay },
     .{ .enabled = false, .layout = .column },
+    .{ .enabled = true, .layout = .column, .horizontal = true },
+    .{ .enabled = true, .layout = .overlay, .horizontal = true },
 };
 
 /// Two windows side by side with their statuslines and the cmdline, as the
@@ -266,13 +299,15 @@ fn testMap(grid_rows: u32, grid_cols: u32) core.SplitMap {
     return split_islands.toMap(&l, &splits, grid_rows, grid_cols);
 }
 
-test "Side: the view's width and the drawable's are each other's inverse" {
+test "Side: the view's width and height and the drawable's are each other's inverse" {
     for (bars) |bar| for ([_]?Metrics{ null, splitMetrics(2) }) |split| {
         const s: Side = .{ .bar = bar, .scale = 2, .split = split };
         var w: u32 = 40;
         while (w < 3000) : (w += 37) {
             try testing.expectEqual(w, s.viewWidthPx(s.layoutWidthPx(w)));
             try testing.expectEqual(w, s.layoutWidthPx(s.viewWidthPx(w)));
+            try testing.expectEqual(w, s.viewHeightPx(s.layoutHeightPx(w)));
+            try testing.expectEqual(w, s.layoutHeightPx(s.viewHeightPx(w)));
         }
     };
     // A column bar at scale 2 takes 32 px; under split islands the cards
@@ -282,6 +317,19 @@ test "Side: the view's width and the drawable's are each other's inverse" {
     const split: Side = .{ .bar = bars[0], .scale = 2, .split = splitMetrics(2) };
     try testing.expectEqual(@as(u32, 980), split.layoutWidthPx(1000));
     try testing.expectEqual(@as(u32, 1000), split.viewWidthPx(980));
+    // No horizontal bar: the height is the view's. With it the same 32 px
+    // come off the height, whatever the vertical bar's layout.
+    try testing.expectEqual(@as(u32, 1000), column.layoutHeightPx(1000));
+    try testing.expectEqual(@as(u32, 1000), split.layoutHeightPx(1000));
+    for (bars[3..5]) |bar| {
+        const under: Side = .{ .bar = bar, .scale = 2 };
+        try testing.expectEqual(@as(u32, 968), under.layoutHeightPx(1000));
+        try testing.expectEqual(@as(u32, 1000), under.viewHeightPx(968));
+        const under_split: Side = .{ .bar = bar, .scale = 2, .split = splitMetrics(2) };
+        try testing.expectEqual(@as(u32, 980), under_split.layoutHeightPx(1000));
+        try testing.expectEqual(@as(u32, 1000), under_split.viewHeightPx(980));
+    }
+    try testing.expectEqual(@as(u32, 1000), (Side{ .bar = bars[4], .scale = 2 }).layoutWidthPx(1000));
 }
 
 test "Frame: surface -> drawable -> surface round-trips, never losing a px of the drawable" {
@@ -415,12 +463,12 @@ test "gridFor and viewFor without split islands: whole cells beside the strip" {
     try testing.expectEqual(Grid{ .rows = 21, .cols = 76 }, gridFor(side, null, 792, 399, 10, 19));
 }
 
-test "without split islands the view for a grid is whole cells and the strip, at every scale, bar and view in hand" {
+test "without split islands the view for a grid is whole cells and the strips, at every scale, bar and view in hand" {
     const cells = [_][2]u32{ .{ 10, 19 }, .{ 11, 22 }, .{ 22, 49 } };
     const grids = [_]Grid{ .{ .rows = 1, .cols = 1 }, .{ .rows = 17, .cols = 72 }, .{ .rows = 30, .cols = 81 }, .{ .rows = 61, .cols = 240 } };
     for ([_]f32{ 1, 2, 3 }) |scale| for (bars) |bar| for (cells) |cell| for (grids) |g| {
         const side: Side = .{ .bar = bar, .scale = scale };
-        const want = [2]u32{ g.cols * cell[0] + scrollbar.columnStripPx(bar, scale), g.rows * cell[1] };
+        const want = [2]u32{ g.cols * cell[0] + scrollbar.columnStripPx(bar, scale), g.rows * cell[1] + scrollbar.rowStripPx(bar, scale) };
         try testing.expectEqual(want, viewFor(side, null, g.rows, g.cols, cell[0], cell[1]));
         // The view in hand has no say: one that gives the grid with slack,
         // one that gives another grid, a degenerate one.
@@ -447,4 +495,25 @@ test "cellPx and cellsRectPx: a cell where its window draws it" {
     const r = cellsRectPx(&map, 0, @intCast(right.col), @intCast(right.rows), @intCast(right.cols)).?;
     try testing.expectEqual(rules.Rect{ .left = right.grid_x_px, .top = right.grid_y_px, .right = right.grid_x_px + @as(i32, @intCast(right.cols)) * 20, .bottom = right.grid_y_px + @as(i32, @intCast(right.rows)) * 40 }, r);
     try testing.expect(cellsRectPx(&map, 0, 0, 0, 5) == null);
+}
+
+test "the horizontal bar's strip stands under the rows: a view sized for N rows shows N rows and the strip" {
+    // Scale 2: a 32 px strip under 19 px rows, and beside 10 px columns for
+    // the column layout.
+    const under: Side = .{ .bar = bars[4], .scale = 2 };
+    try testing.expectEqual(Grid{ .rows = 19, .cols = 80 }, gridFor(under, null, 800, 400, 10, 19));
+    try testing.expectEqual([2]u32{ 800, 19 * 19 + 32 }, viewFor(under, null, 19, 80, 10, 19));
+    try testing.expectEqual(Grid{ .rows = 19, .cols = 80 }, gridFor(under, null, 800, 19 * 19 + 32, 10, 19));
+    try testing.expectEqual(Grid{ .rows = 18, .cols = 80 }, gridFor(under, null, 800, 19 * 19 + 31, 10, 19));
+    const both: Side = .{ .bar = bars[3], .scale = 2 };
+    try testing.expectEqual([2]u32{ 800 + 32, 19 * 19 + 32 }, viewFor(both, null, 19, 80, 10, 19));
+    // Under split islands the cards' own layout is fitted to what the strip
+    // leaves, less the margin it hands back: 32 - 12 px.
+    const map = testMap(30, 81);
+    const plain: Side = .{ .bar = bars[1], .scale = 2, .split = splitMetrics(2) };
+    const split: Side = .{ .bar = bars[4], .scale = 2, .split = splitMetrics(2) };
+    const without = viewFor(plain, &map, 30, 81, 20, 40);
+    try testing.expectEqual([2]u32{ without[0], without[1] + 20 }, viewFor(split, &map, 30, 81, 20, 40));
+    try testing.expectEqual(Grid{ .rows = 30, .cols = 81 }, gridFor(split, &map, without[0], without[1] + 20, 20, 40));
+    try testing.expectEqual(@as(u32, 29), gridFor(split, &map, without[0], without[1] + 19, 20, 40).rows);
 }

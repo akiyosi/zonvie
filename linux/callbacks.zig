@@ -1038,22 +1038,16 @@ fn sendLayout(app: *App) void {
     unlock(app);
     if (w == 0 or h == 0 or cw == 0) return;
     const cols = cmdlineCols(app, w, cw);
-    const grid_w = layoutWidthPx(app, w, scale);
+    const grid = mainSide(app, scale).layoutPx(.{ w, h });
     // On the redraw thread the core applies this under the grid_mu it holds.
-    _ = core.zonvie_core_try_update_layout_px(app.corep, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols);
+    _ = core.zonvie_core_try_update_layout_px(app.corep, grid[0], grid[1], cw, ch, cols.screen_cols, cols.default_cols);
 }
 
-/// What stands between the main view's width and the drawable handed to the
-/// core at `scale` (main_view.Side): the scrollbar's layout, and split
+/// What stands between the main view's size and the drawable handed to the
+/// core at `scale` (main_view.Side): the scrollbars' strips, and split
 /// islands' metrics when they are on. Reads only what is fixed at startup.
 pub fn mainSide(app: *const App, scale: f32) main_view.Side {
     return .{ .bar = app.scrollbar_cfg, .scale = scale, .split = if (app.splitIslands()) main_view.splitMetrics(scale) else null };
-}
-
-/// The width the main view hands the core for its layout
-/// (main_view.Side.layoutWidthPx).
-pub fn layoutWidthPx(app: *const App, w_px: u32, scale: f32) u32 {
-    return mainSide(app, scale).layoutWidthPx(w_px);
 }
 
 /// The main grid the core asks Neovim for at the main view's size now

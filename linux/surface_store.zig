@@ -145,8 +145,12 @@ pub const GridRows = struct {
 
 /// One surface's layer list, staged like the rows.
 /// What a surface's scrollbar shows: the grid the core names for it and that
-/// grid's viewport (scrollbar.zig).
-pub const ScrollView = struct { grid: i64 = 0, topline: i64, botline: i64, line_count: i64 };
+/// grid's viewport (scrollbar.zig), with its sideways view in `h`.
+pub const ScrollView = struct { grid: i64 = 0, topline: i64, botline: i64, line_count: i64, h: SidewaysView = .{} };
+
+/// A window's sideways view, display columns (zonvie_horizontal_view_info).
+/// All 0 for a grid with none: nothing scrolls sideways.
+pub const SidewaysView = struct { leftcol: i64 = 0, text_cols: i64 = 0, content_cols: i64 = 0 };
 
 pub const Layers = struct {
     front: std.ArrayListUnmanaged(core.Layer) = .empty,
