@@ -19,6 +19,7 @@ const scrollbar_metrics = @import("scrollbar_metrics.zig");
 const frontend_rules = @import("frontend_rules.zig");
 const glow_chain = @import("glow_chain.zig");
 const scroll_ease = @import("scroll_ease.zig");
+const hscroll_ease = @import("hscroll_ease.zig");
 const highlight = @import("highlight.zig");
 const shader_registry = @import("shader_registry.zig");
 
@@ -61,6 +62,10 @@ const pairs = .{
     .{ c.zonvie_msg_badge_paint, frontend_rules.MsgCloseBadgePaint },
     .{ c.zonvie_msg_show_chrome, frontend_rules.MsgShowChrome },
     .{ c.zonvie_scroll_spring, scroll_ease.Spring },
+    .{ c.zonvie_hscroll_region, hscroll_ease.Region },
+    .{ c.zonvie_hscroll_shift, hscroll_ease.Shift },
+    .{ c.zonvie_hscroll_ease, hscroll_ease.HEase },
+    .{ c.zonvie_hscroll_passes, hscroll_ease.Passes },
     .{ c.zonvie_viewport_info, c_api.ViewportInfo },
     .{ c.zonvie_horizontal_view_info, c_api.HorizontalViewInfo },
     .{ c.zonvie_glow_pass, glow_chain.Pass },

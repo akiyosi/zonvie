@@ -24,6 +24,7 @@ pub const row_scroll = @import("row_scroll.zig");
 pub const damage_bands = @import("damage_bands.zig");
 pub const font_slots = @import("font_slots.zig");
 pub const scroll_ease = @import("scroll_ease.zig");
+pub const hscroll_ease = @import("hscroll_ease.zig");
 pub const cursor_rect = @import("cursor_rect.zig");
 pub const win_layout = @import("win_layout.zig");
 pub const msg_stack = @import("msg_stack.zig");
@@ -2817,6 +2818,25 @@ pub export fn zonvie_scroll_spring_seed(
     return s.seed(now_ns, rows_delta, row_h_px, mousescroll_ver, largeJump(large_jump));
 }
 
+pub export fn zonvie_hscroll_ease_tick(e: *hscroll_ease.HEase, now_ns: i64) callconv(.c) void {
+    e.tick(now_ns);
+}
+
+pub export fn zonvie_hscroll_ease_seed(
+    e: *hscroll_ease.HEase,
+    now_ns: i64,
+    shift: *const hscroll_ease.Shift,
+    cell_w_px: i32,
+    mousescroll_hor: i32,
+    large_jump: u8,
+) callconv(.c) i32 {
+    return e.seed(now_ns, shift.*, cell_w_px, mousescroll_hor, largeJump(large_jump));
+}
+
+pub export fn zonvie_hscroll_ease_passes(e: *const hscroll_ease.HEase, out: *hscroll_ease.Passes) callconv(.c) void {
+    out.* = e.passes();
+}
+
 pub export fn zonvie_scroll_ease_admits(view_moved: bool, rows_delta: i32, mousescroll_ver: i32, large_jump: u8) callconv(.c) bool {
     return scroll_ease.shiftSeedsEase(view_moved, rows_delta, mousescroll_ver, largeJump(large_jump));
 }
@@ -2990,6 +3010,18 @@ pub export fn zonvie_core_grid_view_moved_locked(p: ?*zonvie_core, grid_id: i64)
     const box = asBox(p.?);
     std.debug.assert(box.core.onRedrawThread());
     return box.core.grid.viewMoved(grid_id);
+}
+
+/// What the flush being committed shifted `grid_id`'s text area sideways by
+/// (hscroll_ease.zig). False, `out` untouched, when its 'leftcol' did not
+/// move. Reads grid state without locking: call only from a callback the
+/// core runs inside a flush.
+pub export fn zonvie_core_grid_horizontal_shift_locked(p: ?*zonvie_core, grid_id: i64, out: ?*hscroll_ease.Shift) callconv(.c) bool {
+    if (p == null or out == null) return false;
+    const box = asBox(p.?);
+    std.debug.assert(box.core.onRedrawThread());
+    out.?.* = box.core.grid.horizontalShift(grid_id) orelse return false;
+    return true;
 }
 
 /// Borrow 'smoothscroll' for a grid's window while a trackpad gesture runs, and

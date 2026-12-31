@@ -1955,7 +1955,8 @@ pub fn setupLastStatusReporter(self: *Core) void {
 /// Lua for setupHorizontalScrollReporter.
 ///
 /// Reports, per window of the current tabpage, "zonvie_hscroll" with
-/// [winid, leftcol, text_cols, content_cols, textoff_cols], and
+/// [winid, leftcol, text_cols, content_cols, textoff_cols, text_row,
+/// text_rows, text_col] (Grid.HorizontalView), and
 /// [winid] alone for a window that closed:
 ///   - text_cols: the window's width less its gutter (getwininfo's textoff);
 ///   - content_cols: the display width of the longest line the window shows
@@ -1979,11 +1980,20 @@ pub const horizontal_scroll_reporter_lua =
     \\    end
     \\  end
     \\  local textw = info.width - info.textoff
-    \\  local key = left .. ' ' .. textw .. ' ' .. content .. ' ' .. info.textoff
+    \\  -- A float's grid holds its border: the text starts past it.
+    \\  local top, lft = 0, 0
+    \\  local cfg = vim.api.nvim_win_get_config(win)
+    \\  if cfg.relative ~= '' and type(cfg.border) == 'table' then
+    \\    local function has(e) return (type(e) == 'table' and e[1] or e) ~= '' end
+    \\    if has(cfg.border[2]) then top = 1 end
+    \\    if has(cfg.border[8]) then lft = 1 end
+    \\  end
+    \\  local row, col = top + (info.winbar or 0), lft + info.textoff
+    \\  local key = table.concat({ left, textw, content, info.textoff, row, info.height, col }, ' ')
     \\  if sent[win] == key then return end
     \\  sent[win] = key
     \\  -- Own channel, not 0: a broadcast reaches other RPC clients too.
-    \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win, left, textw, content, info.textoff)
+    \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win, left, textw, content, info.textoff, row, info.height, col)
     \\end
     \\local function report()
     \\  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -2020,19 +2030,22 @@ pub fn setupHorizontalScrollReporter(self: *Core) void {
 }
 
 /// A "zonvie_hscroll" report (horizontal_scroll_reporter_lua) into
-/// Grid.horizontal_views. Anything but [winid > 0] or [winid > 0, four
+/// Grid.horizontal_views. Anything but [winid > 0] or [winid > 0, seven
 /// integers] is dropped.
 fn handleHorizontalScrollReport(self: *Core, params: []const mp.Value) void {
     if (params.len == 0 or params[0] != .int or params[0].int <= 0) return;
     const win = params[0].int;
     var view: ?grid_mod.HorizontalView = null;
-    if (params.len >= 5) {
-        for (params[1..5]) |p| if (p != .int) return;
+    if (params.len >= 8) {
+        for (params[1..8]) |p| if (p != .int) return;
         view = .{
             .leftcol = params[1].int,
             .text_cols = params[2].int,
             .content_cols = params[3].int,
             .textoff_cols = params[4].int,
+            .text_row = params[5].int,
+            .text_rows = params[6].int,
+            .text_col = params[7].int,
         };
     } else if (params.len != 1) return;
     self.grid_mu.lockUncancelable(clock.io());

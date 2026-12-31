@@ -2163,6 +2163,36 @@ ZONVIE_API int32_t zonvie_core_get_viewport_locked(
    inside a flush (on_grid_scroll, on_grid_row_scroll). */
 ZONVIE_API bool zonvie_core_grid_view_moved_locked(zonvie_core *core, int64_t grid_id);
 
+/* A window's text area in its grid, in cells: below a winbar and a float's
+   top border, right of the gutter and a float's left border. */
+typedef struct zonvie_hscroll_region {
+    uint32_t row;
+    uint32_t rows;
+    uint32_t col;
+    uint32_t cols;
+} zonvie_hscroll_region;
+
+/* What a flush did to a grid's sideways view. cols_delta > 0: 'leftcol' grew,
+   the content moved left. */
+typedef struct zonvie_hscroll_shift {
+    int32_t cols_delta;
+    zonvie_hscroll_region region;
+} zonvie_hscroll_shift;
+
+/* What the flush being committed shifted grid_id's text area sideways by.
+   Neovim scrolls sideways by resending rows, so no row shift announces it:
+   a frontend easing the scroll (zonvie_hscroll_ease, zonvie_frontend.h) asks
+   here before it replaces the grid's rows. False, *out untouched, when
+   'leftcol' did not move, the text area changed with it, 'wrap' is on, or
+   zonvie_core_set_horizontal_scroll_report is off.
+   The shift is known from a report Neovim sends ahead of the rows. Where
+   Neovim redraws before its WinScrolled autocmd runs (a redraw forced from
+   a script), the report trails the rows and the shift is attributed to the
+   flush after them.
+   Reads grid state without locking: call ONLY from a callback the core runs
+   inside a flush. */
+ZONVIE_API bool zonvie_core_grid_horizontal_shift_locked(zonvie_core *core, int64_t grid_id, zonvie_hscroll_shift *out);
+
 /* Borrow 'smoothscroll' for a grid's window while a trackpad gesture runs, and
    hand it back when it ends (enable=0).
 

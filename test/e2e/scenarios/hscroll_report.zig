@@ -1,7 +1,7 @@
 // hscroll_report — what the horizontal scrollbar is drawn from and what its
 // drag asks for, against a real Neovim:
 //   * the injected reporter describes a 'nowrap' window's sideways view
-//     (leftcol, text width, longest shown line, gutter) and keeps it current
+//     (leftcol, text width, longest shown line, gutter, text area) and keeps it current
 //     through scrolling, edits and option changes;
 //   * under 'wrap' it reports nothing to scroll;
 //   * scrollToLeftcol lands on the column it names, also when the cursor's
@@ -17,7 +17,11 @@ fn waitView(h: *Harness, g: i64, want: View) !void {
     const Ctx = struct { g: i64, want: View };
     h.waitUntil(Ctx{ .g = g, .want = want }, struct {
         fn check(c: Ctx, hh: *Harness) bool {
-            const v = hh.horizontalView(c.g) orelse return false;
+            var v = hh.horizontalView(c.g) orelse return false;
+            // The window's height and the shift a flush has yet to spend are
+            // not this scenario's to pin down.
+            v.text_rows = c.want.text_rows;
+            v.shift_cols = c.want.shift_cols;
             return std.meta.eql(v, c.want);
         }
     }.check, h.opts.timeout_ms) catch |e| {
@@ -60,9 +64,13 @@ pub fn run(alloc: std.mem.Allocator) !void {
 
     // The gutter comes off the text width.
     try h.command("set number");
-    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 60, .textoff_cols = 4 });
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 60, .textoff_cols = 4, .text_col = 4 });
+
+    // A winbar takes the grid's first row.
+    try h.command("set winbar=bar");
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 60, .textoff_cols = 4, .text_col = 4, .text_row = 1 });
 
     // Under 'wrap' nothing scrolls sideways.
     try h.command("set wrap");
-    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 0, .textoff_cols = 4 });
+    try waitView(h, g, .{ .leftcol = 0, .text_cols = 36, .content_cols = 0, .textoff_cols = 4, .text_col = 4, .text_row = 1 });
 }

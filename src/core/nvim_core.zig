@@ -1,4 +1,5 @@
 const c_api = @import("c_api.zig");
+const hscroll_ease = c_api.hscroll_ease;
 const std = @import("std");
 const mp = @import("msgpack.zig");
 const rpc = @import("rpc_encode.zig");
@@ -9929,13 +9930,44 @@ test "an hscroll report is read back through the window's grid, and a bare winid
     var info: c_api.HorizontalViewInfo = undefined;
     try std.testing.expectEqual(@as(i32, 0), core.getHorizontalViewInfoLocked(2, &info));
 
-    var params = [_]mp.Value{ .{ .int = 1000 }, .{ .int = 12 }, .{ .int = 36 }, .{ .int = 120 }, .{ .int = 4 } };
+    var params = [_]mp.Value{ .{ .int = 1000 }, .{ .int = 12 }, .{ .int = 36 }, .{ .int = 120 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 9 }, .{ .int = 4 } };
     var top = [_]mp.Value{ .{ .int = 2 }, .{ .str = "zonvie_hscroll" }, .{ .arr = &params } };
     rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
     try std.testing.expectEqual(@as(i32, 1), core.getHorizontalViewInfoLocked(2, &info));
     try std.testing.expectEqual(c_api.HorizontalViewInfo{ .grid_id = 2, .leftcol = 12, .text_cols = 36, .content_cols = 120, .textoff_cols = 4 }, info);
     // Another window's grid has none.
     try std.testing.expectEqual(@as(i32, 0), core.getHorizontalViewInfoLocked(3, &info));
+
+    // The first report carries no shift; a 'leftcol' that moves with the
+    // text area unchanged is the shift of the flush that follows.
+    var shift: hscroll_ease.Shift = undefined;
+    try std.testing.expect(!c_api.zonvie_core_grid_horizontal_shift_locked(null, 2, &shift));
+    try std.testing.expectEqual(@as(?hscroll_ease.Shift, null), core.grid.horizontalShift(2));
+    params[1] = .{ .int = 15 };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    params[1] = .{ .int = 14 };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    try std.testing.expectEqual(
+        @as(?hscroll_ease.Shift, .{ .cols_delta = 2, .region = .{ .row = 1, .rows = 9, .col = 4, .cols = 36 } }),
+        core.grid.horizontalShift(2),
+    );
+    core.grid.clearHorizontalShifts();
+    try std.testing.expectEqual(@as(?hscroll_ease.Shift, null), core.grid.horizontalShift(2));
+    // A text area that changed with it is no scroll.
+    params[1] = .{ .int = 20 };
+    params[2] = .{ .int = 30 };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    try std.testing.expectEqual(@as(?hscroll_ease.Shift, null), core.grid.horizontalShift(2));
+    // Nor is 'wrap' going on, which reports nothing to scroll.
+    params[1] = .{ .int = 0 };
+    params[3] = .{ .int = 0 };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    try std.testing.expectEqual(@as(?hscroll_ease.Shift, null), core.grid.horizontalShift(2));
+    params[1] = .{ .int = 12 };
+    params[2] = .{ .int = 36 };
+    params[3] = .{ .int = 120 };
+    rpc_session.handleRpcNotification(&core, std.testing.allocator, &top);
+    core.grid.clearHorizontalShifts();
 
     // A malformed report changes nothing.
     var short = [_]mp.Value{ .{ .int = 1000 }, .{ .int = 99 } };
