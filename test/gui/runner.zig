@@ -572,6 +572,11 @@ test "gui:scrollbar_follows_own_surface" {
     try gated(is_macos, @import("scenarios/macos/scrollbar_follows_own_surface.zig"));
 }
 
+test "gui:hscrollbar_follows_leftcol" {
+    // macOS only: SurfaceScrollbarController is macOS frontend code.
+    try gated(is_macos, @import("scenarios/macos/hscrollbar_follows_leftcol.zig"));
+}
+
 test "gui:extwin_float_stack_scroll_continuity" {
     // macOS only: ExternalGridView hosts the layer and the trackpad gesture
     // is driven through macos_window.zig.
@@ -671,6 +676,12 @@ test "gui:cli_nvim_dash_dash" {
 test "gui:scrollbar_pointer" {
     // Linux only: linux/scrollbar.zig through the virtual pointer.
     try gated(is_linux, @import("scenarios/linux/scrollbar_pointer.zig"));
+}
+
+test "gui:hscrollbar_pointer" {
+    // Linux only: linux/scrollbar.zig's horizontal bar through the virtual
+    // pointer.
+    try gated(is_linux, @import("scenarios/linux/hscrollbar_pointer.zig"));
 }
 
 test "gui:hires_scroll" {

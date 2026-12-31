@@ -177,6 +177,7 @@ show_mode = "scroll"  # "always", "hover", "scroll", or combinations like "hover
 opacity = 0.7
 delay = 1.0
 layout = "overlay"  # "overlay" (over the grid) or "column" (a strip beside it)
+horizontal = false  # also show a horizontal bar, in a strip under the grid
 
 [scroll]
 animation = true              # ease scrolled rows into place
@@ -302,6 +303,7 @@ paths = [
 | `opacity` | Scrollbar opacity (0.0-1.0) |
 | `delay` | Delay in seconds before hiding (0.1-10.0, for "scroll" mode) |
 | `layout` | `"overlay"` draws the bar over the rightmost cells; `"column"` reserves a strip beside the grid for it (default: `"overlay"`). On Windows `show_mode = "always"` used to reserve that strip by itself; set `layout = "column"` to keep it |
+| `horizontal` | Also show a horizontal bar for windows with `'nowrap'`, one per surface along its bottom edge, following the window the cursor is in (default: `false`). It always stands in a strip of its own under the grid, whatever `layout` says, so it never covers the statusline or the command line; the grid gives up that strip's height. Its length stands for the longest line the window currently shows |
 
 #### [scroll]
 | Key | Description |
