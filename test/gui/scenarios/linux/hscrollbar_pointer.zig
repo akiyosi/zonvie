@@ -64,4 +64,19 @@ pub fn run(alloc: std.mem.Allocator) !void {
     if (dragged <= 0) return error.KnobDragDidNotScroll;
     if (paged >= dragged) return error.TrackPressDidNotPage;
     if (line != 1) return error.StripPressReachedTheGrid;
+
+    // The longest visible line is measured once a scroll has rested, and that
+    // report comes with no flush after it: the bar reads the view again on
+    // its own, with no key or pointer event following the scroll.
+    // "abc", not "ab": "contentCols=2" would also match the 2000 above.
+    var mark = try app_log.lineMark(alloc, log_path);
+    try g.exec("execute('enew! | setlocal nowrap scrolloff=0')");
+    try g.exec("setline(1, map(range(1, 300), 'v:val == 150 ? repeat(\"z\", 500) : \"abc\"'))");
+    try app_log.waitAfter(alloc, log_path, "contentCols=3", mark, 2_000);
+    mark = try app_log.lineMark(alloc, log_path);
+    try g.remoteSend("150Gzt");
+    try app_log.waitAfter(alloc, log_path, "contentCols=500", mark, 1_000);
+    mark = try app_log.lineMark(alloc, log_path);
+    try g.remoteSend("ggzt");
+    try app_log.waitAfter(alloc, log_path, "contentCols=3", mark, 1_000);
 }
