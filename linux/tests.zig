@@ -7,6 +7,7 @@ test {
     _ = @import("fc.zig");
     _ = @import("fallback_memo.zig");
     _ = @import("grid_ease.zig");
+    _ = @import("grid_hease.zig");
     _ = @import("overlay_layout.zig");
     _ = @import("popup_place.zig");
     _ = @import("ui_state.zig");

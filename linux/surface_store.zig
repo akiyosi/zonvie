@@ -7,6 +7,8 @@ const std = @import("std");
 const core = @import("zonvie_core");
 const Vertex = core.Vertex;
 const grid_ease = @import("grid_ease.zig");
+const grid_hease = @import("grid_hease.zig");
+const hscroll_ease = core.hscroll_ease;
 pub const ScrollInput = grid_ease.ScrollInput;
 const layer_geom = @import("layer_geom.zig");
 pub const GridFont = layer_geom.GridFont;
@@ -29,10 +31,17 @@ pub const GridRows = struct {
     staged_clear: bool = false,
     /// The core sends at most one shift per grid per flush (zonvie_core.h).
     staged_shift: ?Shift = null,
+    /// What the staged flush shifted the text area sideways by (the core's
+    /// zonvie_core_grid_horizontal_shift_locked), if anything.
+    staged_hshift: ?hscroll_ease.Shift = null,
     ease: grid_ease.GridEase = .{},
+    /// Sideways. Never off rest together with `ease`: a row shift resets
+    /// it, and it is not seeded while `ease` moves.
+    hease: grid_hease.GridHEase = .{},
 
     pub fn deinit(self: *GridRows, alloc: std.mem.Allocator) void {
         self.ease.deinit(alloc);
+        self.hease.deinit(alloc);
         for (self.front.items) |*r| r.verts.deinit(alloc);
         for (self.back.items) |*r| r.verts.deinit(alloc);
         self.front.deinit(alloc);
@@ -62,6 +71,10 @@ pub const GridRows = struct {
         self.staged_shift = .{ .row_start = row_start, .row_end = row_end, .rows_delta = rows_delta, .total_rows = total_rows, .view_moved = view_moved };
     }
 
+    pub fn stageHorizontalShift(self: *GridRows, shift: hscroll_ease.Shift) void {
+        self.staged_hshift = shift;
+    }
+
     pub fn stageClear(self: *GridRows) void {
         self.staged_clear = true;
         self.staged_len = 0;
@@ -72,6 +85,7 @@ pub const GridRows = struct {
         self.staged_len = null;
         self.staged_clear = false;
         self.staged_shift = null;
+        self.staged_hshift = null;
     }
 
     /// Caller holds App.mu. The only fallible step of a commit; on error the caller cancels and `front` is untouched.
@@ -90,9 +104,12 @@ pub const GridRows = struct {
             self.front.clearRetainingCapacity();
             self.ease.spring.reset();
             self.ease.dropRetained();
+            self.hease.reset();
             return;
         }
         const len: usize = self.staged_len orelse self.front.items.len;
+        // The kept frames are the rows of this size, moved sideways only.
+        if (self.staged_shift != null or len != self.front.items.len) self.hease.reset();
         if (self.staged_shift) |s| {
             self.ease.beforeShift(s.row_start, s.row_end, s.rows_delta, in);
             if (self.applyShift(s, in.row_h_px)) |end| {
@@ -109,6 +126,11 @@ pub const GridRows = struct {
         while (self.front.items.len > len) {
             var r = self.front.pop().?;
             r.verts.deinit(alloc);
+        }
+        if (self.staged_hshift) |h| {
+            if (eases and self.staged_shift == null and !self.ease.movesRows()) {
+                self.hease.seedAndKeep(alloc, self.front.items, &self.dirty, h, in);
+            } else self.hease.reset();
         }
         var it = self.dirty.iterator(.{});
         while (it.next()) |i| {
@@ -383,6 +405,7 @@ pub const SurfaceStore = struct {
         while (it.next()) |kv| {
             var grid_in = in;
             grid_in.row_h_px = self.rowHeightPx(kv.key_ptr.*, in.row_h_px);
+            if (self.gridFont(kv.key_ptr.*)) |f| grid_in.col_w_px = f.cell_w_px;
             self.noteDamage(kv.key_ptr.*, kv.value_ptr.*, in.row_h_px);
             kv.value_ptr.*.commit(alloc, kv.key_ptr.* >= 2, grid_in);
         }
@@ -503,6 +526,13 @@ pub const SurfaceStore = struct {
     pub fn gridEase(self: *SurfaceStore, grid_id: i64) ?*grid_ease.GridEase {
         const g = self.grids.get(grid_id) orelse return null;
         return &g.ease;
+    }
+
+    /// Caller holds App.mu. The paint settles each drawn grid's sideways
+    /// ease here.
+    pub fn gridHEase(self: *SurfaceStore, grid_id: i64) ?*grid_hease.GridHEase {
+        const g = self.grids.get(grid_id) orelse return null;
+        return &g.hease;
     }
 
     pub fn committedCursor(self: *const SurfaceStore) struct { grid_id: i64, verts: []const Vertex } {
@@ -1000,4 +1030,41 @@ test "a grid destroyed between flushes keeps the rows a later flush sends for it
     try s.prepareCommit(testing.allocator);
     s.commit(testing.allocator, no_scroll);
     try testing.expectEqual(@as(?f32, 9), firstY(s.committedGrid(2).?, 0));
+}
+
+test "a sideways shift keeps the outgoing rows; a row shift after it lands both at once" {
+    var g: GridRows = .{};
+    defer g.deinit(testing.allocator);
+    const in: ScrollInput = .{ .now_ns = 1, .row_h_px = 10, .col_w_px = 10, .mousescroll_ver = 3, .large_jump = .snap };
+    try g.stageRow(testing.allocator, 0, &.{v(0)}, 2);
+    try g.stageRow(testing.allocator, 1, &.{v(10)}, 2);
+    try g.prepareCommit(testing.allocator);
+    g.commit(testing.allocator, true, in);
+    // Row 1 is resent with the shift, row 0 is not: both are in the frame.
+    try g.stageRow(testing.allocator, 1, &.{v(11)}, 2);
+    g.stageHorizontalShift(.{ .cols_delta = 2, .region = .{ .row = 0, .rows = 2, .col = 0, .cols = 20 } });
+    try g.prepareCommit(testing.allocator);
+    g.commit(testing.allocator, true, in);
+    try testing.expect(g.hease.moving());
+    const kept = g.hease.frames[0].kept();
+    try testing.expectEqual(@as(f32, 0), kept[0].items[0].position[1]);
+    try testing.expectEqual(@as(f32, 10), kept[1].items[0].position[1]);
+    try testing.expectEqual(@as(?f32, 0), firstY(&g, 0));
+    try testing.expectEqual(@as(?f32, 11), firstY(&g, 1));
+    g.stageShift(0, 2, 1, 2, true);
+    try g.prepareCommit(testing.allocator);
+    g.commit(testing.allocator, true, in);
+    try testing.expect(!g.hease.moving());
+    try testing.expectEqual(@as(usize, 0), g.hease.frames[0].kept().len);
+}
+
+test "the root grid's sideways shift lands at once" {
+    var g: GridRows = .{};
+    defer g.deinit(testing.allocator);
+    const in: ScrollInput = .{ .now_ns = 1, .row_h_px = 10, .col_w_px = 10, .mousescroll_ver = 3, .large_jump = .snap };
+    try g.stageRow(testing.allocator, 0, &.{v(0)}, 1);
+    g.stageHorizontalShift(.{ .cols_delta = 2, .region = .{ .row = 0, .rows = 1, .col = 0, .cols = 20 } });
+    try g.prepareCommit(testing.allocator);
+    g.commit(testing.allocator, false, in);
+    try testing.expect(!g.hease.movesRows());
 }

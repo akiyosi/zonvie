@@ -548,9 +548,18 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // snap that change asked for had no map of this cell to size the
             // window by (main.zig onSnap), and has one now.
             if (cell_was) |c| if (app.split.active and (c[0] != app.split.map.x.cell_px or c[1] != app.split.map.y.cell_px)) window_size.queueSnap(app);
+            // Neovim scrolls sideways by resending rows: the core says which
+            // grids this flush did that to.
+            var grid_it = app.surface.grids.iterator();
+            while (grid_it.next()) |kv| {
+                var shift: core.hscroll_ease.Shift = undefined;
+                if (kv.key_ptr.* >= 2 and core.zonvie_core_grid_horizontal_shift_locked(cp, kv.key_ptr.*, &shift)) kv.value_ptr.*.stageHorizontalShift(shift);
+            }
             app.surface.commit(app.alloc, .{
                 .now_ns = @intCast(clock.nowNs()),
                 .row_h_px = app.cell_h_px,
+                .col_w_px = app.cell_w_px,
+                .mousescroll_hor = @intCast(@min(core.zonvie_core_get_mousescroll_hor(cp), 32)),
                 // Lock-free: an atomic the core's reporter keeps current.
                 .mousescroll_ver = @intCast(@min(core.zonvie_core_get_mousescroll_ver(cp), 32)),
                 .animation = app.scroll_animation,

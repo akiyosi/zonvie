@@ -14,6 +14,7 @@ const ui_layer = @import("../ui_layer.zig");
 const surface_store = @import("../surface_store.zig");
 const GridRows = surface_store.GridRows;
 const Row = surface_store.Row;
+const hscroll_ease = core.hscroll_ease;
 const overlay_layout = @import("../overlay_layout.zig");
 const rules = core.frontend_rules;
 const postfx = @import("postfx.zig");
@@ -488,8 +489,11 @@ fn painted(app: *const App, layer: core.Layer) bool {
 /// count drawn.
 fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, region: [2]u32, offset_px: f32, occ: Occlusion) usize {
     const rows = grid.committedRows();
-    const r0: usize = @min(region[0], rows.len);
-    const r1: usize = @min(region[1], rows.len);
+    // A sideways ease draws its text area's rows apart too. It yields to a
+    // row ease, which a gesture can start over it.
+    const sideways: ?hscroll_ease.Region = if (region[0] == region[1]) grid.hease.region() else null;
+    const r0: usize = @min(if (sideways) |s| s.row else region[0], rows.len);
+    const r1: usize = @min(if (sideways) |s| s.row + s.rows else region[1], rows.len);
     const span = bandRows(app, t, layer, rows.len);
     var total: usize = 0;
     const boxed = layerGeom(app, layer).extent != null;
@@ -505,6 +509,7 @@ fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, re
     total += t.scratch.items.len;
     drawVertsIn(app, t, t.scratch.items, layer, 0, occ.open);
     if (r0 == r1) return total;
+    if (sideways != null) return total + drawSideways(app, t, layer, grid, r0, r1, span);
 
     t.scratch.clearRetainingCapacity();
     // The eased rows move over one another and over the rows they scrolled
@@ -519,6 +524,54 @@ fn drawLayer(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, re
     scissorRows(app, t, layer, @intCast(r0), @intCast(r1));
     drawVerts(app, t, t.scratch.items, layer, offset_px);
     endScissor(t);
+    return total;
+}
+
+/// Draws rows [r0, r1) of a grid easing sideways (core hscroll_ease.zig
+/// Passes): the columns outside the text area where they are, the committed
+/// rows moved under the new clip, and the kept frame under the old one.
+/// Every part has its own scissor, so none shows through another's
+/// translucent cells. Returns the vertex count drawn.
+fn drawSideways(app: *App, t: *Target, layer: core.Layer, grid: *const GridRows, r0: usize, r1: usize, span: [2]usize) usize {
+    const p = grid.hease.passes;
+    const g = layerGeom(app, layer);
+    const band = g.rowsBandPx(@intCast(r0), @intCast(r1));
+    const top = layer.y_px + @as(i32, @intCast(band[0]));
+    const h: i32 = @intCast(band[1] - band[0]);
+    const w: i32 = @intCast(g.widthPx());
+    const text_x0 = @min(p.new_clip_x0_px, p.old_clip_x0_px);
+    const text_x1 = @max(p.new_clip_x1_px, p.old_clip_x1_px);
+    var total: usize = 0;
+    gl.glEnable(gl.GL_SCISSOR_TEST);
+    defer endScissor(t);
+
+    t.scratch.clearRetainingCapacity();
+    gatherRows(app, t, grid.committedRows(), @max(r0, span[0]), @min(r1, span[1]), .{});
+    total += t.scratch.items.len;
+    if (text_x0 > 0) {
+        scissor(t, layer.x_px, top, text_x0, h);
+        drawVerts(app, t, t.scratch.items, layer, 0);
+    }
+    if (text_x1 < w) {
+        scissor(t, layer.x_px + text_x1, top, w - text_x1, h);
+        drawVerts(app, t, t.scratch.items, layer, 0);
+    }
+    if (p.new_clip_x1_px > p.new_clip_x0_px) {
+        var moved = layer;
+        moved.x_px += p.new_dx_px;
+        scissor(t, layer.x_px + p.new_clip_x0_px, top, p.new_clip_x1_px - p.new_clip_x0_px, h);
+        drawVerts(app, t, t.scratch.items, moved, 0);
+    }
+    const old = grid.hease.oldRows();
+    if (old.len != 0 and p.old_clip_x1_px > p.old_clip_x0_px) {
+        t.scratch.clearRetainingCapacity();
+        for (old) |r| t.scratch.appendSlice(app.alloc, r.items) catch break;
+        total += t.scratch.items.len;
+        var moved = layer;
+        moved.x_px += p.old_dx_px;
+        scissor(t, layer.x_px + p.old_clip_x0_px, top, p.old_clip_x1_px - p.old_clip_x0_px, h);
+        drawVerts(app, t, t.scratch.items, moved, 0);
+    }
     return total;
 }
 
@@ -793,8 +846,12 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         if (t.below_z) |z| if (layer.z >= z) continue;
         const grid = app.surface.committedGrid(layer.grid_id) orelse continue;
         const ease = app.surface.gridEase(layer.grid_id).?;
-        if (!t.skip_floats and t.only_grid == null and t.below_z == null) ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
-        if (ease.moving()) out.moving = true;
+        const hease = app.surface.gridHEase(layer.grid_id).?;
+        if (!t.skip_floats and t.only_grid == null and t.below_z == null) {
+            ease.plan(now_ns, layerGeom(app, layer).row_h_px, grid.committedRows().len);
+            hease.plan(now_ns, layerGeom(app, layer).cell_w_px, grid.committedRows().len);
+        }
+        if (ease.moving() or hease.moving()) out.moving = true;
         if (split and layer.grid_id == 1) {
             out.verts += drawSplitRoot(app, t, shifted(t, layer), grid, true);
             continue;
@@ -840,9 +897,17 @@ fn drawSurface(app: *App, t: *Target, layers: []const core.Layer, now_ns: i64) S
         // The cursor rides its grid's ease, clipped like the region.
         const ease = app.surface.gridEase(layer.grid_id);
         const region: [2]u32 = if (ease) |e| e.region() else .{ 0, 0 };
+        const hease = app.surface.gridHEase(layer.grid_id);
         if (region[0] != region[1]) {
             gl.glEnable(gl.GL_SCISSOR_TEST);
             scissorRows(app, t, layer, region[0], region[1]);
+        } else if (if (hease) |h| h.region() else null) |s| {
+            // Sideways the cursor rides the committed rows, under their clip.
+            const p = hease.?.passes;
+            const band = layerGeom(app, layer).rowsBandPx(s.row, s.row + s.rows);
+            gl.glEnable(gl.GL_SCISSOR_TEST);
+            scissor(t, layer.x_px + p.new_clip_x0_px, layer.y_px + @as(i32, @intCast(band[0])), p.new_clip_x1_px - p.new_clip_x0_px, @intCast(band[1] - band[0]));
+            layer.x_px += p.new_dx_px;
         } else if (layerGeom(app, layer).extent != null) {
             gl.glEnable(gl.GL_SCISSOR_TEST);
             scissorRows(app, t, layer, 0, layer.rows);
@@ -1113,6 +1178,7 @@ fn planFrame(app: *App, t: *Target, fx: bool, kept: bool, buffer_age: u32) Plan 
     for (app.surface.committedLayers()) |l| {
         const e = app.surface.gridEase(l.grid_id) orelse continue;
         if (e.movesRows()) return .{ .whole = null };
+        if (app.surface.gridHEase(l.grid_id)) |h| if (h.movesRows()) return .{ .whole = null };
     }
     // A panel over the view changes with no row of the view.
     if (overlay_layout.inViewPanels(&app.overlays, app.panel_popups) != 0) return .{ .whole = null };

@@ -13,8 +13,12 @@ const pixel_scroll = @import("pixel_scroll.zig");
 pub const ScrollInput = struct {
     now_ns: i64,
     row_h_px: u32,
+    /// Cell width, for a sideways scroll (grid_hease.zig); 0 lands it at once.
+    col_w_px: u32 = 0,
     /// 'mousescroll' ver, read live: it caps every arrival.
     mousescroll_ver: i32,
+    /// 'mousescroll' hor: it caps a sideways arrival the same way.
+    mousescroll_hor: i32 = 6,
     /// config.scroll.animation: off, a scroll no gesture owns lands at once.
     animation: bool = true,
     large_jump: scroll_ease.LargeJumpBehavior,

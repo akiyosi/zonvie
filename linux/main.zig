@@ -1728,8 +1728,9 @@ fn startCore(app: *App) bool {
     if (start.ext_messages) core.zonvie_core_set_ext_messages(cp, 1);
     if (start.ext_tabline) core.zonvie_core_set_ext_tabline(cp, 1);
     if (start.ext_windows) core.zonvie_core_set_ext_windows(cp, 1);
-    // The horizontal scrollbar's data: read when the UI attaches.
-    if (app.scrollbar_cfg.isHorizontal()) core.zonvie_core_set_horizontal_scroll_report(cp, 1);
+    // The horizontal scrollbar's data, and the shifts a sideways scroll is
+    // eased from: read when the UI attaches.
+    if (app.scrollbar_cfg.isHorizontal() or app.scroll_animation) core.zonvie_core_set_horizontal_scroll_report(cp, 1);
     lock(app);
     if (app.drawable_w_px == 0 or app.drawable_h_px == 0) {
         app.drawable_w_px = @intCast(window.free_w * window.scale);
