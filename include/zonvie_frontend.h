@@ -404,6 +404,40 @@ ZONVIE_API void zonvie_core_scrollbar_drag_target(
     int64_t line_count,
     zonvie_scrollbar_drag_target *out);
 
+/* The horizontal bar's knob for a window whose text area is text_cols wide,
+   shows from display column leftcol (0-based) and whose longest shown line is
+   content_cols wide (zonvie_horizontal_view_info). scroll_position is 0 at
+   the left end of the travel, 1 at the right.
+   Not scrollable exactly when the longest line fits and the view is at column
+   0, and for text_cols <= 0. Neovim lets a view scroll past the longest line;
+   the track then stands for the columns up to the view's right edge, so the
+   knob stays inside it, at the right end.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API void zonvie_core_hscrollbar_metrics(
+    int64_t leftcol,
+    int64_t text_cols,
+    int64_t content_cols,
+    zonvie_scrollbar_metrics *out);
+
+/* The leftcol a horizontal knob at `ratio` of its travel (0 left, 1 right;
+   clamped, NaN is 0) names, for the view zonvie_core_hscrollbar_metrics
+   describes: the knob drawn at that call's scroll_position names the leftcol
+   it was given. Pass the result to zonvie_core_scroll_to_leftcol.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API int64_t zonvie_core_hscrollbar_drag_leftcol(
+    double ratio, int64_t leftcol, int64_t text_cols, int64_t content_cols);
+
+/* The leftcol a press on the track beside the knob asks for: the text width
+   less two columns toward `forward` (right), never below 0 and never past
+   the column that brings the longest line's end to the right edge (a view
+   already past it stays).
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API int64_t zonvie_core_hscrollbar_page_leftcol(
+    bool forward, int64_t leftcol, int64_t text_cols, int64_t content_cols);
+
 /* One OS window for the window-layout plan: top-left origin, Y growing down,
    in whatever unit the frontend uses (only comparisons and top-left positions
    matter, so a Y-up frontend passes y = -maxY). `id` is the frontend's own. */
@@ -1103,6 +1137,54 @@ ZONVIE_API bool zonvie_scroll_spring_seed(
     zonvie_scroll_spring *spring, int64_t now_ns, int32_t rows_delta,
     int32_t row_h_px, int32_t mousescroll_ver, uint8_t large_jump);
 ZONVIE_API bool zonvie_scroll_ease_admits(bool view_moved, int32_t rows_delta, int32_t mousescroll_ver, uint8_t large_jump);
+
+/* ---------------------------------------------------------------------------
+   Smooth sideways scrolling of a window's text area (src/core/hscroll_ease.zig).
+
+   A sideways scroll arrives as resent rows plus zonvie_core_grid_horizontal_shift_locked.
+   The frontend keeps one zonvie_hscroll_ease per grid, zero-initialised, and:
+     - at a commit that carries a shift, before the new rows replace the old,
+       calls seed. A return of 0 or 1 names the slot the region's outgoing
+       rows must be kept in, replacing what the slot held; -1 keeps nothing.
+     - zeroes the struct when the grid's rows stop being the kept frames
+       moved sideways: a row shift, a resize, a clear.
+     - each frame calls tick, then passes, and draws the region's rows as
+       zonvie_hscroll_passes says. Rows and columns outside the region are
+       drawn where they are. While offset_px or velocity_px_s of `spring` is
+       nonzero, frames must keep coming.
+
+   zonvie_hscroll_passes: x in pixels from the grid's left edge, clips
+   half-open, together covering the text area's width. The committed rows go
+   translated by new_dx_px under [new_clip_x0_px, new_clip_x1_px); the rows
+   kept in old_slot go translated by old_dx_px under
+   [old_clip_x0_px, old_clip_x1_px). old_slot < 0: nothing kept covers that
+   strip. At rest new_dx_px is 0, the new clip is the whole text area and the
+   old clip is empty.
+--------------------------------------------------------------------------- */
+#define ZONVIE_HSCROLL_SLOT_COUNT 2
+typedef struct zonvie_hscroll_ease {
+    zonvie_scroll_spring spring;
+    int32_t cell_w_px;
+    zonvie_hscroll_region region;
+    int32_t lead_cols[ZONVIE_HSCROLL_SLOT_COUNT];
+} zonvie_hscroll_ease;
+typedef struct zonvie_hscroll_passes {
+    int32_t new_dx_px;
+    int32_t new_clip_x0_px;
+    int32_t new_clip_x1_px;
+    int32_t old_slot;
+    int32_t old_dx_px;
+    int32_t old_clip_x0_px;
+    int32_t old_clip_x1_px;
+} zonvie_hscroll_passes;
+ZONVIE_API void zonvie_hscroll_ease_tick(zonvie_hscroll_ease *ease, int64_t now_ns);
+/* mousescroll_hor: 'mousescroll' hor (zonvie_core_get_mousescroll_hor), the
+   columns one wheel event is worth; it caps what animates. large_jump as
+   zonvie_scroll_spring_seed. */
+ZONVIE_API int32_t zonvie_hscroll_ease_seed(
+    zonvie_hscroll_ease *ease, int64_t now_ns, const zonvie_hscroll_shift *shift,
+    int32_t cell_w_px, int32_t mousescroll_hor, uint8_t large_jump);
+ZONVIE_API void zonvie_hscroll_ease_passes(const zonvie_hscroll_ease *ease, zonvie_hscroll_passes *out);
 
 /* ---------------------------------------------------------------------------
    Bloom chain geometry.

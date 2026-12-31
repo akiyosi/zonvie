@@ -548,9 +548,18 @@ fn onFlushEnd(ctx: ?*anyopaque) callconv(.c) void {
             // snap that change asked for had no map of this cell to size the
             // window by (main.zig onSnap), and has one now.
             if (cell_was) |c| if (app.split.active and (c[0] != app.split.map.x.cell_px or c[1] != app.split.map.y.cell_px)) window_size.queueSnap(app);
+            // Neovim scrolls sideways by resending rows: the core says which
+            // grids this flush did that to.
+            var grid_it = app.surface.grids.iterator();
+            while (grid_it.next()) |kv| {
+                var shift: core.hscroll_ease.Shift = undefined;
+                if (kv.key_ptr.* >= 2 and core.zonvie_core_grid_horizontal_shift_locked(cp, kv.key_ptr.*, &shift)) kv.value_ptr.*.stageHorizontalShift(shift);
+            }
             app.surface.commit(app.alloc, .{
                 .now_ns = @intCast(clock.nowNs()),
                 .row_h_px = app.cell_h_px,
+                .col_w_px = app.cell_w_px,
+                .mousescroll_hor = @intCast(@min(core.zonvie_core_get_mousescroll_hor(cp), 32)),
                 // Lock-free: an atomic the core's reporter keeps current.
                 .mousescroll_ver = @intCast(@min(core.zonvie_core_get_mousescroll_ver(cp), 32)),
                 .animation = app.scroll_animation,
@@ -1038,22 +1047,16 @@ fn sendLayout(app: *App) void {
     unlock(app);
     if (w == 0 or h == 0 or cw == 0) return;
     const cols = cmdlineCols(app, w, cw);
-    const grid_w = layoutWidthPx(app, w, scale);
+    const grid = mainSide(app, scale).layoutPx(.{ w, h });
     // On the redraw thread the core applies this under the grid_mu it holds.
-    _ = core.zonvie_core_try_update_layout_px(app.corep, grid_w, h, cw, ch, cols.screen_cols, cols.default_cols);
+    _ = core.zonvie_core_try_update_layout_px(app.corep, grid[0], grid[1], cw, ch, cols.screen_cols, cols.default_cols);
 }
 
-/// What stands between the main view's width and the drawable handed to the
-/// core at `scale` (main_view.Side): the scrollbar's layout, and split
+/// What stands between the main view's size and the drawable handed to the
+/// core at `scale` (main_view.Side): the scrollbars' strips, and split
 /// islands' metrics when they are on. Reads only what is fixed at startup.
 pub fn mainSide(app: *const App, scale: f32) main_view.Side {
     return .{ .bar = app.scrollbar_cfg, .scale = scale, .split = if (app.splitIslands()) main_view.splitMetrics(scale) else null };
-}
-
-/// The width the main view hands the core for its layout
-/// (main_view.Side.layoutWidthPx).
-pub fn layoutWidthPx(app: *const App, w_px: u32, scale: f32) u32 {
-    return mainSide(app, scale).layoutWidthPx(w_px);
 }
 
 /// The main grid the core asks Neovim for at the main view's size now

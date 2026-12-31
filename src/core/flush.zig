@@ -154,6 +154,7 @@ fn applyFlushFinish(core: *Core, plan: FlushFinishPlan) void {
         while (sg_it.next()) |sg| sg.clearScrollState();
         var vp_it = core.grid.viewport.valueIterator();
         while (vp_it.next()) |vp| vp.view_moved = false;
+        core.grid.clearHorizontalShifts();
         return;
     }
     // A transaction-local edge, not persistent atlas state. A callback abort

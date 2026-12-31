@@ -1,5 +1,6 @@
 const std = @import("std");
 const Highlights = @import("highlight.zig").Highlights;
+const hscroll_ease = @import("hscroll_ease.zig");
 
 /// Reserved grid ID for ext_cmdline (displayed as external window).
 /// Using a large negative value to avoid collision with Neovim's grid IDs.
@@ -1362,6 +1363,29 @@ pub const Viewport = struct {
     view_moved: bool = false,
 };
 
+/// A window's sideways view, from the "zonvie_hscroll" reporter
+/// (rpc_session.setupHorizontalScrollReporter). All in display columns.
+pub const HorizontalView = struct {
+    /// First text column shown, 0-based ('leftcol').
+    leftcol: i64 = 0,
+    /// Columns of the window that show text: its width less the gutter.
+    text_cols: i64 = 0,
+    /// Display width of the longest line the window shows; 0 under 'wrap',
+    /// where nothing scrolls sideways.
+    content_cols: i64 = 0,
+    /// The gutter (number, sign and fold columns) left of the text.
+    textoff_cols: i64 = 0,
+    /// The text area in the window's grid: its first row (below a winbar and
+    /// a float's top border), its rows, and its first column (right of the
+    /// gutter and a float's left border). Its width is `text_cols`.
+    text_row: i64 = 0,
+    text_rows: i64 = 0,
+    text_col: i64 = 0,
+    /// Columns 'leftcol' moved by since the last committed flush, the text
+    /// area staying as it is: what that flush's rows are shifted by.
+    shift_cols: i64 = 0,
+};
+
 /// Distinct rows one flush may stamp before the whole cell-age texture is
 /// cleared instead. Two covers the cursor row plus one wrapped continuation;
 /// anything wider is a bulk update whose ghosts would be misplaced. A core
@@ -1507,6 +1531,8 @@ pub const Grid = struct {
 
     // Viewport info per grid (from win_viewport / win_viewport_margins)
     viewport: std.AutoHashMapUnmanaged(i64, Viewport) = .{},
+    /// Keyed by Neovim window handle, not grid: the reporter knows windows.
+    horizontal_views: std.AutoHashMapUnmanaged(i64, HorizontalView) = .{},
     viewport_margins: std.AutoHashMapUnmanaged(i64, ViewportMargins) = .{},
 
     // cursor state (grid-relative)
@@ -1689,6 +1715,7 @@ pub const Grid = struct {
         self.font_releases_pending.deinit(self.alloc);
         self.font_grids_resized.deinit(self.alloc);
         self.viewport.deinit(self.alloc);
+        self.horizontal_views.deinit(self.alloc);
         self.viewport_margins.deinit(self.alloc);
 
         self.cursor_valid = false;
@@ -1774,6 +1801,7 @@ pub const Grid = struct {
         self.win_layer.deinit(self.alloc);
         self.win_layer = .{};
         self.viewport.clearRetainingCapacity();
+        self.horizontal_views.clearRetainingCapacity();
         self.viewport_margins.clearRetainingCapacity();
         self.grid_metrics.clearRetainingCapacity();
         // Slot references are dropped by Core.resetFontSlotsForNewSession.
@@ -3654,6 +3682,66 @@ pub const Grid = struct {
     pub fn getViewport(self: *const Grid, grid_id: i64) ?Viewport {
         const effective_id = if (grid_id == -1) self.cursor_grid else grid_id;
         return self.viewport.get(effective_id);
+    }
+
+    /// Record window `win`'s sideways view, or forget it (null: the window
+    /// closed). Negative fields are stored as 0. A 'leftcol' that moved
+    /// while the text area stayed, sideways scrolling on both sides, adds to
+    /// the shift the next committed flush carries; `view.shift_cols` is
+    /// ignored.
+    pub fn setHorizontalView(self: *Grid, win: i64, view: ?HorizontalView) !void {
+        const v = view orelse {
+            _ = self.horizontal_views.remove(win);
+            return;
+        };
+        var next: HorizontalView = .{
+            .leftcol = @max(0, v.leftcol),
+            .text_cols = @max(0, v.text_cols),
+            .content_cols = @max(0, v.content_cols),
+            .textoff_cols = @max(0, v.textoff_cols),
+            .text_row = @max(0, v.text_row),
+            .text_rows = @max(0, v.text_rows),
+            .text_col = @max(0, v.text_col),
+        };
+        if (self.horizontal_views.get(win)) |prev| {
+            const same_area = prev.text_cols == next.text_cols and prev.text_row == next.text_row and
+                prev.text_rows == next.text_rows and prev.text_col == next.text_col;
+            if (same_area and prev.content_cols > 0 and next.content_cols > 0) {
+                next.shift_cols = prev.shift_cols +| (next.leftcol -| prev.leftcol);
+            }
+        }
+        try self.horizontal_views.put(self.alloc, win, next);
+    }
+
+    /// What the flush being committed shifted `grid_id`'s text area by, or
+    /// null when its 'leftcol' did not move.
+    pub fn horizontalShift(self: *const Grid, grid_id: i64) ?hscroll_ease.Shift {
+        const v = self.getHorizontalView(grid_id) orelse return null;
+        if (v.shift_cols == 0) return null;
+        const max = std.math.maxInt(i32);
+        const shift: hscroll_ease.Shift = .{
+            .cols_delta = @intCast(std.math.clamp(v.shift_cols, -max, max)),
+            .region = .{
+                .row = @intCast(@min(v.text_row, max)),
+                .rows = @intCast(@min(v.text_rows, max)),
+                .col = @intCast(@min(v.text_col, max)),
+                .cols = @intCast(@min(v.text_cols, max)),
+            },
+        };
+        return if (shift.region.empty()) null else shift;
+    }
+
+    /// A flush committed: the shifts it carried are spent.
+    pub fn clearHorizontalShifts(self: *Grid) void {
+        var it = self.horizontal_views.valueIterator();
+        while (it.next()) |v| v.shift_cols = 0;
+    }
+
+    /// The sideways view of `grid_id`'s window (-1: the cursor's grid). Null
+    /// for a grid with no window or one the reporter has not described.
+    pub fn getHorizontalView(self: *const Grid, grid_id: i64) ?HorizontalView {
+        const win = self.getWinId(grid_id) orelse return null;
+        return self.horizontal_views.get(win);
     }
 
     /// Get Neovim window handle (winid) for a grid.

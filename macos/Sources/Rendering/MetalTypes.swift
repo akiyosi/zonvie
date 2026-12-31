@@ -1074,6 +1074,9 @@ func encodeSurfaceRowDraws<C: Collection>(
     rows: C,
     resolve: (Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)?,
     scissor: ((Int) -> MTLScissorRect?)? = nil,
+    /// Where a row's vertices start in the buffer it resolves to, for rows
+    /// that share one buffer; nil when every row starts its own.
+    vertexStart: ((Int) -> Int)? = nil,
     pipeline: MTLRenderPipelineState,
     backgroundPipeline: MTLRenderPipelineState?,
     glyphPipeline: MTLRenderPipelineState?,
@@ -1093,7 +1096,7 @@ func encodeSurfaceRowDraws<C: Collection>(
             var translation = resolved.translationY
             encoder.setVertexBytes(&translation, length: MemoryLayout<Float>.size, index: 3)
             encoder.setVertexBuffer(resolved.vb, offset: 0, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: resolved.vc)
+            encoder.drawPrimitives(type: .triangle, vertexStart: vertexStart?(row) ?? 0, vertexCount: resolved.vc)
             if countDrawnRows {
                 drawnRows += 1
             }
@@ -1113,6 +1116,67 @@ func encodeSurfaceRowDraws<C: Collection>(
     }
 
     return drawnRows
+}
+
+/// Draw a grid whose text area is easing sideways, one clipped pass per rect
+/// of `plan`: the grid outside the text area in place, the committed region
+/// rows translated under the new clip, and `kept`'s rows translated under
+/// the old clip. No rect overlaps another, so nothing is painted twice.
+///
+/// `baseScissor` is the grid's own clip on the render target and
+/// (`originXPx`, `originYPx`) its top-left there. `bindTransform` binds the
+/// grid's layer transform moved that many pixels right. Returns with the
+/// scissor at `baseScissor` and the transform unmoved. The result is the
+/// number of row draws encoded.
+@discardableResult
+func encodeSurfaceHScrollRows(
+    encoder: MTLRenderCommandEncoder,
+    plan: HScrollDrawPlan,
+    kept: HScrollKeptFrame?,
+    rowCount: Int,
+    resolve: (Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)?,
+    baseScissor: MTLScissorRect,
+    originXPx: Int,
+    originYPx: Int,
+    bindTransform: (Float) -> Void,
+    pipeline: MTLRenderPipelineState,
+    backgroundPipeline: MTLRenderPipelineState?,
+    glyphPipeline: MTLRenderPipelineState?,
+    useTwoPass: Bool,
+    unifiedBlurPipeline: MTLRenderPipelineState?
+) -> Int {
+    var encoded = 0
+    func draw(
+        _ rect: HScrollRectPx, rows: Range<Int>, dxPx: Int,
+        resolve: (Int) -> (vc: Int, vb: MTLBuffer, translationY: Float)?,
+        vertexStart: ((Int) -> Int)? = nil
+    ) {
+        guard !rows.isEmpty,
+              let clip = hscrollScissor(rect, originXPx: originXPx, originYPx: originYPx, within: baseScissor)
+        else { return }
+        encoder.setScissorRect(clip)
+        bindTransform(Float(dxPx))
+        encoded += encodeSurfaceRowDraws(
+            encoder: encoder, rows: rows, resolve: resolve, vertexStart: vertexStart,
+            pipeline: pipeline, backgroundPipeline: backgroundPipeline, glyphPipeline: glyphPipeline,
+            useTwoPass: useTwoPass, unifiedBlurPipeline: unifiedBlurPipeline)
+    }
+    draw(plan.above, rows: plan.aboveRows, dxPx: 0, resolve: resolve)
+    draw(plan.below, rows: plan.belowRows(rowCount: rowCount), dxPx: 0, resolve: resolve)
+    draw(plan.gutter, rows: plan.regionRows, dxPx: 0, resolve: resolve)
+    draw(plan.trailing, rows: plan.regionRows, dxPx: 0, resolve: resolve)
+    draw(plan.newClip, rows: plan.regionRows, dxPx: plan.newDxPx, resolve: resolve)
+    if let kept, let buffer = kept.buffer {
+        draw(
+            plan.oldClip, rows: plan.regionRows, dxPx: plan.oldDxPx,
+            resolve: { row in
+                kept.row(row).map { (vc: $0.vertexCount, vb: buffer, translationY: $0.translationYPx) }
+            },
+            vertexStart: { kept.row($0)?.vertexStart ?? 0 })
+    }
+    encoder.setScissorRect(baseScissor)
+    bindTransform(0)
+    return encoded
 }
 
 // MARK: - SurfaceBufferSet (shared row-buffer state)
@@ -3337,6 +3401,283 @@ struct HorizontalScrollAccumulator {
     }
 }
 
+// MARK: - Sideways scroll ease (src/core/hscroll_ease.zig)
+
+/// A window's text area in its grid, in cells (zonvie_hscroll_region).
+struct HScrollRegion: Equatable {
+    var row: Int
+    var rows: Int
+    var col: Int
+    var cols: Int
+}
+
+/// zonvie_hscroll_passes: x in pixels from the grid's left edge, clips
+/// half-open. `oldSlot` < 0: no kept frame covers the old clip.
+struct HScrollPasses: Equatable {
+    var newDxPx: Int
+    var newClipX0Px: Int
+    var newClipX1Px: Int
+    var oldSlot: Int
+    var oldDxPx: Int
+    var oldClipX0Px: Int
+    var oldClipX1Px: Int
+}
+
+/// What a commit does to one grid's sideways ease before its new rows
+/// replace the old.
+enum HScrollCommitAction: Equatable {
+    /// The flush did not move the view sideways: an ease in flight goes on.
+    case leave
+    /// Zero the ease and drop its kept frames.
+    case reset
+    /// Hand the shift to zonvie_hscroll_ease_seed.
+    case seed
+}
+
+/// A vertical move and a sideways ease never run together, and the vertical
+/// one wins: a flush that shifted the grid's rows or changed its size voids
+/// the ease whatever else it carried, and a shift landing while the vertical
+/// ease moves snaps.
+func hscrollCommitAction(
+    rowsShifted: Bool,
+    sizeChanged: Bool,
+    hasShift: Bool,
+    animationEnabled: Bool,
+    verticalEaseMoving: Bool
+) -> HScrollCommitAction {
+    if rowsShifted || sizeChanged { return .reset }
+    guard hasShift else { return .leave }
+    return animationEnabled && !verticalEaseMoving ? .seed : .reset
+}
+
+/// A half-open rectangle in a grid's own pixels, y down.
+struct HScrollRectPx: Equatable {
+    var x0: Int
+    var y0: Int
+    var x1: Int
+    var y1: Int
+
+    static let empty = HScrollRectPx(x0: 0, y0: 0, x1: 0, y1: 0)
+
+    var isEmpty: Bool { x1 <= x0 || y1 <= y0 }
+
+    func contains(xPx: Float, yPx: Float) -> Bool {
+        xPx >= Float(x0) && xPx < Float(x1) && yPx >= Float(y0) && yPx < Float(y1)
+    }
+}
+
+/// How one frame draws a grid whose text area is easing sideways, in the
+/// grid's own pixels.
+///
+/// Invariant: `above`, `below`, `gutter`, `trailing`, `newClip` and
+/// `oldClip` do not overlap, so no pass paints over another (a translucent
+/// background would otherwise composite twice). The first four are the grid
+/// outside the text area and are drawn in place; `newClip` takes the
+/// committed rows `regionRows` translated by `newDxPx`; `oldClip` takes the
+/// kept frame `oldSlot` translated by `oldDxPx`, and is empty when no frame
+/// is kept for it. Whatever of the text area neither clip covers shows the
+/// background.
+struct HScrollDrawPlan: Equatable {
+    let regionRows: Range<Int>
+    let textArea: HScrollRectPx
+    let above: HScrollRectPx
+    let below: HScrollRectPx
+    let gutter: HScrollRectPx
+    let trailing: HScrollRectPx
+    let newClip: HScrollRectPx
+    let newDxPx: Int
+    let oldClip: HScrollRectPx
+    let oldDxPx: Int
+    let oldSlot: Int
+
+    /// The rows drawn under `above`.
+    var aboveRows: Range<Int> { 0..<regionRows.lowerBound }
+
+    /// The rows drawn under `below`, of `rowCount`. The last region row is
+    /// one of them: the core emits a grid's bottom margin with its last row.
+    func belowRows(rowCount: Int) -> Range<Int> {
+        let first = max(regionRows.upperBound - 1, 0)
+        return first..<max(first, rowCount)
+    }
+
+    /// nil when the grid is drawn as always: the ease is at rest or within
+    /// half a pixel of it (`newDxPx` 0), or no row of the region is on a
+    /// grid of `rowCount` rows drawn `widthPx` by `heightPx`.
+    static func make(
+        passes: HScrollPasses,
+        region: HScrollRegion,
+        rowCount: Int,
+        cellHeightPx: Int,
+        widthPx: Int,
+        heightPx: Int
+    ) -> HScrollDrawPlan? {
+        guard passes.newDxPx != 0, cellHeightPx > 0, widthPx > 0, heightPx > 0 else { return nil }
+        let firstRow = max(region.row, 0)
+        let endRow = min(region.row + region.rows, rowCount)
+        guard endRow > firstRow else { return nil }
+        // The clips partition the text area's width.
+        let textX0 = max(0, min(passes.newClipX0Px, passes.oldClipX0Px))
+        let textX1 = min(widthPx, max(passes.newClipX1Px, passes.oldClipX1Px))
+        let y0 = min(firstRow * cellHeightPx, heightPx)
+        let y1 = min(endRow * cellHeightPx, heightPx)
+        guard textX1 > textX0, y1 > y0 else { return nil }
+
+        /// `[x0, x1)` of rows translated by `dxPx`, cut to the text columns
+        /// those rows hold once translated: a kept frame that does not reach
+        /// across its clip must not bring its gutter into the text area.
+        func clip(_ x0: Int, _ x1: Int, dxPx: Int) -> HScrollRectPx {
+            let left = max(x0, textX0, textX0 + dxPx)
+            let right = min(x1, textX1, textX1 + dxPx)
+            return right > left ? HScrollRectPx(x0: left, y0: y0, x1: right, y1: y1) : .empty
+        }
+        return HScrollDrawPlan(
+            regionRows: firstRow..<endRow,
+            textArea: HScrollRectPx(x0: textX0, y0: y0, x1: textX1, y1: y1),
+            above: HScrollRectPx(x0: 0, y0: 0, x1: widthPx, y1: y0),
+            below: HScrollRectPx(x0: 0, y0: y1, x1: widthPx, y1: heightPx),
+            gutter: HScrollRectPx(x0: 0, y0: y0, x1: textX0, y1: y1),
+            trailing: HScrollRectPx(x0: textX1, y0: y0, x1: widthPx, y1: y1),
+            newClip: clip(passes.newClipX0Px, passes.newClipX1Px, dxPx: passes.newDxPx),
+            newDxPx: passes.newDxPx,
+            oldClip: passes.oldSlot >= 0
+                ? clip(passes.oldClipX0Px, passes.oldClipX1Px, dxPx: passes.oldDxPx) : .empty,
+            oldDxPx: passes.oldDxPx,
+            oldSlot: passes.oldSlot
+        )
+    }
+
+    /// Whether a cursor whose top-left is at this point of the grid moves
+    /// with the text: it is on a region row and a text column.
+    func carriesCursor(xPx: Float, yPx: Float) -> Bool {
+        textArea.contains(xPx: xPx, yPx: yPx)
+    }
+}
+
+/// `rect` of a grid whose top-left is at (`originXPx`, `originYPx`) of a
+/// render target, cut to `base`. nil when nothing of it is inside.
+func hscrollScissor(
+    _ rect: HScrollRectPx,
+    originXPx: Int,
+    originYPx: Int,
+    within base: MTLScissorRect
+) -> MTLScissorRect? {
+    guard !rect.isEmpty else { return nil }
+    let left = max(base.x, originXPx + rect.x0)
+    let top = max(base.y, originYPx + rect.y0)
+    let right = min(base.x + base.width, originXPx + rect.x1)
+    let bottom = min(base.y + base.height, originYPx + rect.y1)
+    guard right > left, bottom > top else { return nil }
+    return MTLScissorRect(x: left, y: top, width: right - left, height: bottom - top)
+}
+
+/// The rows of a text area as they were before a sideways shift: one copy of
+/// their vertices, kept so the strip the ease opens shows what was there.
+///
+/// A copy, because the buffer sets reuse a row's storage two flushes later.
+/// The buffer only grows, so a steady scroll allocates nothing.
+final class HScrollKeptFrame {
+    struct Row {
+        var vertexStart: Int
+        var vertexCount: Int
+        var translationYPx: Float
+    }
+
+    private(set) var buffer: MTLBuffer?
+    private var capacityBytes = 0
+    private var firstRow = 0
+    private var rows: [Row] = []
+
+    /// A kept row's vertices in `buffer`, or nil for a row outside the frame
+    /// or one that had none.
+    func row(_ row: Int) -> Row? {
+        let i = row - firstRow
+        guard i >= 0, i < rows.count, rows[i].vertexCount > 0 else { return nil }
+        return rows[i]
+    }
+
+    /// Replace the frame with rows `range` of `set`. False, the frame left
+    /// empty, when the buffer could not be made.
+    /// Precondition: no frame being encoded or in flight reads this frame
+    /// (`HScrollKeptFrames.take`).
+    func capture(from set: SurfaceBufferSet, rows range: Range<Int>, cellHeightPx: Float, device: MTLDevice) -> Bool {
+        rows.removeAll(keepingCapacity: true)
+        firstRow = range.lowerBound
+        var total = 0
+        for row in range {
+            total += resolveSurfaceGridRow(set, row: row, cellHeightPx: cellHeightPx)?.vc ?? 0
+        }
+        guard total > 0 else { return true }
+        guard let needed = surfaceSafeNeededBytes(vertexCount: total) else { return false }
+        if buffer == nil || capacityBytes < needed {
+            var alloc = 4096
+            while alloc < needed { alloc <<= 1 }
+            buffer = device.makeBuffer(length: alloc, options: .storageModeShared)
+            capacityBytes = buffer == nil ? 0 : alloc
+        }
+        guard let buffer else { return false }
+        let stride = MemoryLayout<Vertex>.stride
+        var start = 0
+        for row in range {
+            guard let src = resolveSurfaceGridRow(set, row: row, cellHeightPx: cellHeightPx) else {
+                rows.append(Row(vertexStart: start, vertexCount: 0, translationYPx: 0))
+                continue
+            }
+            memcpy(buffer.contents() + start * stride, src.vb.contents(), src.vc * stride)
+            rows.append(Row(vertexStart: start, vertexCount: src.vc, translationYPx: src.translationY))
+            start += src.vc
+        }
+        return true
+    }
+}
+
+/// The kept frames of one grid's sideways ease: which frame each of the
+/// ease's slots holds, and which frame the next capture may overwrite.
+///
+/// Invariant: `take` never hands out a frame a slot holds, and a frame a
+/// slot gave up is handed out again only after every other free frame of the
+/// ring was, so the captures a frame in flight outlives are `ringSize -
+/// slotCount - 1`. A kept frame's buffer is bound straight to the encoder and
+/// tracked by no in-flight counter, so that distance is what keeps a capture
+/// from writing vertices a frame is still reading.
+final class HScrollKeptFrames {
+    /// ZONVIE_HSCROLL_SLOT_COUNT.
+    static let slotCount = 2
+    static let ringSize = slotCount + ScrollRetention.maxInFlightFrames + 1
+
+    private let ring: [HScrollKeptFrame]
+    private var ringNext = 0
+    /// Ring index per slot, -1 for a slot holding nothing.
+    private var held = [Int](repeating: -1, count: slotCount)
+
+    init() {
+        ring = (0..<Self.ringSize).map { _ in HScrollKeptFrame() }
+    }
+
+    func frame(slot: Int) -> HScrollKeptFrame? {
+        guard slot >= 0, slot < Self.slotCount, held[slot] >= 0 else { return nil }
+        return ring[held[slot]]
+    }
+
+    /// Give `slot` a frame to capture into, releasing the one it held.
+    func take(slot: Int) -> HScrollKeptFrame {
+        precondition(slot >= 0 && slot < Self.slotCount, "slot out of range")
+        var index = ringNext
+        while held.contains(index) { index = (index + 1) % Self.ringSize }
+        ringNext = (index + 1) % Self.ringSize
+        held[slot] = index
+        return ring[index]
+    }
+
+    func release(slot: Int) {
+        precondition(slot >= 0 && slot < Self.slotCount, "slot out of range")
+        held[slot] = -1
+    }
+
+    func releaseAll() {
+        for slot in 0..<Self.slotCount { held[slot] = -1 }
+    }
+}
+
 /// Where a press lands among floats that follow their anchor, which are drawn
 /// displaced bodily (the anchor's offset plus their debt) and have no offset
 /// of their own for the ease rule (the core's cellInGridEased) to undo.
@@ -4555,6 +4896,8 @@ func encodeSurfaceCursorOverlay(
     /// Where the space the scroll offsets' clip bounds and the fixed-float
     /// mask are given in starts on `drawableTexture`.
     clipOriginPx: simd_float2 = simd_float2(0, 0),
+    /// What the cursor is clipped to on `drawableTexture`; nil for all of it.
+    scissor: MTLScissorRect? = nil,
     prepare: (MTLRenderPassDescriptor) -> Void = { _ in },
     bindScrollOffsets: (MTLRenderCommandEncoder) -> Void
 ) -> Bool {
@@ -4585,6 +4928,7 @@ func encodeSurfaceCursorOverlay(
             extentPx: simd_float2(viewportMetrics.fragmentWidth, viewportMetrics.fragmentHeight)
         )
     )
+    if let scissor { enc.setScissorRect(scissor) }
     enc.setVertexBuffer(cursorVertexBuffer, offset: 0, index: 0)
     enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: cursorVertexCount)
     enc.endEncoding()

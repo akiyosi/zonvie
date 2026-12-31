@@ -589,14 +589,14 @@ pub const Renderer = struct {
     // lazily created, released only when back_tex is reallocated)
     scroll_staging_tex: ?*c.ID3D11Texture2D = null,
 
-    // Clean pixels covered by the alpha-blended scrollbar in back_tex.
-    // This is a narrow, persistent GPU texture (track width x track height),
-    // created only when the scrollbar is first shown or its geometry changes.
+    // Clean pixels covered by an alpha-blended scrollbar in back_tex, one
+    // slot per bar (indexed by ScrollbarAxis): the vertical bar's track and
+    // the horizontal bar's are separate rectangles, saved and restored on
+    // their own. Each is a narrow, persistent GPU texture (the track's size),
+    // created only when its bar is first shown or its geometry changes.
     // Restoring it before the next overlay avoids alpha accumulation without
     // clearing and regenerating every terminal row on each fade tick.
-    scrollbar_underlay_tex: ?*c.ID3D11Texture2D = null,
-    scrollbar_underlay_rect: c.RECT = std.mem.zeroes(c.RECT),
-    scrollbar_underlay_state: render_pipeline_helpers.ScrollbarUnderlayState = .{},
+    scrollbar_underlays: [2]ScrollbarUnderlay = .{ .{}, .{} },
 
     // Cached VB for drawing bg-fill quads on empty rows (6 verts, lazily created).
     clear_row_vb: ?*c.ID3D11Buffer = null,
@@ -1214,7 +1214,7 @@ pub const Renderer = struct {
         safeRelease(&self.back_rtv);
         safeRelease(&self.back_tex);
         safeRelease(&self.scroll_staging_tex);
-        safeRelease(&self.scrollbar_underlay_tex);
+        for (&self.scrollbar_underlays) |*u| safeRelease(&u.tex);
         safeRelease(&self.clear_row_vb);
 
         if (applog.isEnabled()) {
@@ -1415,8 +1415,10 @@ pub const Renderer = struct {
         // by capacity, and createBackTargets reallocates them only when the
         // new logical size exceeds it. has_presented_once=false above forces
         // the full clear + redraw the stale region outside the old size needs.
-        safeRelease(&self.scrollbar_underlay_tex);
-        self.scrollbar_underlay_state.resourceFailed();
+        for (&self.scrollbar_underlays) |*u| {
+            safeRelease(&u.tex);
+            u.state.resourceFailed();
+        }
         safeRelease(&self.clear_row_vb);
         // Scratch + ping-pong textures belong to the old back buffer's
         // size/format; drop them and let the shader pass rebuild on
@@ -1671,7 +1673,7 @@ pub const Renderer = struct {
         if (should_clear) {
             // A full clear erases any baked scrollbar overlay, so its saved
             // underlay no longer belongs to the new back_tex contents.
-            self.scrollbar_underlay_state.restored();
+            for (&self.scrollbar_underlays) |*u| u.state.restored();
             const clear_rtv = ctx_vtbl.*.ClearRenderTargetView orelse return;
             clear_rtv(ctx, back_rtv, &clear);
         }
@@ -3077,33 +3079,52 @@ pub const Renderer = struct {
     /// clean underlay. Callers use this to keep a fade-out-to-zero paint from
     /// taking the no-damage early return before the final restore.
     pub fn hasScrollbarUnderlay(self: *const Renderer) bool {
-        return self.scrollbar_underlay_state.valid;
+        for (self.scrollbar_underlays) |u| if (u.state.valid) return true;
+        return false;
     }
 
-    /// Restore the clean pixels saved before the previous scrollbar draw.
-    /// The returned rectangle must be included in the next present damage.
-    /// Caller must hold lockContext().
-    pub fn restoreScrollbarUnderlay(self: *Renderer) !?c.RECT {
+    pub const ScrollbarUnderlay = struct {
+        tex: ?*c.ID3D11Texture2D = null,
+        rect: c.RECT = std.mem.zeroes(c.RECT),
+        state: render_pipeline_helpers.ScrollbarUnderlayState = .{},
+    };
+    pub const ScrollbarAxis = render_pipeline_helpers.ScrollbarAxis;
+
+    /// restoreScrollbarUnderlay for both bars, indexed by ScrollbarAxis.
+    /// Post: no slot is valid, also on an error: each bar's restore is
+    /// attempted whatever the other's outcome, and a failed one drops its
+    /// slot.
+    pub fn restoreScrollbarUnderlays(self: *Renderer) ![2]?c.RECT {
+        const horizontal = self.restoreScrollbarUnderlay(.horizontal);
+        const vertical = try self.restoreScrollbarUnderlay(.vertical);
+        return .{ vertical, try horizontal };
+    }
+
+    /// Restore the clean pixels saved before the previous draw of `axis`'s
+    /// scrollbar. The returned rectangle must be included in the next present
+    /// damage. Caller must hold lockContext().
+    pub fn restoreScrollbarUnderlay(self: *Renderer, axis: ScrollbarAxis) !?c.RECT {
         self.assertContextLocked();
-        if (!self.scrollbar_underlay_state.valid) return null;
+        const u = &self.scrollbar_underlays[@intFromEnum(axis)];
+        if (!u.state.valid) return null;
         errdefer {
-            safeRelease(&self.scrollbar_underlay_tex);
-            self.scrollbar_underlay_state.resourceFailed();
+            safeRelease(&u.tex);
+            u.state.resourceFailed();
         }
 
         const ctx = self.ctx orelse return error.ScrollbarUnderlayRestoreFailed;
         const back_tex = self.back_tex orelse return error.ScrollbarUnderlayRestoreFailed;
-        const scratch = self.scrollbar_underlay_tex orelse return error.ScrollbarUnderlayRestoreFailed;
+        const scratch = u.tex orelse return error.ScrollbarUnderlayRestoreFailed;
         const back_rtv = self.back_rtv orelse return error.ScrollbarUnderlayRestoreFailed;
-        const rect = self.scrollbar_underlay_rect;
+        const rect = u.rect;
         if (rect.left < 0 or rect.top < 0 or rect.right <= rect.left or rect.bottom <= rect.top) {
             return error.ScrollbarUnderlayRestoreFailed;
         }
 
         const rect_w: u32 = @intCast(rect.right - rect.left);
         const rect_h: u32 = @intCast(rect.bottom - rect.top);
-        if (rect_w != self.scrollbar_underlay_state.width or
-            rect_h != self.scrollbar_underlay_state.height)
+        if (rect_w != u.state.width or
+            rect_h != u.state.height)
         {
             return error.ScrollbarUnderlayRestoreFailed;
         }
@@ -3138,17 +3159,20 @@ pub const Renderer = struct {
         const dst_res: *c.ID3D11Resource = @ptrCast(back_tex);
         const src_res: *c.ID3D11Resource = @ptrCast(scratch);
         copy_sub(ctx, dst_res, 0, @intCast(rect.left), @intCast(rect.top), 0, src_res, 0, &src_box);
-        self.scrollbar_underlay_state.restored();
+        u.state.restored();
         return rect;
     }
 
-    /// Save the clean back_tex pixels that the next alpha-blended scrollbar
-    /// draw will cover. The texture is narrow and retained across fade ticks;
-    /// it is recreated only when the track geometry changes. Caller must hold
-    /// lockContext(), and must restore a prior underlay before capturing again.
-    pub fn captureScrollbarUnderlay(self: *Renderer, raw_rect: c.RECT) !?c.RECT {
+    /// Save the clean back_tex pixels that the next alpha-blended draw of
+    /// `axis`'s scrollbar will cover. The texture is narrow and retained
+    /// across fade ticks; it is recreated only when the track geometry
+    /// changes. Caller must hold lockContext(), must restore the bar's prior
+    /// underlay before capturing again, and must capture every bar it draws
+    /// before drawing any, so no capture holds another bar's pixels.
+    pub fn captureScrollbarUnderlay(self: *Renderer, axis: ScrollbarAxis, raw_rect: c.RECT) !?c.RECT {
         self.assertContextLocked();
-        if (self.scrollbar_underlay_state.valid) {
+        const u = &self.scrollbar_underlays[@intFromEnum(axis)];
+        if (u.state.valid) {
             return error.ScrollbarUnderlayAlreadyValid;
         }
 
@@ -3156,8 +3180,8 @@ pub const Renderer = struct {
         const rect_w: u32 = @intCast(rect.right - rect.left);
         const rect_h: u32 = @intCast(rect.bottom - rect.top);
         errdefer {
-            safeRelease(&self.scrollbar_underlay_tex);
-            self.scrollbar_underlay_state.resourceFailed();
+            safeRelease(&u.tex);
+            u.state.resourceFailed();
         }
 
         const ctx = self.ctx orelse return error.ScrollbarUnderlayCaptureFailed;
@@ -3165,10 +3189,10 @@ pub const Renderer = struct {
         const back_rtv = self.back_rtv orelse return error.ScrollbarUnderlayCaptureFailed;
         const dev = self.device orelse return error.ScrollbarUnderlayCaptureFailed;
 
-        const geometry_changed = self.scrollbar_underlay_state.geometryChanged(rect_w, rect_h);
-        if (self.scrollbar_underlay_tex == null or geometry_changed) {
-            safeRelease(&self.scrollbar_underlay_tex);
-            self.scrollbar_underlay_state.resourceFailed();
+        const geometry_changed = u.state.geometryChanged(rect_w, rect_h);
+        if (u.tex == null or geometry_changed) {
+            safeRelease(&u.tex);
+            u.state.resourceFailed();
 
             var back_desc: c.D3D11_TEXTURE2D_DESC = undefined;
             const get_desc = back_tex.*.lpVtbl.*.GetDesc orelse
@@ -3197,10 +3221,10 @@ pub const Renderer = struct {
                 );
                 return error.ScrollbarUnderlayCaptureFailed;
             }
-            self.scrollbar_underlay_tex = scratch;
+            u.tex = scratch;
         }
 
-        const scratch = self.scrollbar_underlay_tex orelse
+        const scratch = u.tex orelse
             return error.ScrollbarUnderlayCaptureFailed;
         const ctx_vtbl = ctx.*.lpVtbl;
         const copy_sub = ctx_vtbl.*.CopySubresourceRegion orelse
@@ -3225,8 +3249,8 @@ pub const Renderer = struct {
         const dst_res: *c.ID3D11Resource = @ptrCast(scratch);
         const src_res: *c.ID3D11Resource = @ptrCast(back_tex);
         copy_sub(ctx, dst_res, 0, 0, 0, 0, src_res, 0, &src_box);
-        self.scrollbar_underlay_rect = rect;
-        self.scrollbar_underlay_state.captured(rect_w, rect_h);
+        u.rect = rect;
+        u.state.captured(rect_w, rect_h);
         return rect;
     }
 

@@ -104,8 +104,42 @@ pub fn externalSurfaceInsetsPx(app: *App, grid_id: i64, dpi_scale: f32) External
 
     return .{
         .w = cmdline_icon_w + cmdline_padding + msg_padding + scrollbar_strip + copyButtonReservedPx(app, kind) + closeBadgeReservePx(app, kind) + card.left + card.right,
-        .h = cmdline_padding + msg_padding + card.top + card.bottom,
+        .h = cmdline_padding + msg_padding + card.top + card.bottom + hstripPx(app, kind, dpi_scale),
     };
+}
+
+/// Height of the strip the horizontal scrollbar stands in under an external
+/// surface's grid, at the window's own DPI scale: a normal window's only
+/// (app_mod.hscrollbarStripPx), 0 on every decorated surface. Sizing,
+/// WM_SIZE, the paint and the bars all read this.
+pub fn hstripPx(app: *const App, kind: ExternalSurfaceKind, dpi_scale: f32) c_int {
+    if (kind != .normal) return 0;
+    return @intCast(app_mod.hscrollbarStripPx(app.config.scrollbar, dpi_scale));
+}
+
+/// The rows a normal external window's client height holds: what is left of
+/// it past the editor card's insets (`card`, null without one) and the
+/// horizontal scrollbar's strip, in whole cells. The inverse of the sizing
+/// rule (externalSurfaceInsetsPx): a window sized for `rows` gives `rows`.
+pub fn normalRowsForClientPx(client_h_px: u32, card: ?core.frontend_rules.CardLayoutPx, hstrip_px: u32, cell_h_px: u32) u32 {
+    const card_px: u32 = if (card) |l| @intCast(l.grid.top + l.grid.bottom) else 0;
+    return (client_h_px -| card_px -| hstrip_px) / @max(1, cell_h_px);
+}
+
+test "normalRowsForClientPx: the strip and the card come off before the rows are counted" {
+    const rules = core.frontend_rules;
+    try std.testing.expectEqual(@as(u32, 30), normalRowsForClientPx(660, null, 0, 22));
+    // A 16 px strip costs the row it cuts into.
+    try std.testing.expectEqual(@as(u32, 29), normalRowsForClientPx(660, null, 16, 22));
+    // A window sized for 30 rows and the strip gives 30 rows back.
+    try std.testing.expectEqual(@as(u32, 30), normalRowsForClientPx(660 + 16, null, 16, 22));
+    // In a card whose bottom padding the strip replaced (margin 6, padding 6).
+    const card = render_pipeline_helpers.externalCardLayoutPx(true, false, true, 1.0).?;
+    try std.testing.expectEqual(rules.EdgeInsetsPx{ .left = 12, .top = 12, .right = 12, .bottom = 6 }, card.grid);
+    try std.testing.expectEqual(@as(u32, 30), normalRowsForClientPx(660 + 18 + 16, card, 16, 22));
+    try std.testing.expectEqual(@as(u32, 29), normalRowsForClientPx(660 + 18 + 15, card, 16, 22));
+    // A client shorter than its chrome holds no row.
+    try std.testing.expectEqual(@as(u32, 0), normalRowsForClientPx(10, card, 16, 22));
 }
 
 /// The editor card a normal external surface draws its grid in
@@ -116,7 +150,7 @@ pub fn externalSurfaceInsetsPx(app: *App, grid_id: i64, dpi_scale: f32) External
 /// scrollbar and input all go through this.
 pub fn normalCardPx(app: *const App, kind: ExternalSurfaceKind) ?core.frontend_rules.CardLayoutPx {
     if (kind != .normal) return null;
-    return render_pipeline_helpers.externalCardLayoutPx(caption_reveal.externalLayout(app).island(), app.config.scrollbar.isColumn(), app.dpi_scale);
+    return render_pipeline_helpers.externalCardLayoutPx(caption_reveal.externalLayout(app).island(), app.config.scrollbar.isColumn(), app.config.scrollbar.isHorizontal(), app.dpi_scale);
 }
 
 /// Leading width the msg_show close badge reserves, in client pixels. Zero on
@@ -668,7 +702,7 @@ fn drawNormalExternalSurface(
     tbs_cursor: *const app_mod.CursorSet,
     grid_id: i64,
     cursor_blink_visible: bool,
-    scrollbar_alpha: f32,
+    scrollbar_alphas: app_mod.ScrollbarAlphas,
     dirty_row_keys: []u32,
     force_full: bool,
     glow: app_mod.GlowPaintSettings,
@@ -681,7 +715,7 @@ fn drawNormalExternalSurface(
 
     // Both paths share the same retained back_tex. Restore a prior
     // scrollbar before either path mutates or clears it.
-    const restored_scrollbar_rect = try g.restoreScrollbarUnderlay();
+    const restored_scrollbar_rects = try g.restoreScrollbarUnderlays();
 
     // Row-mode path: use per-row VB rendering with scissor (same as main window).
     if (tbs_committed.row_mode) {
@@ -693,13 +727,13 @@ fn drawNormalExternalSurface(
             tbs_cursor,
             grid_id,
             cursor_blink_visible,
-            scrollbar_alpha,
+            scrollbar_alphas,
             dirty_row_keys,
             force_full,
             glow,
             tbs_snap,
             row_h_px_snapshot,
-            restored_scrollbar_rect,
+            restored_scrollbar_rects,
         );
     }
 
@@ -708,7 +742,7 @@ fn drawNormalExternalSurface(
     const card = normalCardPaint(app, g.width, g.height);
     try g.drawEx(&.{}, &.{}, null, .{ .island = if (card) |k| k.island else null, .glow_enabled = glow.enabled, .glow_intensity = glow.intensity });
     _ = try drawCaptionOverlay(g, app, ext_win, grid_id);
-    _ = try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(app, ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes);
+    _ = try scrollbar.drawOverlay(app, g, scrollbar.externalBars(app, ext_win, grid_id), scrollbar_alphas, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes);
     // drawEx redraws/clears the complete retained back texture.
     return .{ .force_full_rows = true };
 }
@@ -749,13 +783,14 @@ fn drawNormalExternalSurfaceRowMode(
     tbs_cursor: *const app_mod.CursorSet,
     grid_id: i64,
     cursor_blink_visible: bool,
-    scrollbar_alpha: f32,
+    scrollbar_alphas: app_mod.ScrollbarAlphas,
     dirty_row_keys: []u32,
     force_full: bool,
     glow: app_mod.GlowPaintSettings,
     tbs_snap: app_mod.PaintSnapshot,
     row_h_px_snapshot: u32,
-    restored_scrollbar_rect: ?c.RECT,
+    /// By scrollbar.Axis (Renderer.restoreScrollbarUnderlays).
+    restored_scrollbar_rects: [2]?c.RECT,
 ) !ExternalPresentFacts {
     const log_enabled = applog.isEnabled();
     // A root grid in its own font is laid out in that font's rows.
@@ -867,8 +902,9 @@ fn drawNormalExternalSurfaceRowMode(
     )) return error.OutOfMemory;
 
     const has_cursor = tbs_cursor.verts.items.len > 0;
-    const has_scrollbar_work = scrollbar_alpha > 0.001 or
-        restored_scrollbar_rect != null or
+    const has_scrollbar_work = scrollbar_alphas.any() or
+        restored_scrollbar_rects[0] != null or
+        restored_scrollbar_rects[1] != null or
         g.hasScrollbarUnderlay();
     // A layer's own rows can be the only thing that changed: the host was
     // invalidated for exactly that, and grid 1 holds no cells under
@@ -893,7 +929,8 @@ fn drawNormalExternalSurfaceRowMode(
     // A root grid in its own font draws its bottom margin with its last row.
     const root_extent_h_px: u32 = if (tbs_snap.layers.root()) |l| @min(l.font_extent_h_px, g.height) else 0;
     const draw_params = app_mod.RowModeDrawParams{
-        .content_height = @max(app_mod.snappedContentHeight(g.height -| @as(u32, @intCast(grid_insets.bottom)), fallback_row_h, @intCast(y_offset_px)), root_extent_h_px),
+        // The grid ends above the horizontal scrollbar's strip.
+        .content_height = @max(app_mod.snappedContentHeight(g.height -| @as(u32, @intCast(grid_insets.bottom + hstripPx(app, .normal, ext_win.dpi_scale))), fallback_row_h, @intCast(y_offset_px)), root_extent_h_px),
         .root_extent_h_px = root_extent_h_px,
         .row_h_px = row_h_px,
         .layer_row_h_px = @intCast(row_h_px_snapshot),
@@ -919,7 +956,9 @@ fn drawNormalExternalSurfaceRowMode(
     var present = app_mod.PresentRectBuilder.begin(
         &ext_win.surf.paint.present_rects,
         app.alloc,
-        render_pipeline_helpers.presentRectCapacity(ext_rows, ext_rows, tbs_snap.layers.len, 6),
+        // The singletons include a restored and a captured rect for each of
+        // the two scrollbars.
+        render_pipeline_helpers.presentRectCapacity(ext_rows, ext_rows, tbs_snap.layers.len, 8),
     );
 
     // Window shader chains, as the main driver reconciles them before its
@@ -1008,7 +1047,7 @@ fn drawNormalExternalSurfaceRowMode(
         present.add(.{ .left = 0, .top = y_offset_px + band[0], .right = @intCast(g.width), .bottom = y_offset_px + band[1] });
     }
     present.addOpt(scroll_damage);
-    present.addOpt(restored_scrollbar_rect);
+    for (restored_scrollbar_rects) |restored| present.addOpt(restored);
     // An animated chain changed the frame copy with no row redrawn: without
     // this the present gate sees no damage and keeps the old frame.
     if (has_chain_work) present.add(.{ .left = 0, .top = 0, .right = @intCast(g.width), .bottom = @intCast(g.height) });
@@ -1044,7 +1083,7 @@ fn drawNormalExternalSurfaceRowMode(
         if (caption_rect) |rc| if (g.window_chain_count != 0) g.syncWindowCompositeRect(rc);
         present.addOpt(caption_rect);
     }
-    present.addOpt(try scrollbar.drawOverlay(app, g, scrollbar.externalSurface(app, ext_win, grid_id), scrollbar_alpha, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes));
+    for (try scrollbar.drawOverlay(app, g, scrollbar.externalBars(app, ext_win, grid_id), scrollbar_alphas, @intCast(g.width), @intCast(g.height), &ext_win.surf.paint.scrollbar_vb, &ext_win.surf.paint.scrollbar_vb_bytes)) |captured| present.addOpt(captured);
 
     // The producers above can name rows past the surface -- a stale
     // `cursor_row_before` after a shrink, a scroll rect, a restored scrollbar
@@ -2398,7 +2437,7 @@ pub fn closeExternalWindowOnUIThread(app: *App, grid_id: i64) void {
         if (c.GetCapture() == ext_win.hwnd) {
             input.cancelMouseButtons(app);
             app.mu.lockUncancelable(core.clock.io());
-            scrollbar.cancelPointer(scrollbar.externalSurface(app, ext_win, grid_id));
+            scrollbar.cancelPointer(scrollbar.externalBars(app, ext_win, grid_id));
             app.mu.unlock(core.clock.io());
         }
 
@@ -2588,7 +2627,7 @@ fn onCaptionDragBarTimer(hwnd: c.HWND, app: *App, ext_win: *app_mod.ExternalWind
 /// The one gate for both DragBar inputs: an editor selection drag or this
 /// window's scrollbar-knob drag keeps the bar down.
 fn dragBarAllowed(app: *const App, ext_win: *const app_mod.ExternalWindow) bool {
-    return !sidebar_caption.editorPressHeld(app) and !ext_win.surf.scrollbar.dragging;
+    return !sidebar_caption.editorPressHeld(app) and !ext_win.surf.barDragging();
 }
 
 /// A left press on a window button. True when it was one.
@@ -2967,9 +3006,9 @@ pub export fn ExternalWndProc(
                     if (classifyExternalSurface(gid) != .normal) return 0;
                     if (cell_w > 0 and cell_h > 0) {
                         const grid_w: u32 = if (card) |l| content_w -| @as(u32, @intCast(l.grid.left + l.grid.right)) else content_w;
-                        const grid_h: u32 = if (card) |l| client_h -| @as(u32, @intCast(l.grid.top + l.grid.bottom)) else client_h;
                         const new_cols: u32 = grid_w / cell_w;
-                        const new_rows: u32 = grid_h / cell_h;
+                        // The horizontal scrollbar's strip is not text either.
+                        const new_rows: u32 = normalRowsForClientPx(client_h, card, @intCast(hstripPx(app, .normal, surface_dpi_scale)), cell_h);
 
                         if (new_rows > 0 and new_cols > 0) {
                             // A WM_SIZE at the grid's own size (DPI change,
@@ -3028,7 +3067,7 @@ pub export fn ExternalWndProc(
                         if (ext_window.?.copy_button_pressed) return 0;
                         ext_window.?.close_badge_pressed = hitTestCloseBadge(hwnd, app, grid_id.?, x, y);
                         if (ext_window.?.close_badge_pressed) return 0;
-                        if (scrollbar.mouseDown(app, scrollbar.externalSurface(app, ext_window.?, grid_id.?), x, y)) {
+                        if (scrollbar.mouseDown(app, scrollbar.externalBars(app, ext_window.?, grid_id.?), x, y)) {
                             return 0;
                         }
                         // Anywhere else on msg_show drags the window. The OS
@@ -3053,6 +3092,15 @@ pub export fn ExternalWndProc(
                     // every frontend (pointer_target.buttonReachesNeovim);
                     // returning here also keeps the press from capturing.
                     if (classifyExternalSurface(grid_id.?) != .normal) return 0;
+
+                    // The horizontal scrollbar's strip is under the grid, not
+                    // in it: no button's press there names a cell (the left
+                    // button's went to scrollbar.mouseDown above).
+                    if (app.press_claim.held_mask == 0 and
+                        scrollbar.pointInStrip(scrollbar.externalBars(app, ext_window.?, grid_id.?), x, y))
+                    {
+                        return input.mouseButtonResult(msg);
+                    }
 
                     // A float anchored inside this window is one of its layers,
                     // not a window of its own, so the press has to say which
@@ -3094,7 +3142,7 @@ pub export fn ExternalWndProc(
                 // here turns every later hover into a drag.
                 input.cancelMouseButtons(app);
                 app.mu.lockUncancelable(core.clock.io());
-                if (findExternalWindowByHwndLocked(app, hwnd)) |hit| scrollbar.cancelPointer(scrollbar.externalSurface(app, hit.win, hit.grid_id));
+                if (findExternalWindowByHwndLocked(app, hwnd)) |hit| scrollbar.cancelPointer(scrollbar.externalBars(app, hit.win, hit.grid_id));
                 app.mu.unlock(core.clock.io());
             }
             return 0;
@@ -3135,9 +3183,8 @@ pub export fn ExternalWndProc(
                     }
                     // The scrollbar first, as on the main window: a knob drag
                     // ending over the copy button must end the drag.
-                    const sb = &ext_window.?.surf.scrollbar;
-                    if (sb.dragging or sb.repeat_timer != 0) {
-                        scrollbar.mouseUp(app, scrollbar.externalSurface(app, ext_window.?, grid_id.?));
+                    if (ext_window.?.surf.barPressHeld()) {
+                        scrollbar.mouseUp(app, scrollbar.externalBars(app, ext_window.?, grid_id.?));
                         return 0;
                     }
                     if (captionMouseUp(hwnd, app, ext_window.?, x, y)) return 0;
@@ -3180,8 +3227,8 @@ pub export fn ExternalWndProc(
                     const ext_win = ext_window.?;
 
                     // Handle scrollbar dragging
-                    if (ext_win.surf.scrollbar.dragging) {
-                        scrollbar.mouseMove(app, scrollbar.externalSurface(app, ext_win, grid_id.?), y);
+                    if (ext_win.surf.barDragging()) {
+                        _ = scrollbar.mouseMove(app, scrollbar.externalBars(app, ext_win, grid_id.?), x, y);
                         return 0;
                     }
 
@@ -3209,7 +3256,7 @@ pub export fn ExternalWndProc(
                     setMsgHover(app, ext_win, grid_id.?, true);
 
                     // WM_MOUSELEAVE is tracked below on every move.
-                    _ = scrollbar.hover(app, scrollbar.externalSurface(app, ext_win, grid_id.?), x, y);
+                    _ = scrollbar.hover(app, scrollbar.externalBars(app, ext_win, grid_id.?), x, y);
 
                     // Track mouse for WM_MOUSELEAVE
                     input.trackMouseLeave(hwnd);
@@ -3231,7 +3278,7 @@ pub export fn ExternalWndProc(
                             // scrollbar would take that press.
                             var client: c.RECT = undefined;
                             _ = c.GetClientRect(hwnd, &client);
-                            if (scrollbar.hitTest(app, scrollbar.externalSurface(app, ext_win, grid_id.?), client.right, client.bottom, x, y) == .none) {
+                            if (!scrollbar.takesPointerAt(app, scrollbar.externalBars(app, ext_win, grid_id.?), client.right, client.bottom, x, y)) {
                                 input.sendMouseMove(app, input.resolveSurfaceTarget(app, &ext_win.surf.tbs, grid_id.?, false, x, y), wParam);
                             }
                         }
@@ -3267,7 +3314,7 @@ pub export fn ExternalWndProc(
                     if (ext_win.msg_chrome.pointer(false, false)) {
                         _ = c.InvalidateRect(hwnd, null, c.FALSE);
                     }
-                    scrollbar.leave(app, scrollbar.externalSurface(app, ext_win, grid_id.?));
+                    scrollbar.leave(app, scrollbar.externalBars(app, ext_win, grid_id.?));
                     if (captionlessGrid(app, grid_id.?)) updateCaptionPointer(hwnd, app, ext_win, null);
                 }
             }
@@ -3359,7 +3406,7 @@ pub export fn ExternalWndProc(
                         onCaptionDragBarTimer(hwnd, app, ext_win);
                         return 0;
                     }
-                    if (scrollbar.onTimer(app, scrollbar.externalSurface(app, ext_win, grid_id.?), timer_id)) {
+                    if (scrollbar.onTimer(app, scrollbar.externalBars(app, ext_win, grid_id.?), timer_id)) {
                         return 0;
                     } else if (timer_id == app_mod.TIMER_COPY_BUTTON_REVERT) {
                         _ = c.KillTimer(hwnd, app_mod.TIMER_COPY_BUTTON_REVERT);
@@ -4049,7 +4096,7 @@ pub fn paintExternalWindow(hwnd: c.HWND, app: *App) void {
 
     // Copy scrollbar_alpha for later use (scrollbar rendering in normal external windows)
     // This avoids use-after-free if the window is closed while we're painting
-    const scrollbar_alpha = ext_win.surf.scrollbar.alpha;
+    const scrollbar_alphas = ext_win.surf.barAlphas();
 
     const current_atlas_reset_generation: u64 = if (atlas_ptr) |a| app_mod.atlasPaintGeneration(a, false).generation else 0;
 
@@ -4190,7 +4237,7 @@ pub fn paintExternalWindow(hwnd: c.HWND, app: *App) void {
             tbs_cursor,
             grid_id,
             cursor_blink_visible,
-            scrollbar_alpha,
+            scrollbar_alphas,
             dirty_row_keys.items,
             ext_paint_full,
             glow,

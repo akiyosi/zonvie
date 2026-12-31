@@ -45,6 +45,11 @@ test "e2e:mousescroll_ver" {
     try @import("scenarios/mousescroll_ver.zig").run(testing.allocator);
 }
 
+test "e2e:hscroll_report" {
+    try requireNvim();
+    try @import("scenarios/hscroll_report.zig").run(testing.allocator);
+}
+
 test "e2e:grid_scroll_abort_delivery" {
     try requireNvim();
     try @import("scenarios/grid_scroll_abort_delivery.zig").run(testing.allocator);

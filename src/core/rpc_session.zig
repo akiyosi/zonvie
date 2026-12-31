@@ -9,6 +9,7 @@ const mp = @import("msgpack.zig");
 const rpc = @import("rpc_encode.zig");
 const redraw = @import("redraw_handler.zig");
 const config = @import("config.zig");
+const grid_mod = @import("grid.zig");
 const log_mod = @import("log.zig");
 const Logger = log_mod.Logger;
 const flush = @import("flush.zig");
@@ -1951,6 +1952,269 @@ pub fn setupLastStatusReporter(self: *Core) void {
     };
 }
 
+/// Lua for setupHorizontalScrollReporter.
+///
+/// Reports, per window of the current tabpage, "zonvie_hscroll" with
+/// [winid, leftcol, text_cols, content_cols, textoff_cols, text_row,
+/// text_rows, text_col] (Grid.HorizontalView), and
+/// [winid] alone for a window that closed:
+///   - text_cols: the window's width less its gutter (getwininfo's textoff);
+///   - content_cols: the display width of the longest line the window shows
+///     (topline..botline), the extent gVim's horizontal scrollbar uses; 0
+///     under 'wrap', where nothing scrolls sideways.
+/// The autocmds run ahead of the redraw, on every scroll step and keystroke,
+/// so measuring that extent is kept off them:
+///   - the body reads `measure`, which its prefix sets (reporterLua). Without
+///     it content_cols is leftcol + text_cols (what the view shows, a lower
+///     bound), text changes are not followed and a vertical scroll does
+///     nothing;
+///   - a line's width is measured once and kept until the line changes
+///     (nvim_buf_attach on_lines) or an option is set, so a keystroke measures
+///     the line it edited;
+///   - a line longer than `cap_bytes` counts by the display width of its
+///     first `cap_bytes` bytes: content_cols stops growing there;
+///   - a scroll measures nothing. A sideways one reports where 'leftcol'
+///     went with the content_cols last measured; the lines a scroll brought
+///     in are measured `settle_ms` after the last step. No redraw follows that
+///     report, so no flush carries it: a frontend reads the view again
+///     `hscroll_reread_ms` after its last update.
+/// A window is reported only when its values changed. The redraw a sideways
+/// scroll causes is flushed after the WinScrolled autocmd that reports it
+/// ran, on the same channel: the shift reaches the core before its rows.
+const horizontal_scroll_reporter_body =
+    \\local api, fn = vim.api, vim.fn
+    \\-- Bytes of a line measured exactly; a longer line counts by its head alone.
+    \\local cap_bytes = 4096
+    \\local sent = {}
+    \\-- Per window: the content_cols last measured, reported while scrolling.
+    \\local held = {}
+    \\-- Per window: { buf, widths = { [lnum] = display width }, n = entries }.
+    \\local cache = {}
+    \\local watched = {}
+    \\local function forget_lines(buf, first, last, new_last)
+    \\  local live = false
+    \\  for _, c in pairs(cache) do
+    \\    if c.buf == buf then
+    \\      live = true
+    \\      local delta, kept, n = new_last - last, {}, 0
+    \\      for l, w in pairs(c.widths) do
+    \\        -- on_lines counts from 0, end-exclusive: lines first+1..last changed.
+    \\        if l <= first then
+    \\          kept[l] = w
+    \\          n = n + 1
+    \\        elseif l > last then
+    \\          kept[l + delta] = w
+    \\          n = n + 1
+    \\        end
+    \\      end
+    \\      c.widths, c.n = kept, n
+    \\    end
+    \\  end
+    \\  return live
+    \\end
+    \\local function watch(buf)
+    \\  if watched[buf] then return end
+    \\  watched[buf] = true
+    \\  api.nvim_buf_attach(buf, false, {
+    \\    on_lines = function(_, b, _, first, last, new_last)
+    \\      if not forget_lines(b, first, last, new_last) then
+    \\        watched[b] = nil
+    \\        return true
+    \\      end
+    \\    end,
+    \\    on_reload = function(_, b)
+    \\      for _, c in pairs(cache) do
+    \\        if c.buf == b then c.widths, c.n = {}, 0 end
+    \\      end
+    \\    end,
+    \\    on_detach = function(_, b) watched[b] = nil end,
+    \\  })
+    \\end
+    \\local function line_width(win, buf, l)
+    \\  local bytes = api.nvim_buf_get_offset(buf, l) - api.nvim_buf_get_offset(buf, l - 1) - 1
+    \\  if bytes <= cap_bytes then return fn.virtcol({ l, '$' }, false, win) - 1 end
+    \\  return fn.strdisplaywidth(api.nvim_buf_get_text(buf, l - 1, 0, l - 1, cap_bytes, {})[1])
+    \\end
+    \\local function longest_shown(win, info)
+    \\  local buf = info.bufnr
+    \\  local c = cache[win]
+    \\  if not c or c.buf ~= buf then
+    \\    c = { buf = buf, widths = {}, n = 0 }
+    \\    cache[win] = c
+    \\    watch(buf)
+    \\  end
+    \\  local top, bot = info.topline, info.botline
+    \\  if c.n > 8 * (bot - top + 1) + 64 then
+    \\    local kept, n = {}, 0
+    \\    for l = top, bot do
+    \\      if c.widths[l] then
+    \\        kept[l] = c.widths[l]
+    \\        n = n + 1
+    \\      end
+    \\    end
+    \\    c.widths, c.n = kept, n
+    \\  end
+    \\  local content, widths = 0, c.widths
+    \\  for l = top, bot do
+    \\    local w = widths[l]
+    \\    if not w then
+    \\      w = line_width(win, buf, l)
+    \\      widths[l] = w
+    \\      c.n = c.n + 1
+    \\    end
+    \\    if w > content then content = w end
+    \\  end
+    \\  return content
+    \\end
+    \\-- `hold`: report where the view is without measuring it.
+    \\local function report_win(win, hold)
+    \\  local info = fn.getwininfo(win)[1]
+    \\  if not info then return end
+    \\  local left, content = 0, 0
+    \\  if not vim.wo[win].wrap then
+    \\    left = info.leftcol or 0
+    \\    local shown = left + info.width - info.textoff
+    \\    if not measure then
+    \\      content = shown
+    \\    elseif hold then
+    \\      content = held[win] or shown
+    \\    else
+    \\      content = longest_shown(win, info)
+    \\      held[win] = content
+    \\    end
+    \\  else
+    \\    held[win] = nil
+    \\  end
+    \\  local textw = info.width - info.textoff
+    \\  -- A float's grid holds its border: the text starts past it.
+    \\  local top, lft = 0, 0
+    \\  if fn.win_gettype(win) == 'popup' then
+    \\    local cfg = api.nvim_win_get_config(win)
+    \\    if type(cfg.border) == 'table' then
+    \\      local function has(e) return (type(e) == 'table' and e[1] or e) ~= '' end
+    \\      if has(cfg.border[2]) then top = 1 end
+    \\      if has(cfg.border[8]) then lft = 1 end
+    \\    end
+    \\  end
+    \\  local row, col = top + (info.winbar or 0), lft + info.textoff
+    \\  local key = table.concat({ left, textw, content, info.textoff, row, info.height, col }, ' ')
+    \\  if sent[win] == key then return false end
+    \\  sent[win] = key
+    \\  -- Own channel, not 0: a broadcast reaches other RPC clients too.
+    \\  pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win, left, textw, content, info.textoff, row, info.height, col)
+    \\  return true
+    \\end
+    \\local function report(buf)
+    \\  local changed = false
+    \\  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    \\    if not buf or api.nvim_win_get_buf(win) == buf then
+    \\      local ok, did = pcall(report_win, win, false)
+    \\      changed = changed or (ok and did)
+    \\    end
+    \\  end
+    \\  return changed
+    \\end
+    \\local settle = measure and (vim.uv or vim.loop).new_timer() or nil
+    \\local settled = vim.schedule_wrap(function()
+    \\  report()
+    \\end)
+    \\report()
+    \\local grp = api.nvim_create_augroup('zonvie_hscroll', { clear = true })
+    \\api.nvim_create_autocmd('WinScrolled', {
+    \\  group = grp,
+    \\  callback = function()
+    \\    for id, moved in pairs(vim.v.event) do
+    \\      -- Where the view went sideways is reported ahead of its rows; the rows
+    \\      -- a vertical scroll brings in are measured once it stops.
+    \\      if id ~= 'all' and moved.leftcol ~= 0 then pcall(report_win, tonumber(id), true) end
+    \\    end
+    \\    if settle then settle:start(settle_ms, 0, settled) end
+    \\  end,
+    \\})
+    \\api.nvim_create_autocmd({ 'WinResized', 'WinEnter', 'BufWinEnter', 'TabEnter', 'VimEnter' }, {
+    \\  group = grp,
+    \\  callback = function() report() end,
+    \\})
+    \\api.nvim_create_autocmd('OptionSet', {
+    \\  group = grp,
+    \\  callback = function()
+    \\    -- 'tabstop', 'list', 'conceallevel' and others change a line's width.
+    \\    for _, c in pairs(cache) do
+    \\      c.widths, c.n = {}, 0
+    \\    end
+    \\    report()
+    \\  end,
+    \\})
+    \\if measure then
+    \\  api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI', 'TextChangedP' }, {
+    \\    group = grp,
+    \\    callback = function(ev) report(ev.buf) end,
+    \\  })
+    \\end
+    \\api.nvim_create_autocmd('WinClosed', {
+    \\  group = grp,
+    \\  callback = function(ev)
+    \\    local win = tonumber(ev.match)
+    \\    if not win then return end
+    \\    sent[win], held[win], cache[win] = nil, nil, nil
+    \\    pcall(vim.rpcnotify, vim.g.zonvie_channel or 0, 'zonvie_hscroll', win)
+    \\  end,
+    \\})
+;
+
+/// How long a view has to be still before the reporter measures the lines a
+/// scroll brought in (ZONVIE_HSCROLL_SETTLE_MS).
+pub const hscroll_settle_ms = 120;
+/// How long after its last update a frontend reads the view again
+/// (ZONVIE_HSCROLL_REREAD_MS): the settled report follows no flush, and has
+/// to cross the channel first.
+pub const hscroll_reread_ms = 200;
+
+/// The reporter for `level`. Pre: level != .off.
+pub fn reporterLua(level: nvim_core.HorizontalScrollReport) []const u8 {
+    const settle = std.fmt.comptimePrint("local settle_ms = {d}\n", .{hscroll_settle_ms});
+    return switch (level) {
+        .off => unreachable,
+        .view => "local measure = true\n" ++ settle ++ horizontal_scroll_reporter_body,
+        .shift => "local measure = false\n" ++ settle ++ horizontal_scroll_reporter_body,
+    };
+}
+
+/// Report every window's sideways view (Grid.horizontal_views) and keep
+/// reporting it, at the level Core.horizontal_scroll_report asks for.
+/// Fire-and-forget; augroup clear=true keeps re-injection idempotent.
+pub fn setupHorizontalScrollReporter(self: *Core) void {
+    self.requestExecLua(reporterLua(self.horizontal_scroll_report)) catch |e| {
+        self.log.write("setupHorizontalScrollReporter: requestExecLua failed: {any}\n", .{e});
+        return;
+    };
+    self.log.write("hscroll reporter installed\n", .{});
+}
+
+/// A "zonvie_hscroll" report (reporterLua) into
+/// Grid.horizontal_views. Anything but [winid > 0] or [winid > 0, seven
+/// integers] is dropped.
+fn handleHorizontalScrollReport(self: *Core, params: []const mp.Value) void {
+    if (params.len == 0 or params[0] != .int or params[0].int <= 0) return;
+    const win = params[0].int;
+    var view: ?grid_mod.HorizontalView = null;
+    if (params.len >= 8) {
+        for (params[1..8]) |p| if (p != .int) return;
+        view = .{
+            .leftcol = params[1].int,
+            .text_cols = params[2].int,
+            .content_cols = params[3].int,
+            .textoff_cols = params[4].int,
+            .text_row = params[5].int,
+            .text_rows = params[6].int,
+            .text_col = params[7].int,
+        };
+    } else if (params.len != 1) return;
+    self.grid_mu.lockUncancelable(clock.io());
+    defer self.grid_mu.unlock(clock.io());
+    self.grid.setHorizontalView(win, view) catch {};
+}
+
 /// Borrow 'smoothscroll' for the duration of a trackpad gesture, and hand it
 /// back when the gesture ends.
 ///
@@ -2423,6 +2687,8 @@ pub fn handleRpcNotification(self: *Core, arena: std.mem.Allocator, top: []mp.Va
             const clamped: u32 = if (v <= 0) 0 else if (v > 256) 256 else @intCast(v);
             self.mousescroll_hor.store(clamped, .release);
         }
+    } else if (std.mem.eql(u8, method, "zonvie_hscroll")) {
+        handleHorizontalScrollReport(self, params);
     } else if (std.mem.eql(u8, method, "zonvie_laststatus")) {
         // 'laststatus' is 0..3; anything else keeps the last value.
         if (params.len > 0 and params[0] == .int and params[0].int >= 0 and params[0].int <= 3) {
@@ -3128,6 +3394,7 @@ pub fn runLoop(self: *Core) void {
         setupMouseScrollReporter(self);
         // Split islands read 'laststatus' to place statuslines in cards.
         setupLastStatusReporter(self);
+        if (self.horizontal_scroll_report != .off) setupHorizontalScrollReporter(self);
         if (self.perGridFontsEnabled()) setupWindowFontHelper(self);
 
         // Unlink the shader's declared groups in this session's Neovim.

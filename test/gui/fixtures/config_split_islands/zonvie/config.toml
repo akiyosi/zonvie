@@ -1,0 +1,5 @@
+# Split islands (one card per split window), for the scenarios that draw
+# windows into their own panes. "split" applies under the unified titlebar.
+[window]
+titlebar_style = "unified"
+island_mode = "split"

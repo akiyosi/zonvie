@@ -1278,6 +1278,12 @@ final class SessionScrollModel {
         return easeClockNs
     }
 
+    /// The ease clock for the frame being drawn, for an ease a surface ticks
+    /// itself (the sideways one). Main thread only.
+    func frameEaseClockNs() -> Int64 {
+        advanceEaseClock()
+    }
+
     /// Advance and seed the keyboard sub-row scroll ease: the core's spring
     /// (zonvie_scroll_spring), the one Windows runs. Each grid's spring is
     /// ticked before this frame's seed lands, so a seed is never decayed over

@@ -2163,6 +2163,36 @@ ZONVIE_API int32_t zonvie_core_get_viewport_locked(
    inside a flush (on_grid_scroll, on_grid_row_scroll). */
 ZONVIE_API bool zonvie_core_grid_view_moved_locked(zonvie_core *core, int64_t grid_id);
 
+/* A window's text area in its grid, in cells: below a winbar and a float's
+   top border, right of the gutter and a float's left border. */
+typedef struct zonvie_hscroll_region {
+    uint32_t row;
+    uint32_t rows;
+    uint32_t col;
+    uint32_t cols;
+} zonvie_hscroll_region;
+
+/* What a flush did to a grid's sideways view. cols_delta > 0: 'leftcol' grew,
+   the content moved left. */
+typedef struct zonvie_hscroll_shift {
+    int32_t cols_delta;
+    zonvie_hscroll_region region;
+} zonvie_hscroll_shift;
+
+/* What the flush being committed shifted grid_id's text area sideways by.
+   Neovim scrolls sideways by resending rows, so no row shift announces it:
+   a frontend easing the scroll (zonvie_hscroll_ease, zonvie_frontend.h) asks
+   here before it replaces the grid's rows. False, *out untouched, when
+   'leftcol' did not move, the text area changed with it, 'wrap' is on, or
+   zonvie_core_set_horizontal_scroll_report is off.
+   The shift is known from a report Neovim sends ahead of the rows. Where
+   Neovim redraws before its WinScrolled autocmd runs (a redraw forced from
+   a script), the report trails the rows and the shift is attributed to the
+   flush after them.
+   Reads grid state without locking: call ONLY from a callback the core runs
+   inside a flush. */
+ZONVIE_API bool zonvie_core_grid_horizontal_shift_locked(zonvie_core *core, int64_t grid_id, zonvie_hscroll_shift *out);
+
 /* Borrow 'smoothscroll' for a grid's window while a trackpad gesture runs, and
    hand it back when it ends (enable=0).
 
@@ -2335,6 +2365,76 @@ ZONVIE_API void zonvie_core_scroll_to_line(
     int64_t line,
     bool use_bottom
 );
+
+/* --- Horizontal scrollbar support --- */
+
+/* Ask the core to keep every window's sideways view (zonvie_horizontal_view_info)
+   up to date, by a reporter it installs in Neovim. `level`:
+     ZONVIE_HSCROLL_REPORT_OFF    no reporter.
+     ZONVIE_HSCROLL_REPORT_VIEW   for a horizontal scrollbar: content_cols is
+                                  the longest shown line, a line past 4096
+                                  bytes counting by its first 4096. A text
+                                  change measures the lines it changed. A
+                                  scroll measures nothing: content_cols keeps
+                                  its last value until the view has been still
+                                  for ZONVIE_HSCROLL_SETTLE_MS. No flush follows
+                                  that late report: a frontend drawing the bar
+                                  reads the view again ZONVIE_HSCROLL_REREAD_MS
+                                  after it last updated the bar.
+     ZONVIE_HSCROLL_REPORT_SHIFT  for easing a sideways scroll without the bar:
+                                  nothing is measured and text changes are not
+                                  followed. content_cols is then only a lower
+                                  bound, leftcol + text_cols; the shift
+                                  (zonvie_core_grid_horizontal_shift_locked) is
+                                  reported as under VIEW.
+   Any other value reads as VIEW. Call before zonvie_core_start; the value is
+   read when the UI attaches. Off by default. */
+#define ZONVIE_HSCROLL_REPORT_OFF 0
+#define ZONVIE_HSCROLL_REPORT_VIEW 1
+#define ZONVIE_HSCROLL_REPORT_SHIFT 2
+#define ZONVIE_HSCROLL_SETTLE_MS 120
+#define ZONVIE_HSCROLL_REREAD_MS 200
+ZONVIE_API void zonvie_core_set_horizontal_scroll_report(zonvie_core *core, int level);
+
+/* A window's sideways view, all in display columns. */
+typedef struct zonvie_horizontal_view_info {
+    int64_t grid_id;
+    int64_t leftcol;      /* First text column shown, 0-based. */
+    int64_t text_cols;    /* Columns of the window that show text: its width
+                             less the gutter. */
+    int64_t content_cols; /* Display width of the longest line the window
+                             shows (topline..botline); 0 under 'wrap', where
+                             nothing scrolls sideways. */
+    int64_t textoff_cols; /* The gutter (number, sign, fold columns). */
+} zonvie_horizontal_view_info;
+
+/* The sideways view of grid_id's window (-1: the cursor's grid). Returns 1
+   and fills *out when known; 0 when the grid has no window, the reporter has
+   not described it yet, or zonvie_core_set_horizontal_scroll_report is off;
+   -1 when the grid lock is busy (reuse the last value). On 0 and -1 *out is
+   untouched. A report reaches the core before the flush whose rows it
+   describes. */
+ZONVIE_API int32_t zonvie_core_try_get_horizontal_view(
+    zonvie_core *core,
+    int64_t grid_id,
+    zonvie_horizontal_view_info *out);
+
+/* zonvie_core_try_get_horizontal_view for a callback the core runs inside a
+   flush (see zonvie_core_get_viewport_locked): no lock taken, never -1. */
+ZONVIE_API int32_t zonvie_core_get_horizontal_view_locked(
+    zonvie_core *core,
+    int64_t grid_id,
+    zonvie_horizontal_view_info *out);
+
+/* Scroll grid_id's window (-1: the cursor's) sideways so display column
+   `leftcol` (0-based, negative taken as 0) is its first text column. Used for
+   horizontal scrollbar dragging and paging; pass
+   zonvie_core_hscrollbar_drag_leftcol's or _page_leftcol's result.
+   Neovim keeps the cursor in view, so the cursor moves as it does under
+   Neovim's own horizontal wheel: to the longest shown line when its own line
+   ends left of the new view, then to the nearest column inside the view.
+   No effect on a window under 'wrap'. */
+ZONVIE_API void zonvie_core_scroll_to_leftcol(zonvie_core *core, int64_t grid_id, int64_t leftcol);
 
 /* Scroll a window by one page using Neovim's native <C-f>/<C-b>.
    grid_id: target grid (-1 for cursor grid / current window).
@@ -2678,6 +2778,12 @@ typedef struct zonvie_config_values {
     // in a card of its own. The frontend then hands the core its card metrics
     // (zonvie_core_set_split_islands) and draws the cards on_surface_cards gives.
     bool window_split_islands;
+    // scrollbar: horizontal = true with the bar enabled. A second bar along
+    // the bottom of each surface shows the sideways view of a 'nowrap' window
+    // (zonvie_horizontal_view_info). It always stands in a strip of its own
+    // under the grid, whatever scrollbar_layout says. The frontend then calls
+    // zonvie_core_set_horizontal_scroll_report before starting the core.
+    bool scrollbar_horizontal;
     // scroll: ease the rows a key, the wheel or a command scrolls. False: land
     // them at once. On macOS and Linux a trackpad gesture follows the finger
     // either way.

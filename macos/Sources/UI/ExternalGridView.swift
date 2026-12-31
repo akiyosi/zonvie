@@ -145,6 +145,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     func releaseGridBuffers(gridId released: Int64) {
         lock.lock()
         gridBuffers.release(gridId: released)
+        hscrollEases.remove(gridId: released)
         lock.unlock()
     }
 
@@ -585,6 +586,19 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
     /// drawing one and rolls the latch back if that frame is abandoned.
     /// Guarded by `lock`, with the rest of the scroll-offset publication.
     private var scrollOffsetLatch = SurfaceScrollOffsetLatch()
+    /// The sideways eases of this surface's grids, its root and the layers
+    /// it hosts. Guarded by `lock`.
+    private let hscrollEases = SurfaceHScrollEases()
+    /// A sideways ease is moving, latched at present as `scrollOffsetLatch`
+    /// is: the frame after the last moving one still redraws whole.
+    private var hscrollLatch = SurfaceScrollOffsetLatch()
+    /// The grids easing sideways this frame. Refilled under `lock` with the
+    /// committed snapshot and read by that draw's encoders.
+    private var hscrollDraws: [SurfaceHScrollEases.Draw] = []
+    /// The plans this frame's surface pass drew with, for its cursor overlay.
+    private var hscrollPlans: [(gridId: Int64, plan: HScrollDrawPlan)] = []
+    /// Core thread only: the grids a commit asks the core's shifts for.
+    private var hscrollGridIdScratch: [Int64] = []
     override var isPictureSliding: Bool { lock.withLock { scrollOffsetLatch.isActive } }
     /// One offset per hosted grid that is scrolling in its own right, sorted by
     /// grid id for `surfaceScrollOffset`'s binary search. The root's own offset
@@ -1261,7 +1275,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
 
     /// Commit flush — publish write set as the new committed state for draw().
     /// Called from core thread (thread-safe via lock).
-    func commitFlush(publishedAtlasTexture: MTLTexture?) {
+    func commitFlush(publishedAtlasTexture: MTLTexture?, hscroll: SurfaceHScrollCommitInputs? = nil) {
         guard isInFlush else { return }
         FrameTracer.trace(.commitFlush, seq: UInt32(truncatingIfNeeded: gridId))
         let hadContent = flushHadContent
@@ -1275,12 +1289,35 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             let layoutContracted = publishedRows
                 && (bufferSets[flushSourceSetIndex].knownTotalRows > bufferSets[writeSetIndex].knownTotalRows
                     || bufferSets[flushSourceSetIndex].knownTotalCols > bufferSets[writeSetIndex].knownTotalCols)
+            if publishedRows, let hscroll {
+                gridBuffers.copyGridIds(into: &hscrollGridIdScratch)
+                hscrollEases.stageShifts(hscroll, gridIds: hscrollGridIdScratch)
+            }
             lock.lock()
             if publishedRows {
                 // draw() marks only the committed set, so a write set that
                 // differs from it was never read by the GPU while this flush filled it.
                 assert(writeSetIndex != committedSetIndex, "flush wrote into the committed row set")
                 assert(gpuInFlightCount[writeSetIndex] == 0, "flush wrote into a row set the GPU is reading")
+                // The sideways eases take the outgoing rows from the source
+                // set, which this flush left as it was drawn.
+                if let hscroll {
+                    let fonts = shared.flushGridFonts()
+                    let surfaceCell = (width: Int(max(1, Float(shared.cellWidthPx).rounded(.up))),
+                                       height: Int(max(1, Float(shared.cellHeightPx).rounded(.up))))
+                    hscrollEases.commit(
+                        hscroll,
+                        gridBuffers: gridBuffers,
+                        sourceSetIndex: flushSourceSetIndex,
+                        writeSetIndex: writeSetIndex,
+                        rowsShifted: { (self.pendingGridScrollRows[$0] ?? 0) != 0 || self.bracketStagedGrids.contains($0) },
+                        cellPx: { id in
+                            fonts[id].map { (width: Int($0.cellWidthPx), height: Int($0.cellHeightPx)) } ?? surfaceCell
+                        },
+                        device: shared.device,
+                        surfaceId: gridId
+                    )
+                }
                 committedSetIndex = writeSetIndex
             }
             // The cursor this bracket wrote becomes visible with the rows it
@@ -2336,7 +2373,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             // `updateScrollShaderOffset` sets the live one and
             // `markScrollOffsetStatePresented` moves it into the previous frame.
             lock.lock()
-            f.smoothScrolling = scrollOffsetLatch.isSmoothScrolling
+            f.smoothScrolling = scrollOffsetLatch.isSmoothScrolling || hscrollLatch.isSmoothScrolling
             lock.unlock()
 
             // Early exit: nothing changed. A cursor submit is published by a
@@ -2366,7 +2403,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             // Same for the sub-row ease: the last step of a scroll produces no
             // further flushes, so without this the animation stops on whatever
             // frame the input happened to end on.
-            if core?.scrollModel.isSmoothScrollActive(gridId: gridId) == true {
+            if core?.scrollModel.isSmoothScrollActive(gridId: gridId) == true || f.hscrollMoving {
                 activateSurfaceDrawLoop()
             }
 
@@ -2967,6 +3004,13 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         // clearing the mask alone left every offset applied unmasked.
         let fixedFloatOverflow = SurfaceFixedFloatMask.overflows(layers: committedSurfaceLayers, rootGridId: gridId)
         drewWithoutScrollTransform = fixedFloatOverflow
+        // The sideways eases, ticked under the lock the rows are latched
+        // with, so the offsets drawn belong to these rows.
+        hscrollPlans.removeAll(keepingCapacity: true)
+        f.hscrollMoving = hscrollEases.tick(
+            nowNs: core?.scrollModel.frameEaseClockNs() ?? Int64(clamping: DispatchTime.now().uptimeNanoseconds),
+            into: &hscrollDraws, surfaceId: gridId)
+        hscrollLatch.setActive(f.hscrollMoving)
         f.scrollOffset = scrollOffsetLatch.isActive && !fixedFloatOverflow ? scrollOffsetData : nil
         f.hostedScrollOffsets = fixedFloatOverflow ? [] : hostedScrollOffsetData  // Value-type copy
         // And no retained rows: they are drawn only beside an offset that
@@ -3274,25 +3318,67 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
                 )
             }
 
-            // Shared with GridSurfaceRenderer: WHICH rows this pass
-            // draws is one decision; `use2Pass` says HOW.
-            encodeSurfaceRootRowPass(
-                encoder: enc,
-                plan: plan.rowPassPlan,
-                useTwoPass: f.use2Pass,
-                dirtyRows: f.dirtyRows,
-                rowCount: f.safeRowCount,
-                smoothRows: f.smoothRowRange,
-                resolveRow: resolvedRowState,
-                resolveSmoothRow: resolvedSmoothRowState,
-                geometry: rowGeometry,
-                scrollClearBand: f.scrollClearBand,
-                pipeline: pipeline,
-                shared: shared,
-                bgRGB: surfaceBgRGB,
-                gridId: gridId,
-                damageBands: damageBands.bands
-            )
+            // A root easing sideways is drawn whole, pass by clipped pass.
+            // A moving ease puts the frame on an all-rows plan (it counts
+            // as smooth scrolling); the test keeps a reuse plan its rows.
+            let rootOrigin = f.viewportMetrics.layerOriginPx
+            let rootOriginX = Int((Float(f.viewportMetrics.originX) + rootOrigin.x).rounded(.down))
+            let rootOriginY = Int((Float(f.viewportMetrics.originY) + rootOrigin.y).rounded(.down))
+            let rootExtent = simd_float2(f.viewportMetrics.fragmentWidth, f.viewportMetrics.fragmentHeight)
+            let wholeRows = plan.rowPassPlan == .allRows || plan.rowPassPlan == .allRowsWithRetained
+            if wholeRows,
+               let eased = surfaceHScrollPlan(
+                   hscrollDraws, gridId: gridId, rowCount: f.safeRowCount,
+                   cellWidthPx: Int(f.cellWi), cellHeightPx: Int(f.cellHi),
+                   widthPx: Int(rootExtent.x), heightPx: Int(rootExtent.y)),
+               let rootClip = clampScissor(
+                   x: rootOriginX, y: rootOriginY, width: Int(rootExtent.x), height: Int(rootExtent.y),
+                   targetWidth: backTex.width, targetHeight: backTex.height) {
+                encodeSurfaceHScrollRows(
+                    encoder: enc,
+                    plan: eased.plan,
+                    kept: eased.kept,
+                    rowCount: f.safeRowCount,
+                    resolve: resolvedRowState,
+                    baseScissor: rootClip,
+                    originXPx: rootOriginX,
+                    originYPx: rootOriginY,
+                    bindTransform: { dxPx in
+                        bindLayerTransform(encoder: enc, LayerTransform(
+                            originPx: rootOrigin + simd_float2(dxPx, 0), extentPx: rootExtent))
+                    },
+                    pipeline: pipeline,
+                    backgroundPipeline: shared.backgroundPipeline,
+                    glyphPipeline: shared.glyphPipeline,
+                    useTwoPass: f.use2Pass,
+                    unifiedBlurPipeline: shared.unifiedBlurPipeline
+                )
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: backTex.width, height: backTex.height))
+                if !belowFloats && masksFixedFloats {
+                    hscrollPlans.append((gridId, eased.plan))
+                    ZonvieCore.appLog("[hscroll_draw] surface=\(gridId) grid=\(gridId) dxPx=\(eased.plan.newDxPx) oldSlot=\(eased.kept == nil ? -1 : eased.plan.oldSlot) oldDxPx=\(eased.plan.oldDxPx)")
+                }
+            } else {
+                // Shared with GridSurfaceRenderer: WHICH rows this pass
+                // draws is one decision; `use2Pass` says HOW.
+                encodeSurfaceRootRowPass(
+                    encoder: enc,
+                    plan: plan.rowPassPlan,
+                    useTwoPass: f.use2Pass,
+                    dirtyRows: f.dirtyRows,
+                    rowCount: f.safeRowCount,
+                    smoothRows: f.smoothRowRange,
+                    resolveRow: resolvedRowState,
+                    resolveSmoothRow: resolvedSmoothRowState,
+                    geometry: rowGeometry,
+                    scrollClearBand: f.scrollClearBand,
+                    pipeline: pipeline,
+                    shared: shared,
+                    bgRGB: surfaceBgRGB,
+                    gridId: gridId,
+                    damageBands: damageBands.bands
+                )
+            }
         }
 
         // Hosted grids use the same row-slot resolution and pipelines as
@@ -3422,6 +3508,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
                         shiftYPx: retarget.surfaceOriginPx.y, targetHeightPx: extent.y)
                 }
             }
+            let layerClip: MTLScissorRect
             if let redrawClip {
                 guard let clipped = clampScissor(
                     x: max(scissor.x, redrawClip.x), y: max(scissor.y, redrawClip.y),
@@ -3429,10 +3516,11 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
                     height: min(scissor.y + scissor.height, redrawClip.y + redrawClip.height) - max(scissor.y, redrawClip.y),
                     targetWidth: backTex.width, targetHeight: backTex.height
                 ) else { continue }
-                encoder.setScissorRect(clipped)
+                layerClip = clipped
             } else {
-                encoder.setScissorRect(scissor)
+                layerClip = scissor
             }
+            encoder.setScissorRect(layerClip)
             bindLayerTransform(encoder: encoder, LayerTransform(originPx: origin, extentPx: extent))
             bindSingleSurfaceScrollOffset(encoder: encoder, offset: layerOffset)
             // This layer's rows, then the rows its own smooth scroll
@@ -3493,14 +3581,53 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
                 )
                 continue
             }
-            let encodedRows = encodeSurfaceRowDraws(
-                encoder: encoder, rows: 0..<(rows + retainedForLayerCount),
-                resolve: resolveLayerRow,
-                pipeline: pipeline,
-                backgroundPipeline: shared.backgroundPipeline, glyphPipeline: shared.glyphPipeline,
-                useTwoPass: f.use2Pass,
-                unifiedBlurPipeline: shared.unifiedBlurPipeline
-            )
+            let hostedCell = hostedLayerSurfaceCellPx()
+            // On a retargeted pass the viewport is the target itself.
+            let viewportOriginPx = retarget == nil
+                ? simd_float2(Float(f.vpOriginX), Float(f.vpOriginY)) : simd_float2(0, 0)
+            let encodedRows: Int
+            if let eased = surfaceHScrollPlan(
+                hscrollDraws, gridId: layer.gridId, rowCount: rows,
+                cellWidthPx: layer.cellWidthPx > 0 ? layer.cellWidthPx : hostedCell.width,
+                cellHeightPx: cellHi,
+                widthPx: layer.drawWidthPx(surfaceCellWidthPx: hostedCell.width),
+                heightPx: layer.drawHeightPx(rows: rows, surfaceCellHeightPx: hostedCell.height)
+            ) {
+                let layerOrigin = origin
+                let layerExtent = extent
+                encodedRows = encodeSurfaceHScrollRows(
+                    encoder: encoder,
+                    plan: eased.plan,
+                    kept: eased.kept,
+                    rowCount: rows,
+                    resolve: resolveLayerRow,
+                    baseScissor: layerClip,
+                    originXPx: Int((viewportOriginPx.x + layerOrigin.x).rounded(.down)),
+                    originYPx: Int((viewportOriginPx.y + layerOrigin.y).rounded(.down)),
+                    bindTransform: { dxPx in
+                        bindLayerTransform(encoder: encoder, LayerTransform(
+                            originPx: layerOrigin + simd_float2(dxPx, 0), extentPx: layerExtent))
+                    },
+                    pipeline: pipeline,
+                    backgroundPipeline: shared.backgroundPipeline,
+                    glyphPipeline: shared.glyphPipeline,
+                    useTwoPass: f.use2Pass,
+                    unifiedBlurPipeline: shared.unifiedBlurPipeline
+                )
+                if !whole {
+                    hscrollPlans.append((layer.gridId, eased.plan))
+                    ZonvieCore.appLog("[hscroll_draw] surface=\(gridId) grid=\(layer.gridId) dxPx=\(eased.plan.newDxPx) oldSlot=\(eased.kept == nil ? -1 : eased.plan.oldSlot) oldDxPx=\(eased.plan.oldDxPx)")
+                }
+            } else {
+                encodedRows = encodeSurfaceRowDraws(
+                    encoder: encoder, rows: 0..<(rows + retainedForLayerCount),
+                    resolve: resolveLayerRow,
+                    pipeline: pipeline,
+                    backgroundPipeline: shared.backgroundPipeline, glyphPipeline: shared.glyphPipeline,
+                    useTwoPass: f.use2Pass,
+                    unifiedBlurPipeline: shared.unifiedBlurPipeline
+                )
+            }
             if whole { continue }
             logHostedLayerDraw(layer: layer, encodedRows: encodedRows, of: rows, drawOriginPx: origin, bodilyMoved: origin != layer.originPx)
         }
@@ -3967,6 +4094,15 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
               f.cursorBlink,
               committedCursor.vertexCount > 0,
               let cursorBuf = committedCursor.vertexBuffer else { return true }
+        // On a grid easing sideways the cursor rides the text.
+        let ownerGridId = f.cursorOwner
+        let eased = hscrollPlans.first { $0.gridId == ownerGridId }.flatMap {
+            surfaceHScrollCursor(
+                plan: $0.plan, cursor: cursorBuf, count: committedCursor.vertexCount,
+                gridOriginXPx: Int((Float(f.viewportMetrics.originX) + f.cursorDrawOrigin.x).rounded(.down)),
+                gridOriginYPx: Int((Float(f.viewportMetrics.originY) + f.cursorDrawOrigin.y).rounded(.down)),
+                targetWidth: target.width, targetHeight: target.height)
+        }
         // Shared with GridSurfaceRenderer. This surface binds the
         // single offset of the grid that owns the cursor where the main
         // one binds an array, and it attaches no perf samples.
@@ -3979,10 +4115,11 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
             viewportMetrics: f.viewportMetrics,
             cursorVertexBuffer: cursorBuf,
             cursorVertexCount: committedCursor.vertexCount,
-            layerOriginPx: f.cursorDrawOrigin,
+            layerOriginPx: f.cursorDrawOrigin + simd_float2(eased?.dxPx ?? 0, 0),
             backgroundAlpha: f.backgroundAlpha,
             fixedFloatBands: fixedFloatMask.bands,
             fixedFloatIntervals: fixedFloatMask.intervals,
+            scissor: eased?.scissor,
             bindScrollOffsets: { cursorEnc in
                 bindSingleSurfaceScrollOffset(encoder: cursorEnc, offset: f.cursorOwnerOffset)
             }
@@ -4310,6 +4447,7 @@ final class ExternalGridView: GridInputView, MTKViewDelegate {
         defer { lock.unlock() }
 
         scrollOffsetLatch.latch(scrollOffsetLatch.isActive)
+        hscrollLatch.latch(hscrollLatch.isActive)
         lastPresentedScrollOffsetData = scrollOffsetData
         lastPresentedHostedScrollOffsetData.removeAll(keepingCapacity: true)
         lastPresentedHostedScrollOffsetData.append(contentsOf: hostedScrollOffsetData)
@@ -4529,6 +4667,8 @@ struct ExternalSurfaceFrame {
     var hasPendingScroll = false
     var scrollOffsetChanged = false
     var smoothScrolling = false
+    /// A sideways ease of a grid this surface draws is moving this frame.
+    var hscrollMoving = false
     var ch: Float = 0
     var cellWi: UInt32 = 1
     var cellHi: UInt32 = 1

@@ -1323,11 +1323,13 @@ final class ZonvieCore {
                 // external one; the one that did not still draws from the
                 // texture this flush published.
                 let mainJoined = me.terminalView?.renderer.isFlushOpen ?? false
+                let hscroll = me.hscrollCommitInputs()
                 if mainJoined {
                     me.terminalView?.renderer.commitFlush(
                         drawableW: dw, drawableH: dh,
                         publishedAtlasTexture: publishedAtlasTexture,
-                        defaultBgRGB: defaultBg
+                        defaultBgRGB: defaultBg,
+                        hscroll: hscroll
                     )
                 } else {
                     me.terminalView?.renderer.adoptPublishedAtlas(publishedAtlasTexture)
@@ -1377,7 +1379,7 @@ final class ZonvieCore {
                 // (for the flushFailed check) — nothing mutates
                 // externalGridViews between there and here.
                 for gridView in me.extViewsScratch {
-                    gridView.commitFlush(publishedAtlasTexture: publishedAtlasTexture)
+                    gridView.commitFlush(publishedAtlasTexture: publishedAtlasTexture, hscroll: hscroll)
                 }
                 if let colors = me.pendingDefaultColors {
                     me.pendingDefaultColors = nil
@@ -2596,6 +2598,12 @@ final class ZonvieCore {
         // band crosses.
         setBlurEnabled(true)
         setInheritCwd(noforkMode)
+        // The bar needs the longest shown line measured; the sideways ease
+        // alone needs only the shift, which costs Neovim nothing per key.
+        let hscrollReport = ZonvieConfig.shared.scrollbar.horizontal
+            ? ZONVIE_HSCROLL_REPORT_VIEW
+            : ZonvieConfig.shared.scroll.animation ? ZONVIE_HSCROLL_REPORT_SHIFT : ZONVIE_HSCROLL_REPORT_OFF
+        zonvie_core_set_horizontal_scroll_report(core, hscrollReport)
         // The run thread logs from its first instruction, so its logger
         // must already be in its final state.
         applyCoreLogOptions()
@@ -3802,6 +3810,60 @@ final class ZonvieCore {
         zonvie_core_scroll_to_line(core, gridId, line, useBottom)
     }
 
+    /// Scroll `gridId`'s window sideways so display column `leftcol` is its
+    /// first text column: the horizontal scrollbar's drag and page.
+    func scrollToLeftcol(gridId: Int64, _ leftcol: Int64) {
+        guard let core else { return }
+        zonvie_core_scroll_to_leftcol(core, gridId, leftcol)
+    }
+
+    /// A window's sideways view (zonvie_horizontal_view_info), in display
+    /// columns, with the horizontal bar's rules over it.
+    struct HorizontalViewInfo: Equatable {
+        var leftcol: Int64
+        var textCols: Int64
+        var contentCols: Int64
+
+        var scrollbarMetrics: zonvie_scrollbar_metrics {
+            var m = zonvie_scrollbar_metrics()
+            zonvie_core_hscrollbar_metrics(leftcol, textCols, contentCols, &m)
+            return m
+        }
+
+        /// The leftcol a knob at `ratio` of its travel names.
+        func dragLeftcol(ratio: Double) -> Int64 {
+            zonvie_core_hscrollbar_drag_leftcol(ratio, leftcol, textCols, contentCols)
+        }
+
+        /// The leftcol a press on the track beside the knob asks for.
+        func pageLeftcol(forward: Bool) -> Int64 {
+            zonvie_core_hscrollbar_page_leftcol(forward, leftcol, textCols, contentCols)
+        }
+    }
+
+    /// Cached sideways views for the non-blocking query below (main thread only).
+    private var cachedHorizontalViews: [Int64: HorizontalViewInfo] = [:]
+
+    /// getViewportNonBlocking(gridId:lockBusy:) for the sideways view: the
+    /// last known value while grid_mu is held, nil for a grid with none.
+    func getHorizontalViewNonBlocking(gridId: Int64, lockBusy: inout Bool) -> HorizontalViewInfo? {
+        lockBusy = false
+        guard let core else { return cachedHorizontalViews[gridId] }
+        var v = zonvie_horizontal_view_info()
+        switch zonvie_core_try_get_horizontal_view(core, gridId, &v) {
+        case 1:
+            let info = HorizontalViewInfo(leftcol: v.leftcol, textCols: v.text_cols, contentCols: v.content_cols)
+            cachedHorizontalViews[gridId] = info
+            return info
+        case 0:
+            cachedHorizontalViews.removeValue(forKey: gridId)
+            return nil
+        default:
+            lockBusy = true
+            return cachedHorizontalViews[gridId]
+        }
+    }
+
     /// Scroll a window by one page (Neovim's <C-f>/<C-b>).
     /// gridId: target grid (-1 for cursor grid / current window).
     func pageScroll(gridId: Int64, forward: Bool) {
@@ -3939,6 +4001,27 @@ final class ZonvieCore {
     func gridViewMovedInFlush(_ gridId: Int64) -> Bool {
         guard let core else { return false }
         return zonvie_core_grid_view_moved_locked(core, gridId)
+    }
+
+    /// What the flush being committed shifted `gridId`'s text area sideways
+    /// by, nil when it did not. Reads core state without locking: core
+    /// thread, inside a flush bracket only.
+    func gridHorizontalShiftInFlush(_ gridId: Int64) -> zonvie_hscroll_shift? {
+        guard let core else { return nil }
+        var shift = zonvie_hscroll_shift()
+        return zonvie_core_grid_horizontal_shift_locked(core, gridId, &shift) ? shift : nil
+    }
+
+    /// What this flush's commit hands each surface for the sideways ease.
+    /// Core thread, inside a flush bracket.
+    func hscrollCommitInputs() -> SurfaceHScrollCommitInputs {
+        SurfaceHScrollCommitInputs(
+            core: self,
+            nowNs: Int64(clamping: DispatchTime.now().uptimeNanoseconds),
+            mousescrollHor: Int32(clamping: getMouseScrollHor()),
+            animationEnabled: ZonvieConfig.shared.scroll.animation,
+            largeJump: ZonvieConfig.shared.scroll.largeJump
+        )
     }
 
     /// The 'hor' component of 'mousescroll', read the same way.
@@ -6487,7 +6570,8 @@ final class ZonvieCore {
     private static var externalWindowChrome: ExternalWindowChrome {
         ExternalWindowChrome(layout: ZonvieConfig.shared.externalTitlebarLayout,
                              bandPt: externalTitleBandPt,
-                             columnPt: ZonvieConfig.shared.scrollbar.columnWidthPt)
+                             columnPt: ZonvieConfig.shared.scrollbar.columnWidthPt,
+                             rowPt: ZonvieConfig.shared.scrollbar.rowHeightPt)
     }
 
     /// The band takes the editor's default colours; blur keeps it clear. An
@@ -6605,9 +6689,11 @@ final class ZonvieCore {
                 gridView.layer?.cornerCurve = .circular
                 gridView.layer?.masksToBounds = true
                 gridView.viewportOriginPt = chrome.gridOriginInView
-                let sb = chrome.scrollbarInView
-                gridView.scrollbarCardInsetsPt = (right: sb.right, top: sb.top, bottom: sb.bottom)
             }
+            let sb = chrome.scrollbarInView
+            gridView.scrollbarCardInsetsPt = (right: sb.right, top: sb.top, bottom: sb.bottom)
+            let hsb = chrome.horizontalScrollbarInView
+            gridView.horizontalScrollbarInsetsPt = (left: hsb.left, right: hsb.right, bottom: hsb.bottom)
             if bandPt > 0 {
                 let band = TitleBandView(leadingReservePt: TitlebarBand.controlsWidthPt)
                 band.frame = NSRect(x: 0, y: geometry.windowHeight - bandPt, width: geometry.windowWidth, height: bandPt)

@@ -1108,14 +1108,17 @@ pub fn surfaceOriginPx(in: SurfaceOriginInputs) SurfaceOrigin {
 /// card takes the whole client. A "column" scrollbar's strip takes the right
 /// padding's place, as in the main window's card (sidebar_caption.gridInsetsPx):
 /// the grid then ends at the card's right edge plus the strip, and the strip
-/// itself is not in `grid.right`.
-pub fn externalCardLayoutPx(has_card: bool, column_strip: bool, dpi_scale: f32) ?core.frontend_rules.CardLayoutPx {
+/// itself is not in `grid.right`. The horizontal scrollbar's strip
+/// (`row_strip`) takes the bottom padding's place the same way and is not in
+/// `grid.bottom`.
+pub fn externalCardLayoutPx(has_card: bool, column_strip: bool, row_strip: bool, dpi_scale: f32) ?core.frontend_rules.CardLayoutPx {
     if (!has_card) return null;
     const rules = core.frontend_rules;
     const margin_px: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(rules.island_margin_pt)) * dpi_scale));
     const padding_px: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(rules.island_padding_pt)) * dpi_scale));
     var l = rules.cardLayoutPx(.{}, margin_px, padding_px);
     if (column_strip) l.grid.right = l.card.right;
+    if (row_strip) l.grid.bottom = l.card.bottom;
     return l;
 }
 
@@ -2122,6 +2125,162 @@ pub fn mergeLayerScroll(existing: ?LayerScroll, incoming: LayerScroll) LayerScro
 /// identically.
 pub const clampRowsDelta = core.row_scroll.clampRowsDelta;
 
+const hscroll_ease = core.hscroll_ease;
+
+/// The level the core is asked to report every window's sideways view at
+/// (zonvie_core_set_horizontal_scroll_report; 0 off, 1 view, 2 shift): the
+/// horizontal scrollbar needs the longest shown line measured, a smooth
+/// sideways scroll alone only the shift, which costs Neovim nothing per key.
+pub fn horizontalScrollReportLevel(horizontal_scrollbar: bool, scroll_animation: bool) c_int {
+    if (horizontal_scrollbar) return 1;
+    return if (scroll_animation) 2 else 0;
+}
+
+/// What the flushes since the last paint did to one grid's sideways view
+/// (hscroll_ease.zig). A paint, not a flush, seeds the ease on this
+/// frontend: the rows it kept are the GPU buffers of the last frame drawn.
+pub const HShiftDamage = union(enum) {
+    /// The painted rows are still where the view is.
+    none,
+    /// The view moved by this much since the painted rows were committed.
+    shift: hscroll_ease.Shift,
+    /// The committed rows are not the painted rows moved sideways: a row
+    /// shift, a resize, another text area.
+    reset,
+};
+
+/// Fold `incoming`, a later flush's report (or a later report of the same
+/// flush), into `existing`. Commutative in `reset`, so the order the core
+/// reports a row shift and a sideways shift in does not matter.
+pub fn mergeHShift(existing: HShiftDamage, incoming: HShiftDamage) HShiftDamage {
+    const add = switch (incoming) {
+        .none => return existing,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    const had = switch (existing) {
+        .none => return incoming,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    if (!had.region.eql(add.region)) return .reset;
+    const sum = had.cols_delta +| add.cols_delta;
+    if (sum == 0) return .none;
+    return .{ .shift = .{ .cols_delta = sum, .region = had.region } };
+}
+
+pub const HEaseAction = enum {
+    /// Leave the ease and its kept frames as they are.
+    keep,
+    /// Land at once and drop the kept frames.
+    reset,
+    /// Hand the shift to HEase.seed.
+    seed,
+};
+
+pub const HEaseTerms = struct {
+    damage: HShiftDamage,
+    /// The paint consumed a row shift of the grid, its row count changed, or
+    /// its placement did.
+    rows_moved: bool,
+    /// config.scroll.animation.
+    animation: bool,
+    /// The grid is one whose vertical scrolls ease (GridEase.plan).
+    grid_eases: bool,
+    /// The grid's vertical ease has not come to rest.
+    vertical_moving: bool,
+    /// The rows and columns the paint holds for the grid.
+    grid_rows: usize,
+    grid_cols: usize,
+};
+
+/// What a paint does with a grid's sideways ease before its row buffers
+/// follow the committed rows. Vertical wins: the two never run together.
+pub fn hEaseAction(t: HEaseTerms) HEaseAction {
+    if (t.rows_moved) return .reset;
+    const shift = switch (t.damage) {
+        .none => return .keep,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    if (!t.animation or !t.grid_eases or t.vertical_moving) return .reset;
+    const r = shift.region;
+    if (@as(u64, r.row) + r.rows > t.grid_rows or @as(u64, r.col) + r.cols > t.grid_cols) return .reset;
+    return .seed;
+}
+
+/// The rows [start, end) of `region`, cut to `row_limit` rows.
+pub fn hRegionRows(region: hscroll_ease.Region, row_limit: usize) [2]u32 {
+    if (region.empty()) return .{ 0, 0 };
+    const limit: u64 = row_limit;
+    const start: u64 = @min(region.row, limit);
+    const end: u64 = @min(@as(u64, region.row) + region.rows, limit);
+    return .{ @intCast(start), @intCast(end) };
+}
+
+/// Half-open, in pixels of the surface a scissor is set in.
+pub const XSpanPx = struct {
+    x0: i32 = 0,
+    x1: i32 = 0,
+
+    pub fn empty(self: XSpanPx) bool {
+        return self.x1 <= self.x0;
+    }
+};
+
+/// The four column spans the text area's rows are drawn under while a
+/// sideways ease draws them: disjoint, and together the grid's columns
+/// inside the clip, so no pass paints over another.
+pub const HEasePassSpans = struct {
+    /// Left of the text area: drawn in place.
+    gutter_left: XSpanPx,
+    /// Right of the text area: drawn in place.
+    gutter_right: XSpanPx,
+    /// The committed rows, translated by Passes.new_dx_px.
+    new: XSpanPx,
+    /// The kept rows of Passes.old_slot, translated by Passes.old_dx_px;
+    /// the background when no frame covers it.
+    old: XSpanPx,
+};
+
+/// `p`'s clips, which are pixels from the grid's left edge, as spans of the
+/// surface: `grid_left_px` is where the grid's column 0 is drawn, and
+/// [`clip_x0_px`, `clip_x1_px`) the columns the grid may draw in.
+pub fn hEasePassSpans(p: hscroll_ease.Passes, grid_left_px: i32, clip_x0_px: i32, clip_x1_px: i32) HEasePassSpans {
+    const text_x0 = @min(p.new_clip_x0_px, p.old_clip_x0_px);
+    const text_x1 = @max(p.new_clip_x1_px, p.old_clip_x1_px);
+    const C = struct {
+        left: i32,
+        lo: i32,
+        hi: i32,
+        fn span(c: @This(), x0: i32, x1: i32) XSpanPx {
+            const s: XSpanPx = .{ .x0 = @max(c.lo, c.left +| x0), .x1 = @min(c.hi, c.left +| x1) };
+            return if (s.empty()) .{} else s;
+        }
+    };
+    const c: C = .{ .left = grid_left_px, .lo = clip_x0_px, .hi = clip_x1_px };
+    const left: XSpanPx = .{ .x0 = clip_x0_px, .x1 = @min(clip_x1_px, grid_left_px +| text_x0) };
+    const right: XSpanPx = .{ .x0 = @max(clip_x0_px, grid_left_px +| text_x1), .x1 = clip_x1_px };
+    return .{
+        .gutter_left = if (left.empty()) .{} else left,
+        .gutter_right = if (right.empty()) .{} else right,
+        .new = c.span(p.new_clip_x0_px, p.new_clip_x1_px),
+        .old = c.span(p.old_clip_x0_px, p.old_clip_x1_px),
+    };
+}
+
+/// Whether the cursor moves with a sideways ease of `region`: it sits on
+/// one of the region's rows, and its left edge, `cursor_x_px` from the
+/// grid's left edge, inside the text columns.
+pub fn cursorRidesHEase(cursor_row: u32, cursor_x_px: f32, region: hscroll_ease.Region, cell_w_px: i32) bool {
+    if (cell_w_px <= 0 or region.empty()) return false;
+    if (cursor_row < region.row or cursor_row - region.row >= region.rows) return false;
+    const w: f64 = @floatFromInt(cell_w_px);
+    const x0 = @as(f64, @floatFromInt(region.col)) * w;
+    const x1 = (@as(f64, @floatFromInt(region.col)) + @as(f64, @floatFromInt(region.cols))) * w;
+    return cursor_x_px >= x0 and cursor_x_px < x1;
+}
+
 fn swapRowBits(bits: *std.DynamicBitSetUnmanaged, a: usize, b: usize) void {
     const av = bits.isSet(a);
     const bv = bits.isSet(b);
@@ -2278,4 +2437,207 @@ pub fn layerRowClearsFirst(t: LayerRowClearTerms) bool {
 /// hidden or not-yet-drawn bar lets the pointer through to the grid.
 pub fn scrollbarTakesPointer(is_always: bool, alpha: f32) bool {
     return is_always or alpha > 0.001;
+}
+
+/// The axis a scrollbar scrolls along: the vertical bar stands at the right
+/// of its surface, the horizontal one in a strip of its own under the grid.
+pub const ScrollbarAxis = enum(u1) {
+    vertical,
+    horizontal,
+
+    /// The component of a client point that runs along the bar.
+    pub fn along(self: ScrollbarAxis, x_px: f32, y_px: f32) f32 {
+        return if (self == .vertical) y_px else x_px;
+    }
+};
+
+/// A bar's own sizes in device px: its thickness, the margin kept on every
+/// side of its track, and the shortest knob drawn.
+pub const ScrollbarChromePx = struct {
+    thickness_px: f32,
+    margin_px: f32,
+    min_knob_px: f32,
+
+    /// The strip a bar stands in: its thickness and a margin on both sides.
+    pub fn stripPx(self: ScrollbarChromePx) f32 {
+        return self.thickness_px + self.margin_px * 2;
+    }
+};
+
+/// Client px a bar's lane keeps clear of, measured in from each client edge.
+/// The vertical bar's lane is the strip at the lane's right edge and reads
+/// top, right and bottom; the horizontal bar's is the strip at its bottom
+/// edge and reads left, right and bottom.
+pub const ScrollbarLanePx = struct {
+    left: f32 = 0,
+    top: f32 = 0,
+    right: f32 = 0,
+    bottom: f32 = 0,
+};
+
+/// A track in client px: the lane's strip less the margin on every side.
+pub const ScrollbarTrackPx = struct { left: f32, top: f32, right: f32, bottom: f32 };
+
+pub fn scrollbarTrackPx(axis: ScrollbarAxis, client_w_px: i32, client_h_px: i32, lane: ScrollbarLanePx, chrome: ScrollbarChromePx) ScrollbarTrackPx {
+    const right_edge: f32 = @as(f32, @floatFromInt(client_w_px)) - lane.right;
+    const bottom_edge: f32 = @as(f32, @floatFromInt(client_h_px)) - lane.bottom;
+    return switch (axis) {
+        .vertical => .{
+            .left = right_edge - chrome.thickness_px - chrome.margin_px,
+            .top = chrome.margin_px + lane.top,
+            .right = right_edge - chrome.margin_px,
+            .bottom = bottom_edge - chrome.margin_px,
+        },
+        .horizontal => .{
+            .left = lane.left + chrome.margin_px,
+            .top = bottom_edge - chrome.margin_px - chrome.thickness_px,
+            .right = right_edge - chrome.margin_px,
+            .bottom = bottom_edge - chrome.margin_px,
+        },
+    };
+}
+
+/// The whole pixels a track covers, clamped to the client: what a draw of the
+/// bar damages. Null for an empty client or a track with no pixel in it.
+pub fn scrollbarTrackDamageRect(comptime Rect: type, track: ScrollbarTrackPx, client_w_px: i32, client_h_px: i32) ?Rect {
+    if (client_w_px <= 0 or client_h_px <= 0) return null;
+    // Clamped as floats first: a degenerate lane must not overflow the cast.
+    const w: f32 = @floatFromInt(client_w_px);
+    const h: f32 = @floatFromInt(client_h_px);
+    const left: i32 = @intFromFloat(@floor(@min(w, @max(0, track.left))));
+    const right: i32 = @intFromFloat(@ceil(@min(w, @max(0, track.right))));
+    const top: i32 = @intFromFloat(@floor(@min(h, @max(0, track.top))));
+    const bottom: i32 = @intFromFloat(@ceil(@min(h, @max(0, track.bottom))));
+    if (right <= left or bottom <= top) return null;
+    return .{ .left = left, .top = top, .right = right, .bottom = bottom };
+}
+
+/// A bar's track and knob in client px. The knob spans the track's thickness;
+/// `knob_start` and `knob_end` are its ends along the axis (y for the
+/// vertical bar, x for the horizontal one).
+/// Invariant: track start <= knob_start <= knob_end <= track end along the
+/// axis whenever `is_scrollable`.
+pub const ScrollbarGeometry = struct {
+    axis: ScrollbarAxis = .vertical,
+    track_left: f32,
+    track_top: f32,
+    track_right: f32,
+    track_bottom: f32,
+    knob_start: f32,
+    knob_end: f32,
+    is_scrollable: bool,
+
+    /// A surface with nothing to show a bar for: no track, nothing to hit.
+    pub const none: ScrollbarGeometry = .{
+        .track_left = 0,
+        .track_top = 0,
+        .track_right = 0,
+        .track_bottom = 0,
+        .knob_start = 0,
+        .knob_end = 0,
+        .is_scrollable = false,
+    };
+
+    pub fn trackStart(self: ScrollbarGeometry) f32 {
+        return self.axis.along(self.track_left, self.track_top);
+    }
+
+    pub fn trackEnd(self: ScrollbarGeometry) f32 {
+        return self.axis.along(self.track_right, self.track_bottom);
+    }
+
+    /// How far the knob can move along the track; 0 when it fills it.
+    pub fn knobTravelPx(self: ScrollbarGeometry) f32 {
+        return @max(0, (self.trackEnd() - self.trackStart()) - (self.knob_end - self.knob_start));
+    }
+
+    /// The knob's rect (left, top, right, bottom), `inset_px` inside the
+    /// track across the axis.
+    pub fn knobRectPx(self: ScrollbarGeometry, inset_px: f32) [4]f32 {
+        return switch (self.axis) {
+            .vertical => .{ self.track_left + inset_px, self.knob_start, self.track_right - inset_px, self.knob_end },
+            .horizontal => .{ self.knob_start, self.track_top + inset_px, self.knob_end, self.track_bottom - inset_px },
+        };
+    }
+};
+
+/// The geometry of a bar on `track` for the core's metrics
+/// (zonvie_scrollbar_metrics: `knob_proportion` of the track, at
+/// `scroll_position` of its travel, both 0..1). Not scrollable, with the knob
+/// spanning the track, when the metrics say so or the track has no length.
+/// The knob is at least `min_knob_px` long and never longer than the track.
+pub fn scrollbarGeometry(
+    axis: ScrollbarAxis,
+    track: ScrollbarTrackPx,
+    metrics_scrollable: bool,
+    knob_proportion: f64,
+    scroll_position: f64,
+    min_knob_px: f32,
+) ScrollbarGeometry {
+    const start = axis.along(track.left, track.top);
+    const end = axis.along(track.right, track.bottom);
+    const length = end - start;
+    var geom: ScrollbarGeometry = .{
+        .axis = axis,
+        .track_left = track.left,
+        .track_top = track.top,
+        .track_right = track.right,
+        .track_bottom = track.bottom,
+        .knob_start = start,
+        .knob_end = end,
+        .is_scrollable = false,
+    };
+    if (!metrics_scrollable or length <= 0) return geom;
+
+    const knob_len = @min(length, @max(min_knob_px, length * @as(f32, @floatCast(knob_proportion))));
+    const position: f32 = @floatCast(@min(1.0, @max(0.0, scroll_position)));
+    geom.knob_start = start + (length - knob_len) * position;
+    geom.knob_end = geom.knob_start + knob_len;
+    geom.is_scrollable = true;
+    return geom;
+}
+
+/// Which part of an already-resolved scrollbar a point falls on: the knob, or
+/// the track before it (above / left of it) or after it (below / right).
+pub const ScrollbarHit = enum { none, knob, track_before, track_after };
+
+/// With nothing to scroll, only an always-mode bar is there to hit. Its knob
+/// spans the track, so a press on it is a drag with no travel.
+pub fn scrollbarHit(geom: ScrollbarGeometry, is_always: bool, x_px: i32, y_px: i32) ScrollbarHit {
+    if (!geom.is_scrollable and !is_always) return .none;
+    // No track: no viewport yet, or a client too small to hold one.
+    if (geom.track_right <= geom.track_left or geom.track_bottom <= geom.track_top) return .none;
+
+    const mx: f32 = @floatFromInt(x_px);
+    const my: f32 = @floatFromInt(y_px);
+    if (mx < geom.track_left or mx > geom.track_right) return .none;
+    if (my < geom.track_top or my > geom.track_bottom) return .none;
+
+    const at = geom.axis.along(mx, my);
+    if (at >= geom.knob_start and at <= geom.knob_end) return .knob;
+    return if (at < geom.knob_start) .track_before else .track_after;
+}
+
+/// Where along its travel (0..1) a dragged knob stands with the pointer at
+/// `pointer_px` along the axis, having been grabbed `grab_px` from its start:
+/// the knob keeps the grabbed point under the pointer. Null when the knob has
+/// no travel (nothing scrollable, or it fills the track).
+pub fn scrollbarDragRatio(geom: ScrollbarGeometry, pointer_px: f32, grab_px: f32) ?f64 {
+    if (!geom.is_scrollable) return null;
+    const travel = geom.knobTravelPx();
+    if (travel <= 0) return null;
+    return @max(0.0, @min(1.0, (pointer_px - geom.trackStart() - grab_px) / travel));
+}
+
+/// Whether a client point is in the horizontal bar's strip: the band under
+/// the grid, the bar's thickness and both margins high, from the lane's left
+/// edge to `corner_px` past its right edge (the corner under a "column"
+/// vertical bar, which is no grid either). The strip is the bar's whether or
+/// not the bar is drawn: a point in it names no cell.
+pub fn hscrollbarStripContains(client_w_px: i32, client_h_px: i32, lane: ScrollbarLanePx, corner_px: f32, chrome: ScrollbarChromePx, x_px: i32, y_px: i32) bool {
+    const mx: f32 = @floatFromInt(x_px);
+    const my: f32 = @floatFromInt(y_px);
+    const bottom: f32 = @as(f32, @floatFromInt(client_h_px)) - lane.bottom;
+    const right: f32 = @as(f32, @floatFromInt(client_w_px)) - lane.right + corner_px;
+    return mx >= lane.left and mx < right and my >= bottom - chrome.stripPx() and my < bottom;
 }

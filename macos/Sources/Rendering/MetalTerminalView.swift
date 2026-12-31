@@ -95,12 +95,40 @@ final class SurfaceScroller: NSScroller {
         placeKnob()
     }
 
+    /// Whether the knob travels left to right: the bar under the grid.
+    /// NSScroller takes its own direction from the shape of its frame, so a
+    /// horizontal one is made wider than high (init(horizontal:)).
+    let isHorizontal: Bool
+
+    init(horizontal: Bool) {
+        isHorizontal = horizontal
+        let thickness = NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+        super.init(frame: horizontal
+            ? NSRect(x: 0, y: 0, width: 4 * thickness, height: thickness)
+            : NSRect(x: 0, y: 0, width: thickness, height: 4 * thickness))
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// The knob's place along a slot `slotLength` long, in points from the
+    /// slot's start: NSScroller's own rule for a value it does not have yet.
+    /// Pure. Post: 0 <= start, start + length <= slotLength.
+    static func knobSpan(slotLength: CGFloat, position: Double, proportion: CGFloat) -> (start: CGFloat, length: CGFloat) {
+        let length = min(slotLength, max(shortestKnobPt, (slotLength * proportion * 2).rounded(.down) / 2))
+        return (((slotLength - length) * CGFloat(position)).rounded(), length)
+    }
+
     /// `rect(for: .knob)` for a value the scroller does not have yet.
     private func knobRect(position: Double, proportion: CGFloat) -> NSRect {
         let slot = rect(for: .knobSlot)
-        let length = min(slot.height, max(Self.shortestKnobPt, (slot.height * proportion * 2).rounded(.down) / 2))
-        let top = ((slot.height - length) * CGFloat(position)).rounded()
-        return NSRect(x: slot.minX, y: slot.minY + top, width: slot.width, height: length)
+        if isHorizontal {
+            let span = Self.knobSpan(slotLength: slot.width, position: position, proportion: proportion)
+            return NSRect(x: slot.minX + span.start, y: slot.minY, width: span.length, height: slot.height)
+        }
+        let span = Self.knobSpan(slotLength: slot.height, position: position, proportion: proportion)
+        return NSRect(x: slot.minX, y: slot.minY + span.start, width: slot.width, height: span.length)
     }
 
     private func placeKnob() {
@@ -116,21 +144,31 @@ final class SurfaceScroller: NSScroller {
         let native = rect(for: .knob)
         let scale = window?.backingScaleFactor ?? surfaceFallbackBackingScale
         let end = Self.shortestKnobPt / 2
-        guard let layer, native.width > 0, native.height >= 2 * end,
+        // The image holds the knob's two ends side by side along its travel.
+        let across = isHorizontal ? native.height : native.width
+        let along = isHorizontal ? native.width : native.height
+        let imageSize = isHorizontal ? CGSize(width: 2 * end, height: across) : CGSize(width: across, height: 2 * end)
+        guard let layer, across > 0, along >= 2 * end,
               let space = window?.colorSpace?.cgColorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
               let image = CGContext(
-                  data: nil, width: Int(native.width * scale), height: Int(2 * end * scale),
+                  data: nil, width: Int(imageSize.width * scale), height: Int(imageSize.height * scale),
                   bitsPerComponent: 8, bytesPerRow: 0, space: space,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return }
-        image.translateBy(x: 0, y: 2 * end * scale)
+        image.translateBy(x: 0, y: imageSize.height * scale)
         image.scaleBy(x: scale, y: -scale)
         let current = NSGraphicsContext.current
         NSGraphicsContext.current = NSGraphicsContext(cgContext: image, flipped: true)
-        for (top, nativeTop) in [(0, native.minY), (end, native.maxY - end)] {
+        let nativeStart = isHorizontal ? native.minX : native.minY
+        for (start, nativeEnd) in [(0, nativeStart), (end, nativeStart + along - end)] {
             image.saveGState()
-            image.clip(to: CGRect(x: 0, y: top, width: native.width, height: end))
-            image.translateBy(x: -native.minX, y: top - nativeTop)
+            if isHorizontal {
+                image.clip(to: CGRect(x: start, y: 0, width: end, height: across))
+                image.translateBy(x: start - nativeEnd, y: -native.minY)
+            } else {
+                image.clip(to: CGRect(x: 0, y: start, width: across, height: end))
+                image.translateBy(x: -native.minX, y: start - nativeEnd)
+            }
             super.drawKnob()
             image.restoreGState()
         }
@@ -140,7 +178,9 @@ final class SurfaceScroller: NSScroller {
         CATransaction.setDisableActions(true)
         knob.contents = image.makeImage()
         knob.contentsScale = scale
-        knob.contentsCenter = CGRect(x: 0, y: 0.5, width: 1, height: 0)
+        knob.contentsCenter = isHorizontal
+            ? CGRect(x: 0.5, y: 0, width: 0, height: 1)
+            : CGRect(x: 0, y: 0.5, width: 1, height: 0)
         CATransaction.commit()
         placeKnob()
     }
@@ -201,18 +241,112 @@ final class SurfaceScrollbarController {
     /// Last grid `[scrollbar]` named, so the line is a transition.
     private var lastGridLogged: Int64 = 0
     private var retryScheduled = false
+    /// When the horizontal bar reads its view once more, with no flush to
+    /// prompt it: pushed back by every update that is not that re-read.
+    private var settledRereadDeadline: CFTimeInterval = 0
+    private var settledRereadScheduled = false
     private static let dragThrottleInterval: TimeInterval = 0.016
     private var lastDragSendTime: CFAbsoluteTime = 0
-    private var pendingDrag: (line: Int64, useBottom: Bool)?
+    /// The scroll a throttled drag still owes, for the grid it is given.
+    private var pendingDrag: ((ZonvieCore, Int64) -> Void)?
     private var trailingDragScheduled = false
+    /// The sideways view the horizontal bar's knob shows; nil before the
+    /// first update.
+    private var lastHorizontalView: ZonvieCore.HorizontalViewInfo?
 
     /// `surfaceId` is 1 for the main window, an external window's root grid
-    /// id for its own.
+    /// id for its own. The scroller's direction is the bar's: a horizontal
+    /// one shows and scrolls the window's sideways view.
     init(scroller: SurfaceScroller, surfaceId: Int64, core: @escaping () -> ZonvieCore?) {
         self.scroller = scroller
+        self.horizontal = scroller.isHorizontal
         self.surfaceId = surfaceId
         self.lastGrid = surfaceId
         self.core = core
+    }
+
+    private let horizontal: Bool
+
+    /// One-shot retry after a busy grid lock: the value shown is the
+    /// one-flush-stale cache, and the final flush of a scroll burst has no
+    /// later flush to heal it (windows/ui/scrollbar.zig's
+    /// TIMER_SCROLLBAR_RETRY, 16 ms).
+    private func retryUpdate(ifBusy lockBusy: Bool) {
+        guard lockBusy, !retryScheduled else { return }
+        retryScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+            self?.retryScheduled = false
+            self?.update()
+        }
+    }
+
+    /// The longest shown line is reported only once a scroll has stopped
+    /// (ZONVIE_HSCROLL_SETTLE_MS), and no flush follows that report: read
+    /// the view again ZONVIE_HSCROLL_REREAD_MS after the last update. One
+    /// pending block at a time; a later deadline re-arms it when it fires.
+    private func scheduleSettledReread() {
+        settledRereadDeadline = CACurrentMediaTime() + Double(ZONVIE_HSCROLL_REREAD_MS) / 1000
+        armSettledReread()
+    }
+
+    private func armSettledReread() {
+        guard !settledRereadScheduled else { return }
+        settledRereadScheduled = true
+        let wait = max(0, settledRereadDeadline - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            self.settledRereadScheduled = false
+            if CACurrentMediaTime() < self.settledRereadDeadline { return self.armSettledReread() }
+            self.update(settledReread: true)
+        }
+    }
+
+    /// update() for the horizontal bar: the knob follows `grid`'s sideways
+    /// view, once per change. A grid with none (no window, 'wrap', not
+    /// reported yet) scrolls nothing.
+    private func updateHorizontal(core: ZonvieCore, grid: Int64) {
+        let config = ZonvieConfig.shared.scrollbar
+        var lockBusy = false
+        let reported = core.getHorizontalViewNonBlocking(gridId: grid, lockBusy: &lockBusy)
+        retryUpdate(ifBusy: lockBusy)
+        let view = reported ?? ZonvieCore.HorizontalViewInfo(leftcol: 0, textCols: 0, contentCols: 0)
+        if view == lastHorizontalView { return }
+        if ZonvieCore.appLogEnabled {
+            ZonvieCore.appLog("[hscrollbar] surface=\(surfaceId) grid=\(grid) leftcol=\(view.leftcol) textCols=\(view.textCols) contentCols=\(view.contentCols)")
+        }
+        // "scroll" mode shows the bar for a sideways scroll. The view also
+        // changes with the longest shown line, which every vertical scroll
+        // of a 'nowrap' buffer moves: that moves the knob without showing it.
+        let scrolled = lastHorizontalView.map { $0.leftcol != view.leftcol } ?? true
+        lastHorizontalView = view
+        scroller?.show(view.scrollbarMetrics, alwaysVisible: config.isAlways)
+        if (config.isScroll && scrolled) || config.isAlways {
+            show()
+        }
+    }
+
+    /// scrollerDidScroll for the horizontal bar.
+    private func horizontalScrollerDidScroll(_ sender: NSScroller, core: ZonvieCore) {
+        let target = interactionGrid
+        guard let view = lastHorizontalView else { return }
+        switch sender.hitPart {
+        case .decrementPage, .incrementPage:
+            let leftcol = view.pageLeftcol(forward: sender.hitPart == .incrementPage)
+            core.scrollToLeftcol(gridId: target, leftcol)
+            // The knob moves to where update() will put it; a press held on
+            // the track pages until the knob reaches it.
+            var estimate = view
+            estimate.leftcol = leftcol
+            lastHorizontalView = estimate
+            scroller?.show(estimate.scrollbarMetrics, alwaysVisible: ZonvieConfig.shared.scrollbar.isAlways)
+            scroller?.applyShownValue()
+        case .knob, .knobSlot:
+            let leftcol = view.dragLeftcol(ratio: sender.doubleValue)
+            sendDrag(target: target) { core, grid in core.scrollToLeftcol(gridId: grid, leftcol) }
+        default:
+            break
+        }
+        show()
     }
 
     func invalidate() {
@@ -231,27 +365,22 @@ final class SurfaceScrollbarController {
     }
 
     /// Move the knob to the viewport of the grid this surface shows, once per
-    /// change. Called after each flush or drawn frame.
-    func update() {
+    /// change. Called after each flush or drawn frame, and once more by the
+    /// horizontal bar's own re-read (`settledReread`).
+    func update(settledReread: Bool = false) {
         let config = ZonvieConfig.shared.scrollbar
         guard config.enabled, let core = core() else { return }
         // On a busy lock keep the grid the knob is already showing, so the
         // stale-viewport retry below still runs — returning here would skip it.
         let grid = core.scrollbarGridNonBlocking(surfaceId: surfaceId) ?? lastGrid
         lastGrid = grid
+        if horizontal {
+            if !settledReread { scheduleSettledReread() }
+            return updateHorizontal(core: core, grid: grid)
+        }
         var lockBusy = false
         let viewportOrStale = core.getViewportNonBlocking(gridId: grid, lockBusy: &lockBusy)
-        if lockBusy, !retryScheduled {
-            // grid_mu was held (core thread mid-handleRedraw): the value above
-            // is the one-flush-stale cache, and the FINAL flush of a scroll
-            // burst has no later flush to heal it. One-shot retry, as
-            // windows/ui/scrollbar.zig's TIMER_SCROLLBAR_RETRY (16ms).
-            retryScheduled = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
-                self?.retryScheduled = false
-                self?.update()
-            }
-        }
+        retryUpdate(ifBusy: lockBusy)
         guard let viewport = viewportOrStale else { return }
 
         let changed = viewport.topline != lastViewportTopline ||
@@ -322,6 +451,7 @@ final class SurfaceScrollbarController {
     /// The scroller's action: a page click or a knob drag.
     func scrollerDidScroll(_ sender: NSScroller) {
         guard let core = core() else { return }
+        if horizontal { return horizontalScrollerDidScroll(sender, core: core) }
         // Read and act on the same grid: the one the knob shows. Viewport may
         // be nil before Neovim reports one; paging does not need it.
         let target = interactionGrid
@@ -352,7 +482,9 @@ final class SurfaceScrollbarController {
             // The core's rule, shared with Windows: the lower half of the
             // travel aligns to the bottom, the only way to reach the last line.
             let drag = viewport.dragTarget(ratio: sender.doubleValue)
-            sendDrag(line: drag.line, useBottom: drag.use_bottom != 0, target: target)
+            sendDrag(target: target) { core, grid in
+                core.scrollToLine(gridId: grid, drag.line, useBottom: drag.use_bottom != 0)
+            }
 
         default:
             break
@@ -361,15 +493,17 @@ final class SurfaceScrollbarController {
         show()
     }
 
-    private func sendDrag(line: Int64, useBottom: Bool, target: Int64) {
+    /// Send a drag's scroll for grid `target` now, or, inside the throttle
+    /// interval, keep it as the one sent when the interval ends.
+    private func sendDrag(target: Int64, _ scroll: @escaping (ZonvieCore, Int64) -> Void) {
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastDragSendTime >= Self.dragThrottleInterval {
-            core()?.scrollToLine(gridId: target, line, useBottom: useBottom)
+            if let core = core() { scroll(core, target) }
             lastDragSendTime = now
             pendingDrag = nil
             return
         }
-        pendingDrag = (line, useBottom)
+        pendingDrag = scroll
         guard !trailingDragScheduled else { return }
         trailingDragScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.dragThrottleInterval) { [weak self] in
@@ -378,7 +512,7 @@ final class SurfaceScrollbarController {
             guard let pending = self.pendingDrag else { return }
             self.pendingDrag = nil
             self.lastDragSendTime = CFAbsoluteTimeGetCurrent()
-            self.core()?.scrollToLine(gridId: self.interactionGrid, pending.line, useBottom: pending.useBottom)
+            if let core = self.core() { pending(core, self.interactionGrid) }
         }
     }
 }
@@ -675,6 +809,10 @@ final class MetalTerminalView: GridInputView {
             self.scrollModel?.serviceFrame()
             self.scrollModel?.processPendingScrollClears()
             return self.updateScrollShaderOffset()
+        }
+
+        renderer.hscrollClockNs = { [weak self] in
+            self?.scrollModel?.frameEaseClockNs() ?? Int64(clamping: DispatchTime.now().uptimeNanoseconds)
         }
 
         renderer.onPreDraw = { [weak self] in
@@ -2073,6 +2211,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     override func mouseEntered(with event: NSEvent) {
         if event.trackingArea === urlTrackingArea, hoverScrollbarEnabled {
             updateScrollbarHover(overStrip: pointerIsOverScrollbarStrip(event))
+            updateHorizontalScrollbarHover(with: event)
         }
         super.mouseEntered(with: event)
     }
@@ -2081,6 +2220,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         super.mouseMoved(with: event)
         if hoverScrollbarEnabled {
             updateScrollbarHover(overStrip: pointerIsOverScrollbarStrip(event))
+            updateHorizontalScrollbarHover(with: event)
         }
         guard tracksURLHover else { return }
         let cell = updateRestingPointerShape(with: event)
@@ -2098,6 +2238,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         if event.trackingArea === urlTrackingArea {
             if hoverScrollbarEnabled {
                 updateScrollbarHover(overStrip: false)
+                updateHorizontalScrollbarHover(with: nil)
             }
             // A divider being dragged keeps its resize arrow past the view's
             // edge, until the release.
@@ -2171,6 +2312,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     // scrollbar's hide timer is invalidated to break its run-loop retain.
     nonisolated deinit {
         createdScrollbarController?.invalidate()
+        createdHorizontalScrollbarController?.invalidate()
     }
 
     override var inputContext: NSTextInputContext? {
@@ -2414,8 +2556,8 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     // --- Scrollbar ---
 
 
-    lazy var verticalScroller: SurfaceScroller = {
-        let scroller = SurfaceScroller()
+    private func makeScroller(horizontal: Bool) -> SurfaceScroller {
+        let scroller = SurfaceScroller(horizontal: horizontal)
         scroller.scrollerStyle = .legacy
         scroller.controlSize = .regular
         scroller.knobProportion = 0.2  // Initial value
@@ -2424,7 +2566,41 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
         scroller.target = self
         scroller.action = #selector(scrollerDidScroll(_:))
         return scroller
-    }()
+    }
+
+    lazy var verticalScroller: SurfaceScroller = makeScroller(horizontal: false)
+    /// The bar under the grid ([scrollbar] horizontal), for the sideways
+    /// view of a 'nowrap' window.
+    lazy var horizontalScroller: SurfaceScroller = makeScroller(horizontal: true)
+    private var createdHorizontalScrollbarController: SurfaceScrollbarController?
+    var horizontalScrollbarController: SurfaceScrollbarController {
+        if let controller = createdHorizontalScrollbarController { return controller }
+        let controller = SurfaceScrollbarController(
+            scroller: horizontalScroller, surfaceId: surfaceId, core: { [weak self] in self?.core })
+        createdHorizontalScrollbarController = controller
+        return controller
+    }
+
+    /// Whether this surface has the horizontal bar and its strip.
+    var hostsHorizontalScrollbar: Bool {
+        hostsScrollbar && ZonvieConfig.shared.scrollbar.horizontal
+    }
+
+    /// Points the horizontal scroller keeps in from the view's left, right
+    /// and bottom edges: it lies in the strip under the grid, as wide as the
+    /// grid. Set by whoever lays the grid out.
+    var horizontalScrollbarInsetsPt: (left: CGFloat, right: CGFloat, bottom: CGFloat) = (0, 0, 0) {
+        didSet { if horizontalScrollbarInsetsPt != oldValue { layoutScrollbarFrame() } }
+    }
+
+    /// The horizontal scroller's frame in a view of `bounds` (bottom-origin).
+    /// Pure. Post: inside `bounds`, `thickness` high, never negative wide.
+    static func horizontalScrollerFrame(
+        bounds: CGSize, insets: (left: CGFloat, right: CGFloat, bottom: CGFloat), thickness: CGFloat
+    ) -> NSRect {
+        NSRect(x: insets.left, y: insets.bottom,
+               width: max(0, bounds.width - insets.left - insets.right), height: thickness)
+    }
     // Created on first use, never from deinit: forming `[weak self]` while
     // self is deallocating traps.
     private var createdScrollbarController: SurfaceScrollbarController?
@@ -2446,17 +2622,27 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     func installScrollbar() {
         let config = ZonvieConfig.shared.scrollbar
         guard config.enabled, hostsScrollbar else { return }
-        addSubview(verticalScroller)
-        verticalScroller.isHidden = !config.isAlways
-        verticalScroller.alphaValue = config.isAlways ? CGFloat(config.opacity) : 0.0
+        for scroller in installedScrollers {
+            addSubview(scroller)
+            scroller.isHidden = !config.isAlways
+            scroller.alphaValue = config.isAlways ? CGFloat(config.opacity) : 0.0
+        }
+    }
+
+    /// The scrollers this surface shows: the vertical one, and the
+    /// horizontal one when configured.
+    private var installedScrollers: [SurfaceScroller] {
+        hostsHorizontalScrollbar ? [verticalScroller, horizontalScroller] : [verticalScroller]
     }
 
     /// Re-apply "always" visibility when the view (re)joins a window.
     func applyAlwaysScrollbarVisibility() {
         let config = ZonvieConfig.shared.scrollbar
         guard config.enabled, hostsScrollbar, config.isAlways else { return }
-        verticalScroller.isHidden = false
-        verticalScroller.alphaValue = CGFloat(config.opacity)
+        for scroller in installedScrollers {
+            scroller.isHidden = false
+            scroller.alphaValue = CGFloat(config.opacity)
+        }
     }
 
     /// Lay the scroller out, only where there is one: the main surface used
@@ -2470,6 +2656,7 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     func updateScrollbarIfNeeded() {
         guard hostsScrollbar else { return }
         scrollbarController.update()
+        if hostsHorizontalScrollbar { horizontalScrollbarController.update() }
     }
 
     /// The scrollbar strip's right edge, in view points from the left.
@@ -2488,6 +2675,9 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
             width: scrollerWidth,
             height: max(0, bounds.height - card.top - card.bottom)
         )
+        guard hostsHorizontalScrollbar else { return }
+        horizontalScroller.frame = Self.horizontalScrollerFrame(
+            bounds: bounds.size, insets: horizontalScrollbarInsetsPt, thickness: scrollerWidth)
     }
 
     func showScrollbar() {
@@ -2500,6 +2690,25 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
 
     /// Whether the pointer was last seen over the scrollbar strip.
     private var pointerOverScrollbarStrip = false
+    /// Whether the pointer was last seen over the horizontal bar's strip.
+    private var pointerOverHorizontalScrollbarStrip = false
+
+    /// The vertical bar's hover rule (updateScrollbarHover) for the
+    /// horizontal one, over its own strip.
+    private func updateHorizontalScrollbarHover(with event: NSEvent?) {
+        guard hostsHorizontalScrollbar else { return }
+        let over = event.map { horizontalScroller.frame.contains(convert($0.locationInWindow, from: nil)) } ?? false
+        if over {
+            pointerOverHorizontalScrollbarStrip = true
+            horizontalScrollbarController.show()
+            return
+        }
+        guard pointerOverHorizontalScrollbarStrip else { return }
+        pointerOverHorizontalScrollbarStrip = false
+        if !ZonvieConfig.shared.scrollbar.isScroll {
+            horizontalScrollbarController.hide()
+        }
+    }
 
     /// Whether this surface shows its scrollbar on hover.
     var hoverScrollbarEnabled: Bool {
@@ -2533,7 +2742,11 @@ class GridInputView: MTKView, NSTextInputClient, SurfaceDrawLoopHost, IMEPreedit
     }
 
     @objc func scrollerDidScroll(_ sender: NSScroller) {
-        scrollbarController.scrollerDidScroll(sender)
+        if sender === horizontalScroller {
+            horizontalScrollbarController.scrollerDidScroll(sender)
+        } else {
+            scrollbarController.scrollerDidScroll(sender)
+        }
     }
 }
 

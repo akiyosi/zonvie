@@ -85,7 +85,103 @@ pub fn dragTarget(ratio: f64, topline: i64, botline: i64, line_count: i64) DragT
     return .{ .line = @max(1, line), .use_bottom = @intFromBool(use_bottom) };
 }
 
+/// The columns a horizontal bar's track stands for: the longest shown line,
+/// or as far as the view has been scrolled when that is past it (Neovim lets
+/// a 'nowrap' window scroll until the cursor line's last character is at its
+/// left edge, so `leftcol + text_cols` can pass `content_cols`).
+fn horizontalExtentCols(leftcol: i64, text_cols: i64, content_cols: i64) i64 {
+    return @max(@max(0, content_cols), @max(0, leftcol) + @max(0, text_cols));
+}
+
+/// The knob of a horizontal bar, for a window whose text area is `text_cols`
+/// wide, shows from display column `leftcol` (0-based) and whose longest
+/// shown line is `content_cols` display columns. `scroll_position` is 0 at
+/// the left end of the travel, 1 at the right.
+/// Post: not scrollable for `text_cols` <= 0, and exactly when the longest
+/// line fits and the view is at column 0; a view scrolled past the longest
+/// line has its knob at the right end, inside the track.
+pub fn computeHorizontal(leftcol: i64, text_cols: i64, content_cols: i64) Metrics {
+    const left: i64 = @max(0, leftcol);
+    return compute(left, left + @max(0, text_cols), horizontalExtentCols(leftcol, text_cols, content_cols));
+}
+
+/// The `leftcol` a horizontal knob at `ratio` (0 left, 1 right) of its travel
+/// names, for the view computeHorizontal describes. `ratio` is clamped to
+/// 0..1 and NaN is 0.
+/// Post: 0 <= result <= the extent less `text_cols`; 0 when nothing scrolls.
+pub fn dragLeftcol(ratio: f64, leftcol: i64, text_cols: i64, content_cols: i64) i64 {
+    const r: f64 = if (std.math.isNan(ratio)) 0 else @min(1.0, @max(0.0, ratio));
+    const range: i64 = @max(0, horizontalExtentCols(leftcol, text_cols, content_cols) - @max(0, text_cols));
+    return @intFromFloat(@round(r * @as(f64, @floatFromInt(range))));
+}
+
+/// The `leftcol` a press on the track beside the knob asks for: one text
+/// width less two columns of context toward `forward` (right), as a page
+/// scroll keeps two lines. Post: >= 0, and never past the last column that
+/// still shows the end of the longest line unless the view is already there.
+pub fn pageLeftcol(forward: bool, leftcol: i64, text_cols: i64, content_cols: i64) i64 {
+    const left: i64 = @max(0, leftcol);
+    const step: i64 = @max(1, text_cols - 2);
+    if (!forward) return @max(0, left - step);
+    const last: i64 = @max(left, @max(0, content_cols) - @max(0, text_cols));
+    return @min(last, left + step);
+}
+
 // ── tests ────────────────────────────────────────────────────────────────
+
+test "a line longer than the text area scrolls sideways, with the knob in proportion" {
+    const m = computeHorizontal(0, 80, 200);
+    try testing.expectEqual(@as(u8, 1), m.is_scrollable);
+    try testing.expectEqual(@as(f64, 0), m.scroll_position);
+    try testing.expectApproxEqAbs(@as(f64, 0.4), m.knob_proportion, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), computeHorizontal(120, 80, 200).scroll_position, 1e-9);
+}
+
+test "lines that fit do not scroll sideways, nor does a view with no text columns" {
+    try testing.expectEqual(@as(u8, 0), computeHorizontal(0, 80, 80).is_scrollable);
+    try testing.expectEqual(@as(u8, 0), computeHorizontal(0, 80, 0).is_scrollable);
+    try testing.expectEqual(@as(u8, 0), computeHorizontal(0, 0, 200).is_scrollable);
+    try testing.expectEqual(@as(u8, 0), computeHorizontal(-5, -1, -1).is_scrollable);
+}
+
+test "a view scrolled past the longest line keeps its knob at the right end of the track" {
+    // 80 columns from column 150 of a 200-column line: 30 columns past it.
+    const m = computeHorizontal(150, 80, 200);
+    try testing.expectEqual(@as(u8, 1), m.is_scrollable);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), m.scroll_position, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 80.0 / 230.0), m.knob_proportion, 1e-9);
+    // Scrolled although every line fits: the way back is a scroll.
+    try testing.expectEqual(@as(u8, 1), computeHorizontal(10, 80, 40).is_scrollable);
+}
+
+test "a horizontal knob names the leftcol at its place in the travel" {
+    try testing.expectEqual(@as(i64, 0), dragLeftcol(0.0, 0, 80, 200));
+    try testing.expectEqual(@as(i64, 60), dragLeftcol(0.5, 0, 80, 200));
+    try testing.expectEqual(@as(i64, 120), dragLeftcol(1.0, 0, 80, 200));
+    try testing.expectEqual(@as(i64, 120), dragLeftcol(9.0, 0, 80, 200));
+    try testing.expectEqual(@as(i64, 0), dragLeftcol(-1.0, 40, 80, 200));
+    try testing.expectEqual(@as(i64, 0), dragLeftcol(std.math.nan(f64), 40, 80, 200));
+    // Nothing scrolls: every place is column 0.
+    try testing.expectEqual(@as(i64, 0), dragLeftcol(1.0, 0, 80, 80));
+    // The knob drawn at computeHorizontal's position names the view it is of.
+    for ([_]i64{ 0, 17, 60, 120, 150 }) |left| {
+        const m = computeHorizontal(left, 80, 200);
+        try testing.expectEqual(left, dragLeftcol(m.scroll_position, left, 80, 200));
+    }
+}
+
+test "a press beside the horizontal knob pages by the text width less two columns" {
+    try testing.expectEqual(@as(i64, 78), pageLeftcol(true, 0, 80, 200));
+    try testing.expectEqual(@as(i64, 120), pageLeftcol(true, 78, 80, 200));
+    try testing.expectEqual(@as(i64, 120), pageLeftcol(true, 120, 80, 200));
+    try testing.expectEqual(@as(i64, 42), pageLeftcol(false, 120, 80, 200));
+    try testing.expectEqual(@as(i64, 0), pageLeftcol(false, 30, 80, 200));
+    // Past the longest line already: forward stays, back still pages.
+    try testing.expectEqual(@as(i64, 150), pageLeftcol(true, 150, 80, 200));
+    try testing.expectEqual(@as(i64, 72), pageLeftcol(false, 150, 80, 200));
+    // A one-column text area still moves.
+    try testing.expectEqual(@as(i64, 1), pageLeftcol(true, 0, 1, 10));
+}
 
 test "the top half of the travel aligns a top line, the bottom half a bottom line" {
     // 100 lines, 20 shown: the top line can run from 1 to 81.
