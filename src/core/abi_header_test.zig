@@ -472,3 +472,15 @@ test "callback error codes match zonvie_callback_error_code" {
     try std.testing.expectEqual(@as(u32, c.ZONVIE_CALLBACK_ERROR_ATLAS_FULL), @intFromEnum(E.atlas_full));
     try std.testing.expectEqual(@as(u32, c.ZONVIE_CALLBACK_ERROR_SHAPE_FAILED), @intFromEnum(E.shape_failed));
 }
+
+test "the header's horizontal report levels and delays are the core's" {
+    const nvim_core = @import("nvim_core.zig");
+    const rpc_session = @import("rpc_session.zig");
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(nvim_core.HorizontalScrollReport.off)), c.ZONVIE_HSCROLL_REPORT_OFF);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(nvim_core.HorizontalScrollReport.view)), c.ZONVIE_HSCROLL_REPORT_VIEW);
+    try std.testing.expectEqual(@as(c_int, @intFromEnum(nvim_core.HorizontalScrollReport.shift)), c.ZONVIE_HSCROLL_REPORT_SHIFT);
+    try std.testing.expectEqual(@as(c_int, rpc_session.hscroll_settle_ms), c.ZONVIE_HSCROLL_SETTLE_MS);
+    try std.testing.expectEqual(@as(c_int, rpc_session.hscroll_reread_ms), c.ZONVIE_HSCROLL_REREAD_MS);
+    // The re-read comes after the settled report could have arrived.
+    try std.testing.expect(rpc_session.hscroll_reread_ms > rpc_session.hscroll_settle_ms);
+}

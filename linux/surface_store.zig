@@ -511,6 +511,19 @@ pub const SurfaceStore = struct {
         return l.scroll_view;
     }
 
+    /// Give surface `surface_id`'s scrollbar view the sideways view `h`,
+    /// its vertical part as committed. Returns whether that changed it; a
+    /// surface with no view keeps none. Caller holds App.mu.
+    pub fn setSidewaysView(self: *SurfaceStore, surface_id: i64, h: SidewaysView) bool {
+        const view: *?ScrollView = if (surface_id == 1)
+            &self.main.scroll_view
+        else if (self.others.get(surface_id)) |l| &l.scroll_view else return false;
+        const held = &(view.* orelse return false);
+        if (std.meta.eql(held.h, h)) return false;
+        held.h = h;
+        return true;
+    }
+
     /// An external surface's layers; empty when it is not open.
     pub fn committedSurfaceLayers(self: *const SurfaceStore, surface_id: i64) []const core.Layer {
         if (surface_id == 1) return self.main.front.items;
@@ -1067,4 +1080,23 @@ test "the root grid's sideways shift lands at once" {
     try g.prepareCommit(testing.allocator);
     g.commit(testing.allocator, false, in);
     try testing.expect(!g.hease.movesRows());
+}
+
+test "setSidewaysView changes a committed view's sideways part only, and reports whether it did" {
+    var s: SurfaceStore = .{};
+    defer s.deinit(testing.allocator);
+    const wide: SidewaysView = .{ .leftcol = 3, .text_cols = 40, .content_cols = 500 };
+    // No committed view: nothing to give it to.
+    try testing.expect(!s.setSidewaysView(1, wide));
+    try testing.expectEqual(@as(?ScrollView, null), s.scrollView(1));
+    try testing.expect(!s.setSidewaysView(7, wide));
+
+    s.main.scroll_view = .{ .grid = 2, .topline = 10, .botline = 30, .line_count = 90 };
+    try testing.expect(s.setSidewaysView(1, wide));
+    const got = s.scrollView(1).?;
+    try testing.expectEqual(wide, got.h);
+    try testing.expectEqual(@as(i64, 10), got.topline);
+    try testing.expectEqual(@as(i64, 2), got.grid);
+    // The same view again changes nothing.
+    try testing.expect(!s.setSidewaysView(1, wide));
 }

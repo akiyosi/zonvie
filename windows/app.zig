@@ -331,6 +331,11 @@ pub const TIMER_HSCROLLBAR_AUTOHIDE: c.UINT_PTR = 28;
 pub const TIMER_HSCROLLBAR_FADE: c.UINT_PTR = 29;
 pub const TIMER_HSCROLLBAR_REPEAT: c.UINT_PTR = 30;
 pub const TIMER_HSCROLLBAR_DRAG_FLUSH: c.UINT_PTR = 31;
+/// One-shot re-read of the sideways views core.hscroll_reread_ms after the
+/// last flush: the longest shown line is reported only once a scroll has
+/// stopped (ZONVIE_HSCROLL_SETTLE_MS), and no flush follows that report.
+/// SetTimer on an armed timer restarts it, so each flush pushes it back.
+pub const TIMER_HSCROLLBAR_REREAD: c.UINT_PTR = 32;
 /// One-shot re-read for a copy click whose grid try-lock was busy.
 pub const TIMER_COPY_BUTTON_RETRY: c.UINT_PTR = 23;
 /// A reused decorated window is shown cloaked and uncloaked by its first

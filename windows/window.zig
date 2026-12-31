@@ -5024,6 +5024,13 @@ pub export fn WndProc(
                 if (getApp(hwnd)) |app| {
                     scrollbar.updateScrollbar(hwnd, app);
                 }
+            } else if (wParam == app_mod.TIMER_HSCROLLBAR_REREAD) {
+                // Armed by WM_APP_UPDATE_SCROLLBAR only, so this update does
+                // not arm it again.
+                _ = c.KillTimer(hwnd, app_mod.TIMER_HSCROLLBAR_REREAD);
+                if (getApp(hwnd)) |app| {
+                    scrollbar.updateScrollbar(hwnd, app);
+                }
             } else if (wParam == app_mod.TIMER_LAYOUT_RETRY) {
                 // One-shot retry after a layout update found grid_mu busy;
                 // it re-arms itself while the lock stays busy.
@@ -6347,6 +6354,9 @@ pub export fn WndProc(
                 // Clear pending flag BEFORE processing (allows new PostMessage during updateScrollbar)
                 app.scrollbar_update_pending.store(false, .release);
                 scrollbar.updateScrollbar(hwnd, app);
+                if (app.config.scrollbar.isHorizontal()) {
+                    _ = c.SetTimer(hwnd, app_mod.TIMER_HSCROLLBAR_REREAD, core.hscroll_reread_ms, null);
+                }
                 return 0;
             }
         },

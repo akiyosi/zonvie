@@ -118,6 +118,10 @@ pub const App = struct {
     /// config.toml's [scrollbar], and the main window's bar.
     scrollbar_cfg: core.config.Config.ScrollbarConfig = .{},
     scrollbar: scrollbar.State = .{},
+    /// scrollbar.armReread: the pending re-read of the sideways views, and
+    /// when it is due (clock.nowNs). GTK thread only.
+    scrollbar_reread_timer: c_uint = 0,
+    scrollbar_reread_due_ns: i128 = 0,
     /// config.toml's [input].
     input_cfg: core.config.Config.InputConfig = .{},
     /// The family of the editor font in use, which `:set guifont=*` starts

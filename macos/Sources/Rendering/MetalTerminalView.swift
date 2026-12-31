@@ -241,6 +241,10 @@ final class SurfaceScrollbarController {
     /// Last grid `[scrollbar]` named, so the line is a transition.
     private var lastGridLogged: Int64 = 0
     private var retryScheduled = false
+    /// When the horizontal bar reads its view once more, with no flush to
+    /// prompt it: pushed back by every update that is not that re-read.
+    private var settledRereadDeadline: CFTimeInterval = 0
+    private var settledRereadScheduled = false
     private static let dragThrottleInterval: TimeInterval = 0.016
     private var lastDragSendTime: CFAbsoluteTime = 0
     /// The scroll a throttled drag still owes, for the grid it is given.
@@ -273,6 +277,27 @@ final class SurfaceScrollbarController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
             self?.retryScheduled = false
             self?.update()
+        }
+    }
+
+    /// The longest shown line is reported only once a scroll has stopped
+    /// (ZONVIE_HSCROLL_SETTLE_MS), and no flush follows that report: read
+    /// the view again ZONVIE_HSCROLL_REREAD_MS after the last update. One
+    /// pending block at a time; a later deadline re-arms it when it fires.
+    private func scheduleSettledReread() {
+        settledRereadDeadline = CACurrentMediaTime() + Double(ZONVIE_HSCROLL_REREAD_MS) / 1000
+        armSettledReread()
+    }
+
+    private func armSettledReread() {
+        guard !settledRereadScheduled else { return }
+        settledRereadScheduled = true
+        let wait = max(0, settledRereadDeadline - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self else { return }
+            self.settledRereadScheduled = false
+            if CACurrentMediaTime() < self.settledRereadDeadline { return self.armSettledReread() }
+            self.update(settledReread: true)
         }
     }
 
@@ -340,15 +365,19 @@ final class SurfaceScrollbarController {
     }
 
     /// Move the knob to the viewport of the grid this surface shows, once per
-    /// change. Called after each flush or drawn frame.
-    func update() {
+    /// change. Called after each flush or drawn frame, and once more by the
+    /// horizontal bar's own re-read (`settledReread`).
+    func update(settledReread: Bool = false) {
         let config = ZonvieConfig.shared.scrollbar
         guard config.enabled, let core = core() else { return }
         // On a busy lock keep the grid the knob is already showing, so the
         // stale-viewport retry below still runs — returning here would skip it.
         let grid = core.scrollbarGridNonBlocking(surfaceId: surfaceId) ?? lastGrid
         lastGrid = grid
-        if horizontal { return updateHorizontal(core: core, grid: grid) }
+        if horizontal {
+            if !settledReread { scheduleSettledReread() }
+            return updateHorizontal(core: core, grid: grid)
+        }
         var lockBusy = false
         let viewportOrStale = core.getViewportNonBlocking(gridId: grid, lockBusy: &lockBusy)
         retryUpdate(ifBusy: lockBusy)

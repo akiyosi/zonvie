@@ -2372,10 +2372,15 @@ ZONVIE_API void zonvie_core_scroll_to_line(
    up to date, by a reporter it installs in Neovim. `level`:
      ZONVIE_HSCROLL_REPORT_OFF    no reporter.
      ZONVIE_HSCROLL_REPORT_VIEW   for a horizontal scrollbar: content_cols is
-                                  the longest shown line. Autocmds on scrolling,
-                                  resizing and text changes each cost one pass
-                                  over a window's shown lines, on every
-                                  keystroke that changes text.
+                                  the longest shown line, a line past 4096
+                                  bytes counting by its first 4096. A text
+                                  change measures the lines it changed. A
+                                  scroll measures nothing: content_cols keeps
+                                  its last value until the view has been still
+                                  for ZONVIE_HSCROLL_SETTLE_MS. No flush follows
+                                  that late report: a frontend drawing the bar
+                                  reads the view again ZONVIE_HSCROLL_REREAD_MS
+                                  after it last updated the bar.
      ZONVIE_HSCROLL_REPORT_SHIFT  for easing a sideways scroll without the bar:
                                   nothing is measured and text changes are not
                                   followed. content_cols is then only a lower
@@ -2387,6 +2392,8 @@ ZONVIE_API void zonvie_core_scroll_to_line(
 #define ZONVIE_HSCROLL_REPORT_OFF 0
 #define ZONVIE_HSCROLL_REPORT_VIEW 1
 #define ZONVIE_HSCROLL_REPORT_SHIFT 2
+#define ZONVIE_HSCROLL_SETTLE_MS 120
+#define ZONVIE_HSCROLL_REREAD_MS 200
 ZONVIE_API void zonvie_core_set_horizontal_scroll_report(zonvie_core *core, int level);
 
 /* A window's sideways view, all in display columns. */

@@ -31,6 +31,7 @@ const repeat_interval_ms = 100;
 const drag_throttle_ns = 32 * std.time.ns_per_ms;
 
 pub const Viewport = @import("surface_store.zig").ScrollView;
+const SidewaysView = @import("surface_store.zig").SidewaysView;
 
 /// The way a bar's knob travels: down the right edge, or along the bottom.
 pub const Axis = enum(u1) { vertical, horizontal };
@@ -477,9 +478,59 @@ fn viewLocked(cp: *core.zonvie_core, id: i64, with_h: bool) ?Viewport {
 /// view the commit gave them. The commit's own frame draws the knobs.
 pub fn update(app: *App) void {
     if (!app.scrollbar_cfg.enabled or app.corep == null) return;
+    updateSurfaces(app);
+    if (app.scrollbar_cfg.isHorizontal()) armReread(app);
+}
+
+fn updateSurfaces(app: *App) void {
     updateSurface(app, 1);
     var it = app.ext_windows.keyIterator();
     while (it.next()) |id| updateSurface(app, id.*);
+}
+
+/// The longest shown line is reported only once a scroll has stopped
+/// (ZONVIE_HSCROLL_SETTLE_MS), and no flush follows that report: read the
+/// sideways views again ZONVIE_HSCROLL_REREAD_MS after the last flush. One
+/// timer at a time; a later due time re-arms it when it fires.
+fn armReread(app: *App) void {
+    app.scrollbar_reread_due_ns = clock.nowNs() + @as(i128, core.hscroll_reread_ms) * std.time.ns_per_ms;
+    if (app.scrollbar_reread_timer != 0) return;
+    app.scrollbar_reread_timer = glib.g_timeout_add(core.hscroll_reread_ms, &onReread, app);
+}
+
+fn onReread(data: ?*anyopaque) callconv(.c) c_int {
+    const app: *App = @ptrCast(@alignCast(data.?));
+    app.scrollbar_reread_timer = 0;
+    const left_ns = app.scrollbar_reread_due_ns - clock.nowNs();
+    if (left_ns > 0) {
+        app.scrollbar_reread_timer = glib.g_timeout_add(@intCast(@divFloor(left_ns, std.time.ns_per_ms) + 1), &onReread, app);
+        return 0;
+    }
+    const cp = app.corep orelse return 0;
+    var changed = rereadSurface(app, cp, 1);
+    var it = app.ext_windows.keyIterator();
+    while (it.next()) |id| changed = rereadSurface(app, cp, id.*) or changed;
+    if (changed) {
+        updateSurfaces(app);
+        app.queueRenderAll();
+    }
+    return 0;
+}
+
+/// Whether the core now holds another sideways view for the grid surface
+/// `id`'s bar shows than the one its last commit took. A busy core is
+/// inside a flush, whose commit takes the view itself.
+fn rereadSurface(app: *App, cp: *core.zonvie_core, id: i64) bool {
+    const sf = surface(app, id) orelse return false;
+    var h: core.HorizontalViewInfo = undefined;
+    const now: SidewaysView = switch (core.zonvie_core_try_get_horizontal_view(cp, sf.st.grid, &h)) {
+        1 => .{ .leftcol = h.leftcol, .text_cols = h.text_cols, .content_cols = h.content_cols },
+        0 => .{},
+        else => return false,
+    };
+    app.mu.lockUncancelable(clock.io());
+    defer app.mu.unlock(clock.io());
+    return app.surface.setSidewaysView(id, now);
 }
 
 fn updateSurface(app: *App, id: i64) void {

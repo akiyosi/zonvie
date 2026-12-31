@@ -19,6 +19,7 @@ pub const clock = @import("clock.zig");
 pub const nvim_core = core;
 pub const grid_mod = @import("grid.zig");
 pub const HorizontalScrollReport = core.HorizontalScrollReport;
+pub const hscroll_reread_ms = @import("rpc_session.zig").hscroll_reread_ms;
 pub const flush_mod = @import("flush.zig");
 pub const render_layout = @import("render_layout.zig");
 pub const row_scroll = @import("row_scroll.zig");

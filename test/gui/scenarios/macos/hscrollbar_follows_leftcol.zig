@@ -6,11 +6,13 @@
 // reads `[scrollbar]`: the line carries the view the knob is placed from.
 // Scrolled from the keyboard for the same reason as there.
 //
-// Three claims:
+// Four claims:
 //   * a 'nowrap' window with a line longer than itself reports that line's
 //     width and column 0;
 //   * `zl` moves the reported leftcol by what Neovim moved;
 //   * under 'wrap' nothing scrolls sideways (contentCols 0).
+//   * a longer line scrolled into view from above or below lengthens the bar
+//     after the scroll stops.
 //
 // macOS-only: SurfaceScrollbarController is macOS frontend code.
 
@@ -126,4 +128,24 @@ pub fn run(alloc: std.mem.Allocator) !void {
     std.debug.print("[gui] hscrollbar: knob drag leftcol 0 -> {d}, track press -> {d}\n", .{ dragged, paged });
     if (dragged < 20) return error.KnobDragDidNotScroll;
     if (paged >= dragged) return error.TrackPressDidNotPage;
+
+    // A long line a vertical scroll brings into view lengthens the bar once
+    // the scroll has stopped. That report follows no redraw of Neovim's own,
+    // so the frontend has to pick it up without one.
+    const t3 = try app_log.nowMs(alloc, log_path);
+    try g.exec("execute('normal! 0') .. execute('set scrolloff=0') .. " ++
+        "setline(1, map(range(1, 300), 'v:val == 150 ? repeat(\"z\", 500) : \"ab\"'))");
+    _ = try waitReport(alloc, t3, struct {
+        fn ok(r: Report) bool {
+            return r.content_cols == 2;
+        }
+    }.ok);
+    const t4 = try app_log.nowMs(alloc, log_path);
+    try g.remoteSend("150Gzt");
+    _ = try waitReport(alloc, t4, struct {
+        fn ok(r: Report) bool {
+            return r.content_cols == 500;
+        }
+    }.ok);
+    std.debug.print("[gui] hscrollbar: a line scrolled into view lengthened the bar 2 -> 500\n", .{});
 }
