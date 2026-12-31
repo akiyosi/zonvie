@@ -16,6 +16,7 @@ const external_windows = @import("ui/external_windows.zig");
 const sidebar_caption = @import("ui/sidebar_caption.zig");
 const caption_reveal = @import("ui/caption_reveal.zig");
 const scroll_ease = core.scroll_ease;
+const hscroll_ease = core.hscroll_ease;
 pub const split_plan = core.split_plan;
 pub const PaintRetryState = render_pipeline_helpers.PaintRetryState;
 
@@ -561,6 +562,10 @@ pub const SurfaceLayer = struct {
         return if (self.font_cell_h_px > 0) @intCast(self.font_cell_h_px) else surface_row_h_px;
     }
 
+    pub fn cellWidthPx(self: SurfaceLayer, surface_cell_w_px: i32) i32 {
+        return if (self.font_cell_w_px > 0) @intCast(self.font_cell_w_px) else surface_cell_w_px;
+    }
+
     pub fn widthPx(self: SurfaceLayer, surface_cell_w_px: i32) i32 {
         return if (self.font_extent_w_px > 0) @intCast(self.font_extent_w_px) else @as(i32, @intCast(self.cols)) * surface_cell_w_px;
     }
@@ -796,7 +801,7 @@ pub fn shaderLayerRects(layers: []const SurfaceLayer, origin: [2]f32, cell_w_px:
 pub fn layerCellPx(layers: []const SurfaceLayer, grid_id: i64, surface_cell_w_px: i32, surface_row_h_px: i32) [2]i32 {
     for (layers) |l| {
         if (l.grid_id != grid_id) continue;
-        return .{ if (l.font_cell_w_px > 0) @intCast(l.font_cell_w_px) else surface_cell_w_px, l.rowHeightPx(surface_row_h_px) };
+        return .{ l.cellWidthPx(surface_cell_w_px), l.rowHeightPx(surface_row_h_px) };
     }
     return .{ surface_cell_w_px, surface_row_h_px };
 }
@@ -944,6 +949,11 @@ pub const LayerDamage = struct {
     rows: std.DynamicBitSetUnmanaged = .{},
     full: bool = false,
     scroll: ?LayerScroll = null,
+    /// What the grid's sideways view did (zonvie_core_grid_horizontal_shift_locked).
+    hshift: HShiftDamage = .none,
+    /// The open flush's entry only: the core was asked for this flush's
+    /// shift, which it reports once per grid per flush.
+    hshift_asked: bool = false,
 
     fn markRows(self: *LayerDamage, row_start: usize, row_end: usize) void {
         const end = @min(row_end, self.rows.bit_length);
@@ -957,6 +967,8 @@ pub const LayerDamage = struct {
     /// still owes. Two shifts of different regions cannot be one copy, so
     /// neither runs and both regions are redrawn.
     fn addShift(self: *LayerDamage, s: LayerScroll) void {
+        // Vertical wins: rows that moved are not the painted rows moved sideways.
+        self.hshift = .reset;
         render_pipeline_helpers.shiftRowBits(&self.rows, s.row_start, s.row_end, s.rows_delta);
         const shift: u32 = @intCast(@abs(s.rows_delta));
         if (s.rows_delta > 0) {
@@ -1016,6 +1028,8 @@ pub const LayerDamageList = struct {
             d.grid_id = grid_id;
             d.full = false;
             d.scroll = null;
+            d.hshift = .none;
+            d.hshift_asked = false;
             if (d.rows.bit_length > 0) d.rows.unsetAll();
             break :blk d;
         };
@@ -1060,6 +1074,8 @@ pub const PaintSnapshot = struct {
     scroll_row_end: u32 = 0,
     /// See LayerScroll.view_moved.
     scroll_view_moved: bool = false,
+    /// What the root grid's sideways view did since the last paint.
+    root_hshift: HShiftDamage = .none,
     /// Layer list bundled with this committed set, so a paint sees the layers
     /// and the vertices they place from the same transaction.
     layers: SurfaceLayers = .{},
@@ -1133,6 +1149,13 @@ pub const TripleBufferedSurface = struct {
     flush_scroll_row_end: u32 = 0,
     /// See LayerScroll.view_moved.
     flush_scroll_view_moved: bool = false,
+    /// The root grid's sideways shift in the open flush (core thread), and
+    /// whether the core was asked for it yet.
+    flush_root_hshift: HShiftDamage = .none,
+    flush_root_hshift_asked: bool = false,
+    /// Merged from flush_root_hshift at commitFlush, consumed at
+    /// acquireForPaint (rotation_mu).
+    pending_root_hshift: HShiftDamage = .none,
 
     // Layer list for this surface. Staged by on_surface_layout during a flush
     // and promoted at commitFlush, so layers and the vertices they place
@@ -1243,6 +1266,8 @@ pub const TripleBufferedSurface = struct {
         self.flush_scroll_row_start = 0;
         self.flush_scroll_row_end = 0;
         self.flush_scroll_view_moved = false;
+        self.flush_root_hshift = .none;
+        self.flush_root_hshift_asked = false;
 
         self.is_in_flush = true;
         return true;
@@ -1567,6 +1592,13 @@ pub const TripleBufferedSurface = struct {
             new_set.cols != old_set.cols or
             new_set.metrics_gen != old_set.metrics_gen;
 
+        // The root's sideways shift joins what the next paint takes. A row
+        // shift or another layout in the same flush lands it at once.
+        self.pending_root_hshift = render_pipeline_helpers.mergeHShift(
+            self.pending_root_hshift,
+            if (structural_barrier or self.flush_vb_shift != 0 or self.flush_paint_full) .reset else self.flush_root_hshift,
+        );
+
         // Publish an exact row-map snapshot while keeping spare sets caught up
         // by only the mappings changed in this flush. Reader-owned sets merely
         // accumulate sparse indices and are synchronized after release.
@@ -1707,9 +1739,12 @@ pub const TripleBufferedSurface = struct {
         var scroll_row_start: u32 = 0;
         var scroll_row_end: u32 = 0;
         var scroll_view_moved = false;
+        var root_hshift: HShiftDamage = .none;
         if (self.paint_nesting == 0) {
             scroll_view_moved = self.pending_scroll_view_moved;
             self.pending_scroll_view_moved = false;
+            root_hshift = self.pending_root_hshift;
+            self.pending_root_hshift = .none;
             scroll_rect = self.pending_scroll_rect;
             scroll_dy_px = self.pending_scroll_dy_px;
             vb_shift = self.pending_vb_shift;
@@ -1737,6 +1772,7 @@ pub const TripleBufferedSurface = struct {
             .scroll_row_start = scroll_row_start,
             .scroll_row_end = scroll_row_end,
             .scroll_view_moved = scroll_view_moved,
+            .root_hshift = root_hshift,
         };
     }
 
@@ -1862,6 +1898,7 @@ pub const TripleBufferedSurface = struct {
             break :blk free;
         };
         const rows: usize = total_rows;
+        const row_count_changed = lr.row_map.items.len != rows;
         if (lr.row_map.items.len > rows) {
             for (lr.row_map.items[rows..]) |m| self.pool.release(alloc, m.slot);
             lr.row_map.items.len = rows;
@@ -1869,6 +1906,7 @@ pub const TripleBufferedSurface = struct {
             lr.row_map.appendNTimes(alloc, .{}, rows - lr.row_map.items.len) catch return false;
         }
         const dmg = self.flush_layer_damage.getOrAdd(alloc, grid_id, rows) orelse return false;
+        if (row_count_changed) dmg.hshift = .reset;
 
         const mapping = &lr.row_map.items[row];
         const slot = self.detachSlot(alloc, mapping) orelse return false;
@@ -1909,6 +1947,33 @@ pub const TripleBufferedSurface = struct {
         return true;
     }
 
+    /// Whether the core is still to be asked for layer `grid_id`'s sideways
+    /// shift in the open flush: its rows are being replaced and nobody asked.
+    /// Core thread, inside the flush bracket.
+    pub fn wantsLayerHShift(self: *const TripleBufferedSurface, grid_id: i64) bool {
+        const d = self.flush_layer_damage.find(grid_id) orelse return false;
+        return !d.hshift_asked;
+    }
+
+    /// Record the core's answer for layer `grid_id` in the open flush; null
+    /// when it reported no shift. The grid must have damage in this flush
+    /// (wantsLayerHShift).
+    pub fn noteLayerHShift(self: *TripleBufferedSurface, grid_id: i64, shift: ?hscroll_ease.Shift) void {
+        for (self.flush_layer_damage.items.items[0..self.flush_layer_damage.len]) |*d| {
+            if (d.grid_id != grid_id) continue;
+            d.hshift_asked = true;
+            if (shift) |s| d.hshift = render_pipeline_helpers.mergeHShift(d.hshift, .{ .shift = s });
+            return;
+        }
+    }
+
+    /// noteLayerHShift for the surface's root grid.
+    pub fn noteRootHShift(self: *TripleBufferedSurface, shift: ?hscroll_ease.Shift) void {
+        std.debug.assert(self.is_in_flush);
+        self.flush_root_hshift_asked = true;
+        if (shift) |s| self.flush_root_hshift = render_pipeline_helpers.mergeHShift(self.flush_root_hshift, .{ .shift = s });
+    }
+
     /// Whether the open flush's write set holds rows for `grid_id`.
     pub fn hasLayerRows(self: *TripleBufferedSurface, grid_id: i64) bool {
         return self.writeSet().layerRowsMut(grid_id) != null;
@@ -1926,6 +1991,7 @@ pub const TripleBufferedSurface = struct {
             };
             // The rows already pending moved with this flush's shift.
             if (f.scroll) |s| p.addShift(s);
+            p.hshift = render_pipeline_helpers.mergeHShift(p.hshift, f.hshift);
             if (f.full) p.full = true;
             // Recycled entries keep their longest length, so the two can
             // differ; getOrAdd made p at least as long as f.
@@ -1950,6 +2016,7 @@ pub const TripleBufferedSurface = struct {
             };
             p.full = true;
             p.scroll = null;
+            p.hshift = .reset;
         }
     }
 
@@ -2741,6 +2808,142 @@ pub const GridEase = struct {
     }
 };
 
+/// One grid's smooth sideways scroll on the surface that draws it
+/// (hscroll_ease.zig), with the frames it keeps for the strip the offset
+/// opens. UI thread only.
+///
+/// The ease is seeded by the paint that first sees a shift, not by the
+/// flush that carried it: the rows worth keeping are the row buffers of the
+/// last frame drawn, which only the UI thread owns.
+pub const GridHEase = struct {
+    ease: hscroll_ease.HEase = .{},
+    /// This frame draws the text area's rows in `passes`. The frame that
+    /// brings the ease to rest is one too, so the last picture drawn has
+    /// every row at home.
+    easing: bool = false,
+    passes: hscroll_ease.Passes = .{},
+    /// Per slot of `ease`, the buffers of the text area's rows as they were
+    /// drawn before the shift that filled the slot: entry i is row
+    /// `ease.region.row + i`. A list never shrinks and an entry past the
+    /// region is a spare; an entry with `uploaded_len == 0` draws nothing.
+    /// The buffers came from the grid's row buffers and count toward the
+    /// same bytes.
+    kept: [hscroll_ease.slot_count]std.ArrayListUnmanaged(RowVB) = @splat(.empty),
+
+    pub fn moving(self: *const GridHEase) bool {
+        return self.ease.moving();
+    }
+
+    /// The text area's rows this frame draws in passes, cut to `row_limit`;
+    /// empty when the frame draws the grid as always.
+    pub fn regionRows(self: *const GridHEase, row_limit: usize) [2]u32 {
+        if (!self.easing) return .{ 0, 0 };
+        return render_pipeline_helpers.hRegionRows(self.ease.region, row_limit);
+    }
+
+    /// Advance the ease and settle how this frame draws the grid. `damage`
+    /// is what the grid's sideways view did since the last paint, and
+    /// `row_vbs` must still hold the last frame's rows: a seed takes the
+    /// text area's from them.
+    fn plan(
+        self: *GridHEase,
+        alloc: std.mem.Allocator,
+        terms: render_pipeline_helpers.HEaseTerms,
+        row_vbs: []RowVB,
+        ein: LayerEaseInput,
+        cell_w_px: i32,
+    ) void {
+        const was_moving = self.ease.moving();
+        self.ease.tick(ein.now_ns);
+        switch (render_pipeline_helpers.hEaseAction(terms)) {
+            .keep => {},
+            .reset => self.ease.reset(),
+            .seed => {
+                const slot = self.ease.seed(ein.now_ns, terms.damage.shift, cell_w_px, ein.mousescroll_hor, ein.large_jump);
+                // A frame that cannot be kept covers nothing: its strip
+                // shows the background, as a slot the ease never filled.
+                if (slot >= 0 and !self.keepOutgoing(alloc, @intCast(slot), row_vbs)) self.ease.lead_cols[@intCast(slot)] = 0;
+            },
+        }
+        self.easing = was_moving or self.ease.moving();
+        self.passes = self.ease.passes();
+    }
+
+    /// Move the buffers of the text area's rows into `slot`, replacing what
+    /// it held. Each swaps with the slot's entry, so the byte total does not
+    /// change and the grid's row gets the entry's buffer to upload into.
+    /// False when the slot's list could not grow; nothing moved then.
+    fn keepOutgoing(self: *GridHEase, alloc: std.mem.Allocator, slot: usize, row_vbs: []RowVB) bool {
+        const region = self.ease.region;
+        const list = &self.kept[slot];
+        const old_len = list.items.len;
+        if (old_len < region.rows) {
+            list.resize(alloc, region.rows) catch return false;
+            for (list.items[old_len..]) |*e| e.* = .{};
+        }
+        for (list.items[0..region.rows], 0..) |*entry, i| {
+            const r = @as(usize, region.row) + i;
+            if (r >= row_vbs.len) {
+                entry.uploaded_len = 0;
+                continue;
+            }
+            const rvb = &row_vbs[r];
+            const spare = entry.*;
+            entry.* = rvb.*;
+            // A buffer that was never drawn from holds no picture.
+            if (entry.vb == null or entry.uploaded_slot == SLOT_NONE) entry.uploaded_len = 0;
+            rvb.* = .{ .vb = spare.vb, .vb_bytes = spare.vb_bytes };
+        }
+        return true;
+    }
+
+    /// Draw slot `slot`'s rows translated by `dx_px`, under the scissor
+    /// already set. `origin_*` is the grid's top-left in the `w` x `h`
+    /// extent the layer transform maps. Returns how many failed.
+    fn drawKept(self: *const GridHEase, g: *d3d11.Renderer, slot: usize, origin_x: f32, origin_y: f32, w: f32, h: f32, row_h_px: i32, dx_px: f32) u32 {
+        var failed: u32 = 0;
+        const region = self.ease.region;
+        const list = self.kept[slot].items;
+        for (list[0..@min(list.len, region.rows)], 0..) |*e, i| {
+            const vb = e.vb orelse continue;
+            if (e.uploaded_len == 0) continue;
+            const row: i32 = @intCast(@as(usize, region.row) + i);
+            const row_dy: f32 = @floatFromInt((row - @as(i32, @intCast(e.uploaded_origin_row))) * row_h_px);
+            g.setLayerTransform(origin_x + dx_px, origin_y + row_dy, w, h) catch {
+                failed += 1;
+                continue;
+            };
+            g.drawVB(vb, e.uploaded_len) catch {
+                failed += 1;
+            };
+        }
+        return failed;
+    }
+
+    /// Release the kept buffers and forget the ease; the lists keep their
+    /// storage for the next grid.
+    fn release(self: *GridHEase, budget: *RowVBPhysicalBudget, retained_bytes: *usize) void {
+        for (&self.kept) |*list| releaseRowVBs(list.items, budget, retained_bytes);
+        self.ease.reset();
+        self.easing = false;
+        self.passes = .{};
+    }
+
+    /// After `release`.
+    fn deinit(self: *GridHEase, alloc: std.mem.Allocator) void {
+        for (&self.kept) |*list| list.deinit(alloc);
+    }
+
+    /// Device loss: hand out one kept buffer without calling COM.
+    fn detachOne(self: *GridHEase) ?DetachedRowVB {
+        self.ease.reset();
+        for (&self.kept) |*list| {
+            if (detachOneRowVB(list.items)) |d| return d;
+        }
+        return null;
+    }
+};
+
 pub const RowVBPhysicalBudget = render_pipeline_helpers.RowVBPhysicalBudget;
 
 // =========================================================================
@@ -2907,6 +3110,7 @@ pub const SlotPool = struct {
 };
 
 pub const LayerScroll = render_pipeline_helpers.LayerScroll;
+pub const HShiftDamage = render_pipeline_helpers.HShiftDamage;
 
 /// What one surface's paint keeps for a layer it draws: its GPU row buffers
 /// and the plan of the frame being drawn. UI thread only; the rows themselves
@@ -2925,6 +3129,8 @@ pub const LayerPaintState = struct {
     last_drawn_rows: usize = 0,
     /// The layer's smooth scroll; its buffers count toward the layer's.
     ease: GridEase = .{},
+    /// The layer's smooth sideways scroll; its buffers count likewise.
+    hease: GridHEase = .{},
     /// How far below its placed y_px this frame draws the layer
     /// (followScrollDyPx), and how far the previous plan drew it: when the
     /// two differ the layer's pixels moved.
@@ -2936,6 +3142,7 @@ pub const LayerPaintState = struct {
         releaseRowVBs(self.row_vbs.items, budget, retained_bytes);
         self.row_vbs.items.len = 0;
         self.ease.release(budget, retained_bytes);
+        self.hease.release(budget, retained_bytes);
         if (self.draw_rows.bit_length > 0) self.draw_rows.unsetAll();
         self.grid_id = 0;
         self.draw_all = false;
@@ -2945,6 +3152,14 @@ pub const LayerPaintState = struct {
         self.last_drawn_rows = 0;
         self.follow_dy_px = 0;
         self.prev_follow_dy_px = 0;
+    }
+
+    /// The rows this frame draws in a sideways ease's passes, cut to
+    /// `row_limit`; empty when it draws none so. A frame the vertical ease
+    /// draws is not one: the two never run together.
+    fn hEasedRows(self: *const LayerPaintState, row_limit: usize) [2]u32 {
+        if (self.ease.easing) return .{ 0, 0 };
+        return self.hease.regionRows(row_limit);
     }
 
     /// Something of this layer is redrawn this frame.
@@ -3030,6 +3245,8 @@ pub const SurfacePaintState = struct {
     /// The root grid's smooth scroll; its buffers count toward the root's.
     /// Only an external window's root ever eases (GridEase.plan).
     root_ease: GridEase = .{},
+    /// The root grid's smooth sideways scroll, under the same rule.
+    root_hease: GridHEase = .{},
 
     pub fn layerState(self: *SurfacePaintState, grid_id: i64) ?*LayerPaintState {
         for (self.layers.items) |*s| {
@@ -3041,9 +3258,9 @@ pub const SurfacePaintState = struct {
     /// Some layer's smooth scroll has not come to rest: the surface owes
     /// another frame even with nothing else to draw.
     pub fn easeMoving(self: *const SurfacePaintState) bool {
-        if (self.root_ease.moving()) return true;
+        if (self.root_ease.moving() or self.root_hease.moving()) return true;
         for (self.layers.items) |*s| {
-            if (s.grid_id != 0 and s.ease.moving()) return true;
+            if (s.grid_id != 0 and (s.ease.moving() or s.hease.moving())) return true;
         }
         return false;
     }
@@ -3080,6 +3297,7 @@ pub const SurfacePaintState = struct {
     pub fn deinit(self: *SurfacePaintState, alloc: std.mem.Allocator, row_vb_budget: *RowVBPhysicalBudget) void {
         for (self.layers.items) |*s| {
             s.release(row_vb_budget, &self.layer_row_vb_retained_bytes);
+            s.hease.deinit(alloc);
             s.row_vbs.deinit(alloc);
             s.draw_rows.deinit(alloc);
         }
@@ -3090,6 +3308,8 @@ pub const SurfacePaintState = struct {
         self.bands.deinit(alloc);
         self.drawn_layers.deinit(alloc);
         self.root_ease.release(row_vb_budget, &self.row_vb_retained_bytes);
+        self.root_hease.release(row_vb_budget, &self.row_vb_retained_bytes);
+        self.root_hease.deinit(alloc);
         releaseRowVBs(self.row_vbs.items, row_vb_budget, &self.row_vb_retained_bytes);
         self.row_vbs.deinit(alloc);
         self.scroll_rows_merge_scratch.deinit(alloc);
@@ -3237,9 +3457,11 @@ pub const WindowSurface = struct {
     pub fn detachOneRecoveryVB(self: *WindowSurface) ?RecoveryVB {
         if (detachOneRowVB(self.paint.row_vbs.items)) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes };
         if (self.paint.root_ease.detachOne()) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes };
+        if (self.paint.root_hease.detachOne()) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes };
         for (self.paint.layers.items) |*s| {
             if (detachOneRowVB(s.row_vbs.items)) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes, .layer = true };
             if (s.ease.detachOne()) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes, .layer = true };
+            if (s.hease.detachOne()) |d| return .{ .buffer = d.buffer, .row_bytes = d.bytes, .layer = true };
         }
         if (self.paint.cursor_vb) |vb| {
             self.paint.cursor_vb = null;
@@ -3806,6 +4028,7 @@ pub fn drawSurfaceRowsVBFromSlots(
 
         const mapping = row_map[@intCast(row)];
         if (mapping.slot == SLOT_NONE) {
+            forgetRowVBContent(&row_vbs[@intCast(row)]);
             if (root_rows_may_be_empty) {
                 // Nothing was owed for this row: its content lives in a
                 // layer drawn on top. Counting it as failed or skipped would
@@ -3823,6 +4046,7 @@ pub fn drawSurfaceRowsVBFromSlots(
 
         const slot = pool.slotPtrConst(mapping.slot);
         const src = slot.verts.items;
+        if (src.len == 0) forgetRowVBContent(&row_vbs[@intCast(row)]);
         if (src.len == 0 and ease_offset_px != null) {
             // The region's clear already left this row empty.
             metrics.drawn_rows += 1;
@@ -4099,13 +4323,44 @@ pub fn drawRowModeSetupAndRowsFromSlots(
         const r = ease.region(row_map.len);
         break :blk if (r[1] > r[0]) r else null;
     };
-    const split: [2]usize = if (eased_region) |r| .{
+    // A sideways-eased root draws its text area's rows apart as well: in
+    // the ease's passes, each under its own scissor.
+    const h_rows: ?[2]u32 = blk: {
+        const hease = params.root_hease orelse break :blk null;
+        if (eased_region != null or !params.use_row_scissor or result.rs_set_sc_fn == null) break :blk null;
+        const r = hease.regionRows(@min(row_map.len, row_vbs.len));
+        break :blk if (r[1] > r[0]) r else null;
+    };
+    const split: [2]usize = if (eased_region orelse h_rows) |r| .{
         std.sort.lowerBound(u32, rows_to_draw, r[0], orderU32),
         std.sort.lowerBound(u32, rows_to_draw, r[1], orderU32),
     } else .{ rows_to_draw.len, rows_to_draw.len };
     const parts = [3][]const u32{ rows_to_draw[0..split[0]], rows_to_draw[split[0]..split[1]], rows_to_draw[split[1]..] };
 
     for (parts, 0..) |part, pi| {
+        if (pi == 1) if (h_rows) |r| {
+            const eased = drawHEasedRegion(g, .{
+                .hease = params.root_hease.?,
+                .rows = row_map,
+                .row_vbs = row_vbs,
+                .pool = pool,
+                .upload = .{ .budget = budget, .retained_bytes = surface_retained_bytes },
+                .origin_x = params.layer_origin_x_px,
+                .origin_y = params.layer_origin_y_px,
+                .vp_w = base_vp.w,
+                .vp_h = base_vp.h,
+                .row_h_px = params.row_h_px,
+                .rect = rootRowsRect(params, r),
+                .grid_left_px = params.x_offset + @as(i32, @intFromFloat(params.layer_origin_x_px)),
+                .clear = true,
+                .ctx = result.ctx_ptr,
+                .sc_fn = result.rs_set_sc_fn.?,
+            }, r[0], r[1]);
+            if (eased.budget_exceeded) return error.RowVBPhysicalBudgetExceeded;
+            result.metrics.failed_rows += eased.failed;
+            result.metrics.drawn_rows += r[1] - r[0];
+            continue;
+        };
         const eased = pi == 1 and eased_region != null;
         if (eased) {
             const r = eased_region.?;
@@ -4160,6 +4415,17 @@ pub fn drawRowModeSetupAndRowsFromSlots(
     }
 
     return result;
+}
+
+/// Root rows [`rows[0]`, `rows[1]`) across the content's columns, in back
+/// buffer px: the rectangle an eased region of the root is drawn under.
+fn rootRowsRect(p: RowModeDrawParams, rows: [2]u32) c.D3D11_RECT {
+    return .{
+        .left = p.x_offset,
+        .top = p.y_offset + @as(i32, @intCast(rows[0])) * p.row_h_px,
+        .right = p.content_right,
+        .bottom = p.y_offset + @as(i32, @intCast(rows[1])) * p.row_h_px,
+    };
 }
 
 /// Grid 1's rows under split islands: each piece's rows of `rows_to_draw`
@@ -4566,6 +4832,9 @@ pub const RowModeDrawParams = struct {
     split_restore: []const c.RECT = &.{},
     /// The root grid's smooth scroll, when this frame draws it eased.
     root_ease: ?*const GridEase = null,
+    /// The root grid's smooth sideways scroll, when this frame draws its
+    /// text area in passes. Never set together with `root_ease`.
+    root_hease: ?*const GridHEase = null,
 
     pub fn layerRowHeightPx(self: RowModeDrawParams) i32 {
         return if (self.layer_row_h_px > 0) self.layer_row_h_px else self.row_h_px;
@@ -4710,6 +4979,8 @@ pub const LayerEaseInput = struct {
     now_ns: i64,
     /// 'mousescroll' ver, read live: it caps every arrival.
     mousescroll_ver: i32,
+    /// 'mousescroll' hor, likewise for a sideways scroll.
+    mousescroll_hor: i32,
     /// config.scroll.animation: off, a scroll lands at once.
     animation: bool,
     large_jump: scroll_ease.LargeJumpBehavior,
@@ -4720,6 +4991,7 @@ pub const LayerEaseInput = struct {
         return .{
             .now_ns = @intCast(core.clock.nowNs()),
             .mousescroll_ver = @intCast(@min(core.zonvie_core_get_mousescroll_ver(app.corep), 32)),
+            .mousescroll_hor = @intCast(@min(core.zonvie_core_get_mousescroll_hor(app.corep), 32)),
             .animation = app.config.scroll.animation,
             .large_jump = app.config.scroll.large_jump_behavior,
         };
@@ -4857,9 +5129,21 @@ pub fn planLayerFrame(
             const whole = if (state.draw_scroll) |s| s.total_rows == layer.rows and s.total_cols == layer.cols else false;
             state.ease.plan(layer.grid_id, state.draw_scroll, whole, state.row_vbs.items, row_limit, ein, layer.rowHeightPx(h));
         }
+        // The sideways ease, planned like the vertical one before the row
+        // buffers follow the committed rows: a seed keeps the text area's.
+        state.hease.easing = false;
+        if (p.ease) |ein| state.hease.plan(src.alloc, .{
+            .damage = if (dmg) |d| d.hshift else .none,
+            .rows_moved = state.draw_scroll != null or row_limit != state.last_drawn_rows,
+            .animation = ein.animation,
+            .grid_eases = layer.grid_id >= 2,
+            .vertical_moving = state.ease.easing,
+            .grid_rows = @min(row_limit, state.row_vbs.items.len),
+            .grid_cols = layer.cols,
+        }, state.row_vbs.items, ein, layer.cellWidthPx(p.cell_w_px));
         // An eased frame moves every row of the layer, which no copy of the
         // previous frame's pixels can serve.
-        if (state.ease.easing) state.draw_all = true;
+        if (state.ease.easing or state.hease.easing) state.draw_all = true;
         // The row buffers follow the slots through the shift, so the rows
         // that only moved are not uploaded again.
         if (state.draw_scroll) |s| shiftRowVBs(state.row_vbs.items, s.rows_delta, s.row_start, s.row_end);
@@ -5365,7 +5649,10 @@ fn drawLayerRowUnder(
         g.drawClearRowOverwrite() catch return .{ .encoded = encoded, .failed = true };
         encoded = true;
     }
-    if (verts_len == 0) return .{ .encoded = encoded };
+    if (verts_len == 0) {
+        forgetRowVBContent(&state.row_vbs.items[ri]);
+        return .{ .encoded = encoded };
+    }
 
     const rvb = &state.row_vbs.items[ri];
     _ = ensureRowVBReadyFromSlot(g, src.budget, &src.paint.layer_row_vb_retained_bytes, rvb, mapping, src.pool) catch |e|
@@ -5451,6 +5738,120 @@ fn drawEasedRegion(
     return out;
 }
 
+/// A row drawn empty: its buffer no longer holds what the row shows, so a
+/// smooth scroll that keeps the buffer must not draw from it.
+fn forgetRowVBContent(rvb: *RowVB) void {
+    rvb.uploaded_slot = SLOT_NONE;
+    rvb.uploaded_len = 0;
+}
+
+/// A grid's text area as a sideways ease draws it (GridHEase.passes), for
+/// the root and for a layer, on the frame's target or on another.
+const HEaseRegionDraw = struct {
+    hease: *const GridHEase,
+    /// The grid's committed rows and their buffers.
+    rows: []const RowMapping,
+    row_vbs: []RowVB,
+    pool: *const SlotPool,
+    /// Where a row buffer that is not current is uploaded and charged. Null
+    /// draws such a row from the renderer's scratch buffer and leaves
+    /// `row_vbs` as it is (drawBelowRow).
+    upload: ?Upload,
+    /// The grid's top-left in the `vp_w` x `vp_h` extent the layer
+    /// transform maps.
+    origin_x: f32,
+    origin_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    row_h_px: i32,
+    /// The region's rows across the grid's visible columns, in target px.
+    rect: c.D3D11_RECT,
+    /// Target x of the grid's column 0, which `rect.left` is not when the
+    /// grid is cut on the left.
+    grid_left_px: i32,
+    /// Overwrite `rect` with the background before the passes.
+    clear: bool,
+    ctx: ?*c.ID3D11DeviceContext,
+    sc_fn: RSSetScissorRectsFn,
+
+    const Upload = struct {
+        budget: *RowVBPhysicalBudget,
+        retained_bytes: *usize,
+    };
+
+    /// Row `ri` translated by `dx_px`, under the scissor already set.
+    fn drawRow(d: HEaseRegionDraw, g: *d3d11.Renderer, ri: usize, dx_px: f32, out: *LayerRowsOutcome) void {
+        if (ri >= d.rows.len or ri >= d.row_vbs.len) return;
+        const mapping = d.rows[ri];
+        const verts_len: usize = if (mapping.slot != SLOT_NONE) d.pool.slotPtrConst(mapping.slot).verts.items.len else 0;
+        const up = d.upload orelse {
+            drawBelowRow(g, &d.row_vbs[ri], mapping, d.pool, ri, d.origin_x + dx_px, d.origin_y, d.row_h_px, d.vp_w, d.vp_h, null) catch {
+                out.failed += 1;
+            };
+            return;
+        };
+        const rvb = &d.row_vbs[ri];
+        if (verts_len == 0) return forgetRowVBContent(rvb);
+        _ = ensureRowVBReadyFromSlot(g, up.budget, up.retained_bytes, rvb, mapping, d.pool) catch |e| {
+            out.failed += 1;
+            if (e == error.RowVBPhysicalBudgetExceeded) out.budget_exceeded = true;
+            return;
+        };
+        const vb = rvb.vb orelse {
+            out.failed += 1;
+            return;
+        };
+        const row_dy = slotRowShiftPx(d.pool.slotPtrConst(mapping.slot), ri, d.row_h_px);
+        g.setLayerTransform(d.origin_x + dx_px, d.origin_y + row_dy, d.vp_w, d.vp_h) catch {
+            out.failed += 1;
+            return;
+        };
+        g.drawVB(vb, verts_len) catch {
+            out.failed += 1;
+            return;
+        };
+        out.encoded += 1;
+    }
+};
+
+/// Draw rows [`row_start`, `row_end`) of a sideways-eased grid: the gutter
+/// and what lies right of the text area in place, the committed rows
+/// translated under the new clip, the kept rows under the old one. The four
+/// scissors are disjoint, so nothing is blended twice on a translucent
+/// surface. Leaves the scissor and transform of its last draw.
+fn drawHEasedRegion(g: *d3d11.Renderer, d: HEaseRegionDraw, row_start: u32, row_end: u32) LayerRowsOutcome {
+    var out: LayerRowsOutcome = .{};
+    var sc = d.rect;
+    d.sc_fn(d.ctx, 1, &sc);
+    if (d.clear) g.drawClearRowOverwrite() catch {
+        out.failed += 1;
+        return out;
+    };
+    const p = d.hease.passes;
+    const spans = render_pipeline_helpers.hEasePassSpans(p, d.grid_left_px, d.rect.left, d.rect.right);
+    const committed = [_]struct { span: render_pipeline_helpers.XSpanPx, dx_px: i32 }{
+        .{ .span = spans.gutter_left, .dx_px = 0 },
+        .{ .span = spans.gutter_right, .dx_px = 0 },
+        .{ .span = spans.new, .dx_px = p.new_dx_px },
+    };
+    for (committed) |pass| {
+        if (pass.span.empty()) continue;
+        sc = d.rect;
+        sc.left = pass.span.x0;
+        sc.right = pass.span.x1;
+        d.sc_fn(d.ctx, 1, &sc);
+        for (row_start..row_end) |ri| d.drawRow(g, ri, @floatFromInt(pass.dx_px), &out);
+    }
+    if (p.old_slot >= 0 and !spans.old.empty()) {
+        sc = d.rect;
+        sc.left = spans.old.x0;
+        sc.right = spans.old.x1;
+        d.sc_fn(d.ctx, 1, &sc);
+        out.failed += d.hease.drawKept(g, @intCast(p.old_slot), d.origin_x, d.origin_y, d.vp_w, d.vp_h, d.row_h_px, @floatFromInt(p.old_dx_px));
+    }
+    return out;
+}
+
 /// Tallies of a run of drawLayerRow calls.
 const LayerRowsOutcome = struct {
     encoded: u32 = 0,
@@ -5521,7 +5922,41 @@ pub fn drawSurfaceLayers(
 
         var encoded: u32 = 0;
         var band_drawn = false;
-        if (state.ease.easing and rs_set_sc_fn != null) {
+        const h_rows: [2]u32 = if (rs_set_sc_fn != null) state.hEasedRows(row_limit) else .{ 0, 0 };
+        if (h_rows[1] > h_rows[0]) {
+            var tally: LayerRowsOutcome = .{};
+            for (0..row_limit) |ri| {
+                if (ri >= h_rows[0] and ri < h_rows[1]) continue;
+                tally.add(drawLayerRow(g, src, state, rows, ri, d));
+            }
+            if (layerRowsScissor(d, h_rows[0], h_rows[1])) |rect| {
+                const eased = drawHEasedRegion(g, .{
+                    .hease = &state.hease,
+                    .rows = rows,
+                    .row_vbs = state.row_vbs.items,
+                    .pool = src.pool,
+                    .upload = .{ .budget = src.budget, .retained_bytes = &src.paint.layer_row_vb_retained_bytes },
+                    .origin_x = d.origin_x,
+                    .origin_y = d.origin_y,
+                    .vp_w = base_vp.w,
+                    .vp_h = base_vp.h,
+                    .row_h_px = d.row_h_px,
+                    .rect = rect,
+                    .grid_left_px = x_offset + layer.x_px,
+                    // A translucent layer's region is not reset, as in
+                    // drawEasedRegion.
+                    .clear = !layer.is_translucent,
+                    .ctx = ctx_ptr,
+                    .sc_fn = rs_set_sc_fn.?,
+                }, h_rows[0], h_rows[1]);
+                tally.encoded += eased.encoded;
+                tally.failed += eased.failed;
+                if (eased.budget_exceeded) tally.budget_exceeded = true;
+            }
+            encoded += tally.encoded;
+            failed_rows += tally.failed;
+            if (tally.budget_exceeded) budget_exceeded = true;
+        } else if (state.ease.easing and rs_set_sc_fn != null) {
             const region_start, const region_end = state.ease.region(row_limit);
             var tally: LayerRowsOutcome = .{};
             for (0..row_limit) |ri| {
@@ -5647,8 +6082,34 @@ pub const CursorOverlayParams = struct {
 };
 
 pub const CursorEase = struct {
+    /// The vertical ease's offset: down, on the cursor's scrollable vertices.
     offset_px: f32,
+    /// The sideways ease's offset: right, on the whole cursor.
+    dx_px: f32 = 0,
     scissor: c.D3D11_RECT,
+
+    /// The cursor riding a sideways ease drawn under `rect` (the text area's
+    /// rows across the grid's visible columns, `grid_left_px` its column 0):
+    /// moved with the committed rows and cut to their clip. Null when the
+    /// cursor is outside the text area and stays where it is.
+    fn sideways(
+        hease: *const GridHEase,
+        cursor_row: ?u32,
+        cursor_verts: []const Vertex,
+        rect: c.D3D11_RECT,
+        grid_left_px: i32,
+    ) ?CursorEase {
+        const row = cursor_row orelse return null;
+        if (cursor_verts.len == 0) return null;
+        var left_px = cursor_verts[0].position[0];
+        for (cursor_verts[1..]) |v| left_px = @min(left_px, v.position[0]);
+        if (!render_pipeline_helpers.cursorRidesHEase(row, left_px, hease.ease.region, hease.ease.cell_w_px)) return null;
+        const span = render_pipeline_helpers.hEasePassSpans(hease.passes, grid_left_px, rect.left, rect.right).new;
+        var sc = rect;
+        sc.left = span.x0;
+        sc.right = span.x1;
+        return .{ .offset_px = 0, .dx_px = @floatFromInt(hease.passes.new_dx_px), .scissor = sc };
+    }
 };
 
 /// Redraw the content of the row the cursor sits on, so a cleared band gets
@@ -5769,14 +6230,16 @@ pub fn drawCursorOverlay(g: *d3d11.Renderer, p: CursorOverlayParams) !void {
             // An eased layer redrew every row, so only the eased cursor itself
             // is owed, under the region's scissor.
             var ease_px: f32 = 0;
+            var ease_dx_px: f32 = 0;
             if (p.cursor_ease) |e| {
                 ease_px = e.offset_px;
+                ease_dx_px = e.dx_px;
                 if (p.rs_set_sc_fn) |f| {
                     var sc = e.scissor;
                     f(p.ctx_ptr, 1, &sc);
                 }
             }
-            try g.setLayerTransformScrolled(cursor_ox, cursor_oy, layer_w, layer_h, ease_px);
+            try g.setLayerTransformScrolled(cursor_ox + ease_dx_px, cursor_oy, layer_w, layer_h, ease_px);
             try g.drawVB(vb, shown.len);
         } else if (log_enabled) {
             applog.appLog("[cursor-overlay] row already redrawn, blink off row={d}\n", .{cursor_row});
@@ -6272,8 +6735,35 @@ fn drawRootRowsWhole(
     }
     const root_region: [2]u32 = if (p.root_ease) |e| e.region(in.row_map.len) else .{ 0, 0 };
     const root_n = @min(in.row_map.len, surface.row_vbs.len);
+    const h_rows: [2]u32 = if (p.root_hease) |e| e.regionRows(root_n) else .{ 0, 0 };
+    if (h_rows[1] > h_rows[0]) {
+        var rect = rootRowsRect(p, h_rows);
+        rect.left -= shift_x_px;
+        rect.right -= shift_x_px;
+        rect.top -= shift_y_px;
+        rect.bottom -= shift_y_px;
+        const eased = drawHEasedRegion(g, .{
+            .hease = p.root_hease.?,
+            .rows = in.row_map,
+            .row_vbs = surface.row_vbs,
+            .pool = surface.pool,
+            .upload = null,
+            .origin_x = p.layer_origin_x_px,
+            .origin_y = p.layer_origin_y_px,
+            .vp_w = vp_w,
+            .vp_h = vp_h,
+            .row_h_px = p.row_h_px,
+            .rect = rect,
+            .grid_left_px = left + @as(i32, @intFromFloat(p.layer_origin_x_px)),
+            .clear = false,
+            .ctx = ctx,
+            .sc_fn = sc_fn,
+        }, h_rows[0], h_rows[1]);
+        if (eased.failed != 0) ok = false;
+    }
     for (0..root_n) |ri| {
         if (ri >= root_region[0] and ri < root_region[1]) continue;
+        if (ri >= h_rows[0] and ri < h_rows[1]) continue;
         const band = rootRowBandPx(@intCast(ri), in.row_map.len, p.row_h_px, p.root_extent_h_px);
         var sc: c.D3D11_RECT = .{ .left = left, .top = top + band[0], .right = right, .bottom = top + band[1] };
         if (sc.bottom <= sc.top) continue;
@@ -6373,11 +6863,13 @@ fn drawLayerWhole(g: *d3d11.Renderer, src: LayerFrameSource, d: LayerRowDrawCtx,
     const rows = src.rows(layer);
     const row_limit = @min(rows.len, state.row_vbs.items.len);
     const region = state.ease.region(row_limit);
+    const h_rows = state.hEasedRows(row_limit);
     // A layer row overwrites its band with the bg first, as
     // drawLayerRowUnder does, so a translucent row does not blend over
     // the root beneath it.
     for (0..row_limit) |ri| {
         if (ri >= region[0] and ri < region[1]) continue;
+        if (ri >= h_rows[0] and ri < h_rows[1]) continue;
         var sc = clipScissor(layerRowsScissor(d, @intCast(ri), @as(u32, @intCast(ri)) + 1), clip) orelse continue;
         sc_fn(ctx, 1, &sc);
         const empty = rows[ri].slot == SLOT_NONE or src.pool.slotPtrConst(rows[ri].slot).verts.items.len == 0;
@@ -6407,6 +6899,28 @@ fn drawLayerWhole(g: *d3d11.Renderer, src: LayerFrameSource, d: LayerRowDrawCtx,
                 };
             }
             if (state.ease.drawRetained(g, d.origin_x, d.origin_y, vp_w, vp_h, d.row_h_px) != 0) ok = false;
+        }
+    }
+    if (h_rows[1] > h_rows[0]) {
+        if (clipScissor(layerRowsScissor(d, h_rows[0], h_rows[1]), clip)) |rect| {
+            const eased = drawHEasedRegion(g, .{
+                .hease = &state.hease,
+                .rows = rows,
+                .row_vbs = state.row_vbs.items,
+                .pool = src.pool,
+                .upload = null,
+                .origin_x = d.origin_x,
+                .origin_y = d.origin_y,
+                .vp_w = vp_w,
+                .vp_h = vp_h,
+                .row_h_px = d.row_h_px,
+                .rect = rect,
+                .grid_left_px = d.x_offset + layer.x_px,
+                .clear = !layer.is_translucent,
+                .ctx = ctx,
+                .sc_fn = sc_fn,
+            }, h_rows[0], h_rows[1]);
+            if (eased.failed != 0) ok = false;
         }
     }
     return ok;
@@ -6601,6 +7115,15 @@ pub fn drawSurfaceRowFrame(
                 .right = in.draw_params.content_right,
                 .bottom = in.draw_params.y_offset + @as(i32, @intCast(r[1])) * row_h_px,
             } };
+        } else if (in.draw_params.root_hease) |hease| {
+            const r = hease.regionRows(@min(in.row_map.len, surface.row_vbs.len));
+            if (r[1] > r[0]) cursor_ease = CursorEase.sideways(
+                hease,
+                in.cursor_row,
+                in.cursor_verts,
+                rootRowsRect(in.draw_params, r),
+                in.draw_params.x_offset + @as(i32, @intFromFloat(in.draw_params.layer_origin_x_px)),
+            );
         }
     } else {
         for (in.layers) |layer| {
@@ -6610,7 +7133,8 @@ pub fn drawSurfaceRowFrame(
             const src = in.layer_src orelse break;
             const state = src.paint.layerState(layer.grid_id) orelse break;
             const region_start, const region_end = state.ease.region(src.rows(layer).len);
-            if (region_end > region_start) {
+            const h_rows = state.hEasedRows(@min(src.rows(layer).len, state.row_vbs.items.len));
+            if (region_end > region_start or h_rows[1] > h_rows[0]) {
                 const ctx: LayerRowDrawCtx = .{
                     .layer = layer,
                     .layer_w_px = cursor_layer_w_px.?,
@@ -6624,8 +7148,12 @@ pub fn drawSurfaceRowFrame(
                     .ctx_ptr = null,
                     .rs_set_sc_fn = null,
                 };
-                if (layerRowsScissor(ctx, region_start, region_end)) |sc| {
-                    cursor_ease = .{ .offset_px = state.ease.offset_px, .scissor = sc };
+                if (region_end > region_start) {
+                    if (layerRowsScissor(ctx, region_start, region_end)) |sc| {
+                        cursor_ease = .{ .offset_px = state.ease.offset_px, .scissor = sc };
+                    }
+                } else if (layerRowsScissor(ctx, h_rows[0], h_rows[1])) |rect| {
+                    cursor_ease = CursorEase.sideways(&state.hease, in.cursor_row, in.cursor_verts, rect, in.draw_params.x_offset + layer.x_px);
                 }
             }
             const row = in.cursor_row orelse break;
@@ -6934,7 +7462,8 @@ const WindowStageHost = struct {
         var ok = true;
         self.sc_fn(self.ctx, 1, sc);
         const ease_px: f32 = if (self.cursor_ease) |e| e.offset_px else 0;
-        self.g.setLayerTransformScrolled(origin_x, origin_y, w, h, ease_px) catch {
+        const ease_dx_px: f32 = if (self.cursor_ease) |e| e.dx_px else 0;
+        self.g.setLayerTransformScrolled(origin_x + ease_dx_px, origin_y, w, h, ease_px) catch {
             ok = false;
         };
         self.g.drawVB(cvb, shown.len) catch {
@@ -7027,7 +7556,21 @@ pub fn drawSurfaceRowPass(
         const whole = if (root_scroll) |s| s.row_end <= in.total_rows else false;
         paint.root_ease.plan(in.frame.root_grid_id, root_scroll, whole, paint.row_vbs.items, in.total_rows, ein, p.row_h_px);
     }
-    const root_easing = paint.root_ease.easing;
+    // The root's sideways ease, before its row buffers follow the committed
+    // rows for the same reason. A re-entrant paint took no damage and plans
+    // nothing new.
+    paint.root_hease.easing = false;
+    if (in.ease) |ein| paint.root_hease.plan(app.alloc, .{
+        .damage = in.snapshot.root_hshift,
+        .rows_moved = in.snapshot.vb_shift != 0 or in.snapshot.scroll_rect != null,
+        .animation = ein.animation,
+        .grid_eases = in.frame.root_grid_id >= 2,
+        .vertical_moving = paint.root_ease.easing,
+        .grid_rows = @min(@as(usize, in.total_rows), paint.row_vbs.items.len),
+        .grid_cols = surface.tbs.sets[in.snapshot.committed_index].cols,
+    }, paint.row_vbs.items, ein, if (layers.len > 0) layers[0].cellWidthPx(in.cell_w_px) else in.cell_w_px);
+    // Either ease moves every row of the root this frame.
+    const root_easing = paint.root_ease.easing or paint.root_hease.easing;
 
     var scroll_damage: ?c.RECT = null;
     if (in.preserve_back and !root_easing) {
@@ -7161,13 +7704,17 @@ pub fn drawSurfaceRowPass(
     // run at the display rate. Each pass settles it for the present that
     // shows it: a frame planned eased and never presented must not leave a
     // later, unrelated present waiting for a vblank.
-    var ease_moving = paint.root_ease.moving();
+    var ease_moving = paint.root_ease.moving() or paint.root_hease.moving();
     g.vsync_next_present = root_easing;
-    if (root_easing) in.frame.draw_params.root_ease = &paint.root_ease;
+    if (paint.root_ease.easing) {
+        in.frame.draw_params.root_ease = &paint.root_ease;
+    } else if (paint.root_hease.easing) {
+        in.frame.draw_params.root_hease = &paint.root_hease;
+    }
     if (has_layers) for (layers[1..]) |layer| {
         const state = paint.layerState(layer.grid_id) orelse continue;
-        if (state.ease.easing) g.vsync_next_present = true;
-        if (state.ease.moving()) ease_moving = true;
+        if (state.ease.easing or state.hease.easing) g.vsync_next_present = true;
+        if (state.ease.moving() or state.hease.moving()) ease_moving = true;
     };
 
     in.frame.layers = drawn_layers;
@@ -9119,6 +9666,115 @@ test "a layer shift carries the pending damage with the rows" {
     try std.testing.expect(d.rows.isSet(5));
     try std.testing.expect(!d.full);
     try std.testing.expectEqual(@as(i32, 1), d.scroll.?.rows_delta);
+}
+
+test "a layer's sideways shifts add up across commits until a paint takes them" {
+    const alloc = std.testing.allocator;
+    var budget = core.render_layout.Budget{};
+    var tbs = TripleBufferedSurface{};
+    defer tbs.deinit(alloc);
+    const region: hscroll_ease.Region = .{ .row = 0, .rows = 6, .col = 2, .cols = 6 };
+
+    try LayerTestProbe.place(&tbs, alloc, &budget, &.{2}, 6, 0);
+    for (0..6) |r| try LayerTestProbe.writeLayer(&tbs, alloc, 2, @intCast(r), @floatFromInt(r), 6);
+    // The grid's first rows are a row-count change: no shift survives it.
+    try std.testing.expect(tbs.wantsLayerHShift(2));
+    tbs.noteLayerHShift(2, .{ .cols_delta = 1, .region = region });
+    try std.testing.expect(!tbs.wantsLayerHShift(2));
+    tbs.commitFlush(alloc);
+    {
+        var drain = tbs.acquireForPaint(alloc);
+        try std.testing.expectEqual(HShiftDamage.reset, LayerTestProbe.damageFor(drain, 2).?.hshift);
+        _ = LayerTestProbe.unpin(&tbs, &drain);
+    }
+
+    // Two flushes, each resending a row with the view two columns on.
+    for (0..2) |_| {
+        // A grid the open flush has not written is not asked about.
+        try std.testing.expect(tbs.beginFlush(alloc));
+        try std.testing.expect(!tbs.wantsLayerHShift(2));
+        try LayerTestProbe.writeLayer(&tbs, alloc, 2, 3, 30.0, 6);
+        try std.testing.expect(tbs.wantsLayerHShift(2));
+        tbs.noteLayerHShift(2, .{ .cols_delta = 2, .region = region });
+        tbs.commitFlush(alloc);
+    }
+    // A flush with no shift leaves the sum alone.
+    try LayerTestProbe.writeLayer(&tbs, alloc, 2, 4, 40.0, 6);
+    tbs.noteLayerHShift(2, null);
+    tbs.commitFlush(alloc);
+    {
+        var pinned = tbs.acquireForPaint(alloc);
+        try std.testing.expectEqual(
+            HShiftDamage{ .shift = .{ .cols_delta = 4, .region = region } },
+            LayerTestProbe.damageFor(pinned, 2).?.hshift,
+        );
+        _ = LayerTestProbe.unpin(&tbs, &pinned);
+    }
+
+    // A row shift in the same flush wins, whichever the core reports first.
+    try LayerTestProbe.writeLayer(&tbs, alloc, 2, 3, 31.0, 6);
+    tbs.noteLayerHShift(2, .{ .cols_delta = 1, .region = region });
+    try std.testing.expect(tbs.shiftLayerRows(alloc, 2, .{ .row_start = 0, .row_end = 6, .rows_delta = 1, .total_rows = 6, .total_cols = 8 }));
+    tbs.commitFlush(alloc);
+    var pinned = tbs.acquireForPaint(alloc);
+    defer _ = LayerTestProbe.unpin(&tbs, &pinned);
+    try std.testing.expectEqual(HShiftDamage.reset, LayerTestProbe.damageFor(pinned, 2).?.hshift);
+}
+
+test "a sideways seed keeps the text area's row buffers and hands the rows the slot's spares" {
+    const alloc = std.testing.allocator;
+    // Never dereferenced: the plan only moves the pointers.
+    const fake = struct {
+        fn vb(n: usize) *c.ID3D11Buffer {
+            return @ptrFromInt(0x1000 * (n + 1));
+        }
+    };
+    var rows: [4]RowVB = undefined;
+    for (&rows, 0..) |*r, i| r.* = .{ .vb = fake.vb(i), .vb_bytes = 64, .uploaded_slot = @intCast(i), .uploaded_ver = 1, .uploaded_len = 6, .uploaded_origin_row = @intCast(i) };
+    // Row 2 was drawn empty since its buffer was last filled.
+    forgetRowVBContent(&rows[2]);
+
+    var h: GridHEase = .{};
+    defer h.deinit(alloc);
+    const ein: LayerEaseInput = .{ .now_ns = 1, .mousescroll_ver = 3, .mousescroll_hor = 6, .animation = true, .large_jump = .snap };
+    const region: hscroll_ease.Region = .{ .row = 1, .rows = 3, .col = 2, .cols = 20 };
+    var terms: render_pipeline_helpers.HEaseTerms = .{
+        .damage = .{ .shift = .{ .cols_delta = 2, .region = region } },
+        .rows_moved = false,
+        .animation = true,
+        .grid_eases = true,
+        .vertical_moving = false,
+        .grid_rows = 4,
+        .grid_cols = 22,
+    };
+    h.plan(alloc, terms, &rows, ein, 10);
+    try std.testing.expect(h.easing and h.moving());
+    try std.testing.expectEqual([2]u32{ 1, 4 }, h.regionRows(4));
+    try std.testing.expectEqual(@as(i32, 20), h.passes.new_dx_px);
+    try std.testing.expectEqual(@as(i32, 0), h.passes.old_slot);
+    // Row 0 is outside the text area and keeps its buffer; rows 1..3 went
+    // to the slot and wait for an upload.
+    try std.testing.expectEqual(@as(?*c.ID3D11Buffer, fake.vb(0)), rows[0].vb);
+    for (rows[1..], 1..) |r, i| {
+        try std.testing.expectEqual(@as(?*c.ID3D11Buffer, null), r.vb);
+        try std.testing.expectEqual(SLOT_NONE, r.uploaded_slot);
+        try std.testing.expectEqual(@as(?*c.ID3D11Buffer, fake.vb(i)), h.kept[0].items[i - 1].vb);
+    }
+    try std.testing.expectEqual(@as(usize, 6), h.kept[0].items[0].uploaded_len);
+    // The row drawn empty holds no picture to draw.
+    try std.testing.expectEqual(@as(usize, 0), h.kept[0].items[1].uploaded_len);
+
+    // A row shift lands the ease at once; the frame after is still drawn
+    // whole, at rest.
+    terms.damage = .none;
+    terms.rows_moved = true;
+    h.plan(alloc, terms, &rows, ein, 10);
+    try std.testing.expect(h.easing and !h.moving());
+    try std.testing.expectEqual([2]u32{ 0, 0 }, h.regionRows(4));
+    try std.testing.expectEqual(@as(i32, -1), h.passes.old_slot);
+    terms.rows_moved = false;
+    h.plan(alloc, terms, &rows, ein, 10);
+    try std.testing.expect(!h.easing);
 }
 
 test "a commit merges layer damage whose recycled entries differ in length" {

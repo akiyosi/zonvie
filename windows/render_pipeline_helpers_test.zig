@@ -2713,3 +2713,164 @@ test "hscrollbarStripContains: the whole band under the grid, drawn or not, and 
     try std.testing.expect(in_strip(800, 10, .{}, 0, bar_chrome, 400, 0));
 }
 
+const h_region: core.hscroll_ease.Region = .{ .row = 1, .rows = 20, .col = 4, .cols = 40 };
+
+fn hShift(cols_delta: i32) helpers.HShiftDamage {
+    return .{ .shift = .{ .cols_delta = cols_delta, .region = h_region } };
+}
+
+test "mergeHShift: shifts of one text area add up, anything else lands at once" {
+    // Nothing incoming keeps what was there.
+    try std.testing.expectEqual(helpers.HShiftDamage.none, helpers.mergeHShift(.none, .none));
+    try std.testing.expectEqual(hShift(3), helpers.mergeHShift(hShift(3), .none));
+    try std.testing.expectEqual(helpers.HShiftDamage.reset, helpers.mergeHShift(.reset, .none));
+    // The first shift is taken as it is.
+    try std.testing.expectEqual(hShift(3), helpers.mergeHShift(.none, hShift(3)));
+    // Two flushes before one paint: the paint sees their sum.
+    try std.testing.expectEqual(hShift(5), helpers.mergeHShift(hShift(3), hShift(2)));
+    try std.testing.expectEqual(hShift(-1), helpers.mergeHShift(hShift(3), hShift(-4)));
+    // Back where the painted rows are: nothing moved.
+    try std.testing.expectEqual(helpers.HShiftDamage.none, helpers.mergeHShift(hShift(3), hShift(-3)));
+    // The sum saturates instead of trapping.
+    const max = std.math.maxInt(i32);
+    try std.testing.expectEqual(hShift(max), helpers.mergeHShift(hShift(max), hShift(1)));
+    // Another text area: the painted rows are not these rows moved sideways.
+    var other = hShift(1);
+    other.shift.region.col = 6;
+    try std.testing.expectEqual(helpers.HShiftDamage.reset, helpers.mergeHShift(hShift(3), other));
+    // A reset is sticky in either order, so a row shift and a sideways
+    // shift in one flush snap whichever the core reports first.
+    try std.testing.expectEqual(helpers.HShiftDamage.reset, helpers.mergeHShift(hShift(3), .reset));
+    try std.testing.expectEqual(helpers.HShiftDamage.reset, helpers.mergeHShift(.reset, hShift(3)));
+    try std.testing.expectEqual(helpers.HShiftDamage.reset, helpers.mergeHShift(.none, .reset));
+}
+
+fn hTerms(damage: helpers.HShiftDamage) helpers.HEaseTerms {
+    return .{
+        .damage = damage,
+        .rows_moved = false,
+        .animation = true,
+        .grid_eases = true,
+        .vertical_moving = false,
+        .grid_rows = 21,
+        .grid_cols = 44,
+    };
+}
+
+test "hEaseAction: a shift seeds only a grid at rest that animates and holds the text area" {
+    try std.testing.expectEqual(helpers.HEaseAction.keep, helpers.hEaseAction(hTerms(.none)));
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(hTerms(.reset)));
+    try std.testing.expectEqual(helpers.HEaseAction.seed, helpers.hEaseAction(hTerms(hShift(2))));
+
+    // A row shift, a clear or a resize wins over a shift and over nothing.
+    var t = hTerms(hShift(2));
+    t.rows_moved = true;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+    t = hTerms(.none);
+    t.rows_moved = true;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+
+    // A shift that may not animate snaps.
+    t = hTerms(hShift(2));
+    t.animation = false;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+    t = hTerms(hShift(2));
+    t.grid_eases = false;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+    t = hTerms(hShift(2));
+    t.vertical_moving = true;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+    // The vertical ease moving alone does not stop an ease under way.
+    t = hTerms(.none);
+    t.vertical_moving = true;
+    try std.testing.expectEqual(helpers.HEaseAction.keep, helpers.hEaseAction(t));
+
+    // The text area ends exactly at the grid's last row and column: seeds.
+    // One row or column short: the grid the paint holds is not the one the
+    // shift was reported for.
+    t = hTerms(hShift(2));
+    t.grid_rows = 20;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+    t = hTerms(hShift(2));
+    t.grid_cols = 43;
+    try std.testing.expectEqual(helpers.HEaseAction.reset, helpers.hEaseAction(t));
+}
+
+test "hRegionRows: the text area's rows, cut to the rows the paint holds" {
+    try std.testing.expectEqual([2]u32{ 1, 21 }, helpers.hRegionRows(h_region, 30));
+    try std.testing.expectEqual([2]u32{ 1, 21 }, helpers.hRegionRows(h_region, 21));
+    try std.testing.expectEqual([2]u32{ 1, 20 }, helpers.hRegionRows(h_region, 20));
+    try std.testing.expectEqual([2]u32{ 1, 1 }, helpers.hRegionRows(h_region, 1));
+    try std.testing.expectEqual([2]u32{ 0, 0 }, helpers.hRegionRows(h_region, 0));
+    try std.testing.expectEqual([2]u32{ 0, 0 }, helpers.hRegionRows(.{}, 30));
+}
+
+fn hSpan(x0: i32, x1: i32) helpers.XSpanPx {
+    return .{ .x0 = x0, .x1 = x1 };
+}
+
+test "hEasePassSpans: gutter, new rows, kept rows and the right margin partition the grid's columns" {
+    // Text area x: [40, 440) of a grid 500 px wide at surface x 100.
+    var e: core.hscroll_ease.HEase = .{};
+    _ = e.seed(1, .{ .cols_delta = 3, .region = h_region }, 10, 6, .snap);
+    var s = helpers.hEasePassSpans(e.passes(), 100, 100, 600);
+    try std.testing.expectEqual(hSpan(100, 140), s.gutter_left);
+    try std.testing.expectEqual(hSpan(140, 170), s.old);
+    try std.testing.expectEqual(hSpan(170, 540), s.new);
+    try std.testing.expectEqual(hSpan(540, 600), s.gutter_right);
+
+    // The other way the strip opens at the right edge of the text area.
+    e = .{};
+    _ = e.seed(1, .{ .cols_delta = -2, .region = h_region }, 10, 6, .snap);
+    s = helpers.hEasePassSpans(e.passes(), 100, 100, 600);
+    try std.testing.expectEqual(hSpan(100, 140), s.gutter_left);
+    try std.testing.expectEqual(hSpan(140, 520), s.new);
+    try std.testing.expectEqual(hSpan(520, 540), s.old);
+    try std.testing.expectEqual(hSpan(540, 600), s.gutter_right);
+
+    // A grid cut by the surface: every span is cut with it, and one wholly
+    // outside is empty.
+    s = helpers.hEasePassSpans(e.passes(), 100, 150, 530);
+    try std.testing.expect(s.gutter_left.empty());
+    try std.testing.expectEqual(hSpan(150, 520), s.new);
+    try std.testing.expectEqual(hSpan(520, 530), s.old);
+    try std.testing.expect(s.gutter_right.empty());
+
+    // At rest the new rows take the whole text area and nothing is kept.
+    var now: i64 = 1;
+    while (e.moving()) {
+        now += std.time.ns_per_s / 60;
+        e.tick(now);
+    }
+    s = helpers.hEasePassSpans(e.passes(), 100, 100, 600);
+    try std.testing.expectEqual(hSpan(100, 140), s.gutter_left);
+    try std.testing.expectEqual(hSpan(140, 540), s.new);
+    try std.testing.expect(s.old.empty());
+    try std.testing.expectEqual(hSpan(540, 600), s.gutter_right);
+
+    // An inverted clip leaves nothing to draw.
+    s = helpers.hEasePassSpans(e.passes(), 100, 600, 100);
+    try std.testing.expect(s.gutter_left.empty() and s.new.empty() and s.old.empty() and s.gutter_right.empty());
+}
+
+test "cursorRidesHEase: only a cursor inside the text area's rows and columns moves with it" {
+    // Text area: rows [1, 21), x [40, 440) at 10 px a cell.
+    try std.testing.expect(helpers.cursorRidesHEase(1, 40, h_region, 10));
+    try std.testing.expect(helpers.cursorRidesHEase(20, 439.5, h_region, 10));
+    // The winbar row above and the row below.
+    try std.testing.expect(!helpers.cursorRidesHEase(0, 40, h_region, 10));
+    try std.testing.expect(!helpers.cursorRidesHEase(21, 40, h_region, 10));
+    // The gutter and the column right of the text area.
+    try std.testing.expect(!helpers.cursorRidesHEase(1, 39.5, h_region, 10));
+    try std.testing.expect(!helpers.cursorRidesHEase(1, 440, h_region, 10));
+    // No cell width, no text area.
+    try std.testing.expect(!helpers.cursorRidesHEase(1, 40, h_region, 0));
+    try std.testing.expect(!helpers.cursorRidesHEase(0, 0, .{}, 10));
+}
+
+test "wantsHorizontalScrollReport: the bar or the animation, either alone" {
+    try std.testing.expect(!helpers.wantsHorizontalScrollReport(false, false));
+    try std.testing.expect(helpers.wantsHorizontalScrollReport(true, false));
+    try std.testing.expect(helpers.wantsHorizontalScrollReport(false, true));
+    try std.testing.expect(helpers.wantsHorizontalScrollReport(true, true));
+}

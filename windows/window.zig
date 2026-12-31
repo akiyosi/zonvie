@@ -1843,9 +1843,13 @@ fn loadConfigAndApplyCoreOptions(app: *App) void {
     if (app.ext_windows_enabled) core.zonvie_core_set_ext_windows(app.corep, 1);
     core.zonvie_core_set_background_opacity(app.corep, app.config.window.opacity);
     core.zonvie_core_set_blur_enabled(app.corep, if (app.config.window.blur) 1 else 0);
-    // The horizontal bar has nothing to show without the core's sideways
-    // view reports, which are installed when the UI attaches: before start.
-    core.zonvie_core_set_horizontal_scroll_report(app.corep, if (app.config.scrollbar.isHorizontal()) 1 else 0);
+    // Neither the horizontal bar nor a smooth sideways scroll has anything
+    // to go on without the core's sideways view reports, which are installed
+    // when the UI attaches: before start.
+    core.zonvie_core_set_horizontal_scroll_report(
+        app.corep,
+        if (render_helpers.wantsHorizontalScrollReport(app.config.scrollbar.isHorizontal(), app.config.scroll.animation)) 1 else 0,
+    );
     // [performance] sizes: zonvie_core_load_config.
 }
 

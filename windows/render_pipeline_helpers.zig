@@ -2125,6 +2125,160 @@ pub fn mergeLayerScroll(existing: ?LayerScroll, incoming: LayerScroll) LayerScro
 /// identically.
 pub const clampRowsDelta = core.row_scroll.clampRowsDelta;
 
+const hscroll_ease = core.hscroll_ease;
+
+/// Whether the core is asked to report every window's sideways view
+/// (zonvie_core_set_horizontal_scroll_report): the horizontal scrollbar
+/// shows it, and a smooth sideways scroll is seeded from its shifts.
+pub fn wantsHorizontalScrollReport(horizontal_scrollbar: bool, scroll_animation: bool) bool {
+    return horizontal_scrollbar or scroll_animation;
+}
+
+/// What the flushes since the last paint did to one grid's sideways view
+/// (hscroll_ease.zig). A paint, not a flush, seeds the ease on this
+/// frontend: the rows it kept are the GPU buffers of the last frame drawn.
+pub const HShiftDamage = union(enum) {
+    /// The painted rows are still where the view is.
+    none,
+    /// The view moved by this much since the painted rows were committed.
+    shift: hscroll_ease.Shift,
+    /// The committed rows are not the painted rows moved sideways: a row
+    /// shift, a resize, another text area.
+    reset,
+};
+
+/// Fold `incoming`, a later flush's report (or a later report of the same
+/// flush), into `existing`. Commutative in `reset`, so the order the core
+/// reports a row shift and a sideways shift in does not matter.
+pub fn mergeHShift(existing: HShiftDamage, incoming: HShiftDamage) HShiftDamage {
+    const add = switch (incoming) {
+        .none => return existing,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    const had = switch (existing) {
+        .none => return incoming,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    if (!had.region.eql(add.region)) return .reset;
+    const sum = had.cols_delta +| add.cols_delta;
+    if (sum == 0) return .none;
+    return .{ .shift = .{ .cols_delta = sum, .region = had.region } };
+}
+
+pub const HEaseAction = enum {
+    /// Leave the ease and its kept frames as they are.
+    keep,
+    /// Land at once and drop the kept frames.
+    reset,
+    /// Hand the shift to HEase.seed.
+    seed,
+};
+
+pub const HEaseTerms = struct {
+    damage: HShiftDamage,
+    /// The paint consumed a row shift of the grid, its row count changed, or
+    /// its placement did.
+    rows_moved: bool,
+    /// config.scroll.animation.
+    animation: bool,
+    /// The grid is one whose vertical scrolls ease (GridEase.plan).
+    grid_eases: bool,
+    /// The grid's vertical ease has not come to rest.
+    vertical_moving: bool,
+    /// The rows and columns the paint holds for the grid.
+    grid_rows: usize,
+    grid_cols: usize,
+};
+
+/// What a paint does with a grid's sideways ease before its row buffers
+/// follow the committed rows. Vertical wins: the two never run together.
+pub fn hEaseAction(t: HEaseTerms) HEaseAction {
+    if (t.rows_moved) return .reset;
+    const shift = switch (t.damage) {
+        .none => return .keep,
+        .reset => return .reset,
+        .shift => |s| s,
+    };
+    if (!t.animation or !t.grid_eases or t.vertical_moving) return .reset;
+    const r = shift.region;
+    if (@as(u64, r.row) + r.rows > t.grid_rows or @as(u64, r.col) + r.cols > t.grid_cols) return .reset;
+    return .seed;
+}
+
+/// The rows [start, end) of `region`, cut to `row_limit` rows.
+pub fn hRegionRows(region: hscroll_ease.Region, row_limit: usize) [2]u32 {
+    if (region.empty()) return .{ 0, 0 };
+    const limit: u64 = row_limit;
+    const start: u64 = @min(region.row, limit);
+    const end: u64 = @min(@as(u64, region.row) + region.rows, limit);
+    return .{ @intCast(start), @intCast(end) };
+}
+
+/// Half-open, in pixels of the surface a scissor is set in.
+pub const XSpanPx = struct {
+    x0: i32 = 0,
+    x1: i32 = 0,
+
+    pub fn empty(self: XSpanPx) bool {
+        return self.x1 <= self.x0;
+    }
+};
+
+/// The four column spans the text area's rows are drawn under while a
+/// sideways ease draws them: disjoint, and together the grid's columns
+/// inside the clip, so no pass paints over another.
+pub const HEasePassSpans = struct {
+    /// Left of the text area: drawn in place.
+    gutter_left: XSpanPx,
+    /// Right of the text area: drawn in place.
+    gutter_right: XSpanPx,
+    /// The committed rows, translated by Passes.new_dx_px.
+    new: XSpanPx,
+    /// The kept rows of Passes.old_slot, translated by Passes.old_dx_px;
+    /// the background when no frame covers it.
+    old: XSpanPx,
+};
+
+/// `p`'s clips, which are pixels from the grid's left edge, as spans of the
+/// surface: `grid_left_px` is where the grid's column 0 is drawn, and
+/// [`clip_x0_px`, `clip_x1_px`) the columns the grid may draw in.
+pub fn hEasePassSpans(p: hscroll_ease.Passes, grid_left_px: i32, clip_x0_px: i32, clip_x1_px: i32) HEasePassSpans {
+    const text_x0 = @min(p.new_clip_x0_px, p.old_clip_x0_px);
+    const text_x1 = @max(p.new_clip_x1_px, p.old_clip_x1_px);
+    const C = struct {
+        left: i32,
+        lo: i32,
+        hi: i32,
+        fn span(c: @This(), x0: i32, x1: i32) XSpanPx {
+            const s: XSpanPx = .{ .x0 = @max(c.lo, c.left +| x0), .x1 = @min(c.hi, c.left +| x1) };
+            return if (s.empty()) .{} else s;
+        }
+    };
+    const c: C = .{ .left = grid_left_px, .lo = clip_x0_px, .hi = clip_x1_px };
+    const left: XSpanPx = .{ .x0 = clip_x0_px, .x1 = @min(clip_x1_px, grid_left_px +| text_x0) };
+    const right: XSpanPx = .{ .x0 = @max(clip_x0_px, grid_left_px +| text_x1), .x1 = clip_x1_px };
+    return .{
+        .gutter_left = if (left.empty()) .{} else left,
+        .gutter_right = if (right.empty()) .{} else right,
+        .new = c.span(p.new_clip_x0_px, p.new_clip_x1_px),
+        .old = c.span(p.old_clip_x0_px, p.old_clip_x1_px),
+    };
+}
+
+/// Whether the cursor moves with a sideways ease of `region`: it sits on
+/// one of the region's rows, and its left edge, `cursor_x_px` from the
+/// grid's left edge, inside the text columns.
+pub fn cursorRidesHEase(cursor_row: u32, cursor_x_px: f32, region: hscroll_ease.Region, cell_w_px: i32) bool {
+    if (cell_w_px <= 0 or region.empty()) return false;
+    if (cursor_row < region.row or cursor_row - region.row >= region.rows) return false;
+    const w: f64 = @floatFromInt(cell_w_px);
+    const x0 = @as(f64, @floatFromInt(region.col)) * w;
+    const x1 = (@as(f64, @floatFromInt(region.col)) + @as(f64, @floatFromInt(region.cols))) * w;
+    return cursor_x_px >= x0 and cursor_x_px < x1;
+}
+
 fn swapRowBits(bits: *std.DynamicBitSetUnmanaged, a: usize, b: usize) void {
     const av = bits.isSet(a);
     const bv = bits.isSet(b);

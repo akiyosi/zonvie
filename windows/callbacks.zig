@@ -825,7 +825,12 @@ fn storeLiveExternalRowLocked(app: *App, ext_win: *app_mod.ExternalWindow, call:
             // External windows own a separate pool, so they need the
             // same layout/peak observations as the main grid above.
             ext_win.surf.tbs.pool.noteLayoutWidth(total_cols);
-            if (!ext_win.surf.tbs.writeFlushRow(app.alloc, row_start, if (verts_ptr) |p| p[0..vert_count] else &.{})) failFlush(app);
+            if (!ext_win.surf.tbs.writeFlushRow(app.alloc, row_start, if (verts_ptr) |p| p[0..vert_count] else &.{})) {
+                failFlush(app);
+            } else if (!ext_win.surf.tbs.flush_root_hshift_asked) {
+                // As storeMainSurfaceLayerRowLocked asks for a layer.
+                ext_win.surf.tbs.noteRootHShift(flushHorizontalShiftLocked(app, grid_id));
+            }
         }
     } else if (row_count == 0) {
         // A zero-cell layout (zonvie_core.h): no row content survives.
@@ -3052,6 +3057,9 @@ fn storeMainSurfaceLayerRowLocked(
     if (!opened) return true;
     const tbs = if (ext) |host| &host.surf.tbs else &app.surf.tbs;
     const accepted = tbs.writeLayerRow(app.alloc, grid_id, row, verts, total_rows);
+    // The grid's rows are being replaced: ask once per flush whether its
+    // view moved sideways with them, for the paint that eases it.
+    if (accepted and tbs.wantsLayerHShift(grid_id)) tbs.noteLayerHShift(grid_id, flushHorizontalShiftLocked(app, grid_id));
     traceRender(app, "event=row_staged grid={d} row={d} accepted={}\n", .{ grid_id, row, accepted });
     if (!accepted) {
         // The write set is cancelled with the flush, so the layer keeps its
@@ -3060,6 +3068,14 @@ fn storeMainSurfaceLayerRowLocked(
         failFlush(app);
     }
     return true;
+}
+
+/// What the flush being committed shifted `grid_id`'s text area sideways
+/// by, or null. Only from a row callback: the core reads its grid state
+/// unlocked (zonvie_core_grid_horizontal_shift_locked).
+fn flushHorizontalShiftLocked(app: *App, grid_id: i64) ?core.hscroll_ease.Shift {
+    var shift: core.hscroll_ease.Shift = .{};
+    return if (core.zonvie_core_grid_horizontal_shift_locked(app.corep, grid_id, &shift)) shift else null;
 }
 
 pub fn onCallbackError(ctx: ?*anyopaque, code: u32, component: [*]const u8, component_len: usize) callconv(.c) void {
