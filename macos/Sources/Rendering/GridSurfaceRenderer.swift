@@ -5468,7 +5468,9 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 &u, layers: layerSnapshot, rootGridId: Self.rootGridId,
                 rootRows: layerSnapshot.first(where: { $0.layer.gridId == Self.rootGridId })?.layer.rows ?? 0,
                 rootHasFont: false,
-                gridOrigin: .zero, cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
+                // The layers' origins are relative to the root, which the
+                // inset (title band, sidebar) sets in from the drawable.
+                gridOrigin: CGPoint(x: inset.left, y: inset.top), cellWidthPx: cellWidthPx, cellHeightPx: cellHeightPx,
                 scratch: &shaderLayerScratch)
             return u
         }
