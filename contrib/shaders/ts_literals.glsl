@@ -15,7 +15,15 @@
 // The captures below need no marker from Zonvie's Tree-sitter layer: any
 // buffer with Tree-sitter highlighting carries them.
 //
+// On a translucent window ([shaders] preserve_alpha) what is painted over a
+// literal is as translucent as the cell's own ground, so the letters it
+// covers leave no trace.
+//
 // @zonvie-hl-groups: @boolean @number @string
+
+// The output's alpha is this shader's: a cell painted over no longer has
+// the alpha of the glyph that was there.
+#define ZONVIE_SHADER_ALPHA 1
 
 const uint BOOLEAN = 1u; // the cell is part of a Boolean literal
 const uint NUMBER = 2u; // ... of a number
@@ -50,6 +58,14 @@ float tsInk(vec3 pix, ivec2 c) {
 }
 
 // ---- the effect ----
+
+float tsMul; // a colour times this is that colour as the frame has it on the cell's ground
+float tsGroundA; // the alpha of the cell's ground in the frame
+
+// A colour painted over a cell, as the frame would have it.
+vec4 tsOut(vec3 c) {
+    return vec4(c * tsMul, tsGroundA);
+}
 
 bool tsHas(ivec2 c, uint bit) {
     return c.x >= 0 && (zonvieCellGroupsAt(c) & bit) != 0u;
@@ -194,6 +210,12 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     if (iCursorVisible != 0 && cell == tsCursorCell(iCurrentCursor)) return;
     uint g = zonvieCellGroupsAt(cell);
     vec3 paper = zonvieCellBgAt(cell);
+    // The cell's ground as the frame has it, read at the cell's corner where
+    // no glyph reaches: on a translucent window it is not the opaque colour.
+    vec4 ground = texture(iChannel0, (cellMin + vec2(1.0)) / iResolution.xy);
+    float paper_sum = dot(paper, vec3(1.0));
+    tsMul = paper_sum > 0.02 ? max(dot(ground.rgb, vec3(1.0)) / paper_sum, 0.02) : 1.0;
+    tsGroundA = ground.a;
 
     if ((g & BOOLEAN) != 0u) {
         int x0, len;
@@ -222,9 +244,10 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         if (cell.x - x0 == SWITCH_CELLS && (after == 0x2Cu || after == 0x3Bu) &&
             !tsCursorIn(cell.y, x0, x0 + len)) {
             vec2 from = fragCoord + vec2(float(x0 + len - cell.x) * cs.x, 0.0);
-            col = texture(iChannel0, from / iResolution.xy).rgb;
+            fragColor = texture(iChannel0, from / iResolution.xy);
+            return;
         }
-        fragColor = vec4(col, base.a);
+        fragColor = tsOut(col);
         return;
     }
 
@@ -234,7 +257,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         int x0, len;
         if (tsBoolAt(cell - ivec2(1, 0), x0, len) >= 0 && x0 + len == cell.x &&
             !tsEditing(cell.y, x0, x0 + len - 1) && !tsCursorIn(cell.y, x0, x0 + len)) {
-            fragColor = vec4(paper, base.a);
+            fragColor = tsOut(paper);
         }
         return;
     }
@@ -244,7 +267,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         float v = tsUnitAt(cell, x0);
         if (v < 0.0 || cell.x != x0 || tsEditing(cell.y, x0, x0 + 6)) return;
         vec3 col = tsDial(fragCoord, cellMin + vec2(0.5 * cs.x, 0.52 * cs.y), DIAL_R * cs.x, v, paper, zonvieCellFgAt(cell));
-        fragColor = vec4(col, base.a);
+        fragColor = tsOut(col);
         return;
     }
 
@@ -258,11 +281,11 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         // The code is printed in whichever of black and white stands out;
         // the quotes are the chip's ends and are not printed.
         int k = cell.x - q;
-        float ink = (k >= 1 && k <= 7) ? tsInk(base.rgb, cell) : 0.0;
+        float ink = (k >= 1 && k <= 7) ? tsInk(base.rgb / tsMul, cell) : 0.0;
         vec3 print = dot(rgb, vec3(0.2126, 0.7152, 0.0722)) > 0.55 ? vec3(0.08) : vec3(1.0);
         vec3 chip = mix(rgb, print, ink);
         float rim = tsCover(d) * smoothstep(-AA_PX, AA_PX, d + max(2.0, 0.035 * cs.y));
         chip = mix(chip, mix(rgb, iForegroundColor, CHIP_EDGE), rim);
-        fragColor = vec4(mix(paper, chip, tsCover(d)), base.a);
+        fragColor = tsOut(mix(paper, chip, tsCover(d)));
     }
 }
