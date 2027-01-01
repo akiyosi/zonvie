@@ -513,8 +513,9 @@ final class ViewController: NSViewController {
     /// past the padding.
     private func setGridArea(left: CGFloat, right: CGFloat, top: CGFloat, column: CGFloat) {
         // Split islands: the core lays the cards out in the whole area the
-        // chrome leaves (it takes the margin, paddings and gaps itself), and
-        // the renderer draws the cards it reports instead of one editor card.
+        // chrome leaves (it takes the margin, paddings and gaps itself, but
+        // for the top margin under a band: splitAreaTopPt), and the renderer
+        // draws the cards it reports instead of one editor card.
         let splitIslands = titlebarLayout.island && ZonvieConfig.shared.window.splitIslands
         terminalView.splitIslandsEnabled = splitIslands
         guard titlebarLayout.island, !splitIslands else {
@@ -525,7 +526,8 @@ final class ViewController: NSViewController {
             let rightPt = splitIslands && column > 0
                 ? max(0, right + column + EditorCardLayout.scrollbarGapPt - EditorCardLayout.marginPt)
                 : right + column
-            terminalView.gridInsetsPt = (left, rightPt, top, 0)
+            let topPt = splitIslands ? EditorCardLayout.splitAreaTopPt(areaTopPt: top) : top
+            terminalView.gridInsetsPt = (left, rightPt, topPt, 0)
             return
         }
         let l = EditorCardLayout(area: EdgeInsetsPt(left: left, right: right, top: top), columnPt: column)

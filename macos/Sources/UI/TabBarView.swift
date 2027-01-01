@@ -242,6 +242,15 @@ struct EditorCardLayout: Equatable {
         scrollbar = EdgeInsetsPt(right: card.right + gap, top: grid.top, bottom: grid.bottom)
     }
 
+    /// The top inset to hand the core under split islands, for an area
+    /// starting `areaTopPt` below the surface top. The core puts its margin
+    /// above the top cards; this takes it back, so they start where the one
+    /// editor card does (`card.top`): a band above already holds them off.
+    static func splitAreaTopPt(areaTopPt: CGFloat) -> CGFloat {
+        precondition(areaTopPt >= 0)
+        return max(areaTopPt, marginPt) - marginPt
+    }
+
     /// The border from the card's bg (0xRRGGBB).
     static func borderRGB(bgRGB: UInt32) -> UInt32 {
         let r = CGFloat((bgRGB >> 16) & 0xFF), g = CGFloat((bgRGB >> 8) & 0xFF), b = CGFloat(bgRGB & 0xFF)
