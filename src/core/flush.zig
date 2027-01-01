@@ -4868,6 +4868,13 @@ fn updateSplitLayout(self: *Core, entries: []const GridEntry, grid_rows: u32, gr
     }
 }
 
+/// The cells of grid 1 a split window covers: win_pos' frame. A window with a
+/// font of its own (grid_font.zig) has a grid of other cells in that frame;
+/// `grid_cells`, the grid's size, stands in until a win_pos has been seen.
+fn splitFrameCells(g: *const grid_mod.Grid, grid_id: i64, grid_cells: grid_mod.WinFrame) grid_mod.WinFrame {
+    return g.win_frames.get(grid_id) orelse grid_cells;
+}
+
 /// updateSplitLayout's first step: the split windows' own layout into
 /// `core.split_layout`, or the reason there is none (null with no window
 /// yet, which is no fault).
@@ -4878,7 +4885,8 @@ fn layoutSplitWindows(self: *Core, entries: []const GridEntry, grid_rows: u32, g
         const pos = self.grid.win_pos.get(ent.grid_id) orelse continue;
         const sg = self.grid.sub_grids.get(ent.grid_id) orelse continue;
         if (n == split_islands.max_splits) return error.TooManySplits;
-        self.split_rects[n] = .{ .grid_id = ent.grid_id, .row = pos.row, .col = pos.col, .rows = sg.rows, .cols = sg.cols, .has_status = false };
+        const frame = splitFrameCells(&self.grid, ent.grid_id, .{ .rows = sg.rows, .cols = sg.cols });
+        self.split_rects[n] = .{ .grid_id = ent.grid_id, .row = pos.row, .col = pos.col, .rows = frame.rows, .cols = frame.cols, .has_status = false };
         n += 1;
     }
     if (n == 0) return null;
@@ -21816,6 +21824,37 @@ test "split islands do not republish the cards when another window draws last" {
     try std.testing.expect(emitSurfaceCards(&core));
     try std.testing.expectEqual(@as(usize, 1), Sink.calls);
     try std.testing.expectEqual(@as(i64, 2), core.split_rects[0].grid_id);
+}
+
+test "a split window with a font of its own keeps its frame's card" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    core.cell_w_px = 10;
+    core.cell_h_px = 20;
+    try core.grid.resize(30, 81);
+    try core.grid.resizeGrid(2, 28, 40);
+    try core.grid.resizeGrid(3, 28, 40);
+    try core.grid.win_pos.put(core.alloc, 2, .{ .row = 0, .col = 0, .anchor_grid = 1 });
+    try core.grid.win_pos.put(core.alloc, 3, .{ .row = 0, .col = 41, .anchor_grid = 1 });
+    core.grid.noteWinFrame(2, 1000, 28, 40);
+    core.grid.noteWinFrame(3, 1001, 28, 40);
+    try core.grid.win_layer.put(core.alloc, 2, .{ .zindex = 0, .compindex = 0, .order = 1 });
+    try core.grid.win_layer.put(core.alloc, 3, .{ .zindex = 0, .compindex = 0, .order = 2 });
+    core.split_islands_cfg = .{ .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+
+    _ = collectSurfaceLayers(&core, 1);
+    const plain = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 2), plain.cards_len);
+
+    // Window 2 takes a font 1.25 times the global one: Neovim keeps its
+    // frame (win_pos) and resizes its grid to the cells that fit it.
+    try core.grid.resizeGrid(2, 22, 32);
+    _ = collectSurfaceLayers(&core, 1);
+    const fonted = core.split_layout.?;
+    try std.testing.expectEqual(@as(usize, 2), fonted.cards_len);
+    try std.testing.expectEqual(plain.cardFor(2).?, fonted.cardFor(2).?);
+    try std.testing.expectEqual(plain.cardFor(3).?, fonted.cardFor(3).?);
+    try std.testing.expectEqual(@as(?split_islands.Fallback, null), core.split_refused);
 }
 
 test "mainGridSize leaves the split layout's gaps out of the grid" {
