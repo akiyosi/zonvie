@@ -31,14 +31,22 @@
 // longer correspond, as the windows themselves do not, and no ribbons are
 // drawn.
 //
-// Needs two windows side by side, the right one reaching the last column,
-// on an opaque background; the last row of the grid is taken to be the
-// command line and left alone, and at most MAX_ROWS rows are laid out. The
+// On a translucent window ([shaders] preserve_alpha) a line keeps its own
+// alpha where it is moved to; what the page leaves blank, the ribbons and
+// the border lines are as translucent as the paper.
+//
+// Needs two windows side by side, the right one reaching the last column;
+// the last row of the grid is taken to be the command line and left alone,
+// and at most MAX_ROWS rows are laid out. The
 // ribbons take the divider's column and the right window's columns before
 // its text, so signs there are hidden. This shader moves pixels, so the
 // mouse still addresses the page as Neovim laid it out.
 //
 // @zonvie-hl-groups: DiffAdd DiffChange DiffDelete DiffText DiffTextAdd WinSeparator
+
+// The output's alpha is this shader's: it moves pixels, so the alpha under
+// a pixel is not the alpha of what is drawn there.
+#define ZONVIE_SHADER_ALPHA 1
 
 const uint DEL = 4u; // a filler row: the other side has a line here
 const uint DIFF = 1u | 2u | 4u | 8u | 16u;
@@ -61,6 +69,14 @@ const int MAX_ROWS = 62; // rows of a window the page is laid out over
 const int GONE_ROWS = 6; // lines on their way out that are looked at, at most
 const int REACH = 110; // cells searched for the divider
 const int EDGE_CELLS = 6; // cells searched for where a changed row's colour begins
+
+// The two windows' cell lattices. Under island_mode = "split" each window
+// is a card with a lattice of its own; otherwise the two are the same.
+vec2 dfOrgL; // where the left window's column 0 begins
+vec2 dfOrgR; // where the right window's columns are counted from
+int dfFirstR; // the first column that is on the right window's lattice
+vec4 dfPaper; // plain paper as the frame has it, its alpha under 1 on a translucent window
+float dfMul; // a colour times this is that colour as the frame has it at the paper's alpha
 
 // A filler row's share of its height.
 const float FILL_K = STYLE == 1 ? 0.0 : 1.0;
@@ -95,9 +111,20 @@ float dfScroll(int col, int row) {
     return texelFetch(iRowOffset, ivec2(col, row), 0).r;
 }
 
+// The frame at a pixel.
+vec4 dfTexel(vec2 px) {
+    return texture(iChannel0, px / iResolution.xy);
+}
+
+// A colour as the frame has it at the paper's alpha.
+vec4 dfInk(vec3 c) {
+    return vec4(c * dfMul, dfPaper.a);
+}
+
 // The frame inside column col, `ax` of the way across the cell, y below the grid's top.
 vec3 dfFrame(int col, float ax, float y) {
-    return texture(iChannel0, (iGridOrigin + vec2((float(col) + ax) * iCellSize.x, y)) / iResolution.xy).rgb;
+    float x0 = col >= dfFirstR ? dfOrgR.x : dfOrgL.x;
+    return dfTexel(vec2(x0 + (float(col) + ax) * iCellSize.x, iGridOrigin.y + y)).rgb / dfMul;
 }
 
 // The ground of a line on its way out, drawn over y0..y1, in column col:
@@ -242,7 +269,7 @@ Page dfPage(int last, int rows, float tall) {
         float y1 = clamp(float(i + 1) * cs.y + p.off, 0.0, tall);
         if (y1 - y0 < 3.0) continue;
         vec3 ground = dfGoneGround(last, p.first + i, y0, y1);
-        if (distance(ground, iBackgroundColor) <= TINTED) continue;
+        if (distance(ground, dfPaper.rgb / dfMul) <= TINTED) continue;
         bool filler = filler_row < 64
             ? distance(ground, zonvieCellBgAt(ivec2(last, filler_row))) < SAME
             : dfGoneFiller(last, float(i) * cs.y + p.off, y0, y1, ground);
@@ -291,9 +318,9 @@ float dfLine(float d) {
 }
 
 // The space between the windows (STYLE 1), x0..x1: each change's ribbon
-// from where it is on the left page to where it is on the right one.
-vec3 dfGutter(vec2 at, float x, float x0, float x1, Page l, Page r, int last_l, int last_r, int rows, float tall) {
-    vec3 paper = iBackgroundColor;
+// from where it is on the left page to where it is on the right one, over
+// `paper`, as the frame has them.
+vec4 dfGutter(vec2 at, float x, float x0, float x1, Page l, Page r, int last_l, int last_r, int rows, float tall, vec4 paper) {
     // While they scroll the two windows are not always drawn at the same
     // height, and a row boundary can fall between them: row i of the left
     // page is level with row i + k of the right one.
@@ -325,10 +352,10 @@ vec3 dfGutter(vec2 at, float x, float x0, float x1, Page l, Page r, int last_l, 
     float bottom = mix(dfTop(l, next, tall), dfTop(r, clamp(next + k, 0, r.n), tall), t);
     if (at.y < top) i = -1; // above the pages
     bool change = dfBit(ulo, uhi, i);
-    vec3 col = paper;
+    vec4 col = paper;
     if (change) {
-        col = dfChangeColour(l, r, i, i + k, last_l, last_r, rows, tall);
-        col = mix(col, dfAccent(col), RIBBON);
+        vec3 c = dfChangeColour(l, r, i, i + k, last_l, last_r, rows, tall);
+        col = dfInk(mix(c, dfAccent(c), RIBBON));
     }
     // The border lines, where a change begins and ends.
     float d = 1e4;
@@ -342,7 +369,7 @@ vec3 dfGutter(vec2 at, float x, float x0, float x1, Page l, Page r, int last_l, 
         d = below;
         edge = change ? i : i + 1;
     }
-    if (edge >= 0) col = mix(col, dfAccent(dfChangeColour(l, r, edge, edge + k, last_l, last_r, rows, tall)), dfLine(d));
+    if (edge >= 0) col = mix(col, dfInk(dfAccent(dfChangeColour(l, r, edge, edge + k, last_l, last_r, rows, tall))), dfLine(d));
     return col;
 }
 
@@ -351,27 +378,49 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     fragColor = base;
 
     vec2 cs = iCellSize;
-    vec2 org = iGridOrigin;
     int rows = min(iRootRows - 1, MAX_ROWS);
     if (cs.x <= 0.0 || rows <= 0) return;
-    vec2 at = fragCoord - org;
+    // Each window's lattice, asked for at the frame's left and right edges.
+    dfOrgL = zonvieGridOriginAt(vec2(0.5, fragCoord.y));
+    dfOrgR = zonvieGridOriginAt(vec2(iResolution.x - 0.5, fragCoord.y));
+    bool cards = dfOrgR.x != dfOrgL.x;
+    float org_y = iGridOrigin.y;
+    vec2 at = vec2(fragCoord.x - dfOrgL.x, fragCoord.y - org_y);
     float tall = float(rows) * cs.y;
     if (at.x < 0.0 || at.y < 0.0 || at.y >= tall) return;
 
     // The divider, looked for from the middle of the first row.
     int s = dfSep(ivec2(int(0.5 * iResolution.x / cs.x), 0));
     if (s < 1) return;
-    float sep_l = org.x + float(s) * cs.x;
-    float sep_r = sep_l + cs.x;
+    dfFirstR = s;
+    float sep_l = dfOrgL.x + float(s) * cs.x; // where the left window's cells end
+    float sep_r = dfOrgR.x + float(s + 1) * cs.x; // where the right window's begin
     bool left = fragCoord.x < sep_l;
     int last_l = s - 1;
-    // The grid can end before the frame does (a scrollbar strip beside it).
-    int last_r = min(int((iResolution.x - org.x) / cs.x), textureSize(iCellText, 0).x) - 1;
-    vec3 paper = iBackgroundColor;
+    // The grid can end before the frame does (a scrollbar strip beside it,
+    // a card's edge).
+    int last_r = min(int((iResolution.x - dfOrgR.x) / cs.x), textureSize(iCellText, 0).x) - 1;
+    if (cards && fragCoord.x >= dfOrgR.x + float(last_r + 1) * cs.x) return;
+    // Plain paper, read from the frame at the corner of a cell that has the
+    // default ground, where no glyph reaches: on a translucent window it is
+    // not the opaque background colour.
+    dfPaper = vec4(iBackgroundColor, 1.0);
+    dfMul = 1.0;
+    float bg_sum = dot(iBackgroundColor, vec3(1.0));
+    for (int r = 0; r < rows; ++r) {
+        if (distance(zonvieCellBgAt(ivec2(last_l, r)), iBackgroundColor) > 0.004) continue;
+        // Where the row is drawn this frame, which a scroll moves.
+        float y = float(r) * cs.y + dfScroll(last_l, r);
+        if (y < 0.0 || y > tall - cs.y) continue;
+        dfPaper = dfTexel(vec2(dfOrgL.x + (float(last_l) + 0.06) * cs.x, org_y + y + 0.06 * cs.y));
+        if (bg_sum > 0.02) dfMul = max(dot(dfPaper.rgb, vec3(1.0)) / bg_sum, 0.02);
+        break;
+    }
+    vec4 paper = dfPaper;
     if (STYLE == 0 && !left && fragCoord.x < sep_r) return; // the divider keeps its place
 
     Page page;
-    float text_x = left ? org.x : sep_r; // where the window's lines shrink towards
+    float text_x = left ? dfOrgL.x : sep_r; // where the window's lines shrink towards
     if (left) {
         page = dfPage(last_l, rows, tall);
     } else {
@@ -385,12 +434,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
                 if (fragCoord.x < sep_r) return; // no change in view: the divider stays
             } else {
                 for (int k = 0; k < EDGE_CELLS; ++k) {
-                    text_x = org.x + float(s + 1 + k) * cs.x;
+                    text_x = dfOrgR.x + float(s + 1 + k) * cs.x;
                     if ((dfGroups(s + 1 + k, ref) & DIFF) != 0u) break;
                 }
                 if (fragCoord.x < text_x) {
                     Page other = dfPage(last_l, rows, tall);
-                    fragColor = vec4(dfGutter(at, fragCoord.x, sep_l, text_x, other, page, last_l, last_r, rows, tall), base.a);
+                    // Between two cards the frame stays as it is, their edges
+                    // and the gap; only the ribbons cross it.
+                    vec4 ground = cards && fragCoord.x < sep_r ? base : paper;
+                    fragColor = dfGutter(at, fragCoord.x, sep_l, text_x, other, page, last_l, last_r, rows, tall, ground);
                     return;
                 }
             }
@@ -400,7 +452,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
     int i = dfRowAt(page, at.y, tall);
     bool on_page = at.y >= page.top && i < page.n;
-    vec3 pix = paper; // above and below the page
+    vec4 pix = paper; // above and below the page
     if (on_page) {
         bool change = dfBit(page.blo, page.bhi, i);
         bool filler = dfBit(page.flo, page.fhi, i);
@@ -413,15 +465,15 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
         // Each window shrinks towards the left edge of its lines.
         float sx = text_x + (fragCoord.x - text_x) / scale;
         bool off_line = left ? sx >= sep_l : sx >= iResolution.x;
-        if (!off_line) pix = texture(iChannel0, vec2(sx, org.y + src_y) / iResolution.xy).rgb;
+        if (!off_line) pix = dfTexel(vec2(sx, org_y + src_y));
         if (filler && !off_line) {
             // A filler row: its dashes go, its colour is thinned.
-            ivec2 cell = ivec2(int((sx - org.x) / cs.x), row);
+            ivec2 cell = ivec2(int((sx - (left ? dfOrgL.x : dfOrgR.x)) / cs.x), row);
             if (row < 0 || row >= rows) {
                 // On its way out: the row's coloured part is whatever is not paper.
-                if (distance(pix, paper) > TINTED) pix = mix(paper, dfGoneGround(last, row, row_y0, row_y1), FILLER);
+                if (distance(pix.rgb, paper.rgb) > TINTED * dfMul) pix = mix(paper, dfInk(dfGoneGround(last, row, row_y0, row_y1)), FILLER);
             } else if ((zonvieCellGroupsAt(cell) & DEL) != 0u) {
-                pix = mix(paper, zonvieCellBgAt(cell), FILLER);
+                pix = mix(paper, dfInk(zonvieCellBgAt(cell)), FILLER);
             }
         }
         if (!change && !filler) pix = mix(pix, paper, FADE);
@@ -446,20 +498,21 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
             edge = change ? at_i : at_i + 1;
         }
         int row = page.first + edge;
-        float line_x = left ? org.x : text_x;
-        if (left && edge >= 0 && fragCoord.x < org.x + float(EDGE_CELLS + 2) * cs.x && row >= 0 && row < rows) {
+        float line_x = left ? dfOrgL.x : text_x;
+        if (left && edge >= 0 && fragCoord.x < dfOrgL.x + float(EDGE_CELLS + 2) * cs.x && row >= 0 && row < rows) {
             // The line begins where the row's colour does.
             line_x = 1e4;
             for (int k = 0; k < EDGE_CELLS; ++k) {
-                if ((dfGroups(k, row) & DIFF) != 0u) { line_x = org.x + float(k) * cs.x; break; }
+                if ((dfGroups(k, row) & DIFF) != 0u) { line_x = dfOrgL.x + float(k) * cs.x; break; }
             }
         }
         if (edge >= 0 && row >= 0 && row < rows && fragCoord.x >= line_x) {
             // In the colour of the window that has a line there.
             bool mine = dfBit(page.blo, page.bhi, edge);
             vec3 ground = zonvieCellBgAt(ivec2(mine ? last : (left ? last_r : last_l), row));
-            pix = mix(pix, dfAccent(ground), dfLine(d));
+            vec4 ink = dfInk(dfAccent(ground));
+            pix = mix(pix, vec4(ink.rgb, max(ink.a, pix.a)), dfLine(d));
         }
     }
-    fragColor = vec4(pix, base.a);
+    fragColor = pix;
 }

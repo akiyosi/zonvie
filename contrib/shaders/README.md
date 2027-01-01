@@ -315,9 +315,9 @@ Tuning, at the top of the file:
 
 Limits:
 
-- Two windows side by side, the right one reaching the last column, on an
-  opaque window background. The last row of the grid is taken to be the
-  command line. At most 62 rows are laid out.
+- Two windows side by side, the right one reaching the last column. The
+  last row of the grid is taken to be the command line. At most 62 rows are
+  laid out.
 - Leaving the rows of dashes out makes a page shorter than its window by
   that many rows; the rest of the window is blank.
 - The ribbons take the divider's column and the right window's sign and
