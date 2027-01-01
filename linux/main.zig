@@ -1914,18 +1914,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 ssh_identity = args[i];
             }
         } else if (std.mem.startsWith(u8, arg, "--devcontainer=")) {
-            devcontainer = .{ .workspace = arg["--devcontainer=".len..] };
+            devcontainer = .{ .workspace = cli.shellCwdPath(aa, "--devcontainer", arg["--devcontainer=".len..]) catch return 1 };
         } else if (std.mem.eql(u8, arg, "--devcontainer")) {
             if (core.frontend_rules.cliNextIsValue(next)) {
                 i += 1;
-                devcontainer = .{ .workspace = args[i] };
+                devcontainer = .{ .workspace = cli.shellCwdPath(aa, "--devcontainer", args[i]) catch return 1 };
             }
         } else if (std.mem.startsWith(u8, arg, "--devcontainer-config=")) {
-            devcontainer_config = arg["--devcontainer-config=".len..];
+            devcontainer_config = cli.shellCwdPath(aa, "--devcontainer-config", arg["--devcontainer-config=".len..]) catch return 1;
         } else if (std.mem.eql(u8, arg, "--devcontainer-config")) {
             if (core.frontend_rules.cliNextIsValue(next)) {
                 i += 1;
-                devcontainer_config = args[i];
+                devcontainer_config = cli.shellCwdPath(aa, "--devcontainer-config", args[i]) catch return 1;
             }
         } else if (std.mem.eql(u8, arg, "--devcontainer-rebuild")) {
             devcontainer_rebuild = true;

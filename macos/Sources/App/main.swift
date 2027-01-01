@@ -62,6 +62,22 @@ func absoluteFileArg(_ arg: String, prev: String?, afterDashDash: Bool = false) 
     if !isPath { return arg }
     return (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(arg)
 }
+/// A `--devcontainer` / `--devcontainer-config` argument with its relative
+/// path made absolute against the shell's cwd; anything else passes through.
+/// The fork parent chdirs to $HOME before spawning the child, which starts
+/// `devcontainer exec` from there.
+func absoluteZonvieArg(_ arg: String, prev: String?) -> String {
+    let offset = arg.withCString { a in
+        (prev ?? "").withCString { p in
+            zonvie_core_cli_relative_path_offset(prev == nil ? nil : p, strlen(p), a, strlen(a))
+        }
+    }
+    if offset < 0 { return arg }
+    let bytes = Array(arg.utf8)
+    let option = String(decoding: bytes[..<Int(offset)], as: UTF8.self)
+    let path = String(decoding: bytes[Int(offset)...], as: UTF8.self)
+    return option + (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(path)
+}
 do {
     var i = 1  // Skip argv[0] (executable path)
     var passAllToNvim = false
@@ -539,7 +555,7 @@ if !noforkMode && !launchedFromFinder {
             if args[i] != "--nofork" {  // Don't duplicate --nofork
                 // File arguments absolute: the child parses them after this
                 // parent's chdir($HOME).
-                newArgs.append(nvimForwardedArgs[i] ?? args[i])
+                newArgs.append(nvimForwardedArgs[i] ?? absoluteZonvieArg(args[i], prev: args[i - 1]))
             }
         }
 

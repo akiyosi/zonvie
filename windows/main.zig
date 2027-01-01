@@ -181,6 +181,14 @@ fn absoluteFileArg(alloc: std.mem.Allocator, cwd: ?[]const u8, arg: []const u8) 
     return std.fs.path.join(alloc, &.{ base, arg }) catch arg;
 }
 
+/// The value of zonvie's own option `opt`, absolute against `cwd` when it
+/// is a path the container's command would otherwise read against HOME
+/// (frontend_rules.cliRelativePathOffset).
+fn shellCwdPath(alloc: std.mem.Allocator, cwd: ?[]const u8, opt: []const u8, value: []const u8) []const u8 {
+    if (frontend_rules.cliRelativePathOffset(opt, value) == null) return value;
+    return absoluteFileArg(alloc, cwd, value);
+}
+
 /// Append one nvim argument; a file argument goes in absolute and is also
 /// recorded in `files`, the list single-instance mode forwards.
 fn appendNvimArg(
@@ -603,21 +611,21 @@ pub fn main() u8 {
             if (applog.isEnabled()) applog.appLog("[win] --ssh-identity flag detected\n", .{});
         } else if (std.mem.startsWith(u8, arg, "--devcontainer=")) {
             devcontainer_mode = true;
-            devcontainer_workspace = arg[15..]; // after "--devcontainer="
+            devcontainer_workspace = shellCwdPath(args_arena.allocator(), shell_cwd, "--devcontainer", arg[15..]); // after "--devcontainer="
             if (applog.isEnabled()) applog.appLog("[win] --devcontainer={s} flag detected\n", .{devcontainer_workspace.?});
         } else if (std.mem.eql(u8, arg, "--devcontainer")) {
             devcontainer_mode = true;
             if (nextIsValue(args, i)) {
-                devcontainer_workspace = args[i + 1];
+                devcontainer_workspace = shellCwdPath(args_arena.allocator(), shell_cwd, "--devcontainer", args[i + 1]);
                 i += 1;
             }
             if (applog.isEnabled()) applog.appLog("[win] --devcontainer flag detected\n", .{});
         } else if (std.mem.startsWith(u8, arg, "--devcontainer-config=")) {
-            devcontainer_config = arg[22..]; // after "--devcontainer-config="
+            devcontainer_config = shellCwdPath(args_arena.allocator(), shell_cwd, "--devcontainer-config", arg[22..]); // after "--devcontainer-config="
             if (applog.isEnabled()) applog.appLog("[win] --devcontainer-config flag detected\n", .{});
         } else if (std.mem.eql(u8, arg, "--devcontainer-config")) {
             if (nextIsValue(args, i)) {
-                devcontainer_config = args[i + 1];
+                devcontainer_config = shellCwdPath(args_arena.allocator(), shell_cwd, "--devcontainer-config", args[i + 1]);
                 i += 1;
             }
             if (applog.isEnabled()) applog.appLog("[win] --devcontainer-config flag detected\n", .{});

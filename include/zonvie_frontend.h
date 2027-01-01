@@ -825,6 +825,17 @@ ZONVIE_API bool zonvie_core_nvim_option_value_is_path(const char *prev, size_t p
                                                       const char *arg, size_t arg_len,
                                                       bool after_dash_dash);
 
+/* Where in `arg` a path begins that zonvie reads against the shell's cwd:
+   the value of `--devcontainer` / `--devcontainer-config`, as `--opt=value`
+   or as the token after a bare `--opt` (`prev`, may be NULL). -1 when `arg`
+   holds no such path or the path needs no cwd (absolute, or `~`). A frontend
+   that leaves the shell's cwd before starting the container makes the path
+   absolute first.
+
+   Pure — no core pointer, no lock. */
+ZONVIE_API int32_t zonvie_core_cli_relative_path_offset(const char *prev, size_t prev_len,
+                                                        const char *arg, size_t arg_len);
+
 /* The cells UTF-8 `text` takes on the grid: 2 per wide (CJK, Hangul,
    fullwidth) character and per emoji cluster, 2 per control character (^X,
    a TAB included), 1 otherwise. The rule the core lays out the cmdline with;

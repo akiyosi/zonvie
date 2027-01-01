@@ -633,6 +633,47 @@ pub fn cliNextIsValue(next: ?[]const u8) bool {
     return !std.mem.startsWith(u8, n, "-");
 }
 
+/// Where in `arg` a path begins that zonvie itself reads against the shell's
+/// cwd: the value of `--devcontainer` or `--devcontainer-config`, given as
+/// `--opt=value` or as the token after a bare `--opt` (`prev`). Null when
+/// `arg` holds no such path, or the path needs no cwd (absolute, or `~`,
+/// which the frontend expands). The frontends start the container's command
+/// from another directory (HOME), so they make this path absolute first.
+pub fn cliRelativePathOffset(prev: ?[]const u8, arg: []const u8) ?usize {
+    const opts = [_][]const u8{ "--devcontainer", "--devcontainer-config" };
+    var at: ?usize = null;
+    for (opts) |o| {
+        if (std.mem.startsWith(u8, arg, o) and arg.len > o.len and arg[o.len] == '=') at = o.len + 1;
+        if (prev) |p| {
+            if (std.mem.eql(u8, p, o) and cliNextIsValue(arg)) at = 0;
+        }
+    }
+    const off = at orelse return null;
+    const value = arg[off..];
+    if (value.len == 0 or value[0] == '/' or value[0] == '~') return null;
+    return off;
+}
+
+test "cliRelativePathOffset: a relative devcontainer path is found in either spelling" {
+    try std.testing.expectEqual(@as(?usize, 15), cliRelativePathOffset(null, "--devcontainer=./devc"));
+    try std.testing.expectEqual(@as(?usize, 15), cliRelativePathOffset("--nofork", "--devcontainer=devc"));
+    try std.testing.expectEqual(@as(?usize, 22), cliRelativePathOffset(null, "--devcontainer-config=.devcontainer/a.json"));
+    try std.testing.expectEqual(@as(?usize, 0), cliRelativePathOffset("--devcontainer", "devc"));
+    try std.testing.expectEqual(@as(?usize, 0), cliRelativePathOffset("--devcontainer-config", "a.json"));
+}
+
+test "cliRelativePathOffset: paths that need no cwd, and other arguments, are left alone" {
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset(null, "--devcontainer=/w/devc"));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset(null, "--devcontainer=~/devc"));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset(null, "--devcontainer="));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset("--devcontainer", "/w/devc"));
+    // A bare flag followed by another flag has no value.
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset("--devcontainer", "--dialog"));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset(null, "--devcontainer-rebuild"));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset("--ssh", "host"));
+    try std.testing.expectEqual(@as(?usize, null), cliRelativePathOffset(null, "README.md"));
+}
+
 /// The longest prefix of `bytes` at most `max` long that does not end inside a
 /// UTF-8 sequence, for copies into fixed-size message buffers. A cut in the
 /// middle of a character left a truncated sequence that macOS decodes as an

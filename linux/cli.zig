@@ -222,6 +222,14 @@ pub fn absolutePath(alloc: std.mem.Allocator, arg: []const u8) ![]const u8 {
     return std.fs.path.join(alloc, &.{ std.mem.sliceTo(cwd, 0), arg });
 }
 
+/// The value of zonvie's own option `opt`, absolute against this process's
+/// cwd when it is a path the container's command would otherwise read
+/// against HOME (frontend_rules.cliRelativePathOffset).
+pub fn shellCwdPath(alloc: std.mem.Allocator, opt: []const u8, value: []const u8) ![]const u8 {
+    if (core.frontend_rules.cliRelativePathOffset(opt, value) == null) return value;
+    return absolutePath(alloc, value);
+}
+
 pub const Ssh = struct { host: []const u8, port: ?u16 = null, identity: ?[]const u8 = null };
 
 /// The command the core spawns for `--ssh`: ssh behind the `ssh-askpass`
