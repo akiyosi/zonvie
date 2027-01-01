@@ -537,6 +537,10 @@ final class ZonvieCore {
     // Notification posted when Neovim is ready (first vertices received)
     static let neovimReadyNotification = NSNotification.Name("ZonvieNeovimReady")
     private var hasNotifiedReady = false
+    /// Set just before zonvie_core_start, read by the row callback on any
+    /// thread: rows the core hands over earlier (a window waiting at the
+    /// connection dialog lays out and flushes an empty grid) are not Neovim's.
+    private let startIssuedFlag = OSAllocatedUnfairLock(initialState: false)
     /// Main-thread copy of hasNotifiedReady, set just before the notification.
     private(set) var isNeovimReady = false
 
@@ -750,7 +754,7 @@ final class ZonvieCore {
 
                 // Notify that Neovim is ready (first vertices received)
                 ZonvieCore.renderTrace("flush=\(core.renderTraceFlushId) event=row_receive grid=\(gridId) row=\(rowStart) row_count=\(rowCount) vertices=\(vertCount) flags=\(flags)")
-                if !core.hasNotifiedReady {
+                if !core.hasNotifiedReady && core.startIssuedFlag.withLock({ $0 }) {
                     core.hasNotifiedReady = true
                     ZonvieCore.appLog("zonvie: posting neovimReadyNotification")
                     DispatchQueue.main.async {
@@ -2596,6 +2600,7 @@ final class ZonvieCore {
         // band crosses.
         setBlurEnabled(true)
         setInheritCwd(noforkMode)
+        startIssuedFlag.withLock { $0 = true }
         // The run thread logs from its first instruction, so its logger
         // must already be in its final state.
         applyCoreLogOptions()
