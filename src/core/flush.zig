@@ -2682,8 +2682,12 @@ pub fn generateRowVertices(
             const x_end: f32 = @as(f32, @floatFromInt(cols)) * cellW;
             const y0: f32 = @as(f32, @floatFromInt(r)) * cellH;
             if (p.margin_right_px > 0) {
+                // Beside the row's last cell, so it moves as that cell does
+                // under a sub-row scroll offset. The bottom margin is below
+                // every row and stays.
+                const follow: u32 = if (cols > 0) rc.deco_base_flags.items[@intCast(cols - 1)] & c_api.DECO_SCROLLABLE else 0;
                 try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
-                try VH.pushSolidQuad(out, core.alloc, x_end, y0, x_end + p.margin_right_px, y0 + cellH, VH.rgba(margin_bg, bg_alpha), gid, margin_deco);
+                try VH.pushSolidQuad(out, core.alloc, x_end, y0, x_end + p.margin_right_px, y0 + cellH, VH.rgba(margin_bg, bg_alpha), gid, margin_deco | follow);
             }
             if (p.margin_bottom_px > 0) {
                 try ensureRowQuadCapacity(core, out, p.max_vertices, 1);
@@ -22300,6 +22304,44 @@ test "frame margins are painted right of and below the cells" {
         .margin_bottom_px = 4,
     }, &out);
     try std.testing.expectEqual(@as(usize, 0), skipped.pass_ends[0]);
+}
+
+test "the right frame margin scrolls with its row's last cell, the bottom one stays" {
+    var core = Core.initForTest(std.testing.allocator);
+    defer core.deinitForTest();
+    try core.row_cells.ensureTotalCapacity(core.alloc, 2);
+    core.row_cells.setLen(2);
+    for (0..2) |col| core.row_cells.set(col, ' ', 0xFFFFFF, 0x445566, highlight.Highlights.SP_NOT_SET, 1, 0, 0);
+    @memset(core.row_cells.glow_arr.items, 0);
+    core.row_cells.grid_ids.items[0] = 2;
+    core.row_cells.grid_ids.items[1] = 2;
+
+    var out: std.ArrayListUnmanaged(c_api.Vertex) = .empty;
+    defer out.deinit(core.alloc);
+    // Quads of the background pass: the cells' run, the right margin, the bottom margin.
+    for ([_]u32{ c_api.DECO_SCROLLABLE, 0 }) |cell_deco| {
+        @memset(core.row_cells.deco_base_flags.items, cell_deco);
+        out.clearRetainingCapacity();
+        const stats = try generateRowVertices(&core, .{
+            .row = 1,
+            .cols = 2,
+            .cell_w = 7,
+            .cell_h = 12,
+            .top_pad = 0,
+            .default_bg = 0x112233,
+            .blur_enabled = false,
+            .background_opacity = 1,
+            .is_cmdline = false,
+            .glow_enabled = false,
+            .margin_right_px = 3,
+            .margin_bottom_px = 4,
+        }, &out);
+        const bg = out.items[0..stats.pass_ends[0]];
+        try std.testing.expectEqual(@as(usize, 18), bg.len);
+        try std.testing.expectEqual(cell_deco, bg[0].deco_flags & c_api.DECO_SCROLLABLE);
+        try std.testing.expectEqual(cell_deco, bg[6].deco_flags & c_api.DECO_SCROLLABLE);
+        try std.testing.expectEqual(@as(u32, 0), bg[12].deco_flags & c_api.DECO_SCROLLABLE);
+    }
 }
 
 test "frame margins take the background of the cells they adjoin, not the default" {
