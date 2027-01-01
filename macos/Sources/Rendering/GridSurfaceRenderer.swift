@@ -5459,6 +5459,11 @@ final class GridSurfaceRenderer: NSObject, MTKViewDelegate {
                 lastLoggedCursor: &lastLoggedShaderCursor
             )
             (view as? MetalTerminalView)?.core?.fillShaderColors(&u)
+            // The cards set the cells apart; the map is in grid-area pixels,
+            // as iGridOrigin's inset expects.
+            if let split = f.splitCards {
+                withUnsafePointer(to: split.map) { zonvie_shader_fill_split_runs(&u, $0) }
+            }
             SharedRenderResources.fillShaderLayers(
                 &u, layers: layerSnapshot, rootGridId: Self.rootGridId,
                 rootRows: layerSnapshot.first(where: { $0.layer.gridId == Self.rootGridId })?.layer.rows ?? 0,

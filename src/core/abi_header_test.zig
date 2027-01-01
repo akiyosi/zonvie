@@ -251,9 +251,12 @@ test "the window chain rules through the header agree with frontend_rules" {
     try std.testing.expectEqual(@as(usize, 0), c.zonvie_window_chain_limit_note(&logged, 99, 500, &buf, buf.len));
 }
 
-test "the header's Ghostty colour uniforms sit at 976/992/1008/1024 in 1040 bytes" {
+test "the header's Ghostty colour uniforms sit at 976/992/1008/1024, the split runs at 1040/1056 in 1584 bytes" {
     const U = c.zonvie_shader_uniforms;
-    try std.testing.expectEqual(@as(usize, 1040), @sizeOf(U));
+    try std.testing.expectEqual(@as(usize, 1584), @sizeOf(U));
+    try std.testing.expectEqual(@as(usize, 1040), @offsetOf(U, "iSplitRunCount"));
+    try std.testing.expectEqual(@as(usize, 1056), @offsetOf(U, "iSplitRuns"));
+    try std.testing.expect(@hasDecl(c, "zonvie_shader_fill_split_runs"));
     try std.testing.expectEqual(@as(usize, 976), @offsetOf(U, "iBackgroundColor"));
     try std.testing.expectEqual(@as(usize, 992), @offsetOf(U, "iForegroundColor"));
     try std.testing.expectEqual(@as(usize, 1008), @offsetOf(U, "iCursorColor"));
@@ -305,6 +308,7 @@ const constant_pairs = .{
     .{ c.ZONVIE_LAYER_SHADER_CHAIN, c_api.LAYER_SHADER_CHAIN },
     .{ c.ZONVIE_SHADER_WINDOW_CHAINS_MAX, c_api.SHADER_WINDOW_CHAINS_MAX },
     .{ c.ZONVIE_SHADER_LAYERS_MAX, c_api.SHADER_LAYERS_MAX },
+    .{ c.ZONVIE_SHADER_SPLIT_RUNS_MAX, c_api.SHADER_SPLIT_RUNS_MAX },
     .{ c.ZONVIE_SHADER_LAYER_FLOAT, c_api.SHADER_LAYER_FLOAT },
     .{ c.ZONVIE_SHADER_LAYER_FONT_GRID, c_api.SHADER_LAYER_FONT_GRID },
     .{ c.ZONVIE_SHADER_LAYER_FOCUSABLE, c_api.SHADER_LAYER_FOCUSABLE },

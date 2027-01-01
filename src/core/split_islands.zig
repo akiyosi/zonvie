@@ -74,6 +74,10 @@ pub const Metrics = struct {
     gap_px: i32,
 };
 
+/// A run of plain cells on one axis (AxisMap.latticeRuns).
+pub const LatticeRun = struct { from_px: f32, origin_px: f32 };
+pub const lattice_runs_max: usize = max_boundaries + 1;
+
 /// One axis of the map. `boundaries` ascending, one per cell. Extern:
 /// zonvie_split_axis in include/zonvie_core.h, so a frontend holds a copy
 /// and maps a pointer through it without the core's lock.
@@ -135,6 +139,35 @@ pub const AxisMap = extern struct {
             base_cell = b.cell + 1;
         }
         return base_cell + @as(u32, @intCast(@divFloor(x - base_px, self.cell_px)));
+    }
+
+    /// The axis as runs of plain cells, for a consumer that maps a pixel by
+    /// `cell = floor((px - origin) / cell_px)` (a shader): run `i` holds the
+    /// pixels from `out[i].from_px` up to the next run's, and the first one
+    /// every pixel before that too. Within a run edgePx(c) is
+    /// `origin_px + c * cell_px` for every cell drawn there. A run ends
+    /// halfway through the pixels a boundary adds: the near half is the
+    /// padding of the card before it, the far half of the card after.
+    /// Post: 1 <= result <= lattice_runs_max; from_px ascending.
+    pub fn latticeRuns(self: *const AxisMap, out: *[lattice_runs_max]LatticeRun) usize {
+        var origin = self.origin_px;
+        out[0] = .{ .from_px = @floatFromInt(self.origin_px), .origin_px = @floatFromInt(origin) };
+        var n: usize = 1;
+        for (self.boundaries()) |b| {
+            const extra = self.extraPx(b);
+            const edge = origin + @as(i32, @intCast(b.cell)) * self.cell_px;
+            // `.replace`: the cell itself is the gap. Else the cell is
+            // drawn and the added pixels follow it.
+            const added_from = if (b.kind == .replace) edge else edge + self.cell_px;
+            const added = if (b.kind == .replace) self.cell_px + extra else extra;
+            origin += extra;
+            out[n] = .{
+                .from_px = @as(f32, @floatFromInt(added_from)) + @as(f32, @floatFromInt(added)) * 0.5,
+                .origin_px = @floatFromInt(origin),
+            };
+            n += 1;
+        }
+        return n;
     }
 
     /// The pixels `cells` cells take on this axis with its boundaries, the
@@ -1028,6 +1061,47 @@ test "edgePx and cellAt are inverse and strictly increasing over boundaries" {
         prev = px;
         try std.testing.expectEqual(c, l.x.cellAt(px));
     }
+}
+
+/// The origin a shader maps pixel `px` by: the last run starting at or
+/// before it, the first run for any pixel before that.
+fn latticeOriginAt(runs: []const LatticeRun, px: f32) f32 {
+    var o = runs[0].origin_px;
+    for (runs[1..]) |r| {
+        if (px >= r.from_px) o = r.origin_px;
+    }
+    return o;
+}
+
+test "latticeRuns: a plain-lattice lookup finds every drawn cell at its first and last pixel" {
+    const l = try layout(&side_by_side, 30, 81, test_m, .{});
+    inline for (.{ l.x, l.y }, .{ @as(u32, 81), @as(u32, 30) }) |axis, cells| {
+        var buf: [lattice_runs_max]LatticeRun = undefined;
+        const runs = buf[0..axis.latticeRuns(&buf)];
+        try std.testing.expectEqual(axis.boundaries().len + 1, runs.len);
+        for (0..cells) |i| {
+            const c: u32 = @intCast(i);
+            var is_gap = false;
+            for (axis.boundaries()) |b| {
+                if (b.cell == c and b.kind == .replace) is_gap = true;
+            }
+            if (is_gap) continue;
+            const first = axis.edgePx(c);
+            for ([_]i32{ first, first + axis.cell_px - 1 }) |px| {
+                const f: f32 = @floatFromInt(px);
+                const found = @floor((f - latticeOriginAt(runs, f)) / @as(f32, @floatFromInt(axis.cell_px)));
+                try std.testing.expectEqual(@as(f32, @floatFromInt(c)), found);
+            }
+        }
+    }
+}
+
+test "latticeRuns: an axis with no boundary is one run from its origin" {
+    const one = [_]SplitRect{.{ .grid_id = 2, .row = 0, .col = 0, .rows = 29, .cols = 81, .has_status = false }};
+    const l = try layout(&one, 30, 81, test_m, .{});
+    var buf: [lattice_runs_max]LatticeRun = undefined;
+    try std.testing.expectEqual(@as(usize, 1), l.x.latticeRuns(&buf));
+    try std.testing.expectEqual(@as(f32, @floatFromInt(l.x.origin_px)), buf[0].origin_px);
 }
 
 test "the gap and both paddings map to the separator cell" {

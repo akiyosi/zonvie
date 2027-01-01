@@ -1346,6 +1346,9 @@ fn snapshotLocked(app: *App, p: *PostFx, surface_id: i64) Snapshot {
     // root grid has its own font is laid out in that font.
     s.lattice = shader_inputs.latticeCell(app.surface.gridFont(surface_id), app.cell_w_px, app.cell_h_px);
     const layers = app.surface.committedSurfaceLayers(surface_id);
+    // The main view's cards set its cells apart; an external window is one
+    // plain lattice.
+    core.fillSplitRuns(&p.uniforms, if (surface_id == 1 and app.splitActive()) &app.split.map else null);
     if (p.uses_edit) {
         shader_inputs.fillLayers(&p.uniforms, layers, &app.surface, app.cell_w_px, app.cell_h_px);
         p.row_offsets.fill(app.alloc, layers, &app.surface, s.lattice);

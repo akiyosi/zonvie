@@ -447,7 +447,9 @@ Supported uniforms (Shadertoy + Ghostty 1.1+):
 currently unimplemented (always zero).
 
 Zonvie additions for edit effects:
-`iCellSize` / `iGridOrigin` (main grid cell size and top-left, drawable px),
+`iCellSize` / `iGridOrigin` (main grid cell size and top-left, drawable px;
+under `island_mode = "split"` the top-left of the cell lattice of the card
+under the pixel being shaded),
 `iTimeLastEdit` (`iTime` of the most recent cell edit), `iPrevFrame` (the
 previous frame's final output, sampled like `iChannel0`) and `iCellAge`,
 read through the helper `zonvieCellAge(fragCoord)` — seconds since the

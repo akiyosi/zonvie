@@ -779,6 +779,9 @@ pub const Renderer = struct {
     cursor_blink_on: bool = true,
     /// Top-left of the grid in backbuffer px; iCurrentCursor shares the space.
     shader_grid_origin: [2]f32 = .{ 0, 0 },
+    /// The split map of the frame being drawn, from shader_grid_origin;
+    /// null without split islands. Read only while that frame draws.
+    shader_split_map: ?*const core.SplitMap = null,
     /// Source of the Ghostty colour uniforms (zonvie_shader_fill_colors,
     /// seqlocked: no app lock needed). Mirrored with the fields above.
     shader_core: ?*const core.zonvie_core = null,
@@ -5672,6 +5675,7 @@ pub const Renderer = struct {
             self.shader_wants_edit_inputs,
         );
         if (self.shader_core) |cp| core.zonvie_shader_fill_colors(cp, &u);
+        core.fillSplitRuns(&u, self.shader_split_map);
         u.iRootRows = self.shader_root_rows;
         u.iLayerCount = self.shader_layer_count;
         u.iLayers = self.shader_layers;

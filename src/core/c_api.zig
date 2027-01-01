@@ -4416,7 +4416,14 @@ pub const zonvie_shader_uniforms = extern struct {
     iForegroundColor: [4]f32 = .{ 0, 0, 0, 0 }, // 992..1007
     iCursorColor: [4]f32 = .{ 0, 0, 0, 0 }, // 1008..1023
     iCursorText: [4]f32 = .{ 0, 0, 0, 0 }, // 1024..1039
+    // Split islands: where the surface lattice starts for a pixel, per axis
+    // (fillSplitRuns). Both counts 0 without a split layout.
+    iSplitRunCount: [2]i32 = .{ 0, 0 }, // 1040..1047
+    _pad_split: [2]u32 = .{ 0, 0 }, // 1048..1055
+    iSplitRuns: [SHADER_SPLIT_RUNS_MAX][4]f32 = @splat(@splat(0)), // 1056..1583
 };
+
+pub const SHADER_SPLIT_RUNS_MAX = split_islands.lattice_runs_max;
 
 pub const SHADER_LAYERS_MAX = 16;
 
@@ -4431,7 +4438,9 @@ pub const SHADER_INPUT_CELL_AGE = frontend_rules.SHADER_INPUT_CELL_AGE;
 pub const SHADER_INPUT_CELL_TEXT = frontend_rules.SHADER_INPUT_CELL_TEXT;
 
 comptime {
-    std.debug.assert(@sizeOf(zonvie_shader_uniforms) == 1040);
+    std.debug.assert(@sizeOf(zonvie_shader_uniforms) == 1584);
+    std.debug.assert(@offsetOf(zonvie_shader_uniforms, "iSplitRunCount") == 1040);
+    std.debug.assert(@offsetOf(zonvie_shader_uniforms, "iSplitRuns") == 1056);
     std.debug.assert(@offsetOf(zonvie_shader_uniforms, "iLayers") == 208);
     std.debug.assert(@offsetOf(zonvie_shader_uniforms, "iBackgroundColor") == 976);
     std.debug.assert(@offsetOf(zonvie_shader_uniforms, "iForegroundColor") == 992);
@@ -4473,6 +4482,53 @@ pub export fn zonvie_shader_fill_colors(p: ?*const zonvie_core, u: *zonvie_shade
     u.iForegroundColor = slots[1];
     u.iCursorColor = slots[2];
     u.iCursorText = slots[3];
+}
+
+/// Write iSplitRunCount and iSplitRuns from a split layout's map, so the
+/// preamble finds a pixel's cell where the cards draw it: entry i is
+/// (from x, origin x, from y, origin y), pixels from iGridOrigin, each axis
+/// by AxisMap.latticeRuns. An axis with fewer runs than the other leaves its
+/// half of the later entries unread. Null, or a map with no cell size, is
+/// no split layout: both counts 0. Touches nothing else. Pure.
+pub fn fillSplitRuns(u: *zonvie_shader_uniforms, map: ?*const split_islands.Map) void {
+    u.iSplitRunCount = .{ 0, 0 };
+    const m = map orelse return;
+    if (m.x.cell_px <= 0 or m.y.cell_px <= 0) return;
+    var xs: [split_islands.lattice_runs_max]split_islands.LatticeRun = undefined;
+    var ys: [split_islands.lattice_runs_max]split_islands.LatticeRun = undefined;
+    const nx = m.x.latticeRuns(&xs);
+    const ny = m.y.latticeRuns(&ys);
+    for (0..@max(nx, ny)) |i| {
+        const x = xs[@min(i, nx - 1)];
+        const y = ys[@min(i, ny - 1)];
+        u.iSplitRuns[i] = .{ x.from_px, x.origin_px, y.from_px, y.origin_px };
+    }
+    u.iSplitRunCount = .{ @intCast(nx), @intCast(ny) };
+}
+
+pub export fn zonvie_shader_fill_split_runs(u: *zonvie_shader_uniforms, map: ?*const split_islands.Map) callconv(.c) void {
+    fillSplitRuns(u, map);
+}
+
+test "fillSplitRuns: each axis' runs side by side, none without a map" {
+    const splits = [_]split_islands.SplitRect{
+        .{ .grid_id = 2, .row = 0, .col = 0, .rows = 28, .cols = 40, .has_status = true },
+        .{ .grid_id = 3, .row = 0, .col = 41, .rows = 28, .cols = 40, .has_status = true },
+    };
+    const metrics: split_islands.Metrics = .{ .cell_w_px = 10, .cell_h_px = 20, .margin_px = 12, .padding_px = 12, .gap_px = 12 };
+    const l = try split_islands.layout(&splits, 30, 81, metrics, .{});
+    const m = split_islands.toMap(&l, &splits, 30, 81);
+    var u: zonvie_shader_uniforms = .{};
+    fillSplitRuns(&u, &m);
+    try std.testing.expectEqual(@as(i32, 2), u.iSplitRunCount[0]);
+    try std.testing.expect(u.iSplitRunCount[1] >= 1);
+    // The left card's cells start at the margin and the padding; the right
+    // card's, past the separator cell, at the step over it less that cell.
+    try std.testing.expectEqual(@as(f32, 24), u.iSplitRuns[0][1]);
+    try std.testing.expectEqual(@as(f32, 24 + 36 - 10), u.iSplitRuns[1][1]);
+    try std.testing.expectEqual(@as(f32, 24), u.iSplitRuns[0][3]);
+    fillSplitRuns(&u, null);
+    try std.testing.expectEqual([2]i32{ 0, 0 }, u.iSplitRunCount);
 }
 
 test "colorsToUniform unpacks rgb24 to /255 channels with a zero pad" {
@@ -4828,6 +4884,8 @@ pub fn fillWindowUniforms(u: *zonvie_shader_uniforms, w_px: u32, h_px: u32, cell
     u.iCellSize = cell;
     u.iCursorCellSize = cell;
     u.iLayerCount = 0;
+    // A window's own cells are one plain lattice, whatever its surface's.
+    u.iSplitRunCount = .{ 0, 0 };
     u.iRootRows = @intCast(@min(rows, std.math.maxInt(i32)));
     if (!cursor.inside) u.iCursorVisible = 0;
     u.iCurrentCursor = cursor.current;
@@ -4889,12 +4947,14 @@ test "fillWindowUniforms: geometry and cursor become the window's, the rest stay
     u.iTimeCursorChange = 2;
     u.iWindowOffset = .{ 7, 8 };
     u.iGridOrigin = .{ 4, 4 };
+    u.iSplitRunCount = .{ 2, 3 };
     u.iLayerCount = 5;
     u.iCursorVisible = 1;
     const cur: zonvie_window_cursor = .{ .current = .{ 1, 2, 3, 4 }, .previous = .{ 5, 6, 7, 8 }, .inside = true };
     fillWindowUniforms(&u, 300, 200, .{ 9, 20 }, 10, cur);
     try std.testing.expectEqual([3]f32{ 300, 200, 1 }, u.iResolution);
     try std.testing.expectEqual([2]f32{ 0, 0 }, u.iWindowOffset);
+    try std.testing.expectEqual([2]i32{ 0, 0 }, u.iSplitRunCount);
     try std.testing.expectEqual([2]f32{ 300, 200 }, u.iWindowSize);
     try std.testing.expectEqual([2]f32{ 0, 0 }, u.iGridOrigin);
     try std.testing.expectEqual([2]f32{ 9, 20 }, u.iCellSize);

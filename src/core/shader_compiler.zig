@@ -177,7 +177,7 @@ const shadertoy_preamble =
     \\    float iTsCursorNested;
     \\    // Zonvie edit-effect extensions (see zonvie_shader_uniforms).
     \\    vec2 iCellSize;
-    \\    vec2 iGridOrigin;
+    \\    vec2 zonvieSurfaceOrigin;
     \\    float iTimeLastEdit;
     \\    int iCursorVisible;
     \\    int iCurrentCursorStyle;
@@ -196,6 +196,9 @@ const shadertoy_preamble =
     \\    vec3 iForegroundColor;
     \\    vec3 iCursorColor;
     \\    vec3 iCursorText;
+    \\    // Split islands (see zonvieGridOriginAt).
+    \\    ivec2 iSplitRunCount;
+    \\    vec4 iSplitRuns[33];
     \\};
     \\
     \\layout(location = 0) in vec2 vUV;
@@ -241,14 +244,39 @@ const shadertoy_preamble =
     \\    return textureLod(zonvie_iBelowFloatsTex, local_uv, 0.0);
     \\}
     \\
+    \\// Where the surface's cell lattice starts for a screen-space pixel: cell
+    \\// (c, r) of the surface is drawn at this origin + (c, r) * iCellSize.
+    \\// One origin for the whole surface, except under split islands, where
+    \\// every card sets its cells apart from the next by a gap that is not a
+    \\// whole cell: iSplitRuns holds, per axis, the pixel each run of plain
+    \\// cells starts at and its origin, both from the surface's top-left.
+    \\vec2 zonvieGridOriginAt(vec2 frag_px) {
+    \\    if (iSplitRunCount.x <= 0 || iSplitRunCount.y <= 0) return zonvieSurfaceOrigin;
+    \\    vec2 p = frag_px - zonvieSurfaceOrigin;
+    \\    vec2 o = iSplitRuns[0].yw;
+    \\    for (int i = 1; i < iSplitRunCount.x; ++i) {
+    \\        if (p.x >= iSplitRuns[i].x) o.x = iSplitRuns[i].y;
+    \\    }
+    \\    for (int i = 1; i < iSplitRunCount.y; ++i) {
+    \\        if (p.y >= iSplitRuns[i].z) o.y = iSplitRuns[i].w;
+    \\    }
+    \\    return zonvieSurfaceOrigin + o;
+    \\}
+    \\// zonvieGridOriginAt of the fragment being shaded, set before mainImage
+    \\// runs: a shader's own `(fragCoord - iGridOrigin) / iCellSize` is the
+    \\// cell under the fragment, and cells it steps to from there stay on
+    \\// that card's lattice.
+    \\vec2 iGridOrigin;
+    \\
     \\// How many pixels below its grid rect the content under a screen-space
     \\// pixel is drawn (a smooth scroll in progress; 0 at rest). The row is
     \\// found under the offset of the row the pixel lands in and re-checked
     \\// once against that row's own offset (the two differ only across a
     \\// window boundary). Subtract it from frag_px to work in the space the
-    \\// cell grid is drawn in.
+    \\// cell grid is drawn in. iRowOffset is laid out in plain cells from
+    \\// the surface's top-left, split islands or not.
     \\float zonvieRowOffset(vec2 frag_px) {
-    \\    vec2 rel = frag_px - iGridOrigin;
+    \\    vec2 rel = frag_px - zonvieSurfaceOrigin;
     \\    ivec2 dim = textureSize(iRowOffset, 0);
     \\    int c = int(floor(rel.x / iCellSize.x));
     \\    if (c < 0 || c >= dim.x) return 0.0;
@@ -317,7 +345,7 @@ const shadertoy_preamble =
     \\        return true;
     \\    }
     \\    if (iCellSize.x <= 0.0 || iCellSize.y <= 0.0) return false;
-    \\    vec2 org = iGridOrigin + vec2(0.0, zonvieRowOffset(frag_px));
+    \\    vec2 org = zonvieGridOriginAt(frag_px) + vec2(0.0, zonvieRowOffset(frag_px));
     \\    vec2 local = floor((frag_px - org) / iCellSize);
     \\    if (local.x < 0.0 || local.y < 0.0) return false;
     \\    if (iRootRows > 0 && local.y >= float(iRootRows)) return false;
@@ -341,7 +369,7 @@ const shadertoy_preamble =
     \\// the surface lattice even inside a grid in its own font.
     \\float zonvieCellAge(vec2 frag_px) {
     \\    if (iCellSize.x <= 0.0 || iCellSize.y <= 0.0) return 1e9;
-    \\    vec2 rel = frag_px - iGridOrigin - vec2(0.0, zonvieRowOffset(frag_px));
+    \\    vec2 rel = frag_px - zonvieGridOriginAt(frag_px) - vec2(0.0, zonvieRowOffset(frag_px));
     \\    ivec2 idx = ivec2(floor(rel / iCellSize));
     \\    ivec2 dim = textureSize(iCellAge, 0);
     \\    if (idx.x < 0 || idx.y < 0 || idx.x >= dim.x || idx.y >= dim.y) return 1e9;
@@ -423,6 +451,7 @@ const shadertoy_epilogue =
     \\void main() {
     \\    vec2 fragCoord = iWindowOffset + vUV * iWindowSize;
     \\    vec4 color = vec4(0.0, 0.0, 0.0, 1.0);
+    \\    iGridOrigin = zonvieGridOriginAt(fragCoord);
     \\    mainImage(color, fragCoord);
     \\#if defined(ZONVIE_PRESERVE_ALPHA) && defined(ZONVIE_SHADER_ALPHA)
     \\    // A shader that `#define`s ZONVIE_SHADER_ALPHA owns the alpha: it
@@ -754,6 +783,7 @@ test "preamble iLayers offsets match zonvie_shader_uniforms" {
         \\    float a = iCellSize.x + iGridOrigin.y + iTimeLastEdit;
         \\    float b = float(iCursorVisible + iCurrentCursorStyle + iPreviousCursorStyle);
         \\    float c = iCursorCellSize.x + float(iLayerCount + iRootRows) + iLayers[47].w;
+        \\    c += float(iSplitRunCount.y) + iSplitRuns[32].w + zonvieGridOriginAt(fragCoord).x;
         \\    c += zonvieLayerRect(0).x + float(zonvieLayerCount() + zonvieLayerGrid(0)) + float(zonvieLayerFlags(0) & ZONVIE_SHADER_LAYER_FLOAT);
         \\    fragColor = vec4(a, b, c, 1.0);
         \\}
@@ -766,7 +796,7 @@ test "preamble iLayers offsets match zonvie_shader_uniforms" {
     const decl = std.mem.indexOf(u8, out, "iTimeCursorChange") orelse return error.NoUniformBlock;
     const tail = out[decl..];
     const i_cell = std.mem.indexOf(u8, tail, "iCellSize") orelse return error.NoCellSize;
-    const i_orig = std.mem.indexOf(u8, tail, "iGridOrigin") orelse return error.NoGridOrigin;
+    const i_orig = std.mem.indexOf(u8, tail, "zonvieSurfaceOrigin") orelse return error.NoGridOrigin;
     const i_last = std.mem.indexOf(u8, tail, "iTimeLastEdit") orelse return error.NoLastEdit;
     const i_vis = std.mem.indexOf(u8, tail, "iCursorVisible") orelse return error.NoCursorVisible;
     const i_cur = std.mem.indexOf(u8, tail, "iCurrentCursorStyle") orelse return error.NoCurStyle;
@@ -817,11 +847,14 @@ test "Ghostty colour uniforms sit at 976/992/1008/1024 in HLSL" {
     const out = try compileGlslToTarget(std.testing.allocator, ghostty_colour_glsl, .hlsl);
     defer std.testing.allocator.free(out);
     // packoffset(cN) is byte N*16: c61 = 976 ... c64 = 1024.
-    try std.testing.expect(std.mem.indexOf(u8, out, "float4 _25_iLayers[48] : packoffset(c13);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _25_iBackgroundColor : packoffset(c61);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _25_iForegroundColor : packoffset(c62);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _25_iCursorColor : packoffset(c63);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _25_iCursorText : packoffset(c64);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float4 _31_iLayers[48] : packoffset(c13);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _31_iBackgroundColor : packoffset(c61);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _31_iForegroundColor : packoffset(c62);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _31_iCursorColor : packoffset(c63);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float3 _31_iCursorText : packoffset(c64);") != null);
+    // The split runs follow at 1040 and 1056.
+    try std.testing.expect(std.mem.indexOf(u8, out, "int2 _31_iSplitRunCount : packoffset(c65);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "float4 _31_iSplitRuns[33] : packoffset(c66);") != null);
 }
 
 test "Ghostty colour uniforms sit at 976/992/1008/1024 in MSL" {
@@ -836,6 +869,8 @@ test "Ghostty colour uniforms sit at 976/992/1008/1024 in MSL" {
         \\    float3 iForegroundColor;
         \\    float3 iCursorColor;
         \\    float3 iCursorText;
+        \\    int2 iSplitRunCount;
+        \\    float4 iSplitRuns[33];
         \\};
     ) != null);
 }
@@ -851,6 +886,8 @@ test "Ghostty colour uniforms sit at 976/992/1008/1024 in GL 3.3 GLSL" {
         \\    vec3 iForegroundColor;
         \\    vec3 iCursorColor;
         \\    vec3 iCursorText;
+        \\    ivec2 iSplitRunCount;
+        \\    vec4 iSplitRuns[33];
         \\}
     ) != null);
 }

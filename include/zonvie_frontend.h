@@ -1166,6 +1166,8 @@ typedef enum {
 
 /* Entries of iLayers, three vec4 each. */
 #define ZONVIE_SHADER_LAYERS_MAX 16
+/* Entries of iSplitRuns: one more than a split map's boundaries per axis. */
+#define ZONVIE_SHADER_SPLIT_RUNS_MAX 33
 
 /* iLayers entry flags: the .w word of [3i+2], as a float holding a small
    integer. FLOAT: placed by win_float_pos. FONT_GRID: the layer has its own
@@ -1263,6 +1265,12 @@ typedef struct zonvie_shader_uniforms {
     float    iForegroundColor[4];     /* 992..1007  default foreground */
     float    iCursorColor[4];         /* 1008..1023 cursor fill */
     float    iCursorText[4];          /* 1024..1039 text drawn on the cursor */
+    /* Split islands: per axis, where the surface lattice starts for a
+       pixel; see zonvie_shader_fill_split_runs. Both counts 0 without a
+       split layout. */
+    int32_t  iSplitRunCount[2];       /* 1040..1047 runs on x, on y */
+    uint32_t _pad_split[2];           /* 1048..1055 */
+    float    iSplitRuns[ZONVIE_SHADER_SPLIT_RUNS_MAX][4]; /* 1056..1583 */
 } zonvie_shader_uniforms;
 
 /* One layer of a surface for zonvie_shader_fill_layers. The rect is in
@@ -1588,6 +1596,17 @@ ZONVIE_API size_t zonvie_window_chain_limit_note(uint32_t *logged, uint32_t limi
    not; FOCUSABLE exactly when ZONVIE_LAYER_MOUSE_ENABLED is set; no other
    bit. */
 ZONVIE_API uint32_t zonvie_shader_layer_flags(uint32_t layer_flags);
+
+/* Fill iSplitRunCount and iSplitRuns of `u` from the split map of the frame
+   being drawn, so a shader's cell lookups (iGridOrigin, zonvieCellAge,
+   zonvieCellGeom) land on the cells where the cards draw them. Entry i is
+   (from x, origin x, from y, origin y) in pixels from iGridOrigin: on each
+   axis the pixels from `from` up to the next entry's are plain cells
+   starting at `origin`, and the first entry also holds every pixel before
+   it. Call it for the main surface's whole-surface uniforms on every frame
+   a chain runs; `map` NULL (no split layout) sets both counts to 0.
+   Pre: u non-NULL. Post: only bytes 1040..1583 written. Pure; any thread. */
+ZONVIE_API void zonvie_shader_fill_split_runs(zonvie_shader_uniforms *u, const zonvie_split_map *map);
 
 /* Fill iBackgroundColor, iForegroundColor, iCursorColor and iCursorText of
    `u` from the core's latest colour snapshot: Neovim's default colours,
