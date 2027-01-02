@@ -1803,7 +1803,8 @@ const lua_body =
         \\    pend[ev.buf] = (pend[ev.buf] or 0) + 1
         \\    present[ev.buf] = nil; kind[ev.buf] = nil; bufstate[ev.buf] = nil; buftitle[ev.buf] = nil
         \\    prevb[ev.buf] = nil; buftab[ev.buf] = nil; forget7501(ev.buf)
-        \\    for _, tab in ipairs(tabs_for_buf(ev.buf)) do report(tab, 0) end
+        \\    -- A sibling terminal may still own the indicator.
+        \\    refresh_tabs()
         \\  end,
         \\})
         \\-- Agent state is latched per buffer but shown per tab, so a tab's
@@ -1833,7 +1834,7 @@ const lua_body =
         \\        pend[buf] = (pend[buf] or 0) + 1
         \\        present[buf] = nil; kind[buf] = nil; bufstate[buf] = nil; buftitle[buf] = nil
         \\        prevb[buf] = nil; buftab[buf] = nil
-        \\        for _, tab in ipairs(tabs_for_buf(buf)) do report(tab, 0) end
+        \\        refresh_tabs()
         \\      end
         \\    else
         \\      pend[buf] = (pend[buf] or 0) + 1

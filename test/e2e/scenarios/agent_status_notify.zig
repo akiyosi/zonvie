@@ -12,7 +12,7 @@
 // English menu-chrome text `waiting_prompt` (rpc_session.zig) scrapes for.
 // Each script ends with a trailing `sleep` past the relevant decision delay
 // (800ms, or +1.7s more for the second-chance re-scrape) -- the job exiting
-// fires TermClose, which reports state 0 unconditionally and (by bumping
+// fires TermClose, which clears that buffer's state and (by bumping
 // the reporter's `pend` token) cancels any still-pending decide_stopped,
 // so ending the script too early would race the notification away.
 //
@@ -26,6 +26,7 @@
 // directly; here we want Lua to pass it through untouched to the shell).
 
 const std = @import("std");
+const zc = @import("zonvie_core");
 const Harness = @import("../harness.zig").Harness;
 const AgentEvent = @import("../harness.zig").AgentEvent;
 
@@ -47,6 +48,35 @@ pub fn run(alloc: std.mem.Allocator) !void {
     try testHiddenFinish(alloc);
     try testNeedsInput(alloc);
     try testLatePrompt(alloc);
+}
+
+// Keep the exited terminal visible: a window switch would refresh the tab
+// and mask a spurious reset from TermClose. Poll in a third, plain buffer.
+pub fn runSiblingExit(alloc: std.mem.Allocator) !void {
+    var h = try Harness.init(alloc, .{});
+    defer h.deinit();
+
+    try h.core.requestExecLua(
+        \\local agent = vim.api.nvim_open_term(0, {})
+        \\vim.cmd('vnew')
+        \\vim.g.sibling = vim.fn.jobstart({'cat'}, {term = true})
+        \\vim.api.nvim_create_autocmd('TermClose', {
+        \\  buffer = 0, once = true, callback = function() vim.g.sibling_closed = true end,
+        \\})
+        \\vim.cmd('vnew')
+        \\vim.api.nvim_chan_send(agent, '\27]7501;state=working:app=codex\7')
+    );
+    try h.waitAgentStatus(isWorking, 3000);
+    try h.command("call jobstop(g:sibling)");
+    try h.waitLua("vim.g.sibling_closed", "true", 3000);
+
+    h.agent_events_mu.lockUncancelable(zc.clock.io());
+    defer h.agent_events_mu.unlock(zc.clock.io());
+    var working = false;
+    for (h.agent_events.items) |event| {
+        if (isWorking(event)) working = true;
+        if (working) try std.testing.expectEqual(@as(u8, 3), event.state);
+    }
 }
 
 // Case 1: agent finishes while its terminal is the visible window -> a

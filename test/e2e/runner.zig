@@ -345,6 +345,11 @@ test "e2e:agent_status_notify" {
     try @import("scenarios/agent_status_notify.zig").run(testing.allocator);
 }
 
+test "e2e:agent_status_sibling_exit" {
+    try requireNvim();
+    try @import("scenarios/agent_status_notify.zig").runSiblingExit(testing.allocator);
+}
+
 // ext_messages. These attach with ext_messages on and observe the message
 // callbacks plus the real Neovim windows the split view creates.
 
