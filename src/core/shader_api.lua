@@ -52,9 +52,9 @@ end
 local function read_file(p)
   local abs = vim.fn.fnamemodify(vim.fn.expand(p), ':p')
   local f = io.open(abs, 'rb')
-  if not f then fail('define', "cannot read '" .. p .. "'") end
-  local text = f:read('*a')
-  f:close()
+  local text = f and f:read('*a')
+  if f then f:close() end
+  if not text then fail('define', "cannot read '" .. p .. "'") end
   return text
 end
 

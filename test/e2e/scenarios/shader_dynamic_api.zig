@@ -299,6 +299,7 @@ pub fn runLuaErrors(alloc: std.mem.Allocator) !void {
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { sources = {} })", "zonvie.shader.define: sources must be a non-empty list of strings");
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { a = 'x' } })", "zonvie.shader.define: paths must be a non-empty list of strings");
     try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { '/nonexistent/none.glsl' } })", define_prefix);
+    try expectLuaError(h, alloc, "zonvie.shader.define('a', { paths = { '.' } })", "zonvie.shader.define: cannot read '.'");
     try expectLuaError(h, alloc, "zonvie.shader.use('never-defined')", "zonvie.shader.use: 'never-defined' is not defined");
     try expectLuaError(h, alloc, "zonvie.shader.use('a', { win = 0 })", "zonvie.shader.use: 'a' is not defined");
     // None of those reached the core.
